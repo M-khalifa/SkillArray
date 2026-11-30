@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.4 - Unreleased
+
+- `review-run status` shows a CLI seat whose worker is gone as stopped, not running; `<phase> --wait` dispatches it again.
+- Seat and auditor briefs: a product or code name shaped like a claim ID (a GPU model, a hex byte) is renamed to a `Q1` shape and marked, never a reference to a claim.
+- A Claude "5-hour limit" or "weekly limit" message is a usage limit (`rate-limited`, with its reset time), so `--wait` retries the seat after the reset.
+- The quickstart names the field report (Run checklist step 8).
+- New `review-run switch-seat` moves a CLI seat in Phase 1 to another model and keeps the finished seat; the run may move between pair-review and cross-review. An interrupted switch is finished by the same command.
+- Seats run on their default effort unless the user sets one; `review-config seats` no longer advises `high` for a Codex seat, it notes where the default comes from.
+- `review-config` takes the provider from the catalog when `--a`/`--b`/`--auditor` names a model listed under one provider; a conflicting provider is refused.
+
 ## 1.2.3 - 2026-11-25
 
 - Step 0 (Claude Code): `/code-review` runs before a code review of a change; the author fixes findings that fail through the real entry point. `/code-review ultra` is offered, never run. No tests or mutation sweeps on the same tree while it runs.

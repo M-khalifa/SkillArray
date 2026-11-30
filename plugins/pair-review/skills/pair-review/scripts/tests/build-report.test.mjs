@@ -1773,6 +1773,18 @@ test('drift accepted while the seats worked (step phase1/phase2) says a seat may
   assert.match(cav(null), /^The target changed after Phase 1 and the audit went on/, 'an older record without a step');
 });
 
+test('a seat switch is one minor note naming the models and the reason', () => {
+  const switches = [
+    { role: 'B', reason: 'usage limit', from: { model: 'gpt-6.2-sol' }, to: { model: 'fable' } },
+    { role: 'A', reason: 'unavailable', from: { model: 'opus' }, to: { model: 'sonnet' } },
+  ];
+  const report = buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, seat_switches: switches } });
+  assert.ok(report.caveats.includes('seat B switched from gpt-6.2-sol to fable: usage limit'));
+  assert.ok(report.caveats.includes('seat A switched from opus to sonnet: unavailable'));
+  assert.deepEqual(report.minorCaveats.filter((c) => /switched/.test(c.text)).map((c) => c.text), ['seat B switched from gpt-6.2-sol to fable: usage limit', 'seat A switched from opus to sonnet: unavailable']);
+  assert.ok(!buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST }).caveats.some((c) => /switched/.test(c)));
+});
+
 test('review rules changed by the reviewed change: one caveat naming the copy the seats used; none otherwise', () => {
   const caveats = (rules) => buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, ...(rules ? { review_rules: rules } : {}) } }).caveats;
   assert.ok(caveats({ mode: 'head', changed_by_target: true, files: [] }).includes('The review rules (REVIEW.md) differ from the committed copy (the working tree or the branch changed them, possibly another session); the seats used the merge-base copy.'));

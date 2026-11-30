@@ -1455,6 +1455,16 @@ test('host preflight: a run folder whose run.json alone is ignored ("*.json"), o
   assert.equal(c.status, 0, c.stderr);
 });
 
+test('host preflight: a .gitignore that re-includes the seat-switch journal or the replaced/ archive is refused [slow]', async (t) => {
+  for (const reinclude of ['!run/seat-switches.json', '!run/replaced/']) {
+    const h = await harness(t);
+    await fs.writeFile(path.join(h.dir, '.gitignore'), ['run/*', reinclude, 'run-audit-input/', ''].join(String.fromCharCode(10)));
+    gitInit(h.dir);
+    const r = h.launch();
+    assert.equal(r.status, 1, `${reinclude}: ${r.stdout}`);
+    assert.match(r.stderr, IN_REPO, reinclude);
+  }
+});
 test('host preflight: a tracked --cd whose repository ignores dot-files (".*") is accepted, not taken as an ignored folder', async (t) => {
   const h = await harness(t, { seatA: { transport: 'native' }, seatB: SKILL === 'pair-review' ? { model: 'sonnet', transport: 'native' } : CROSS_SEAT_B });
   await fs.writeFile(path.join(h.target, '.gitignore'), ['.*', '!.gitignore', '*-probe', ''].join(String.fromCharCode(10)));

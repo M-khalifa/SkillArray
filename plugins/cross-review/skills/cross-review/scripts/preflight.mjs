@@ -1903,7 +1903,7 @@ async function holdsOnlyUnlistedFiles(cdAbs) {
 // One path for each kind of file a run, its audit input or its worktree folder holds, at each depth it is written.
 const RUN_FILE_PROBES = ['run.json', 'task-packet.md', 'report.html', 'transcript.jsonl', 'phase1/A-findings.md', 'phase1/brief-A.txt',
   'phase1/original/A-findings.md', 'phase1/B/result.json', 'phase1/B/stderr.log', 'phase1/B/stdout.txt', 'phase3-private/seat-to-audit-label.json',
-  'Makefile', 'src/main.py', '.gitignore'];
+  'seat-switches.json', 'replaced/1-A/x', 'Makefile', 'src/main.py', '.gitignore'];
 
 // A Claude CLI seat builds a worktree that fingerprints and copies the whole repository holding --cd, so a run
 // folder there (not git-ignored) breaks the Phase 2 reuse and is copied into the seat's snapshot. Returns that folder, or null.
@@ -1926,7 +1926,7 @@ async function runFolderInRepo(cdAbs, runDir, seats) {
   return null;
 }
 
-function actorWithDefaults(actor, role, outputDir) {
+export function actorWithDefaults(actor, role, outputDir) {
   if (actor === null || typeof actor !== 'object' || Array.isArray(actor)) return actor;
   return { role, effort: null, sessionId: null, resultPath: null, worktreePath: null, outputDir, ...actor };
 }
@@ -2470,4 +2470,4 @@ if (isDirectRun) {
   });
 }
 
-export { stopOnSignal, assertNodeVersion, resolveHost, missingDispatchers, leanFlagGaps, computeFingerprint, fingerprintFiles, driftedFiles, pluginCopyDrift, copyDriftWarning, packetReach, hostPreflight, parseArgs, runTier1, runTier2, runWithTimeout, computeSnapshotHash, snapshotMatches, checkStale, run, compactTier2, RelayError, runCapture, isGitRepo, repoFreshness, freshnessWarnings, findReviewArtifacts };
+export { runFolderInRepo, stopOnSignal, assertNodeVersion, resolveHost, missingDispatchers, leanFlagGaps, computeFingerprint, fingerprintFiles, driftedFiles, pluginCopyDrift, copyDriftWarning, packetReach, hostPreflight, parseArgs, runTier1, runTier2, runWithTimeout, computeSnapshotHash, snapshotMatches, checkStale, run, compactTier2, RelayError, runCapture, isGitRepo, repoFreshness, freshnessWarnings, findReviewArtifacts };

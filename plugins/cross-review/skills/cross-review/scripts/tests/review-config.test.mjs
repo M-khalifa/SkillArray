@@ -49,6 +49,19 @@ test('one-run overrides leave saved settings intact and clear stale effort', () 
   assert.equal(resolveConfig(saved, 'pair-review', { b: 'sonnet' }).reviewers.B.effort, 'high');
 });
 
+test('a model the catalog lists under one provider sets that provider and its default runtime; a contradicting provider is refused; an uncatalogued model keeps the old behaviour', () => {
+  const saved = resolveConfig(null, 'pair-review', { 'a-provider': 'openai', 'b-provider': 'openai', a: 'gpt-6.2-astra', b: 'gpt-6.2-sol' });
+  // Reproduced field case: --a opus --b fable on a saved OpenAI pair wrote provider openai, runtime codex, model opus.
+  const moved = resolveConfig(saved, 'pair-review', { a: 'opus', b: 'fable' });
+  assert.deepEqual([moved.reviewers.A.provider, moved.reviewers.A.runtime, moved.reviewers.A.model], ['anthropic', 'claude', 'opus']);
+  assert.deepEqual([moved.reviewers.B.provider, moved.reviewers.B.runtime, moved.reviewers.B.model], ['anthropic', 'claude', 'fable']);
+  const cross = resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-6.2-sol' });
+  assert.deepEqual([cross.reviewers.A.provider, cross.reviewers.B.provider, cross.reviewers.B.runtime], ['anthropic', 'openai', 'codex']);
+  assert.throws(() => resolveConfig(saved, 'pair-review', { a: 'opus', 'a-provider': 'openai' }), /Model opus is listed under provider anthropic in the catalog, not openai/);
+  assert.equal(resolveConfig(saved, 'pair-review', { a: 'gpt-6.2-sol', b: 'gpt-6-luna', 'a-provider': 'openai' }).reviewers.A.model, 'gpt-6.2-sol', 'a provider that agrees with the catalog passes');
+  assert.deepEqual([resolveConfig(saved, 'pair-review', { a: 'my-own-model' }).reviewers.A.provider, resolveConfig(saved, 'pair-review', { a: 'my-own-model' }).reviewers.A.runtime], ['openai', 'codex'], 'an uncatalogued model stays on the saved provider, as before');
+});
+
 test('storage precedence is portable and skill files are independent', () => {
   const home = path.resolve('test-home');
   const override = path.resolve('override');
@@ -233,7 +246,7 @@ test('seats: the seats file is built from the resolved choices, native for the h
   assert.throws(() => buildSeats(pair, 'codex', { transport: 'foreground' }), /--transport must be native or cli/);
 });
 
-test('Linux round F9: seats warns when a Codex CLI seat runs on the default effort, and not with an effort set', async (t) => {
+test('Linux round F9: seats notes, without picking an effort, when a Codex CLI seat runs on the default effort, and not with an effort set', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'seats-effort '));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const script = fileURLToPath(new URL('../review-config.mjs', import.meta.url));
@@ -247,7 +260,8 @@ test('Linux round F9: seats warns when a Codex CLI seat runs on the default effo
   assert.equal(run(...setup).status, 0, run(...setup).stderr);
   const plain = run('seats', '--host', 'claude-code', '--transport', 'cli');
   assert.equal(plain.status, 0, plain.stderr);
-  assert.match(plain.stderr, /WARNING: seat B \(codex\) runs on Codex's default effort, which the rollout does not report; set one with --b-effort high/);
+  assert.match(plain.stderr, /note: seat B \(codex\) runs on its default effort: model_reasoning_effort in the user's Codex config\.toml, else the model's own default; --b-effort <level> sets one for this run/);
+  assert.doesNotMatch(plain.stderr, /WARNING|effort high/);
   const set = run('seats', '--host', 'claude-code', '--transport', 'cli', ...(pair ? ['--a-effort', 'high'] : []), '--b-effort', 'high');
   assert.equal(set.status, 0, set.stderr);
   assert.doesNotMatch(set.stderr, /default effort/);
@@ -266,7 +280,10 @@ test('seats CLI: --host is required, an output file is never overwritten, and th
   const script = fileURLToPath(new URL('../review-config.mjs', import.meta.url));
   const env = { ...process.env, REVIEW_SKILLS_CONFIG_DIR: dir };
   const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
-  assert.equal(run('setup', '--a', 'opus', '--b', 'sonnet').status, 0);
+  // The catalog sets each seat's provider from its model, so seat B's models depend on the skill: Claude for a pair, Codex for a cross-review.
+  const pair = path.basename(path.resolve(fileURLToPath(new URL('../..', import.meta.url)))) === 'pair-review';
+  const [b1, b2] = pair ? ['sonnet', 'haiku'] : ['gpt-6.2-sol', 'gpt-6.2-astra'];
+  assert.equal(run('setup', '--a', 'opus', '--b', b1).status, 0);
   const noHost = run('seats');
   assert.notEqual(noHost.status, 0);
   assert.match(noHost.stderr, /seats needs --host/);
@@ -275,7 +292,7 @@ test('seats CLI: --host is required, an output file is never overwritten, and th
   const written = run('seats', '--host', 'claude-code', '--out', out);
   assert.equal(written.status, 0, written.stderr);
   const seats = JSON.parse(await fs.readFile(out, 'utf8'));
-  assert.deepEqual([seats.seatA.model, seats.seatB.model, seats.auditor.model], ['opus', 'sonnet', 'opus']);
+  assert.deepEqual([seats.seatA.model, seats.seatB.model, seats.auditor.model], ['opus', b1, 'opus']);
   const again = run('seats', '--host', 'claude-code', '--out', out);
   assert.notEqual(again.status, 0, 'an existing file is not overwritten');
   assert.match(again.stderr, /already exists: choose a new --out path, or add --replace to overwrite it/);
@@ -283,10 +300,10 @@ test('seats CLI: --host is required, an output file is never overwritten, and th
   const replaced = run('seats', '--host', 'claude-code', '--transport', 'cli', '--out', out, '--replace');
   assert.equal(replaced.status, 0, replaced.stderr);
   assert.equal(JSON.parse(await fs.readFile(out, 'utf8')).seatA.transport, 'cli', 'field feedback S9: the file was replaced');
-  assert.equal(JSON.parse(run('seats', '--host', 'codex', '--transport', 'cli', '--b', 'haiku').stdout).seatB.model, 'haiku', 'one-run overrides apply');
+  assert.equal(JSON.parse(run('seats', '--host', 'codex', '--transport', 'cli', '--b', b2).stdout).seatB.model, b2, 'one-run overrides apply');
   // The manifest's selection_source comes from here: saved choices are "saved", a one-run override is "explicit".
   assert.deepEqual([seats.seatA.selectionSource, seats.seatB.selectionSource], ['saved', 'saved']);
-  const override = JSON.parse(run('seats', '--host', 'claude-code', '--b', 'haiku').stdout);
+  const override = JSON.parse(run('seats', '--host', 'claude-code', '--b', b2).stdout);
   assert.deepEqual([override.seatA.selectionSource, override.seatB.selectionSource], ['saved', 'explicit']);
   // An effort override alone keeps the saved model.
   const effortOnly = JSON.parse(run('seats', '--host', 'claude-code', '--b-effort', 'high').stdout);
@@ -376,4 +393,11 @@ test('checklists: a user\'s own bug checklists are listed and read from the conf
   await assert.rejects(readChecklist(dir, 'missing'), /No checklist "missing"/);
   assert.equal(parseOptions(['checklists', '--name', 'collector']).options.name, 'collector');
   assert.throws(() => parseOptions(['show', '--name', 'x']), /takes no options|Unknown option/);
+});
+
+test('seats --auditor: a catalog model of the other provider is refused; one of seat A\'s provider and an uncatalogued model pass', () => {
+  const cross = resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-6.2-sol' });
+  assert.throws(() => buildSeats(cross, 'claude-code', { auditorModel: 'gpt-6.2-sol' }), /Model gpt-6\.2-sol is listed under provider openai in the catalog, not anthropic/);
+  assert.equal(buildSeats(cross, 'claude-code', { auditorModel: 'sonnet' }).auditor.model, 'sonnet');
+  assert.equal(buildSeats(cross, 'claude-code', { auditorModel: 'my-own-model' }).auditor.model, 'my-own-model');
 });

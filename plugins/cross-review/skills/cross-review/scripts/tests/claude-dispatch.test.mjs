@@ -982,6 +982,20 @@ test('a finished detached run leaves no child pid in result.json', async t => {
   assert.ok(!('childPid' in record) && !('childStartToken' in record));
 });
 
+test('field run: a 5-hour or weekly limit text is rate-limited with its reset time', async t => {
+  const h = await harness(t);
+  const five = await h.seat('five-hour-limit', { isError: true, errors: [], text: "You've hit your 5-hour limit · resets 3pm (America/Chicago)", exitCode: 1 });
+  assert.equal(h.launch(five.args).status, 1);
+  const record = await h.record(five);
+  assert.equal(record.status, 'rate-limited');
+  assert.equal(record.retryAfter, '3:00 PM');
+  const week = await h.seat('weekly-limit', { isError: true, errors: [], text: "You've hit your weekly limit · resets 9am (America/Chicago)", exitCode: 1 });
+  assert.equal(h.launch(week.args).status, 1);
+  const weekly = await h.record(week);
+  assert.equal(weekly.status, 'rate-limited');
+  assert.equal(weekly.retryAfter, '9:00 AM');
+});
+
 test('field run: a session limit given as the error result text is rate-limited with its reset time, and --wait says why', async t => {
   const h = await harness(t);
   const s = await h.seat('session-limit', { isError: true, errors: [], text: "You've hit your session limit · resets 3:30am (America/Chicago)", exitCode: 1 });

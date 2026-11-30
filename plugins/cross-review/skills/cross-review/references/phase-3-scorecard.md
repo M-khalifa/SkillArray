@@ -188,6 +188,8 @@ and a rerun of `audit --finish` reads it again. Delete it with the run folder. F
 `audit --finish` prints the brief path; rerun it with `--native-agent auditor=<agent id>` (or
 `--native-done auditor` once its agent replied "written").
 
+An auditor that hit a usage limit cannot be switched: rerun `audit --finish` after the limit resets, or start a new run.
+
 ## Isolation cleanup
 
 Every actor that ran in a worktree is cleaned up: each seat, the auditor and each verifier. Read

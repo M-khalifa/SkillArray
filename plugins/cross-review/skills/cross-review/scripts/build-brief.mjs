@@ -29,6 +29,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--repo-only') { args.repoOnly = true; continue; }
+    if (a === '--no-record') { args.noRecord = true; continue; }
     if (!Object.hasOwn(flags, a) && a !== '--source-dir') throw new RelayError(`unrecognized argument: ${a}`);
     const v = argv[++i];
     if (v === undefined || v.startsWith('--')) throw new RelayError(`${a} requires a value`);
@@ -111,7 +112,7 @@ async function buildPhase1(args, protocol) {
   // file gets its own folder beside it (the one place a CLI seat may write), named from a hash of seat, packet and folder,
   // so the name never shows its seat letter and a rebuilt brief keeps it. A seat that returns text writes no file at all.
   const base = args.outputPath ? path.dirname(path.resolve(args.outputPath)) : null;
-  const scratch = base && path.join(base, `scratch-${createHash('sha256').update(`${s}\0${path.resolve(args.packet)}\0${base}`).digest('hex').slice(0, 8)}`);
+  const scratch = base && path.join(base, seatScratchName(s, args.packet, base));
   const parts = [
     'You are an independent reviewer. Another reviewer is examining the same target separately; you will not see their work in this phase.',
     `Your claims use IDs ${s}1, ${s}2, ... Your result must begin with the exact line:\n# Seat ${s} findings\n` +
@@ -138,7 +139,9 @@ async function buildPhase1(args, protocol) {
   // Seats keep citing their own claim IDs inside Evidence fences in live runs, so the rule closes the brief.
   parts.push(
     'Last rule, easy to miss: never write a claim ID (yours such as ' + `${s}3, or anyone else's) inside an Evidence fence or inline code. ` +
-      'To point at another of your claims, say so in plain text outside the fence. Relabeling never rewrites code, so an ID there stops the review.'
+      'To point at another of your claims, say so in plain text outside the fence. Relabeling never rewrites code, so an ID there stops the review. ' +
+      'A product or code name shaped like a claim ID (a GPU model, a hex byte in a listing) counts too: rename it to a shape such as Q1 and say so, ' +
+      'as the seat rules above say. Never rename or space a reference to a claim: it stays in plain text outside the fence.'
   );
   return parts;
 }
@@ -192,6 +195,8 @@ function mentionsDir(text, dir) {
 // Where a path starts in prose: a drive ("C:\"), a drive-less root ("\Users\x", Windows only), a POSIX root, "~", "./" or
 // "../". A drive letter must not follow a letter or digit, so the "s:" of "https://" is not read as a drive.
 // On Linux and macOS "//root/x" is the path /root/x; on Windows "//server/share" is a network share, never read.
+export const seatScratchName = (seat, packet, base) => `scratch-${createHash('sha256').update(`${seat}\0${path.resolve(packet)}\0${base}`).digest('hex').slice(0, 8)}`;
+
 export function pathStartRe(platform = process.platform) {
   return platform === 'win32'
     ? /(?<![A-Za-z0-9])[A-Za-z]:[\\/]|(?<![\w:/\\.~-])(?:\\(?!\\)|\/(?!\/)|~[\\/]|\.{1,2}[\\/])/g
@@ -428,7 +433,7 @@ async function buildAuditor(args, protocol) {
       'A HIGH or CRITICAL finding left NOT_CHECKED (other than dropped-speculative) must carry auditor_check.reason, one sentence on why it was not checked. ' +
       'A CONFIRMED check that supports a different severity puts it in auditor_check.severity and must carry auditor_check.severity_reason, one sentence a ticket writer can read on its own; the translate step refuses auditor_check.severity without it. ' +
       'In summary, recommended_fix, auditor_check.evidence, auditor_check.reason and auditor_check.severity_reason never write a claim ID ' +
-      '(a letter followed by digits, such as X3 or P4); refer to claims only through the origins array. The translate step refuses one in summary, recommended_fix, title, ' +
+      '(the letter X, Y or P followed by digits, such as X3 or P4); refer to claims only through the origins array. A product or code name of that shape in those fields (a GPU model named with the letter P and digits) counts too: describe it in words or rename it to a shape such as Q1 and say so; never rename or space a reference to a claim. The translate step refuses one in summary, recommended_fix, title, ' +
       'auditor_check.reason and auditor_check.severity_reason; auditor_check.evidence is neither checked nor rewritten (it may quote code), so an ID written there reaches findings.json unresolved.',
     deliveryBlock(args.outputPath, 'the JSON object (no code fence, nothing else)') +
       (args.outputPath ? ' Counts: number of findings and the count per final_state.' : ''),
@@ -460,7 +465,7 @@ async function build(args) {
   else parts = await buildVerifier(args, protocol);
   const text = parts.join('\n\n') + '\n';
   await fs.writeFile(args.out, text, 'utf8');
-  await stampVersion(args);
+  if (!args.noRecord) await stampVersion(args);
   return text;
 }
 

@@ -443,7 +443,7 @@ async function dispatch(argv, { worker = null } = {}) {
   const said = result?.is_error === true ? record.finalMessage.trim().slice(0, 1000) : '';
   const detail = [reported, said, stream.stderr.trim().slice(-4000)].filter(Boolean).join('\n');
   const failureStatus = () => {
-    if (!/\b(?:usage|rate|session) limit\b|\brate_limit_error\b/i.test(detail)) return 'error';
+    if (!/\b(?:usage|rate|session|weekly|\d+-hour) limit\b|\brate_limit_error\b/i.test(detail)) return 'error';
     const resets = /\bresets (\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b/i.exec(detail);
     const clock = /\btry again at (\d{1,2}:\d{2}\s*[AP]\.?M\.?)/i.exec(detail)?.[1]?.replace(/\.$/, '')
       ?? (resets ? `${resets[1]}:${resets[2] ?? '00'} ${resets[3].toUpperCase()}M` : null);

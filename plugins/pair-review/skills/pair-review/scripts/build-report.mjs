@@ -998,6 +998,10 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
       ? `The target changed while the seats were reviewing it and the review went on with --accept-drift (${named}); a seat or the auditor may have read the changed version of those files.`
       : `The target changed after Phase 1 and the audit went on with --accept-drift (${named}); the auditor reads the current target, so its checks of those files may describe the changed version.`);
   }
+  for (const s of Array.isArray(m.seat_switches) ? m.seat_switches : []) {
+    const name = `seat ${s?.role}`;
+    minor(`${name} switched from ${s?.from?.model} to ${s?.to?.model}: ${String(s?.reason ?? '').slice(0, 200)}`, `${name} switched`);
+  }
   const rulesCopy = m.review_rules?.mode === 'worktree' ? 'working-tree' : m.review_rules?.base_unknown ? 'branch-tip (HEAD)' : 'merge-base';
   if (m.review_rules?.changed_by_target === true) caveats.push(`The review rules (REVIEW.md) differ from the committed copy (the working tree or the branch changed them, possibly another session); the seats used the ${rulesCopy} copy.`);
   else if (m.review_rules?.base_unknown === true) caveats.push('The review rules (REVIEW.md) were read at the branch tip: with no default branch to compare with, a branch edit to them could not be detected.');

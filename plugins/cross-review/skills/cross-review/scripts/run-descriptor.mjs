@@ -187,6 +187,22 @@ async function writeRunDescriptor(runDir, descriptor) {
   return file;
 }
 
+// switch-seat's rewrite of an existing run.json: validated, written beside it and renamed over it.
+async function rewriteRunDescriptor(runDir, descriptor) {
+  const file = path.join(path.resolve(runDir), 'run.json');
+  const { runDir: _runDir, ...data } = descriptor;
+  validate(data, file);
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    await fs.writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+    await fs.rename(temp, file);
+  } catch (err) {
+    await fs.rm(temp, { force: true }).catch(() => {});
+    throw new RunDescriptorError(`could not write ${file}: ${err.code ?? err.message}`);
+  }
+  return file;
+}
+
 function seatActor(desc, role) {
   if (!SEATS.includes(role)) throw new RunDescriptorError(`seat role must be A or B, got "${role}"`);
   return desc[SEAT_KEYS[role]];
@@ -339,6 +355,6 @@ async function assertGrantsIsolated(desc) {
 }
 
 export {
-  RunDescriptorError, readRunDescriptor, writeRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
+  RunDescriptorError, readRunDescriptor, writeRunDescriptor, rewriteRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
   assertGrantsIsolated, seatTable, grantedFolders,
 };

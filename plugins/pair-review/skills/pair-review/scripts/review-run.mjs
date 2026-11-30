@@ -8,20 +8,21 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import {
-  RunDescriptorError, readRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
+  RunDescriptorError, readRunDescriptor, rewriteRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
   assertGrantsIsolated,
 } from './run-descriptor.mjs';
 import { createHash } from 'node:crypto';
-import { computeSnapshotHash, snapshotMatches, driftedFiles, fingerprintFiles, isCodeProfile, isGitRepo, outsideReadWarning, packetProfile, packetReach, readReviewRules } from './preflight.mjs';
-import { approvedRulesFile, readApprovedRules } from './review-config.mjs';
+import { actorWithDefaults, runFolderInRepo, computeSnapshotHash, snapshotMatches, driftedFiles, fingerprintFiles, isCodeProfile, isGitRepo, outsideReadWarning, packetProfile, packetReach, readReviewRules } from './preflight.mjs';
+import { approvedRulesFile, defaultRuntimeOf, inferProvider, readApprovedRules, validateConfig } from './review-config.mjs';
+import { evaluateSupport } from './host-support.mjs';
 import { parseFenceLines, refutesByInference, runStep as relabelStep, seatClaimProblems } from './blind-relabel.mjs';
 import { runStep as exchangeStep } from './exchange.mjs';
-import { runDirNamedIn, runStep as briefStep } from './build-brief.mjs';
+import { runDirNamedIn, seatScratchName, runStep as briefStep } from './build-brief.mjs';
 import { firstBriefTime, hashFile, runStep as manifestStep } from './build-manifest.mjs';
 import { OUTCOMES, finalSeverity, seatLines, runStep as reportStep } from './build-report.mjs';
 import { notesOutcomes, runStep as recheckStep } from './build-recheck-packet.mjs';
 import { parseSeatFile, hasPassContent } from './seat-file.mjs';
-import { processExists, recordedWorkerProven, workerIsLive, retryDeadline, stopRecordedChild, stopRecordedWorker } from './detach-utils.mjs';
+import { processExists, recordedChildMayRun, recordedWorkerProven, workerIsLive, retryDeadline, stopRecordedChild, stopRecordedWorker } from './detach-utils.mjs';
 import { findAgentTranscripts, agentState, agentLastReply, agentStats } from './native-agent.mjs';
 import { comparablePath, foldsCase, isInsidePath, isMainModule, setFoldsCase } from './path-utils.mjs';
 import { isCachePath } from './snapshot-utils.mjs';
@@ -62,6 +63,7 @@ Usage:
   node review-run.mjs rules-write --repo <dir> (--line "<text>" [--line "<text>"]... [--section "<heading>"] | --approve-existing) [--dry-run]
   node review-run.mjs verifier-brief --claim <claim block file> --rebuttal <rebuttal file> --target-dir <dir> --out <brief.txt> [--source-dir <dir>]...
   node review-run.mjs audit  --run-dir <dir> --prepare | --finish [--max-wait <seconds>] [--native-done auditor] [--native-agent auditor=<agent id, Codex thread id or rollout path>] [--accept-missing-verifiers] [--accept-drift] [--local]
+  node review-run.mjs switch-seat --run-dir <dir> --seat A|B --model <id> [--provider <p> --runtime <r>] [--effort <level>] [--transport cli] --reason "<text>"
 
 phase1 --start builds both Phase 1 briefs, starts every CLI seat detached and prints the brief of
 each native seat. --wait waits for every seat, publishes file-channel seat output, checks that a
@@ -87,6 +89,9 @@ section "Always check"; a line already there is skipped; 8192 bytes at most, cou
 records the file's hash as approved, so the next review reads it without a commit; --approve-existing only records the hash of
 a REVIEW.md that is already there; --dry-run writes nothing. cleanup lists the seats' scratch folders of a finished run with their sizes; --yes deletes them.
 --local adds a first line with the current time on this machine's clock and in UTC.
+switch-seat moves one CLI seat (in Phase 1, until it is validated) to another model and keeps the other seat's
+finished pass: the replaced files move to <run-dir>/replaced/<n>-<role>/ and seat-switches.json records it. Run it with the
+review-run.mjs of the skill that runs the review afterwards: it is the only command that accepts a run.json made for the other skill.
 A native seat's file alone never ends --wait (the agent writes findings as it goes): once its agent
 replied "written", pass --native-done with its letter.
 phase1, phase2 and audit print at most ${MAX_LINES} lines plus one "next:" line (the other commands print what they\nproduce). Exit 0 done, 1 failed step, 2 bad
@@ -177,8 +182,24 @@ function parseArgs(argv) {
     if (args.approveExisting && args.section !== null) throw new UsageError('--section goes with --line');
     return args;
   }
+  if (command === 'switch-seat') {
+    const usage = 'switch-seat takes --run-dir <dir> --seat A|B --model <id> [--provider <p> --runtime <r>] [--effort <level>] [--transport cli] --reason "<text>"';
+    const keys = { '--run-dir': 'runDir', '--seat': 'seat', '--model': 'model', '--provider': 'provider', '--runtime': 'runtime', '--effort': 'effort', '--transport': 'transport', '--reason': 'reason' };
+    const args = { command, runDir: null, seat: null, model: null, provider: null, runtime: null, effort: null, transport: null, reason: null };
+    for (let i = 0; i < rest.length; i++) {
+      const v = rest[i + 1];
+      if (!Object.hasOwn(keys, rest[i]) || v === undefined || (rest[i] !== '--reason' && v.startsWith('--')) || args[keys[rest[i]]] !== null) throw new UsageError(usage);
+      args[keys[rest[i]]] = v;
+      i++;
+    }
+    args.reason = args.reason?.replace(/\s+/g, ' ').trim() ?? null;
+    if (!args.runDir || !args.model || !args.reason) throw new UsageError(usage);
+    if (![...SEATS, 'auditor'].includes(args.seat)) throw new UsageError('--seat takes A, B or auditor');
+    if (args.transport !== null && !['cli', 'native'].includes(args.transport)) throw new UsageError('--transport takes cli or native');
+    return args;
+  }
   if (Object.hasOwn(FORWARD, command)) return { command, forward: rest };
-  if (!Object.hasOwn(HALVES, command)) throw new UsageError(`first argument must be phase1, phase2, audit, manifest, report, recheck, splice, scan, verifier-brief, outcome, rules-suggest, rules-write, status or cleanup, got "${command}"`);
+  if (!Object.hasOwn(HALVES, command)) throw new UsageError(`first argument must be phase1, phase2, audit, switch-seat, manifest, report, recheck, splice, scan, verifier-brief, outcome, rules-suggest, rules-write, status or cleanup, got "${command}"`);
   const args = { command, runDir: null, half: null, maxWait: DEFAULT_MAX_WAIT_S, nativeDone: [], nativeAgents: {}, acceptMissingVerifiers: false, acceptDrift: false, local: false, incompleteSeat: null };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
@@ -697,6 +718,7 @@ async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nati
         const earlier = prior ? await checkTouched(`seat ${role}`, resultFile(desc, phase, role), nativePeer) : '';
         if (earlier) report.lines.push(`seat ${role}: earlier attempt: ${earlier}`);
         await assertFingerprint(desc, { report, step: phase });
+        await assertDescriptorUnchanged(desc);
         // A format rewrite that failed is dispatched again as the rewrite, on the same session, not as a new pass.
         const rewriteBrief = path.join(dispatchDir(desc, phase, role), 'rewrite-brief.txt');
         const rewriting = phase === 'phase1' && Boolean((await readResultAt(rewritesFile(desc)))?.[role]) && (await exists(rewriteBrief));
@@ -778,6 +800,16 @@ async function alreadyStarted(desc, role, phase) {
   return record ? `result.json says ${record.status}` : null;
 }
 
+const storedBrief = (desc, role) => (isCli(desc[`seat${role}`]) ? path.join(dispatchDir(desc, 'phase1', role), 'brief.txt') : path.join(desc.runDir, 'phase1', `brief-${role}.txt`));
+
+function phase1BriefArgs(desc, role, brief, extra = []) {
+  const actor = desc[`seat${role}`];
+  const channel = channelFor(actor, desc.host);
+  const output = channel !== 'file' ? [] : ['--output-path', isCli(actor) ? privateOutputPath(desc, 'phase1', role) : canonicalPath(desc, 'phase1', role)];
+  return ['--mode', 'phase1', '--packet', path.join(desc.runDir, 'task-packet.md'), '--seat', role, '--out', brief, '--channel', channel, '--run-dir', desc.runDir, '--target-dir', desc.targetDir, ...output,
+    ...(desc.flags.repoOnly === true ? ['--repo-only'] : []), ...rulesFlags(desc), ...extra];
+}
+
 async function phase1Start(desc, args, report) {
   await assertGrantsIsolated(desc);
   await assertFingerprint(desc);
@@ -815,12 +847,10 @@ async function phase1Start(desc, args, report) {
     }
     // A seat started again, or a brief built again, makes an earlier "Phase 1 finished" record stale.
     await fs.rm(phase1DoneFile(desc), { force: true });
-    const brief = cli ? path.join(dispatchDir(desc, 'phase1', role), 'brief.txt') : path.join(desc.runDir, 'phase1', `brief-${role}.txt`);
+    const brief = storedBrief(desc, role);
     await fs.mkdir(path.dirname(brief), { recursive: true });
     if (cli && channel === 'file') await fs.mkdir(seatOutputDir(desc, 'phase1', role), { recursive: true });
-    const output = channel !== 'file' ? [] : ['--output-path', cli ? privateOutputPath(desc, 'phase1', role) : canonicalPath(desc, 'phase1', role)];
-    await runScript(`build seat ${role} brief`, 'build-brief.mjs', ['--mode', 'phase1', '--packet', task, '--seat', role, '--out', brief, '--channel', channel, '--run-dir', desc.runDir, '--target-dir', desc.targetDir, ...output,
-      ...(desc.flags.repoOnly === true ? ['--repo-only'] : []), ...rulesFlags(desc)]);
+    await runScript(`build seat ${role} brief`, 'build-brief.mjs', phase1BriefArgs(desc, role, brief));
     if (cli) {
       await startSeat(desc, role, 'phase1', brief);
       report.lines.push(`seat ${role}: started (cli ${actor.runtime}, ${channel} channel); status record ${resultFile(desc, 'phase1', role)}`);
@@ -966,6 +996,7 @@ async function checkSeatFormat(desc, report) {
 
 // The refused file is kept as <role>-findings.refused.md; the seat writes its whole file again in the strict format.
 async function requestRewrite(desc, role, problems, report) {
+  await assertDescriptorUnchanged(desc);
   const actor = desc[`seat${role}`];
   const canonical = canonicalPath(desc, 'phase1', role);
   const output = isCli(actor) && channelFor(actor, desc.host) === 'file' ? privateOutputPath(desc, 'phase1', role) : canonical;
@@ -1039,6 +1070,7 @@ async function laterStepDone(desc, phase, report) {
 async function phase1Wait(desc, args, report) {
   if (await laterStepDone(desc, 'phase1', report)) return;
   await waitSeats(desc, 'phase1', SEATS, args.maxWait, report, (role) => canonicalPath(desc, 'phase1', role), args.nativeDone, args.nativeAgents);
+  await assertDescriptorUnchanged(desc);
   await assertFingerprint(desc, { report, step: 'phase1' });
   for (const role of SEATS) {
     const actor = desc[`seat${role}`];
@@ -1074,6 +1106,7 @@ async function phase1Wait(desc, args, report) {
   report.next = skillName === 'pair-review' && desc.flags.mode === 'none'
     ? `mode none skips Phase 2: run review-run audit --run-dir ${desc.runDir} --prepare`
     : `run: review-run phase2 --run-dir ${desc.runDir} --start`;
+  await assertDescriptorUnchanged(desc);
   // status reads this: a validated Phase 1 otherwise looks the same as one still running.
   await fs.writeFile(phase1DoneFile(desc), `${JSON.stringify({ at: new Date().toISOString(), next: report.next }, null, 2)}\n`, 'utf8');
 }
@@ -1529,9 +1562,18 @@ async function removeWorktrees(desc, report) {
       // a missing or unreadable result lists no worktree
     }
   }
-  // Counts only the worktrees still on disk and removed now, so a rerun after cleanup reports 0.
+  report.lines.push(`worktrees: removed ${await removeWorktreeList(desc, worktrees)}`);
+}
+
+// Counts only the worktrees still on disk and removed now, so a rerun after cleanup reports 0.
+// With `unmarked` given, only a worktree the dispatcher marked (.snapshot-complete) is removed; the others are listed there.
+async function removeWorktreeList(desc, worktrees, unmarked = null) {
   let removed = 0;
   for (const wt of worktrees) {
+    if (unmarked && !(await exists(`${wt}.snapshot-complete`))) {
+      if (await exists(wt)) unmarked.push(wt);
+      continue;
+    }
     if (await exists(wt)) {
       const r = spawnSync('git', ['-C', desc.targetDir, 'worktree', 'remove', '--force', wt], { windowsHide: true, encoding: 'utf8' });
       if (r.status !== 0) throw new StepError('worktree cleanup', `git worktree remove ${wt} failed: ${tail(r.stderr)}`);
@@ -1543,7 +1585,7 @@ async function removeWorktrees(desc, report) {
     const r = spawnSync('git', ['-C', desc.targetDir, 'worktree', 'prune'], { windowsHide: true, encoding: 'utf8' });
     if (r.status !== 0) throw new StepError('worktree cleanup', `git worktree prune failed: ${tail(r.stderr)}`);
   }
-  report.lines.push(`worktrees: removed ${removed}`);
+  return removed;
 }
 
 async function auditFinish(desc, args, report) {
@@ -1717,9 +1759,21 @@ export async function seatStatusLines(desc, phase, nativeAgents = {}, nowMs = Da
   for (const role of SEATS) {
     const actor = desc[`seat${role}`];
     if (isCli(actor)) {
-      const record = await readResult(desc, phase, role);
+      let record = await readResult(desc, phase, role);
+      // Only a recorded worker pid that no longer exists proves the seat gone: the pid check is fast, while the start-time check
+      // (seconds per call on Windows) stays with --wait. A worker that just finished wrote its record first, so read it again.
+      const vanished = (r) => r?.status === 'running' && Number.isInteger(r.workerPid) && r.workerPid > 0 && !processExists(r.workerPid);
+      let gone = vanished(record);
+      if (gone) {
+        record = (await readResult(desc, phase, role)) ?? record;
+        gone = vanished(record);
+      }
       if (!record) {
         lines.push(`seat ${role}: ${actor.runtime} cli, no status record yet`);
+      } else if (gone && Number.isInteger(record.childPid) && record.childPid > 1 && processExists(record.childPid)) {
+        lines.push(`seat ${role}: ${actor.runtime} worker gone, CLI still running (pid ${record.childPid}); ${phase} --wait stops it and dispatches the seat again`);
+      } else if (gone) {
+        lines.push(`seat ${role}: ${actor.runtime} stopped: its worker (pid ${record.workerPid}) is gone without a final result; ${phase} --wait dispatches it again`);
       } else if (record.status === 'running') {
         const liveFile = path.join(dispatchDir(desc, phase, role), 'result.stderr.live.log');
         const live = await fs.readFile(liveFile, 'utf8').catch(() => '');
@@ -1801,7 +1855,7 @@ export function otherPendingSeats(message, statusLines) {
   const named = /seat ([AB])/.exec(message)?.[1];
   const pending = statusLines
     .map((l) => /^seat ([AB]): (.*)$/.exec(l))
-    .filter((m) => m && m[1] !== named && /running|working|no status record|not readable|pass --native-agent/.test(m[2]))
+    .filter((m) => m && m[1] !== named && /running|stopped|working|no status record|not readable|pass --native-agent/.test(m[2]))
     .map((m) => m[1]);
   return pending.length > 0 ? ` (seat ${pending.join(', ')} is not finished either)` : '';
 }
@@ -2204,6 +2258,293 @@ async function writeRules(args) {
   return { code: 0, lines: [...lines, `file: ${file}`, `size: ${ruleBytes(next)} bytes (limit ${limit} bytes)`, `approved: ${sha.slice(0, 12)} at ${at}`, RULES_NEXT] };
 }
 
+const switchesFile = (desc) => path.join(desc.runDir, 'seat-switches.json');
+
+function refusal(message, next) {
+  const err = new StepError('switch-seat', message);
+  err.next = next;
+  return err;
+}
+
+const routeOf = (a) => ({ provider: a.provider, runtime: a.runtime, model: a.model, effort: a.effort ?? null, transport: a.transport });
+const routeText = (a) => `${a.model} (${a.provider}/${a.runtime}, ${a.transport})`;
+
+// The first line two texts differ on, for the refusal that names it.
+function firstDifference(stored, now) {
+  const x = stored.split(/\r?\n/);
+  const y = now.split(/\r?\n/);
+  let i = 0;
+  while (i < Math.max(x.length, y.length) && x[i] === y[i]) i++;
+  const cut = (l) => (l === undefined ? '(end of text)' : `"${l.length > 100 ? `${l.slice(0, 97)}...` : l}"`);
+  return `line ${i + 1}: stored ${cut(x[i])}, built now ${cut(y[i])}`;
+}
+
+// The first sign that the exchange started: Phase 1 files copied aside, a delta brief or the exchange result.
+async function exchangeStartedBy(desc) {
+  const marks = [path.join(desc.runDir, 'phase1', 'original'), path.join(desc.runDir, 'phase2', 'exchange-result.json'), ...SEATS.flatMap((role) => briefOf(desc, role))];
+  for (const file of marks) if (await exists(file)) return path.relative(desc.runDir, file);
+  return null;
+}
+
+async function moveAside(into, from) {
+  if (!(await exists(from))) return;
+  await fs.mkdir(into, { recursive: true });
+  try {
+    await fs.rename(from, path.join(into, path.basename(from)));
+  } catch (err) {
+    throw new StepError('switch-seat', `could not move ${from} to ${into}: ${err.code ?? err.message}; the run's seat table is already changed and the switch is recorded as pending: free that path, then rerun this same switch-seat command to finish it`);
+  }
+}
+
+// Written beside the file and renamed over it; a failure is a StepError and leaves no temp file.
+async function writeJsonFile(file, data) {
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    await fs.writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+    await fs.rename(temp, file);
+  } catch (err) {
+    await fs.rm(temp, { force: true }).catch(() => {});
+    throw new StepError('switch-seat', `could not write ${file}: ${err.code ?? err.message}`);
+  }
+}
+
+// Removes the keys `drop` accepts from a JSON object file; with keepIn the removed part is saved there under the same name.
+async function dropFrom(file, drop, keepIn = null) {
+  const data = await readResultAt(file);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+  const removed = Object.fromEntries(Object.entries(data).filter(([key]) => drop(key)));
+  if (Object.keys(removed).length === 0) return;
+  if (keepIn) {
+    await fs.mkdir(keepIn, { recursive: true });
+    await writeJsonFile(path.join(keepIn, path.basename(file)), removed);
+  }
+  const rest = Object.fromEntries(Object.entries(data).filter(([key]) => !drop(key)));
+  if (Object.keys(rest).length === 0) await fs.rm(file, { force: true });
+  else await writeJsonFile(file, rest);
+}
+
+const dropRoleFrom = (file, role, keepIn = null) => dropFrom(file, (key) => key === role, keepIn);
+
+// The worktrees a replaced actor's dispatch folder (result.json and its attempt files) and run.json name.
+async function recordedWorktrees(dir, actor) {
+  const found = new Set(actor.worktreePath ? [path.resolve(actor.worktreePath)] : []);
+  for (const f of await fs.readdir(dir).catch(() => [])) {
+    if (!/^result(\.attempt-\d+)?\.json$/.test(f)) continue;
+    const wt = (await readResultAt(path.join(dir, f)))?.worktreePath;
+    if (typeof wt === 'string' && wt) found.add(path.resolve(wt));
+  }
+  return found;
+}
+
+// A kept seat's stored Phase 1 brief must be what this version builds now, or its pass was made under other rules.
+// Returns whether a stored brief was compared.
+async function assertKeptBrief(desc, role) {
+  const stored = await fs.readFile(storedBrief(desc, role), 'utf8').catch(() => null);
+  if (stored === null) {
+    const finished = await exists(canonicalPath(desc, 'phase1', role)) || (await readResultAt(resultFile(desc, 'phase1', role)))?.status === 'completed';
+    if (finished) throw refusal(`seat ${role} has finished work but no stored Phase 1 brief (${storedBrief(desc, role)}), so what it was asked cannot be checked`, 'start a new run (review-config seats, then preflight) with the models you want');
+    return false;
+  }
+  const probe = path.join(desc.runDir, `brief-check-${role}.tmp`);
+  try {
+    await runScript(`rebuild seat ${role} brief`, 'build-brief.mjs', phase1BriefArgs(desc, role, probe, ['--no-record']));
+    const now = await fs.readFile(probe, 'utf8');
+    if (now !== stored) {
+      throw refusal(`seat ${role}'s stored Phase 1 brief differs from the one this version builds (${firstDifference(stored, now)}): the kept pass was made under other rules`, 'start a new run (review-config seats, then preflight) with the models you want; a run started under an older release always fails this check');
+    }
+  } finally {
+    await fs.rm(probe, { force: true });
+  }
+  return true;
+}
+
+const layoutProblem = (skill, mode, d) => {
+  const seat = (a) => ({ provider: a.provider, runtime: a.runtime, model: a.model, effort: a.effort ?? 'default' });
+  try {
+    validateConfig({ version: 2, skill, mode, reviewers: { A: seat(d.seatA), B: seat(d.seatB) } }, skill);
+    return null;
+  } catch (err) {
+    return err.message;
+  }
+};
+
+const pendingSwitch = async (desc) => {
+  const list = await readResultAt(switchesFile(desc));
+  return (Array.isArray(list) ? list : []).find((e) => e?.pending === true) ?? null;
+};
+
+const sameRoute = (a, b) => JSON.stringify(routeOf(a)) === JSON.stringify(routeOf(b));
+
+const switchCommand = (desc, p) => {
+  const to = p.to ?? {};
+  return `review-run switch-seat --run-dir ${desc.runDir} --seat ${p.role} --provider ${to.provider} --runtime ${to.runtime} --model ${to.model}${to.effort ? ` --effort ${to.effort}` : ''} --transport ${to.transport} --reason "${String(p.reason).replace(/"/g, "'")}"`;
+};
+
+async function assertNoPendingSwitch(desc, what) {
+  const p = await pendingSwitch(desc);
+  if (p) throw new StepError(what, `the switch of seat ${p.role} to ${p.to?.model} did not finish (its replaced files are not all moved aside); rerun: ${switchCommand(desc, p)}`);
+}
+
+// A step that read run.json before a switch-seat must not dispatch or publish for the replaced model after it.
+async function assertDescriptorUnchanged(desc) {
+  await assertNoPendingSwitch(desc, 'run.json');
+  const now = await readRunDescriptor(desc.runDir);
+  if (now.skill !== desc.skill || !SEATS.every((role) => sameRoute(now[`seat${role}`], desc[`seat${role}`]))) {
+    throw new StepError('run.json', 'run.json was changed by switch-seat after this command started; rerun this command');
+  }
+}
+
+// Moves the replaced seat's files aside, drops its records and removes its worktrees; safe to repeat after a failure.
+async function settleSwitch(desc, entry) {
+  const role = entry.role;
+  const movedTo = entry.movedTo;
+  const p1 = path.join(desc.runDir, 'phase1');
+  const scratch = seatScratchName(role, path.join(desc.runDir, 'task-packet.md'), p1);
+  for (const name of [role, `seat-${role}`, `${role}-findings.md`, `${role}-findings.refused.md`, `brief-${role}.txt`, `prompt-${role}.txt`, `prompt-rewrite-${role}.txt`, scratch]) await moveAside(movedTo, path.join(p1, name));
+  await dropRoleFrom(rewritesFile(desc), role);
+  await dropRoleFrom(refusedFile(desc), role);
+  await fs.rm(phase1DoneFile(desc), { force: true });
+  await dropRoleFrom(path.join(desc.runDir, 'seat-transcripts.json'), role, movedTo);
+  await dropFrom(path.join(desc.runDir, 'stop-incomplete.json'), (name) => name.startsWith(`seat ${role} (`));
+  const skipped = [];
+  const removed = await removeWorktreeList(desc, new Set((entry.worktrees ?? []).map((w) => path.resolve(w))), skipped);
+  const earlier = await readResultAt(switchesFile(desc));
+  const { pending: _pending, worktrees: _worktrees, descriptor: _descriptor, ...done } = entry;
+  await writeJsonFile(switchesFile(desc), (Array.isArray(earlier) ? earlier : []).map((e) => (e?.pending === true && e.role === role ? done : e)));
+  return { removed, skipped };
+}
+
+async function switchSeat(args, report, io) {
+  const role = args.seat;
+  if (role === 'auditor') throw refusal('switching the auditor is not supported; rerun audit --finish after the limit resets, or start a new run', 'rerun review-run audit --finish after the limit resets, or start a new run (review-config seats, then preflight)');
+  const desc = await readRunDescriptor(args.runDir);
+  setFoldsCase(desc.flags.foldsCase);
+  const key = `seat${role}`;
+  const who = `seat ${role}`;
+  const runNext = `run: review-run phase1 --run-dir ${desc.runDir} --start (it starts only the new seat), then --wait`;
+  // The cutoffs come first, so not even an interrupted switch is finished once the exchange, Phase 1 or a manifest is past.
+  const started = await exchangeStartedBy(desc);
+  if (started) {
+    throw refusal(`the exchange has started (${started}), so ${who} cannot be switched: the peer already answered its Phase 1 file`,
+      `resume ${who} (review-run phase2 --run-dir ${desc.runDir} --wait dispatches it again after a usage limit resets) or report the review incomplete (rule 4: review-run manifest, then report); no switch after the exchange`);
+  }
+  if (await exists(phase1DoneFile(desc))) {
+    throw refusal(`Phase 1 is already validated (phase1-done.json exists), so ${who} cannot be switched`, 'report the review incomplete (rule 4: review-run manifest, then report), or start a new run');
+  }
+  if (await exists(path.join(desc.runDir, 'manifest.json')) || await exists(path.join(desc.runDir, 'phase3', 'manifest-body.json'))) {
+    throw refusal('a manifest was already built; switch before building it', 'start a new run, or finish this one as it is (rule 4: review-run manifest, then report)');
+  }
+  // A pending record of this seat is finished first, on the route it recorded, whatever flags this command carries.
+  const pending = await pendingSwitch(desc);
+  if (pending) {
+    if (pending.role !== role) throw refusal(`an earlier switch of seat ${pending.role} to ${pending.to?.model} did not finish`, `finish it first: ${switchCommand(desc, pending)}`);
+    if (sameRoute(desc[key], pending.from)) await rewriteRunDescriptor(desc.runDir, pending.descriptor);
+    else if (!sameRoute(desc[key], pending.to)) {
+      throw refusal(`run.json holds ${who} on ${routeText(desc[key])}, which is neither the route the interrupted switch started from (${routeText(pending.from)}) nor the one it moves to (${routeText(pending.to)})`,
+        `put ${who} in run.json back to one of those two routes, then rerun: ${switchCommand(desc, pending)}`);
+    }
+    const settled = await settleSwitch(desc, pending);
+    report.lines.push(`finished the switch of ${who} to ${pending.to?.model}`, `replaced files kept in ${pending.movedTo}`);
+    if (settled.removed > 0) report.lines.push(`worktrees: removed ${settled.removed}`);
+    for (const wt of settled.skipped) report.lines.push(`warning: worktree ${wt} has no dispatcher snapshot marker, so it was not removed`);
+    report.next = runNext;
+    return;
+  }
+  if (args.transport === 'native' || [desc.seatA, desc.seatB].some((a) => a.transport !== 'cli')) {
+    throw refusal('switch-seat supports CLI seats only', 'a seat can be switched only when both seats run as CLI seats: build the seats file with review-config seats --transport cli');
+  }
+  const old = desc[key];
+  const other = skillName === 'cross-review' ? 'pair-review' : 'cross-review';
+  const mode = skillName === 'cross-review' ? 'adversarial' : desc.flags.mode;
+  const record = await readResultAt(resultFile(desc, 'phase1', role));
+  const stopIt = (pid) => `stop it first (end process ${pid} and the CLI it started), then rerun this command`;
+  if (Number.isInteger(record?.workerPid) && record.workerPid > 1 && workerIsLive(record.workerPid, record.workerStartedAt, { recordedToken: record.workerStartToken })) {
+    throw refusal(`${who}'s recorded worker (pid ${record.workerPid}) is still running`, stopIt(record.workerPid));
+  }
+  if (recordedChildMayRun(record)) throw refusal(`${who}'s recorded child (pid ${record.childPid}) is still running`, stopIt(record.childPid));
+  if (record?.status === 'running' && !record.workerPid && Date.now() - Date.parse(record.startedAt) <= START_WINDOW_MS) {
+    throw refusal(`${who}'s dispatch is running and has not recorded a worker pid yet`, 'wait a minute for it to record its pid or end, then rerun this command');
+  }
+  await assertFingerprint(desc, { step: 'switch' });
+  let provider;
+  try {
+    provider = inferProvider(args.model, args.provider ?? undefined);
+  } catch (err) {
+    throw refusal(err.message, 'leave --provider out to take the catalog provider, or pick a model of the provider you named');
+  }
+  if (inferProvider(args.model) === undefined && (args.provider === null || args.runtime === null)) {
+    throw refusal(`model ${args.model} is not listed under exactly one provider in the catalog`, 'give both --provider and --runtime (review-config.mjs catalog lists them)');
+  }
+  const runtime = args.runtime ?? defaultRuntimeOf(provider);
+  const actor = actorWithDefaults({
+    provider, runtime, model: args.model, effort: args.effort && args.effort !== 'default' ? args.effort : null, transport: 'cli',
+    ...(old.env && runtime === old.runtime ? { env: old.env } : {}), ...(old.grantDirs ? { grantDirs: old.grantDirs } : {}), selectionSource: 'switch',
+  }, role, old.outputDir);
+  if (sameRoute(actor, old)) throw refusal(`${who} already runs ${old.model}; nothing to switch`, 'pick another --model, or the same model with another --effort');
+  const skillDir = io.skillDir ?? path.dirname(SCRIPTS);
+  const next = { ...desc, skill: skillName, skillDir, flags: { ...desc.flags, mode }, [key]: actor };
+  const problem = layoutProblem(skillName, mode, next);
+  if (problem) {
+    const fitsOther = layoutProblem(other, other === 'cross-review' ? 'adversarial' : desc.flags.mode, next) === null;
+    const pairing = /^(Pair|Cross) review requires/.test(problem);
+    throw refusal(`${who} on ${routeText(actor)} does not fit ${skillName}: ${problem}`, fitsOther
+      ? `this pairing fits only ${other}: run the same command with ${other}'s review-run.mjs`
+      : pairing ? 'seat letters never change; pick a model that keeps the pairing valid'
+        : 'give a valid --model and --effort (model: letters, digits and . _ : / -; effort: lower-case letters, digits, _ or -), then rerun this command');
+  }
+  const follows = (d) => [d.auditor, ...d.verifiers].every((a) => a.provider === d.seatA.provider);
+  if (follows(desc) && !follows(next)) {
+    throw refusal(`after the switch the auditor or a verifier no longer runs on seat A's provider (${next.seatA.provider})`,
+      'one switch cannot move seat A to another provider together with the auditor and verifiers that follow it: start a new run (review-config seats, then preflight) with the pairing you want');
+  }
+  const inRepo = await runFolderInRepo(desc.targetDir, desc.runDir, next);
+  if (inRepo) throw refusal(`"${inRepo}" is inside the git repository that holds the target and is not git-ignored; a Claude CLI actor snapshots that whole repository, so the run's own files would be copied into its snapshot`, 'start a new run with the run folder (and the evidence and work folders) outside the repository, or in a folder the repository ignores');
+  const rows = evaluateSupport(next);
+  const unsupported = rows.find((r) => r.status === 'unsupported');
+  if (unsupported) throw refusal(`actor "${unsupported.role}" (${unsupported.runtime}, ${unsupported.transport}) is unsupported on host ${desc.host}: ${unsupported.reason}`, 'pick another model');
+  if (Array.isArray(desc.support)) {
+    const row = rows.find((r) => r.role === role);
+    const earlier = desc.support.find((r) => r?.role === role && r.status === 'trial' && r.runtime === row.runtime && r.transport === row.transport);
+    if (row.status !== 'supported' && !(earlier && (row.status !== 'probe' || earlier.probe?.ok === true))) {
+      throw refusal(`${who} (${row.runtime}, ${row.transport}) is a ${row.status} route on host ${desc.host}: ${row.reason}`, 'start a new run with preflight --allow-trial (and --probe-claude-session --yes-paid where it asks)');
+    }
+    const fresh = { role, runtime: row.runtime, transport: row.transport, status: row.status === 'supported' ? 'supported' : 'trial', ...(row.status !== 'supported' && earlier.probe ? { probe: earlier.probe } : {}) };
+    next.support = desc.support.some((r) => r?.role === role) ? desc.support.map((r) => (r?.role === role ? fresh : r)) : [...desc.support, fresh];
+  }
+  const checked = new Map();
+  for (const kept of SEATS.filter((r) => r !== role)) checked.set(kept, await assertKeptBrief(desc, kept));
+  const warnings = [];
+  if (runtime === 'codex' && !(await exists(path.join(desc.runDir, 'seat-tools.json')))) {
+    warnings.push(`warning: this run's preflight never probed the Codex CLI (no seat-tools.json), so the Codex sandbox tools and codex doctor checks were skipped; run them with preflight --host ${desc.host} --cd ${desc.targetDir} --run-dir <a new folder> --seats <seats file>`);
+  }
+  const earlierSwitches = await readResultAt(switchesFile(desc));
+  // A switch that moved no file made no folder, so the numbers its record names count as taken too.
+  const recorded = (Array.isArray(earlierSwitches) ? earlierSwitches : []).map((e) => (typeof e?.movedTo === 'string' ? path.basename(e.movedTo) : ''));
+  const taken = [...(await fs.readdir(path.join(desc.runDir, 'replaced')).catch(() => [])), ...recorded].map((name) => Number(/^(\d+)-/.exec(name)?.[1] ?? 0));
+  const movedTo = path.join(desc.runDir, 'replaced', `${Math.max(0, ...taken) + 1}-${role}`);
+  const worktrees = await recordedWorktrees(dispatchDir(desc, 'phase1', role), old);
+  const entry = { at: new Date().toISOString(), role, reason: args.reason, from: routeOf(old), to: routeOf(actor), skillFrom: desc.skill, skillTo: skillName, movedTo, worktreePath: [...worktrees][0] ?? null };
+  // The pending record goes first, with the worktree list and the run.json to write, so a rerun can finish a switch that stopped anywhere after it.
+  const history = Array.isArray(earlierSwitches) ? earlierSwitches : [];
+  const pendingEntry = { ...entry, pending: true, worktrees: [...worktrees], descriptor: next };
+  await writeJsonFile(switchesFile(desc), [...history, pendingEntry]);
+  try {
+    await rewriteRunDescriptor(desc.runDir, next);
+  } catch (err) {
+    if (history.length > 0) await writeJsonFile(switchesFile(desc), history);
+    else await fs.rm(switchesFile(desc), { force: true });
+    throw err;
+  }
+  const settled = await settleSwitch(desc, pendingEntry);
+  report.lines.push(`switched ${who}: ${routeText(old)} -> ${routeText(actor)}`, `replaced files kept in ${movedTo}`);
+  for (const [kept, compared] of checked) report.lines.push(`seat ${kept}: kept as it is (${compared ? 'its stored Phase 1 brief matches this version' : 'no stored brief, no finished work'})`);
+  if (desc.skill !== skillName) report.lines.push(`run.json now says ${skillName} (was ${desc.skill}); flags.mode ${mode}`);
+  if (settled.removed > 0) report.lines.push(`worktrees: removed ${settled.removed}`);
+  for (const wt of settled.skipped) report.lines.push(`warning: worktree ${wt} has no dispatcher snapshot marker, so it was not removed`);
+  report.lines.push(...warnings);
+  report.next = runNext;
+}
+
 async function run(argv, io = {}) {
   const out = io.stdout ?? process.stdout;
   const errOut = io.stderr ?? process.stderr;
@@ -2228,6 +2569,17 @@ async function run(argv, io = {}) {
       out.write(`${USAGE.split(String.fromCharCode(10)).filter((l) => l.startsWith(`  node review-run.mjs ${args.command} `)).join(String.fromCharCode(10))}${String.fromCharCode(10)}`);
       return 0;
     }
+    // A manifest or report built over an unfinished switch-seat would record a switch that has not happened.
+    const at = args.forward.indexOf('--run-dir');
+    if (['manifest', 'report'].includes(args.command) && at >= 0 && args.forward[at + 1]) {
+      const runDir = path.resolve(args.forward[at + 1]);
+      const p = await pendingSwitch({ runDir });
+      if (p) {
+        errOut.write(`review-run: ${args.command}: the switch of seat ${p.role} to ${p.to?.model} did not finish; finish it before the ${args.command}\n`);
+        out.write(`next: rerun: ${switchCommand({ runDir }, p)}\n`);
+        return 1;
+      }
+    }
     // The step's own refusal goes to stderr, its output to stdout; its exit code is review-run's.
     const r = await FORWARD[args.command](args.forward, { tty: out.isTTY === true });
     out.write(r.stdout);
@@ -2247,6 +2599,21 @@ async function run(argv, io = {}) {
     const r = await writeRules(args);
     out.write(`${r.lines.join(String.fromCharCode(10))}${String.fromCharCode(10)}`);
     return r.code;
+  }
+  if (args.command === 'switch-seat') {
+    const report = { lines: [], next: '' };
+    try {
+      await switchSeat(args, report, io);
+      print(report, out);
+      return 0;
+    } catch (err) {
+      if (!(err instanceof StepError) && !(err instanceof RunDescriptorError)) throw err;
+      report.lines.push(`FAILED ${err instanceof StepError ? err.step : 'run.json'}: ${err.message}`);
+      const given = [['--provider', args.provider], ['--runtime', args.runtime], ['--effort', args.effort], ['--transport', args.transport]].filter(([, v]) => v !== null).map(([flag, v]) => ` ${flag} ${v}`).join('');
+      report.next = err.next ?? `fix what is reported, then rerun: review-run switch-seat --run-dir ${path.resolve(args.runDir)} --seat ${args.seat} --model ${args.model}${given} --reason "<why>"`;
+      print(report, out);
+      return 1;
+    }
   }
   if (args.command === 'status') {
     const lines = [];
@@ -2280,6 +2647,8 @@ async function run(argv, io = {}) {
       await fs.writeFile(agentsFile, JSON.stringify(args.nativeAgents, null, 2) + String.fromCharCode(10), 'utf8');
     }
     if (desc.skill !== skillName) throw new StepError('run.json', `run.json was made for ${desc.skill}, but this is ${skillName}'s review-run`);
+    // A step that starts or prepares work does not run over an unfinished switch-seat.
+    if (args.half === 'start' || args.half === 'prepare') await assertNoPendingSwitch(desc, args.command);
     await HANDLERS[args.command][args.half](desc, args, report);
     print(report, out);
     return 0;

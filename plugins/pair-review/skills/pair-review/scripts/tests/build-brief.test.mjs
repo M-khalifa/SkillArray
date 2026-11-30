@@ -123,6 +123,7 @@ test('build auditor: a clean staged folder yields the scorecard instructions, th
     outputPath: path.join(dir, 'findings.audit.json') });
   assert.match(text, /Check every claim itself, using its own read-only target access/);
   assert.match(text, /never write a claim ID/);
+  assert.match(text, /\(the letter X, Y or P\s+followed by digits, such as X3 or P4\)/, 'the claim ID shape is X, Y or P plus digits, so the Q1 alias is not one');
   assert.match(text, /X-findings\.md, Y-findings\.md/);
   assert.ok(text.includes(path.join(dir, 'findings.audit.json')));
   assert.doesNotMatch(text, /State this limitation explicitly/, 'orchestrator-only report text must not reach the auditor');
@@ -357,6 +358,20 @@ test('build: every brief records its skill version in <run-dir>/skill-versions.j
   await fs.mkdir(path.join(run, 'phase1', 'A', 'deep'), { recursive: true });
   await build({ mode: 'phase1', packet, seat: 'A', out: path.join(run, 'phase1', 'A', 'deep', 'brief.txt') });
   assert.equal((await fs.readFile(path.join(run, 'skill-versions.jsonl'), 'utf8')).trim().split('\n').length, 3, 'still three rows');
+});
+
+test('build: --no-record builds the same brief and adds no row to skill-versions.jsonl', async (t) => {
+  const run = await tmp(t);
+  const packet = path.join(run, 'task-packet.md');
+  await fs.writeFile(packet, 'packet');
+  await fs.mkdir(path.join(run, 'phase1', 'B'), { recursive: true });
+  const out = path.join(run, 'phase1', 'B', 'brief.txt');
+  const probe = path.join(run, 'probe.txt');
+  await build({ mode: 'phase1', packet, seat: 'B', out, runDir: run });
+  await build({ mode: 'phase1', packet, seat: 'B', out: probe, runDir: run, noRecord: true });
+  assert.equal(await fs.readFile(probe, 'utf8'), await fs.readFile(out, 'utf8'));
+  assert.equal((await fs.readFile(path.join(run, 'skill-versions.jsonl'), 'utf8')).trim().split('\n').length, 1, 'only the recorded build wrote a row');
+  assert.equal(parseArgs(['--mode', 'phase1', '--packet', 'p.md', '--seat', 'B', '--out', 'b.txt', '--no-record']).noRecord, true);
 });
 
 test('parseArgs: a path holding a shell variable a loop never expanded is refused, while a Windows admin share and a plain dollar or percent sign pass', () => {

@@ -144,6 +144,17 @@ export function recordedWorkerProven(rec, { readToken = processStartToken, readS
   return start != null && Math.abs(start - recorded) <= START_TOLERANCE_MS;
 }
 
+// Whether the recorded seat CLI child may still be that process: false only when the start token or start time proves another process holds the pid.
+export function recordedChildMayRun(rec, { readToken = processStartToken, readStart = processStartMs, exists = processExists } = {}) {
+  const pid = rec?.childPid;
+  if (!Number.isInteger(pid) || pid <= 1 || !exists(pid)) return false;
+  const token = rec.childStartToken ? readToken(pid) : null;
+  if (token != null) return token === rec.childStartToken;
+  const recorded = Date.parse(rec.childStartedAt ?? '');
+  const start = Number.isNaN(recorded) ? null : readStart(pid);
+  return start == null || Math.abs(start - recorded) <= START_TOLERANCE_MS;
+}
+
 // A seat's detached worker still alive (it may not have started the seat CLI yet) is killed with its process tree while proven.
 export function stopRecordedWorker(rec, { kill = (pid, sig) => process.kill(pid, sig), readToken = processStartToken, readStart = processStartMs, killTree = taskkillTree, exists = processExists, platform = process.platform } = {}) {
   if (!recordedWorkerProven(rec, { readToken, readStart, exists })) return false;

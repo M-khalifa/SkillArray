@@ -425,16 +425,50 @@ never replaced. A harness seat is resumed from the orchestrator session that
 started it; if that session ended, resume the session first
 (phase-2-cross-examination.md, When the orchestrator session ended).
 **A provider becomes unavailable during Phase 1** (a usage limit the user will
-not wait out, a lost login). Before any findings are exchanged, that seat may
-move to another provider under the replacement rule above, and the run may move
-to the other skill when only that skill allows the new pairing (two models of one vendor:
-pair-review; two vendors: cross-review). Move the unused seat's
-folder out of `phase1/` and keep it, and build the new seat's brief with the
-skill that now runs the review, from the same task packet. A seat that is
-running or finished keeps its pass only when its brief differs from the brief that
-skill's `review-run phase1 --start` builds for the same packet and seat in text that is not a
-rule (for example a new note on sizing the web cap); say which lines differ in
-the report. Any changed rule means that seat starts over too. Record
-`skill_versions` per phase and seat, the reason, and `"restarts"` on the
-replaced seat. After the exchange has started there is no switch: resume the
-seat, or report the review incomplete.
+not wait out, a lost login). Field case: several Codex seats ran at the same
+time and hit one usage limit while the Claude seats finished. Use
+`node "<skill-dir>/scripts/review-run.mjs" switch-seat --run-dir "<run-dir>" --seat A|B --model <id> --reason "<why>"`
+(`--provider`, `--runtime` and `--effort` are optional; the provider is taken
+from the model catalog when the catalog lists the model under one provider).
+Run one `review-run` command at a time per run folder. Rules:
+
+- CLI seats only: both seats must run as CLI seats, so build the seats file with
+  `review-config seats --transport cli`. A native seat, `--transport native` and
+  the auditor are refused; for the auditor rerun `audit --finish` after the limit
+  resets, or start a new run.
+- Phase 1 only. The command refuses once `phase1-done.json` exists (Phase 1
+  validated), in every mode, and when `phase1/original/` or any Phase 2 brief
+  exists: resume the seat, or report the review incomplete. It also refuses when
+  `manifest.json` or a manifest body exists, or when the requested route is the
+  one the seat already runs.
+- Seat letters never change, because claim IDs carry them. A pair-review OpenAI
+  pair whose seat B moves to Claude is refused by both skills.
+- Run the command with the `review-run.mjs` of the skill that will run the
+  review after the switch (two models of one vendor: pair-review; two vendors:
+  cross-review). It is the only command that accepts a run made by the other
+  skill, and it then rewrites `skill` and `skillDir` in `run.json`. If the new
+  pairing fits only the other skill, it refuses and names that skill. Moving to
+  cross-review sets the mode to `adversarial`.
+- The finished seat is kept. The switched seat always starts over. The command
+  moves, and never deletes, that seat's dispatch folder, `seat-<role>` folder,
+  findings file and brief into `<run-dir>/replaced/<n>-<role>/`, and removes its
+  worktree. It appends `seat-switches.json` (time, role, reason, old and new
+  seat, both skills, where the files went). The manifest copies it to
+  `seat_switches` and adds `"restarts"` to that reviewer.
+- The kept seat's stored brief must equal the brief this skill builds now. If one
+  line differs, the command refuses and names it: the kept pass would have
+  followed other rules, so start a new run. A kept pass made under an older
+  release is refused this way.
+- Other refusals: the replaced seat's worker is still running (stop it first);
+  the target changed since the Phase 1 snapshot; the new table fails the pairing
+  or host rules (auditor and verifiers included). A Codex seat in a run that
+  never probed Codex gets a warning: run `preflight` with `--run-dir` to
+  check sandbox tools and codex doctor.
+- A switch that stopped half way is finished by the same command; `phase1 --start`
+  names it and prints the command with every route flag.
+- Then run `review-run phase1 --run-dir "<run-dir>" --start`: it starts only the
+  new seat.
+
+After the exchange has started no seat can be switched. The run waits for the
+limit (`phase2 --wait` dispatches the seat again after the reset time) or is
+reported incomplete.

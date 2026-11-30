@@ -200,6 +200,11 @@ export async function initBody(descriptor, runDir) {
   const blind = (await readJsonOrAbsent(path.join(runDir, 'seat-warnings-phase1.json')))?.blind ?? parsedBlind;
   // review-run records a CLI seat or auditor whose output stayed open after it was stopped past its answer.
   const stopIncomplete = await readJsonOrAbsent(path.join(runDir, 'stop-incomplete.json'));
+  // review-run switch-seat records each seat it replaced; the manifest keeps the list and counts restarts per seat.
+  const switchList = await readJsonIfPresent(path.join(runDir, 'seat-switches.json'));
+  // An unfinished (pending) switch did not happen yet; review-run refuses the manifest over one, and it is never counted.
+  const switches = Array.isArray(switchList) ? switchList.filter((s) => s?.pending !== true) : [];
+  const restarts = (role) => switches.filter((s) => s?.role === role).length;
   const family = descriptor.auditor.provider === descriptor.seatA.provider ? 'same-as-reviewer-A'
     : descriptor.auditor.provider === descriptor.seatB.provider ? 'same-as-reviewer-B' : 'other';
   return {
@@ -215,9 +220,10 @@ export async function initBody(descriptor, runDir) {
     protocol: 'review-protocol-v1.3',
     reviewers: [
       // The requested model comes from run.json, so a native seat with no dispatcher result.json still records it.
-      { role: 'A', provider: descriptor.seatA.provider, model_requested: descriptor.seatA.model ?? null, selection_source: descriptor.seatA.selectionSource ?? 'explicit' },
-      { role: 'B', provider: descriptor.seatB.provider, model_requested: descriptor.seatB.model ?? null, selection_source: descriptor.seatB.selectionSource ?? 'explicit' },
+      { role: 'A', provider: descriptor.seatA.provider, model_requested: descriptor.seatA.model ?? null, selection_source: descriptor.seatA.selectionSource ?? 'explicit', ...(restarts('A') > 0 ? { restarts: restarts('A') } : {}) },
+      { role: 'B', provider: descriptor.seatB.provider, model_requested: descriptor.seatB.model ?? null, selection_source: descriptor.seatB.selectionSource ?? 'explicit', ...(restarts('B') > 0 ? { restarts: restarts('B') } : {}) },
     ],
+    ...(switches.length > 0 ? { seat_switches: switches } : {}),
     exchange: {
       // What ran: a blind exchange when exchange finish appended a seat's rebuttals (or, in a run older than that record,
       // a rebuttal section is in a Phase 1 file); an auditor when it wrote its file or non-zero-claim findings exist.

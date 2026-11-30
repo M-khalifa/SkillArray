@@ -8,9 +8,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 
-import { readRunDescriptor, writeRunDescriptor } from '../run-descriptor.mjs';
+import { readRunDescriptor, writeRunDescriptor, rewriteRunDescriptor } from '../run-descriptor.mjs';
+import { seatScratchName } from '../build-brief.mjs';
 import { parseArgs, run as runInProcess, clockLine, seatDepth, shallowSeatNote, execFailureCount, formatElapsed, quietFor, seatStatusLines, otherPendingSeats, warnExtraRepos, failureDetail, tail, print, endedBadlyNow } from '../review-run.mjs';
-import { computeSnapshotHash, readReviewRules } from '../preflight.mjs';
+import { computeSnapshotHash, readReviewRules, runFolderInRepo } from '../preflight.mjs';
 import { runStep as relabelStep } from '../blind-relabel.mjs';
 import { evaluateSupport } from '../host-support.mjs';
 
@@ -3007,6 +3008,23 @@ test('seatStatusLines: a running Claude CLI seat writes no live log, so it gets 
   assert.deepEqual(await seatStatusLines(desc, 'phase1', {}, now), ['seat A: claude running 6m00s', 'seat B: codex running 6m00s, no stderr for 6m00s']);
 });
 
+test('seatStatusLines: a running record whose worker pid is gone shows the seat stopped; a live worker still shows running [slow]', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const desc = { ...JSON.parse(await fs.readFile(path.join(s.run, 'run.json'), 'utf8')), runDir: s.run };
+  const child = liveChild(t);
+  const started = new Date().toISOString();
+  const dead = deadPid();
+  for (const role of ['A', 'B']) await fs.mkdir(path.join(s.run, 'phase1', role), { recursive: true });
+  // The record shape a field run left: an empty start token, a long-gone worker.
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', startedAt: started, workerPid: dead, workerStartedAt: started, workerStartToken: '' }));
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'running', startedAt: started, workerPid: child.pid, workerStartedAt: started, workerStartToken: '' }));
+  const lines = await seatStatusLines(desc, 'phase1', {}, Date.parse(started) + 60000);
+  assert.equal(lines[0], `seat A: claude stopped: its worker (pid ${dead}) is gone without a final result; phase1 --wait dispatches it again`);
+  assert.match(lines[1], /^seat B: codex running 1m00s/);
+  assert.equal(otherPendingSeats('seat B is still running', lines), ' (seat A is not finished either)', 'a stopped seat is not finished');
+});
+
 test('quietFor: idle time from the file, else from the start time given, else none', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quiet-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -4035,4 +4053,611 @@ test('rules-suggest same shape from a findings.json array prints only real seat 
   assert.doesNotMatch(text.out, /none found/);
   const j = JSON.parse((await cliIn('rules-suggest', '--runs-root', path.join(root, 'runs'), '--repo', repo, '--json')).out);
   assert.deepEqual(j.findings.map((x) => x.same_shape), [['B1: the same cast in b.mjs:12'], []]);
+});
+
+// switch-seat: a run whose seat A finished Phase 1 and whose seat B (Codex) hit a usage limit.
+const LIMIT = () => JSON.stringify({ status: 'rate-limited', retryAfter: '11:00 AM', finishedAt: new Date().toISOString(), touchedFiles: [] });
+
+async function limitedB(t, options = {}) {
+  const s = await setup(t, options);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), LIMIT());
+  return s;
+}
+
+const switchB = (s, ...rest) => s.rr('switch-seat', '--run-dir', s.run, '--seat', 'B', '--reason', 'usage limit', ...rest);
+const runJson = async (s) => JSON.parse(await fs.readFile(path.join(s.run, 'run.json'), 'utf8'));
+
+test('switch-seat B in Phase 1: B is replaced and moved aside, A is untouched, the switch is recorded and phase1 --start starts only B', async (t) => {
+  const s = await limitedB(t, { seatB: { env: { mode: 'inherit', pass: ['CODEX_HOME'] } } });
+  const aBefore = await fs.readFile(path.join(s.run, 'phase1', 'A', 'result.json'), 'utf8');
+  const before = (await s.calls()).length;
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.lines.at(-1), /^next: run: review-run phase1 --run-dir .* --start/);
+  const desc = await runJson(s);
+  assert.deepEqual([desc.seatB.provider, desc.seatB.runtime, desc.seatB.model, desc.seatB.effort, desc.seatB.transport, desc.seatB.sessionId, desc.seatB.selectionSource], ['openai', 'codex', 'gpt-6.2-sol', null, 'cli', null, 'switch']);
+  assert.deepEqual(desc.seatB.env, { mode: 'inherit', pass: ['CODEX_HOME'] }, 'the same runtime keeps the environment setting');
+  assert.equal(desc.seatA.model, 'model-A');
+  const moved = path.join(s.run, 'replaced', '1-B');
+  assert.match(await fs.readFile(path.join(moved, 'B', 'result.json'), 'utf8'), /rate-limited/);
+  assert.ok(await fs.access(path.join(moved, 'B-findings.md')).then(() => true, () => false), 'the published findings moved too');
+  await assert.rejects(fs.access(path.join(s.run, 'phase1', 'B')));
+  await assert.rejects(fs.access(path.join(s.run, 'phase1', 'B-findings.md')));
+  await assert.rejects(fs.access(path.join(s.run, 'phase1-done.json')), 'the Phase 1 done marker is stale');
+  assert.equal(await fs.readFile(path.join(s.run, 'phase1', 'A', 'result.json'), 'utf8'), aBefore);
+  const [entry] = JSON.parse(await fs.readFile(path.join(s.run, 'seat-switches.json'), 'utf8'));
+  assert.deepEqual([entry.role, entry.reason, entry.from.model, entry.to.model, entry.skillFrom, entry.skillTo, entry.movedTo], ['B', 'usage limit', 'gpt-5.5', 'gpt-6.2-sol', 'cross-review', 'cross-review', moved]);
+  const checks = (await s.calls()).slice(before);
+  assert.deepEqual(checks.map((c) => [s.flag(c, '--seat'), c.argv.includes('--no-record')]), [['A', true]], 'only the kept seat brief is rebuilt, and without a record');
+  assert.ok(r.lines.some((l) => /never probed the Codex CLI.*preflight --host claude-code/.test(l)), r.out);
+  const start = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(start.code, 0, start.out + start.err);
+  assert.match(start.out, /seat A: already started/);
+  assert.deepEqual(names((await s.calls()).slice(before + 1)), ['build-brief:--mode', 'codex-dispatch:start'], 'only seat B starts');
+  // A second switch of the same seat takes the next folder number and keeps the first record.
+  await fs.writeFile(path.join(s.run, 'seat-tools.json'), '{}\n');
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), LIMIT());
+  const again = await switchB(s, '--model', 'gpt-6.2-astra');
+  assert.equal(again.code, 0, again.out + again.err);
+  assert.ok(!again.lines.some((l) => /never probed/.test(l)), 'a run whose preflight probed Codex gets no warning');
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'seat-switches.json'), 'utf8')).map((e) => path.basename(e.movedTo)).join(), '1-B,2-B');
+});
+
+test('switch-seat B to Claude fits pair-review only: the pair-review review-run switches it, cross-review names that and changes nothing', async (t) => {
+  const refused = await limitedB(t, { seatB: { env: { mode: 'inherit' } } });
+  const no = await switchB(refused, '--model', 'fable');
+  assert.equal(no.code, 1, no.out);
+  assert.match(no.out, /FAILED switch-seat: seat B on fable \(anthropic\/claude, cli\) does not fit cross-review/);
+  assert.match(no.lines.at(-1), /^next: this pairing fits only pair-review: run the same command with pair-review's review-run\.mjs$/);
+  assert.equal((await runJson(refused)).seatB.model, 'gpt-5.5');
+  await assert.rejects(fs.access(path.join(refused.run, 'replaced')));
+  const s = await limitedB(t, { seatB: { env: { mode: 'inherit' } } });
+  s.state.runAs = 'pair-review';
+  const r = await switchB(s, '--model', 'fable');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.ok(r.lines.some((l) => /^run\.json now says pair-review \(was cross-review\); flags\.mode adversarial$/.test(l)), r.out);
+  const desc = await runJson(s);
+  assert.deepEqual([desc.skill, desc.flags.mode, desc.seatB.provider, desc.seatB.runtime, desc.seatB.model, desc.seatB.env], ['pair-review', 'adversarial', 'anthropic', 'claude', 'fable', undefined]);
+  assert.deepEqual(desc.support.find((row) => row.role === 'B'), { role: 'B', runtime: 'claude', transport: 'cli', status: 'supported' });
+  const before = (await s.calls()).length;
+  const start = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(start.code, 0, start.out + start.err);
+  assert.deepEqual(names((await s.calls()).slice(before)), ['build-brief:--mode', 'claude-dispatch:start'], 'the new Claude seat B starts, A is kept');
+});
+
+test('switch-seat: a model outside the catalog needs --provider and --runtime, and a provider that contradicts the catalog is refused', async (t) => {
+  const s = await limitedB(t);
+  const unknown = await switchB(s, '--model', 'my-own-model');
+  assert.match(unknown.out, /FAILED switch-seat: model my-own-model is not listed under exactly one provider in the catalog/);
+  const conflict = await switchB(s, '--model', 'gpt-6.2-sol', '--provider', 'anthropic');
+  assert.match(conflict.out, /FAILED switch-seat: Model gpt-6\.2-sol is listed under provider openai in the catalog, not anthropic/);
+  const given = await switchB(s, '--model', 'my-own-model', '--provider', 'openai', '--runtime', 'codex', '--effort', 'high');
+  assert.equal(given.code, 0, given.out + given.err);
+  assert.deepEqual([(await runJson(s)).seatB.model, (await runJson(s)).seatB.effort], ['my-own-model', 'high']);
+});
+
+test('switch-seat refuses after the exchange started, whatever marks it', async (t) => {
+  const marks = {
+    'phase1/original': (s) => fs.mkdir(path.join(s.run, 'phase1', 'original')),
+    'phase2/exchange-result.json': async (s) => { await fs.mkdir(path.join(s.run, 'phase2')); await fs.writeFile(path.join(s.run, 'phase2', 'exchange-result.json'), '{}\n'); },
+    'a delta brief': async (s) => { await fs.mkdir(path.join(s.run, 'phase2', 'B'), { recursive: true }); await fs.writeFile(path.join(s.run, 'phase2', 'B', 'delta-brief.txt'), 'x\n'); },
+  };
+  for (const [name, mark] of Object.entries(marks)) {
+    const s = await limitedB(t);
+    await mark(s);
+    const r = await switchB(s, '--model', 'gpt-6.2-sol');
+    assert.equal(r.code, 1, `${name}: ${r.out}`);
+    assert.match(r.out, /FAILED switch-seat: the exchange has started \(/, name);
+    assert.match(r.lines.at(-1), /^next: resume seat B .*or report the review incomplete .*no switch after the exchange$/, name);
+    assert.equal((await runJson(s)).seatB.model, 'gpt-5.5', `${name}: run.json is unchanged`);
+    await assert.rejects(fs.access(path.join(s.run, 'replaced')), name);
+  }
+});
+
+test('switch-seat refuses while the switched seat\'s recorded worker or child still runs, and goes on when they are gone', async (t) => {
+  for (const field of ['workerPid', 'childPid']) {
+    const s = await limitedB(t);
+    await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'rate-limited', [field]: process.pid }));
+    const r = await switchB(s, '--model', 'gpt-6.2-sol');
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, new RegExp(`FAILED switch-seat: seat B's recorded ${field === 'workerPid' ? 'worker' : 'child'} \\(pid ${process.pid}\\) is still running`));
+    assert.match(r.lines.at(-1), /^next: stop it first/);
+    await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'rate-limited', [field]: deadPid() }));
+    assert.equal((await switchB(s, '--model', 'gpt-6.2-sol')).code, 0);
+  }
+});
+
+test('switch-seat refuses when the target changed since the Phase 1 snapshot', async (t) => {
+  const s = await limitedB(t);
+  const desc = await runJson(s);
+  desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
+  await fs.writeFile(path.join(s.run, 'run.json'), JSON.stringify(desc));
+  await fs.writeFile(path.join(s.target, 'drift.txt'), 'x\n');
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /FAILED fingerprint: the target no longer matches the fingerprint recorded for Phase 1/);
+  assert.match(r.lines.at(-1), /^next: restore those files and rerun this command/);
+  assert.equal((await runJson(s)).seatB.model, 'gpt-5.5');
+});
+
+test('switch-seat refuses when the kept seat\'s stored Phase 1 brief is not what this version builds, naming the first differing line', async (t) => {
+  const s = await limitedB(t);
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'brief.txt'), 'brief from an older release\n');
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /FAILED switch-seat: seat A's stored Phase 1 brief differs from the one this version builds \(line 1: stored "brief from an older release", built now "brief phase1"\)/);
+  assert.match(r.lines.at(-1), /^next: start a new run .*older release always fails this check/);
+  assert.equal((await runJson(s)).seatB.model, 'gpt-5.5');
+  await assert.rejects(fs.access(path.join(s.run, 'brief-check-A.tmp')), 'the comparison file is removed');
+});
+
+test('switch-seat keeps seat letters: an OpenAI pair-review pair whose B moves to Claude is refused by both skills', async (t) => {
+  const codex = (model) => ({ provider: 'openai', runtime: 'codex', model });
+  const s = await setup(t, { skill: 'pair-review', seatA: codex('gpt-6.2-astra'), seatB: codex('gpt-6.2-sol'), auditor: codex('gpt-6.2-astra'), flags: { mode: 'collaborate' }, phase1Done: false });
+  for (const runAs of ['pair-review', 'cross-review']) {
+    s.state.runAs = runAs;
+    const r = await switchB(s, '--model', 'fable');
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, new RegExp(`FAILED switch-seat: seat B on fable \\(anthropic/claude, cli\\) does not fit ${runAs}`));
+    assert.match(r.lines.at(-1), /^next: seat letters never change/);
+  }
+  assert.equal((await runJson(s)).seatB.model, 'gpt-6.2-sol');
+});
+
+test('a seat switch shows in the manifest as seat_switches and the switched reviewer\'s restarts', async (t) => {
+  const s = await limitedB(t);
+  assert.equal((await switchB(s, '--model', 'gpt-6.2-sol')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  for (const role of ['A', 'B']) {
+    await fs.writeFile(path.join(s.run, 'phase1', role, 'result.json'), JSON.stringify({ status: 'completed', modelRequested: `model-${role}`, usageSemantics: 'per-call', usage: { input_tokens: 5 }, durationMs: 50 }));
+  }
+  let err = '';
+  assert.equal(await runInProcess(['manifest', '--run-dir', s.run], { stdout: { write: () => {} }, stderr: { write: (c) => { err += c; } } }), 0, err);
+  const manifest = JSON.parse(await fs.readFile(path.join(s.run, 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.seat_switches.map((e) => [e.role, e.from.model, e.to.model]), [['B', 'gpt-5.5', 'gpt-6.2-sol']]);
+  assert.deepEqual(manifest.reviewers.map((x) => [x.role, x.restarts]), [['A', undefined], ['B', 1]]);
+});
+
+test('switch-seat removes the replaced seat\'s git worktree and records its path', async (t) => {
+  const s = await limitedB(t, { git: true });
+  const wt = path.join(s.base, 'wt-B');
+  assert.equal(spawnSync('git', ['-C', s.target, 'worktree', 'add', '-q', '--detach', wt]).status, 0);
+  await fs.writeFile(`${wt}.snapshot-complete`, '');
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'rate-limited', worktreePath: wt, touchedFiles: [] }));
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.ok(r.lines.includes('worktrees: removed 1'), r.out);
+  await assert.rejects(fs.access(wt));
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'seat-switches.json'), 'utf8'))[0].worktreePath, path.resolve(wt));
+});
+
+const switchAs = (s, seat, ...rest) => s.rr('switch-seat', '--run-dir', s.run, '--seat', seat, '--reason', 'x', ...rest);
+const openai = (model) => ({ provider: 'openai', runtime: 'codex', model });
+
+test('switch-seat is refused once Phase 1 is validated (phase1-done.json exists), in cross-review and in every pair-review mode', async (t) => {
+  const make = (skill, mode) => setup(t, { skill, seatA: skill === 'pair-review' ? openai('gpt-6.2-astra') : {}, seatB: openai('gpt-6.2-sol'), auditor: skill === 'pair-review' ? openai('gpt-6.2-astra') : {}, flags: { mode } });
+  for (const [skill, mode] of [['cross-review', 'adversarial'], ['pair-review', 'none'], ['pair-review', 'collaborate'], ['pair-review', 'adversarial']]) {
+    const s = await make(skill, mode);
+    const r = await switchAs(s, 'B', '--model', 'gpt-5.6-terra', '--provider', 'openai', '--runtime', 'codex');
+    assert.equal(r.code, 1, `${skill} ${mode}: ${r.out}`);
+    assert.match(r.out, /FAILED switch-seat: Phase 1 is already validated \(phase1-done\.json exists\), so seat B cannot be switched/, `${skill} ${mode}`);
+    assert.equal((await runJson(s)).seatB.model, 'gpt-6.2-sol', `${skill} ${mode}: run.json is unchanged`);
+    await fs.rm(path.join(s.run, 'phase1-done.json'));
+    assert.equal((await switchAs(s, 'B', '--model', 'gpt-5.6-terra', '--provider', 'openai', '--runtime', 'codex')).code, 0, `${skill} ${mode}: before Phase 1 is validated the switch goes on`);
+  }
+});
+
+test('switch-seat applies the repository check to the new seat table: only seat A moving to Claude puts a Claude CLI actor in it', async (t) => {
+  // Codex pair, native Claude auditor: no Claude CLI actor before the switch, one after it (cross-review, seat A on Claude).
+  const s = await setup(t, { skill: 'pair-review', seatA: openai('gpt-6.2-astra'), seatB: openai('gpt-6.2-sol'), auditor: { transport: 'native' }, flags: { mode: 'collaborate' }, phase1Done: false });
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  s.state.runAs = 'cross-review';
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: s.base }).status, 0);
+  const r = await switchAs(s, 'A', '--model', 'fable');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /FAILED switch-seat: ".*run" is inside the git repository that holds the target and is not git-ignored/);
+  assert.equal((await runJson(s)).seatA.model, 'gpt-6.2-astra');
+  await assert.rejects(fs.access(path.join(s.run, 'replaced')));
+  // Control: without the repository the same switch goes through.
+  const free = await setup(t, { skill: 'pair-review', seatA: openai('gpt-6.2-astra'), seatB: openai('gpt-6.2-sol'), auditor: { transport: 'native' }, flags: { mode: 'collaborate' }, phase1Done: false });
+  assert.equal((await free.rr('phase1', '--run-dir', free.run, '--start')).code, 0);
+  free.state.runAs = 'cross-review';
+  assert.equal((await switchAs(free, 'A', '--model', 'fable')).code, 0);
+  // The guard's input is the table: no Claude CLI actor, no refusal; one in the table, the folder is named.
+  const table = (runtime) => ({ seatA: { runtime: 'codex', transport: 'cli' }, seatB: { runtime, transport: 'cli' }, auditor: { runtime: 'codex', transport: 'cli' }, verifiers: [] });
+  assert.equal(await runFolderInRepo(s.target, s.run, table('codex')), null);
+  assert.equal(await runFolderInRepo(s.target, s.run, table('claude')), s.run);
+});
+test('switch-seat refuses a CLI seat that is running with no worker pid yet, and treats it as gone after the start window', async (t) => {
+  const s = await limitedB(t);
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'running', startedAt: new Date().toISOString() }));
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /FAILED switch-seat: seat B's dispatch is running and has not recorded a worker pid yet/);
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'running', startedAt: new Date(Date.now() - 300000).toISOString() }));
+  assert.equal((await switchB(s, '--model', 'gpt-6.2-sol')).code, 0);
+});
+
+test('a switch that fails after run.json changed is recorded as pending: phase1 --start and another switch refuse, the same command finishes it', async (t) => {
+  const s = await limitedB(t, { git: true });
+  const wt = path.join(s.base, 'wt-B');
+  await fs.mkdir(wt);
+  await fs.writeFile(`${wt}.snapshot-complete`, '');
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'rate-limited', worktreePath: wt, touchedFiles: [] }));
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /FAILED worktree cleanup: git worktree remove/);
+  assert.equal((await runJson(s)).seatB.model, 'gpt-6.2-sol');
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'seat-switches.json'), 'utf8'))[0].pending, true);
+  assert.match(await fs.readFile(path.join(s.run, 'replaced', '1-B', 'B', 'result.json'), 'utf8'), /rate-limited/);
+  const start = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(start.code, 1, start.out);
+  assert.match(start.out, /FAILED phase1: the switch of seat B to gpt-6\.2-sol did not finish/);
+  assert.match(start.lines.at(-1), /^next: fix "phase1"|switch-seat --run-dir/);
+  const other = await switchAs(s, 'A', '--model', 'fable');
+  assert.match(other.out, /FAILED switch-seat: an earlier switch of seat B to gpt-6\.2-sol did not finish/);
+  await fs.rm(wt, { recursive: true, force: true });
+  const again = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(again.code, 0, again.out + again.err);
+  assert.ok(again.lines.includes('finished the switch of seat B to gpt-6.2-sol'), again.out);
+  const list = JSON.parse(await fs.readFile(path.join(s.run, 'seat-switches.json'), 'utf8'));
+  assert.deepEqual([list.length, list[0].pending, list[0].worktrees, list[0].from.model, list[0].to.model], [1, undefined, undefined, 'gpt-5.5', 'gpt-6.2-sol']);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+});
+
+test('switch-seat does not take a reused pid for the recorded worker or child', async (t) => {
+  const old = new Date(Date.now() - 86400000).toISOString();
+  const records = {
+    worker: { workerPid: process.pid, workerStartedAt: old, workerStartToken: 'not-this-process' },
+    child: { childPid: process.pid, childStartedAt: old, childStartToken: 'not-this-process' },
+  };
+  for (const [name, fields] of Object.entries(records)) {
+    const s = await limitedB(t);
+    await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'rate-limited', ...fields }));
+    const r = await switchB(s, '--model', 'gpt-6.2-sol');
+    assert.equal(r.code, 0, `${name}: ${r.out}`);
+  }
+});
+
+test('moving seat A of an OpenAI pair-review run to Claude says to start a new run, not to switch the auditor', async (t) => {
+  const s = await setup(t, { skill: 'pair-review', seatA: openai('gpt-6.2-astra'), seatB: openai('gpt-6.2-sol'), auditor: openai('gpt-6.2-astra'), flags: { mode: 'collaborate' }, phase1Done: false });
+  s.state.runAs = 'cross-review';
+  const r = await switchAs(s, 'A', '--model', 'fable');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /FAILED switch-seat: after the switch the auditor or a verifier no longer runs on seat A's provider/);
+  assert.match(r.lines.at(-1), /^next: one switch cannot move seat A to another provider .*start a new run/);
+});
+
+test('switch-seat removes only a worktree the dispatcher marked, and warns about the others', async (t) => {
+  const s = await limitedB(t, { git: true });
+  const wt = path.join(s.base, 'wt-B');
+  assert.equal(spawnSync('git', ['-C', s.target, 'worktree', 'add', '-q', '--detach', wt]).status, 0);
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'rate-limited', worktreePath: wt, touchedFiles: [] }));
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.ok(r.lines.some((l) => /^warning: worktree .*wt-B has no dispatcher snapshot marker, so it was not removed$/.test(l)), r.out);
+  assert.ok(!r.lines.some((l) => l.startsWith('worktrees: removed')), r.out);
+  await fs.access(wt);
+});
+
+test('switch-seat refuses a kept seat with finished work but no stored brief, and says so when it has neither', async (t) => {
+  const s = await limitedB(t);
+  await fs.rm(path.join(s.run, 'phase1', 'A', 'brief.txt'));
+  await fs.writeFile(path.join(s.run, 'phase1', 'A-findings.md'), '# Seat A findings\n\n## No findings\n');
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /FAILED switch-seat: seat A has finished work but no stored Phase 1 brief/);
+  await fs.rm(path.join(s.run, 'phase1', 'A-findings.md'));
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid() }));
+  const ok = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(ok.code, 0, ok.out);
+  assert.ok(ok.lines.includes('seat A: kept as it is (no stored brief, no finished work)'), ok.out);
+});
+
+test('status says the CLI still runs when the seat worker is gone but its recorded child is alive', async (t) => {
+  const s = await setup(t);
+  await fs.mkdir(path.join(s.run, 'phase1', 'A'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid(), childPid: process.pid, startedAt: new Date().toISOString() }));
+  const lines = await seatStatusLines(await readRunDescriptor(s.run), 'phase1');
+  assert.match(lines[0], /^seat A: claude worker gone, CLI still running \(pid \d+\); phase1 --wait stops it and dispatches the seat again$/);
+});
+
+test('switch-seat drops the replaced seat\'s transcript and stop-incomplete records and keeps the transcripts in replaced/', async (t) => {
+  const s = await limitedB(t);
+  await fs.writeFile(path.join(s.run, 'seat-transcripts.json'), JSON.stringify({ A: ['a.jsonl'], B: ['b.jsonl'] }));
+  await fs.writeFile(path.join(s.run, 'stop-incomplete.json'), JSON.stringify({ 'seat A (phase1)': true, 'seat B (phase1)': true }));
+  assert.equal((await switchB(s, '--model', 'gpt-6.2-sol')).code, 0);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(s.run, 'seat-transcripts.json'), 'utf8')), { A: ['a.jsonl'] });
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(s.run, 'replaced', '1-B', 'seat-transcripts.json'), 'utf8')), { B: ['b.jsonl'] });
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(s.run, 'stop-incomplete.json'), 'utf8')), { 'seat A (phase1)': true });
+});
+
+test('switch-seat refuses a bad effort for a seat with a hint that is not about seat letters', async (t) => {
+  const s = await limitedB(t);
+  const b = await switchAs(s, 'B', '--model', 'gpt-6.2-sol', '--effort', 'High!');
+  assert.match(b.out, /Invalid reviewer B/);
+  assert.match(b.lines.at(-1), /^next: give a valid --model and --effort/);
+});
+
+test('a switch-seat write failure is a FAILED line that repeats every flag given, and leaves no temp file', async (t) => {
+  const s = await limitedB(t);
+  await fs.mkdir(path.join(s.run, 'seat-switches.json'));
+  const r = await switchB(s, '--model', 'gpt-6.2-sol', '--effort', 'high', '--transport', 'cli');
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /FAILED switch-seat: could not write .*seat-switches\.json/);
+  assert.match(r.lines.at(-1), /--model gpt-6\.2-sol --effort high --transport cli --reason "<why>"$/);
+  assert.equal((await fs.readdir(s.run)).some((name) => name.endsWith('.tmp')), false);
+  assert.equal((await runJson(s)).seatB.model, 'gpt-5.5');
+});
+
+test('rewriteRunDescriptor reports a failed write as a RunDescriptorError and removes its temp file', async (t) => {
+  const s = await setup(t);
+  const desc = await readRunDescriptor(s.run);
+  await fs.rm(path.join(s.run, 'run.json'));
+  await fs.mkdir(path.join(s.run, 'run.json'));
+  await fs.writeFile(path.join(s.run, 'run.json', 'blocker'), 'x');
+  await assert.rejects(rewriteRunDescriptor(s.run, desc), (err) => err.constructor.name === 'RunDescriptorError' && /could not write .*run\.json/.test(err.message));
+  assert.equal((await fs.readdir(s.run)).some((name) => name.endsWith('.tmp')), false);
+});
+
+test('switch-seat argument errors exit 2: seat, model and reason are required', async (t) => {
+  const s = await setup(t);
+  for (const argv of [['--seat', 'B', '--model', 'x'], ['--seat', 'C', '--model', 'x', '--reason', 'y'], ['--seat', 'B', '--reason', 'y'], ['--seat', 'B', '--model', 'x', '--reason', 'y', '--transport', 'ssh']]) {
+    const r = await s.rr('switch-seat', '--run-dir', s.run, ...argv);
+    assert.equal(r.code, 2, argv.join(' '));
+  }
+});
+
+// The state a switch killed right after its pending record was written leaves on disk, built by hand as the code writes it.
+async function interruptedSwitch(s, { to = {}, runJsonChanged = false } = {}) {
+  const old = await runJson(s);
+  const seatB = { ...old.seatB, provider: 'openai', runtime: 'codex', model: 'gpt-6.2-sol', effort: null, sessionId: null, selectionSource: 'switch', ...to };
+  const descriptor = { ...old, seatB };
+  const route = (a) => ({ provider: a.provider, runtime: a.runtime, model: a.model, effort: a.effort ?? null, transport: a.transport });
+  const entry = { at: new Date().toISOString(), role: 'B', reason: 'usage limit', from: route(old.seatB), to: route(seatB), skillFrom: 'cross-review', skillTo: 'cross-review', movedTo: path.join(s.run, 'replaced', '1-B'), worktreePath: null, pending: true, worktrees: [], descriptor };
+  await fs.writeFile(path.join(s.run, 'seat-switches.json'), `${JSON.stringify([entry], null, 2)}\n`);
+  if (runJsonChanged) await fs.writeFile(path.join(s.run, 'run.json'), `${JSON.stringify(descriptor, null, 2)}\n`);
+  return entry;
+}
+
+const journal = async (s) => JSON.parse(await fs.readFile(path.join(s.run, 'seat-switches.json'), 'utf8'));
+
+test('switch-seat refuses the auditor, a native transport and a native seat, one clear line each, and changes nothing', async (t) => {
+  const s = await limitedB(t);
+  const auditor = await switchAs(s, 'auditor', '--model', 'fable');
+  assert.equal(auditor.code, 1, auditor.out);
+  assert.match(auditor.out, /FAILED switch-seat: switching the auditor is not supported; rerun audit --finish after the limit resets, or start a new run/);
+  const native = await switchB(s, '--model', 'gpt-6.2-sol', '--transport', 'native');
+  assert.equal(native.code, 1, native.out);
+  assert.match(native.out, /FAILED switch-seat: switch-seat supports CLI seats only/);
+  assert.match(native.lines.at(-1), /^next: a seat can be switched only when both seats run as CLI seats: build the seats file with review-config seats --transport cli/);
+  const keptNative = await setup(t, { seatA: { transport: 'native' } });
+  assert.equal((await keptNative.rr('phase1', '--run-dir', keptNative.run, '--start')).code, 0);
+  await fs.writeFile(path.join(keptNative.run, 'phase1', 'B', 'result.json'), LIMIT());
+  const kept = await switchB(keptNative, '--model', 'gpt-6.2-sol');
+  assert.equal(kept.code, 1, kept.out);
+  assert.match(kept.out, /FAILED switch-seat: switch-seat supports CLI seats only/);
+  for (const x of [s, keptNative]) {
+    assert.equal((await runJson(x)).seatB.model, 'gpt-5.5');
+    await assert.rejects(fs.access(path.join(x.run, 'replaced')));
+    await assert.rejects(fs.access(path.join(x.run, 'seat-switches.json')));
+  }
+});
+
+test('switch-seat to the route the seat already runs is refused and does not retire the finished replacement', async (t) => {
+  const s = await limitedB(t);
+  assert.equal((await switchB(s, '--model', 'gpt-6.2-sol')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const result = await fs.readFile(path.join(s.run, 'phase1', 'B', 'result.json'), 'utf8');
+  const again = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(again.code, 1, again.out);
+  assert.match(again.out, /FAILED switch-seat: seat B already runs gpt-6\.2-sol; nothing to switch/);
+  assert.equal(await fs.readFile(path.join(s.run, 'phase1', 'B', 'result.json'), 'utf8'), result, 'the replacement\'s files stay');
+  assert.deepEqual(await fs.readdir(path.join(s.run, 'replaced')), ['1-B']);
+  assert.equal((await journal(s)).length, 1, 'no second restart is recorded');
+});
+
+test('an interrupted switch: run.json still holds the old route, so the same command redoes the rewrite and settles once', async (t) => {
+  const s = await limitedB(t);
+  await interruptedSwitch(s);
+  assert.equal((await runJson(s)).seatB.model, 'gpt-5.5');
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 0, r.out + r.err);
+  const desc = await runJson(s);
+  assert.deepEqual([desc.seatB.model, desc.seatB.selectionSource], ['gpt-6.2-sol', 'switch']);
+  const [entry, ...more] = await journal(s);
+  assert.deepEqual([more.length, entry.pending, entry.descriptor, entry.from.model, entry.to.model], [0, undefined, undefined, 'gpt-5.5', 'gpt-6.2-sol']);
+  assert.deepEqual(await fs.readdir(path.join(s.run, 'replaced')), ['1-B']);
+  assert.match(await fs.readFile(path.join(s.run, 'replaced', '1-B', 'B', 'result.json'), 'utf8'), /rate-limited/);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+});
+
+test('an interrupted effort-only switch rewrites run.json to the new effort instead of recording a route run.json does not hold', async (t) => {
+  const s = await limitedB(t);
+  await interruptedSwitch(s, { to: { model: 'gpt-5.5', effort: 'high' } });
+  const r = await switchB(s, '--model', 'gpt-5.5', '--effort', 'high');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal((await runJson(s)).seatB.effort, 'high');
+  assert.equal((await journal(s))[0].to.effort, 'high');
+});
+
+test('an interrupted switch whose run.json already holds the new route only moves the files, once', async (t) => {
+  const s = await limitedB(t);
+  await interruptedSwitch(s, { runJsonChanged: true });
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal((await runJson(s)).seatB.model, 'gpt-6.2-sol');
+  assert.deepEqual(await fs.readdir(path.join(s.run, 'replaced')), ['1-B']);
+  await assert.rejects(fs.access(path.join(s.run, 'phase1', 'B')));
+  assert.equal((await journal(s))[0].pending, undefined);
+});
+
+test('an interrupted switch whose run.json holds neither route is refused, naming both', async (t) => {
+  const s = await limitedB(t);
+  await interruptedSwitch(s);
+  const desc = await runJson(s);
+  desc.seatB.model = 'gpt-6.2-astra';
+  await fs.writeFile(path.join(s.run, 'run.json'), JSON.stringify(desc));
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /FAILED switch-seat: .*gpt-6\.2-astra.*gpt-5\.5.*gpt-6\.2-sol/);
+  assert.equal((await journal(s))[0].pending, true, 'the pending record is kept');
+});
+
+test('the command a refused start prints for an unfinished switch carries every route flag and finishes it', async (t) => {
+  const s = await limitedB(t);
+  await interruptedSwitch(s, { to: { effort: 'high' } });
+  const start = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(start.code, 1, start.out);
+  const printed = /--seat B (--provider .*)$/m.exec(start.out)?.[1];
+  assert.equal(printed, '--provider openai --runtime codex --model gpt-6.2-sol --effort high --transport cli --reason "usage limit"');
+  // The same flags from the printed line, as the shell would split them.
+  const argv = printed.match(/"[^"]*"|\S+/g).map((x) => x.replace(/^"|"$/g, ''));
+  const r = await s.rr('switch-seat', '--run-dir', s.run, '--seat', 'B', ...argv);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal((await runJson(s)).seatB.effort, 'high');
+});
+
+// A phase1 --wait that loaded run.json, then a switch-seat of seat B while it waits for seat A.
+async function waitThenSwitch(t, { newSeatFailed }) {
+  const s = await limitedB(t);
+  const base = inProcessRunner(s.hook);
+  let switched = false;
+  let out = '';
+  const steps = async (name, argv) => {
+    const r = base(name, argv);
+    if (!switched && name === 'claude-dispatch.mjs' && argv[0] === '--wait') {
+      switched = true;
+      const quiet = { write: () => {} };
+      assert.equal(await runInProcess(['switch-seat', '--run-dir', s.run, '--seat', 'B', '--model', 'gpt-6.2-sol', '--reason', 'usage limit'], { stdout: quiet, stderr: quiet, steps, skill: 'cross-review' }), 0);
+      if (newSeatFailed) {
+        await fs.mkdir(path.join(s.run, 'phase1', 'B'), { recursive: true });
+        await fs.writeFile(path.join(s.run, 'phase1', 'B', 'brief.txt'), 'brief\n');
+        await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'failed', touchedFiles: [] }));
+      }
+    }
+    return r;
+  };
+  const before = (await s.calls()).length;
+  const code = await runInProcess(['phase1', '--run-dir', s.run, '--wait'], { stdout: { write: (c) => { out += c; } }, stderr: { write: () => {} }, steps, skill: 'cross-review' });
+  return { s, code, out, before };
+}
+
+test('a phase1 --wait that loaded run.json before a switch does not dispatch the replaced model again', async (t) => {
+  const { s, code, out, before } = await waitThenSwitch(t, { newSeatFailed: true });
+  const starts = (await s.calls()).slice(before).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
+  assert.deepEqual(starts.map((c) => s.flag(c, '--model')), [], 'no dispatch of the old model');
+  assert.equal(code, 1, out);
+  assert.match(out, /FAILED run\.json: run\.json was changed by switch-seat after this command started; rerun this command/);
+});
+
+test('a phase1 --wait that loaded run.json before a switch publishes nothing and writes no phase1-done.json', async (t) => {
+  const { s, code, out } = await waitThenSwitch(t, { newSeatFailed: false });
+  assert.equal(code, 1, out);
+  assert.match(out, /FAILED run\.json: run\.json was changed by switch-seat after this command started; rerun this command/);
+  await assert.rejects(fs.access(path.join(s.run, 'phase1-done.json')));
+  await assert.rejects(fs.access(path.join(s.run, 'phase1', 'A-findings.md')), 'the kept seat\'s file is not published by the stale command');
+});
+
+test('a phase1 --wait over an unfinished switch names the switch-seat command, not a rerun of itself', async (t) => {
+  const s = await limitedB(t);
+  await interruptedSwitch(s);
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'failed', touchedFiles: [] }));
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /the switch of seat B to gpt-6\.2-sol did not finish.*rerun: review-run switch-seat --run-dir/);
+  assert.equal((await s.calls()).slice(before).some((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach')), false, 'nothing is dispatched');
+});
+test('switch-seat refuses once a manifest or a manifest body exists, whatever it holds', async (t) => {
+  for (const file of [['manifest.json'], ['phase3', 'manifest-body.json']]) {
+    const s = await limitedB(t);
+    await fs.mkdir(path.join(s.run, ...file.slice(0, -1)), { recursive: true });
+    await fs.writeFile(path.join(s.run, ...file), '{}\n');
+    const r = await switchB(s, '--model', 'gpt-6.2-sol');
+    assert.equal(r.code, 1, `${file.join('/')}: ${r.out}`);
+    assert.match(r.out, /FAILED switch-seat: a manifest was already built; switch before building it/);
+    assert.equal((await runJson(s)).seatB.model, 'gpt-5.5');
+  }
+});
+
+test('an interrupted switch is not finished once a manifest exists: the cutoff comes before the pending record', async (t) => {
+  const s = await limitedB(t);
+  await interruptedSwitch(s);
+  await fs.writeFile(path.join(s.run, 'manifest.json'), '{}\n');
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /FAILED switch-seat: a manifest was already built; switch before building it/);
+  assert.equal((await runJson(s)).seatB.model, 'gpt-5.5', 'run.json is not rewritten');
+  assert.match(await fs.readFile(path.join(s.run, 'phase1', 'B', 'result.json'), 'utf8'), /rate-limited/, 'the files are not moved');
+  assert.equal((await journal(s))[0].pending, true);
+});
+
+test('manifest and report refuse while a switch is unfinished, and name the switch-seat command', async (t) => {
+  const s = await limitedB(t);
+  await interruptedSwitch(s);
+  for (const command of ['manifest', 'report']) {
+    const r = await s.rr(command, '--run-dir', s.run);
+    assert.equal(r.code, 1, `${command}: ${r.out}${r.err}`);
+    assert.match(r.err, new RegExp(`${command}: the switch of seat B to gpt-6\\.2-sol did not finish`));
+    assert.match(r.out, /next: rerun: review-run switch-seat --run-dir .* --seat B /);
+  }
+  await assert.rejects(fs.access(path.join(s.run, 'manifest.json')));
+});
+
+test('two switches of a seat that never wrote a file get two replaced folder numbers', async (t) => {
+  const s = await limitedB(t);
+  for (const name of await fs.readdir(path.join(s.run, 'phase1'))) {
+    if (/^(B|seat-B|B-.*|brief-B\.txt|prompt-(rewrite-)?B\.txt)$/.test(name)) await fs.rm(path.join(s.run, 'phase1', name), { recursive: true, force: true });
+  }
+  await fs.rm(path.join(s.run, 'seat-transcripts.json'), { force: true });
+  assert.equal((await switchB(s, '--model', 'gpt-6.2-sol')).code, 0);
+  await assert.rejects(fs.access(path.join(s.run, 'replaced', '1-B')), 'the first switch moved nothing, so it made no folder');
+  const second = await switchB(s, '--model', 'gpt-6.2-astra');
+  assert.equal(second.code, 0, second.out + second.err);
+  assert.deepEqual((await journal(s)).map((e) => path.basename(e.movedTo)), ['1-B', '2-B']);
+});
+
+test('end to end: seat B hits a usage limit, pair-review switches it to Claude, and the run finishes with seat A\'s pass kept', async (t) => {
+  const s = await setup(t, { seatB: { env: { mode: 'inherit' } }, phase1Done: false });
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const sha = (buf) => createHash('sha256').update(buf).digest('hex');
+  const aFiles = [path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), path.join(s.run, 'phase1', 'A', 'result.json')];
+  const aBefore = await Promise.all(aFiles.map(async (f) => sha(await fs.readFile(f))));
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'rate-limited', finishedAt: new Date().toISOString(), touchedFiles: [] }));
+  s.state.runAs = 'pair-review';
+  const switched = await switchB(s, '--model', 'fable');
+  assert.equal(switched.code, 0, switched.out + switched.err);
+  const mark = (await s.calls()).length;
+  const start = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(start.code, 0, start.out + start.err);
+  assert.deepEqual(names((await s.calls()).slice(mark)), ['build-brief:--mode', 'claude-dispatch:start'], 'only seat B starts');
+  const wait = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  assert.equal(wait.code, 0, wait.out + wait.err);
+  assert.deepEqual(await Promise.all(aFiles.map(async (f) => sha(await fs.readFile(f)))), aBefore, 'seat A\'s Phase 1 files are byte-identical');
+  assert.equal(sha(await fs.readFile(path.join(s.run, 'phase1', 'A-findings.md'))), aBefore[0], 'and so is the file published for the exchange');
+  const mark2 = (await s.calls()).length;
+  const p2 = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(p2.code, 0, p2.out + p2.err);
+  const resumes = (await s.calls()).slice(mark2).filter((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach'));
+  assert.deepEqual(resumes.map((c) => [s.flag(c, '--model'), s.flag(c, '--session')]), [['model-A', 'sess-A'], ['fable', 'sess-B']], 'seat A resumes its own Phase 1 session');
+  assert.equal((await s.rr('phase2', '--run-dir', s.run, '--wait')).code, 0);
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  await s.ctl({ recordAuditor: { modelRequested: 'model-auditor', isolated: true, usageSemantics: 'per-call', usage: { input_tokens: 5 }, durationMs: 50 } });
+  const audit = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.equal(audit.code, 0, audit.out + audit.err);
+  // The fake dispatchers write no usage; the manifest step needs it on every seat call.
+  for (const [phase, role, model] of [['phase1', 'A', 'model-A'], ['phase1', 'B', 'fable'], ['phase2', 'A', 'model-A'], ['phase2', 'B', 'fable']]) {
+    const file = path.join(s.run, phase, role, 'result.json');
+    await fs.writeFile(file, JSON.stringify({ ...JSON.parse(await fs.readFile(file, 'utf8')), modelRequested: model, usageSemantics: 'per-call', usage: { input_tokens: 5 }, durationMs: 50 }));
+  }
+  let err = '';
+  assert.equal(await runInProcess(['manifest', '--run-dir', s.run], { stdout: { write: () => {} }, stderr: { write: (c) => { err += c; } } }), 0, err);
+  const manifest = JSON.parse(await fs.readFile(path.join(s.run, 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.seat_switches.map((e) => [e.role, e.from.model, e.to.model, e.reason]), [['B', 'gpt-5.5', 'fable', 'usage limit']]);
+  assert.deepEqual(manifest.reviewers.map((x) => [x.role, x.model_requested, x.restarts]), [['A', 'model-A', undefined], ['B', 'fable', 1]]);
+  const { buildReport } = await import('../build-report.mjs');
+  const report = buildReport({ findingsDoc: { findings: [] }, manifest });
+  assert.ok(report.caveats.includes('seat B switched from gpt-5.5 to fable: usage limit'), JSON.stringify(report.caveats));
 });
