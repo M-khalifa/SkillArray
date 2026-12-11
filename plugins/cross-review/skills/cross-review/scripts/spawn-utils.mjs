@@ -3,8 +3,8 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { promises as fs, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { promises as fs, existsSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 
@@ -241,7 +241,8 @@ export async function writeFinalMessage(filePath, text) {
 
 // cmd.exe can break out of a quoted arg on an embedded `"`, `%VAR%` expansion,
 // or trailing `\` (arg injection), so reject those instead of trying to escape them.
-const WIN32_UNSAFE_CHARS = /["%]|\\$/;
+// cmd.exe also ends a /c command line at a line break, even inside quotes.
+const WIN32_UNSAFE_CHARS = /["%\r\n]|\\$/;
 
 export class SpawnUtilsError extends Error {}
 
@@ -249,7 +250,7 @@ export function assertWin32Safe(arg, { platform = process.platform } = {}) {
   if (platform === 'win32' && WIN32_UNSAFE_CHARS.test(String(arg))) {
     throw new SpawnUtilsError(
       `argument "${arg}" contains a character unsafe to pass through cmd.exe on Windows ` +
-        `(a double quote, a percent sign, or a trailing backslash) — rename the path/value ` +
+        `(a double quote, a percent sign, a line break, or a trailing backslash) — rename the path/value ` +
         `to avoid these characters`
     );
   }
@@ -310,14 +311,50 @@ public static class PreflightJob {
   }
 }
 '@
-# Compiled once into a DLL named after this source's hash (compiling costs seconds per command, loading well under one).
-if (-not (Test-Path -LiteralPath $dll)) {
-  $tmp = "$dll.$PID.tmp"
-  Add-Type -TypeDefinition $src -OutputAssembly $tmp -OutputType Library
-  try { Move-Item -LiteralPath $tmp -Destination $dll -ErrorAction Stop } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+# The cache folder is trusted only if its ACL is protected and only this user, SYSTEM and Administrators can write it (.NET classes, not the module-loading cmdlets).
+$trusted = $false
+try {
+  $dir = [IO.Path]::GetDirectoryName($dll)
+  $sid = [System.Security.Principal.SecurityIdentifier]
+  $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+  $owners = @($me.Value, 'S-1-5-18', 'S-1-5-32-544')
+  function Test-OnlyOwnersWrite($a, $folder = $true) {
+    $ok = ($a.AreAccessRulesProtected -or -not $folder) -and ($owners -contains $a.GetOwner($sid).Value)
+    foreach ($rule in $a.GetAccessRules($true, $true, $sid)) {
+      # The mask covers every write, delete, permission-change and ownership right, and generic write and all.
+      if ($rule.AccessControlType -eq 'Allow' -and (([int]$rule.FileSystemRights -band 0x500D0156) -ne 0) -and ($owners -notcontains $rule.IdentityReference.Value)) { $ok = $false }
+    }
+    $ok
+  }
+  [void][IO.Directory]::CreateDirectory($dir)
+  $acl = (New-Object System.IO.DirectoryInfo $dir).GetAccessControl()
+  $wasTrusted = Test-OnlyOwnersWrite $acl
+  $acl.SetAccessRuleProtection($true, $false)
+  foreach ($who in @($me, ($sid::new('S-1-5-18')), ($sid::new('S-1-5-32-544')))) {
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($who, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+  }
+  (New-Object System.IO.DirectoryInfo $dir).SetAccessControl($acl)
+  $trusted = Test-OnlyOwnersWrite ((New-Object System.IO.DirectoryInfo $dir).GetAccessControl())
+  # A DLL that was there before the folder was locked down may have been planted, so it is rebuilt.
+  if ($trusted -and -not $wasTrusted -and (Test-Path -LiteralPath $dll)) {
+    Remove-Item -LiteralPath $dll -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $dll) { $trusted = $false }
+  }
+  # The DLL itself must also be writable only by those owners.
+  if ($trusted -and (Test-Path -LiteralPath $dll) -and -not (Test-OnlyOwnersWrite ((New-Object System.IO.FileInfo $dll).GetAccessControl()) $false)) { $trusted = $false }
+} catch { $trusted = $false }
+if (-not $trusted) {
+  Add-Type -TypeDefinition $src
+} else {
+  # Compiled once into a DLL named after this source's hash (compiling costs seconds per command, loading well under one).
+  if (-not (Test-Path -LiteralPath $dll)) {
+    $tmp = "$dll.$PID.tmp"
+    Add-Type -TypeDefinition $src -OutputAssembly $tmp -OutputType Library
+    try { Move-Item -LiteralPath $tmp -Destination $dll -ErrorAction Stop } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
+  # Loaded from bytes through .NET (the Add-Type cmdlet loads its module first, about 2 seconds); a file swap after the check cannot matter.
+  try { $bytes = [IO.File]::ReadAllBytes($dll); [void][Reflection.Assembly]::Load($bytes) } catch { Remove-Item -LiteralPath $dll -Force -ErrorAction SilentlyContinue; throw }
 }
-# Loaded through .NET: the Add-Type cmdlet would load its PowerShell module first (about 2 seconds).
-try { [void][Reflection.Assembly]::LoadFrom($dll) } catch { Remove-Item -LiteralPath $dll -Force -ErrorAction SilentlyContinue; throw }
 [PreflightJob]::Enter()
 $inJob = $true
 } catch { Write-Report ("nojob " + $_.Exception.Message) }
@@ -349,8 +386,9 @@ export function jobSpawn(command, { cwd, env, spawnFn = spawn } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'preflight-exec-'));
   const report = path.join(dir, 'job.txt');
   const shell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  // The job helper is compiled once per version of JOB_WRAPPER and kept next to the other temp files.
-  const jobDll = path.join(tmpdir(), `review-preflight-job-${createHash('sha256').update(JOB_WRAPPER).digest('hex').slice(0, 16)}.dll`);
+  // The job helper is compiled once per version of JOB_WRAPPER and kept in a per-user folder a sandboxed process cannot write.
+  const cacheDir = process.env.REVIEW_JOB_CACHE_DIR || path.join(process.env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local'), 'review-skills', 'job');
+  const jobDll = path.join(cacheDir, `review-preflight-job-${createHash('sha256').update(JOB_WRAPPER).digest('hex').slice(0, 16)}.dll`);
   const modulePath = (source) => Object.entries(source).find(([k]) => k.toLowerCase() === 'psmodulepath')?.[1];
   const vars = { PREFLIGHT_EXEC_JOBDLL: jobDll, PREFLIGHT_EXEC_COMMAND: command, PREFLIGHT_EXEC_REPORT: report, PREFLIGHT_EXEC_PSMODULEPATH: modulePath(env ?? process.env) ?? '<unset>' };
   // The wrapper itself starts with this process's PSModulePath: without it PowerShell took about 20 s to run the wrapper on a
@@ -470,17 +508,48 @@ export function answerGraceMs(env = process.env) {
 // spawnFn/platform are overridable so tests can assert the exact options passed to spawn() on
 // a POSIX branch (detached:true, shell:false) without needing to actually run on POSIX.
 // job (Windows): run it through the job wrapper; the child then carries jobReport and jobDir.
-export function spawnCli(cmd, args, opts, { spawnFn = spawn, platform = process.platform, job = false } = {}) {
+// cmd.exe searches the current directory before PATH, so a bare name is resolved against absolute PATH entries only; null when not found.
+// A drive (C:\) or UNC (\\server) path; a rooted path with no drive (\tools) follows the cwd's drive.
+export const isDriveOrUncPath = (dir) => /^([a-z]:[\\/]|[\\/]{2}[^\\/])/i.test(dir);
+
+export function resolveWin32Command(cmd, env = process.env, existsFn = existsSync) {
+  const envValue = (name) => Object.entries(env).find(([k]) => k.toLowerCase() === name)?.[1];
+  const exts = String(envValue('pathext') || '.COM;.EXE;.BAT;.CMD').split(';').map((e) => e.trim()).filter(Boolean);
+  const hasExt = exts.some((e) => cmd.toLowerCase().endsWith(e.toLowerCase()));
+  const names = [...(hasExt ? [cmd] : []), ...exts.map((e) => `${cmd}${e}`)];
+  for (const raw of String(envValue('path') || '').split(';')) {
+    const dir = raw.trim().replace(/^"(.*)"$/, '$1');
+    if (!isDriveOrUncPath(dir)) continue;
+    for (const name of names) {
+      const candidate = path.win32.join(dir, name);
+      if (existsFn(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+const absolutePathEntries = (value) => String(value ?? '').split(';')
+  .filter((raw) => isDriveOrUncPath(raw.trim().replace(/^"(.*)"$/, '$1'))).join(';');
+
+export function spawnCli(cmd, args, opts, { spawnFn = spawn, platform = process.platform, job = false, existsFn = existsSync } = {}) {
   const needsShell = platform === 'win32';
   if (needsShell) {
     for (const a of [cmd, ...args]) assertWin32Safe(a, { platform });
-    const cmdLine = [winQuote(cmd), ...args.map(winQuote)].join(' ');
+    const baseEnv = opts?.env ?? process.env;
+    // Not found: the bare name stays and cmd.exe fails as before; NoDefaultCurrentDirectoryInExePath still keeps it out of cwd.
+    const exe = path.win32.isAbsolute(cmd) ? cmd : resolveWin32Command(cmd, baseEnv, existsFn) ?? cmd;
+    assertWin32Safe(exe, { platform });
+    // Scripts the CLI shims run must not search the working directory either.
+    // A relative PATH entry ('.', 'sub') is searched from the cwd too, so the child gets absolute entries only.
+    const env = { ...Object.fromEntries(Object.entries(baseEnv).filter(([k]) => k.toLowerCase() !== 'nodefaultcurrentdirectoryinexepath')
+      .map(([k, v]) => [k, k.toLowerCase() === 'path' ? absolutePathEntries(v) : v])), NoDefaultCurrentDirectoryInExePath: '1' };
+    const cmdLine = [winQuote(exe), ...args.map(winQuote)].join(' ');
     if (job) {
-      const { child, report, dir } = jobSpawn(cmdLine, { cwd: opts.cwd, env: opts.env, spawnFn });
+      const { child, report, dir } = jobSpawn(cmdLine, { cwd: opts.cwd, env, spawnFn });
       return Object.assign(child, { jobReport: report, jobDir: dir });
     }
     // windowsHide: a caller with no console (a detached worker, an agent tool shell) would otherwise open a console window per child.
-    return spawnFn(cmdLine, { windowsHide: true, ...opts, shell: true });
+    return spawnFn(cmdLine, { windowsHide: true, ...opts, env, shell: true });
   }
   // detached:true puts the child in its own process group so posixKillTree
   // can kill(-pid) the whole group, not just the direct child.

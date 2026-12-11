@@ -378,6 +378,11 @@ async function main() {
   if (ignored.status === 0) throw new Error(`test fixtures matched by .gitignore (add an exception): ${ignored.stdout.trim().split("\n").slice(0, 5).join(", ")}`);
   if (ignored.status !== 1) console.log(`SkillArray: note: git check-ignore could not run (${String(ignored.stderr || ignored.error?.message || ignored.status).trim()}); fixture ignore rules not checked`);
 
+  // A shipped skill file git does not track (not even staged) is left out of a commit and missing from the release.
+  const untracked = spawnSync("git", ["-C", root, "ls-files", "--others", "--exclude-standard", "--", "plugins/*/skills/*/scripts/*", "plugins/*/skills/*/references/*", "plugins/*/skills/*/SKILL.md"], { encoding: "utf8" });
+  if (untracked.status === 0 && untracked.stdout.trim()) throw new Error(`shipped skill files not tracked by git (git add them): ${untracked.stdout.trim().split("\n").slice(0, 5).join(", ")}`);
+  if (untracked.status !== 0) console.log(`SkillArray: note: git ls-files could not run (${String(untracked.stderr || untracked.error?.message || untracked.status).trim()}); untracked skill files not checked`);
+
   // Each installed skill folder ships the release notes, so a user can see what changed.
   const rootChangelog = await readFile(await requireFile("CHANGELOG.md"));
   const skillChangelog = await readFile(await requireFile("plugins/cross-review/skills/cross-review/CHANGELOG.md"));

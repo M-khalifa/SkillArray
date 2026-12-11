@@ -35,8 +35,17 @@ async function readUtf8(filePath) {
 // manifest examples name the vendors and models, which the auditor must not learn.
 const AUDITOR_PROTOCOL_SECTIONS = ['## Three label layers', '## Evidence and findings: reviewer-authored fields', '### Web verification: reviewer rules', '## Interaction modes',
   '## Synthesis: adjudication-added fields', '## Falsification pass', '## Canonical findings', '## findings.json', '## Fresh-context auditor'];
+// The verifier's own rules (the last subsection of the falsification pass) address a verifier, so the auditor never gets them.
+const VERIFIER_RULES = '\n### Falsification verifier rules';
 export function auditorProtocol(text) {
-  return `# Review protocol: the auditor's sections\n\n${AUDITOR_PROTOCOL_SECTIONS.map((h) => extractSection(text, h)).join('\n\n')}\n`;
+  const section = (h) => {
+    const s = extractSection(text, h);
+    if (h !== '## Falsification pass') return s;
+    const cut = s.indexOf(VERIFIER_RULES);
+    if (cut < 0) throw new Error(`review-protocol.md: heading "${VERIFIER_RULES.trim()}" not found in "${h}"; the auditor copy cannot be cut`);
+    return s.slice(0, cut).trimEnd();
+  };
+  return `# Review protocol: the auditor's sections\n\n${AUDITOR_PROTOCOL_SECTIONS.map(section).join('\n\n')}\n`;
 }
 const PROTOCOL_PATH = path.join(path.dirname(path.dirname(fileURLToPath(import.meta.url))), 'references', 'review-protocol.md');
 
@@ -92,6 +101,7 @@ function parseArgs(argv) {
     else if (a === '--match-line-file') { (args.matchLines ??= []).push({ file: takeValue(rest, i, '--match-line-file') }); i++; }
     else if (a === '--with') { (args.withs ??= []).push(takeValue(rest, i, '--with')); i++; }
     else if (a === '--with-result') { args.withResult = takeValue(rest, i, '--with-result'); i++; }
+    else if (a === '--exchange-ran') args.exchangeRan = true;
     else if (a === '--breakdown-out') { args.breakdownOut = takeValue(rest, i, '--breakdown-out'); i++; }
     else if (a === '--audit-depth') {
       args.auditDepth = takeValue(rest, i, '--audit-depth');
@@ -117,7 +127,7 @@ function parseArgs(argv) {
     if (args.pairs) return args;
     if ((args.matchHeading === undefined) === (args.matchLine === undefined)) throw new RelayError('splice requires exactly one of --match-heading and --match-line (or --match-line-file)');
     if ((args.with === undefined) === (args.withResult === undefined)) throw new RelayError('splice requires exactly one of --with and --with-result');
-    if (args.matchHeading !== undefined && !/^#{1,6} \S/.test(args.matchHeading)) throw new RelayError('--match-heading must be a Markdown heading start such as "## A3"');
+    if (args.matchHeading !== undefined && !/^#{1,6}[ \t]+\S/.test(args.matchHeading)) throw new RelayError('--match-heading must be a Markdown heading start such as "## A3"');
     return args;
   }
   for (const [key, flag] of [['file', '--file'], ['matchHeading', '--match-heading'], ['matchLines', '--match-line'], ['withs', '--with'], ['withResult', '--with-result']]) {
@@ -143,6 +153,7 @@ function parseArgs(argv) {
     peerView: ['--peer-view', ['append-rebuttals']],
     outDir: ['--out-dir', ['audit-prep']],
     auditDepth: ['--audit-depth', ['translate']],
+    exchangeRan: ['--exchange-ran', ['translate']],
     breakdownOut: ['--breakdown-out', ['audit-prep']],
   };
   for (const [key, [flag, owners]] of Object.entries(newFlagOwners)) {
@@ -1670,7 +1681,49 @@ async function checkVerificationsAgainstDir(findings, verificationDir, mapping) 
   }
 }
 
-async function translateFindings(auditJson, mapping, phase1Dir, verificationDir, checklist = [], auditDepth = 'full') {
+// Claim id -> CONCEDE/DISPUTE, read only from the claim owner's file, where the exchange appends the peer's rebuttals.
+// Null when neither file has a rebuttal section (no exchange output to check against).
+async function readRebuttalActions(phase1Dir) {
+  const actions = new Map();
+  let sections = 0;
+  for (const seat of ['A', 'B']) {
+    const own = ownFileActions(await readPhase1Seat(seat, phase1Dir), seat);
+    sections += own.sections;
+    for (const [id, action] of own.actions) actions.set(id, action);
+  }
+  return sections === 0 ? null : actions;
+}
+
+// One seat's claims -> CONCEDE/DISPUTE from the rebuttal sections in that seat's own file (first entry wins). Translate and
+// the falsification breakdown share this rule; any other Action counts as no entry.
+function ownFileActions(text, seat) {
+  const actions = new Map();
+  const { lines } = parseFenceLines(text ?? '');
+  const sections = rebuttalSections(lines).filter((sec) => sec.of === seat);
+  for (const s of sections) {
+    for (const e of parseRebuttalEntries(lines, seat, s.start, s.end)) {
+      if (!actions.has(e.id) && (e.action === 'CONCEDE' || e.action === 'DISPUTE')) actions.set(e.id, e.action);
+    }
+  }
+  return { actions, sections: sections.length };
+}
+
+// The peer's Action line decides the response; a claim with no CONCEDE/DISPUTE entry is unaddressed. Ids are already A<n>/B<n>.
+function assertResponseMatchesAction(findingId, pr, actions) {
+  const action = actions.get(pr.claim) ?? null;
+  const bad =
+    (pr.response === 'conceded' && action !== 'CONCEDE') ||
+    (pr.response.startsWith('disputed-') && action !== 'DISPUTE') ||
+    (pr.response === 'unaddressed' && action !== null);
+  if (bad) {
+    throw new RelayError(
+      `finding "${findingId}" has a peer_responses entry "${pr.response}" for "${pr.claim}", but the peer's rebuttal entry ` +
+        `says Action: ${action ?? '(none)'} -- the Action line decides the response`
+    );
+  }
+}
+
+async function translateFindings(auditJson, mapping, phase1Dir, verificationDir, checklist = [], auditDepth = 'full', exchangeRan = false) {
   if (auditDepth !== 'light' && auditDepth !== 'full') throw new RelayError('--audit-depth must be light or full');
   const auditToSeat = invertSeatMapping(mapping);
   let parsed;
@@ -1687,7 +1740,10 @@ async function translateFindings(auditJson, mapping, phase1Dir, verificationDir,
   const seenFindingIds = new Set();
   const seenOrigins = new Set();
   const blocksBySeat = new Map();
+  // After an exchange, a claim with no rebuttal entry was never answered: with no section at all every claim is unanswered.
+  const rebuttalActions = phase1Dir ? ((await readRebuttalActions(phase1Dir)) ?? (exchangeRan ? new Map() : null)) : null;
   for (const [index, finding] of translated.findings.entries()) {
+    if (finding === null || typeof finding !== 'object') throw new RelayError(`findings[${index}] is not an object`);
     if (!FINDING_ID_RE.test(finding.id)) {
       throw new RelayError(`findings[${index}] ${finding.id === undefined ? 'has no "id"' : `has id "${finding.id}", which is not of the form "F<n>"`} (expected "F${index + 1}"); every finding needs one`);
     }
@@ -1811,11 +1867,13 @@ async function translateFindings(auditJson, mapping, phase1Dir, verificationDir,
     if (!Array.isArray(finding.peer_responses)) {
       throw new RelayError(`finding "${finding.id}" has no peer_responses array`);
     }
-    for (const pr of finding.peer_responses) {
+    for (const [prIndex, pr] of finding.peer_responses.entries()) {
+      if (pr === null || typeof pr !== 'object') throw new RelayError(`finding "${finding.id}" has peer_responses[${prIndex}] that is not an object`);
       if (typeof pr.claim !== 'string' || pr.claim.length === 0) {
         throw new RelayError(`finding "${finding.id}" has a peer_responses[].claim that is not a non-empty string`);
       }
       assertEnum(pr.response, PEER_RESPONSE_VALUES, 'a peer_responses[].response', finding.id);
+      if (rebuttalActions !== null) assertResponseMatchesAction(finding.id, pr, rebuttalActions);
       if (pr.counter_fact !== undefined && pr.counter_fact !== null) {
         if (typeof pr.counter_fact !== 'string' || pr.counter_fact.trim() === '' || pr.counter_fact.length > COUNTER_FACT_MAX || /[\r\n]/.test(pr.counter_fact)) {
           throw new RelayError(`finding "${finding.id}" has a peer_responses[].counter_fact that is not one non-empty line of at most ${COUNTER_FACT_MAX} characters`);
@@ -1853,7 +1911,8 @@ async function translateFindings(auditJson, mapping, phase1Dir, verificationDir,
         );
       }
       const seenVerificationClaims = new Set();
-      for (const v of finding.verifications) {
+      for (const [vIndex, v] of finding.verifications.entries()) {
+        if (v === null || typeof v !== 'object') throw new RelayError(`finding "${finding.id}" has verifications[${vIndex}] that is not an object`);
         if (typeof v.claim !== 'string' || v.claim.length === 0) {
           throw new RelayError(`finding "${finding.id}" has a verifications[].claim that is not a non-empty string`);
         }
@@ -2161,7 +2220,7 @@ async function runTranslate(args) {
   } catch (err) {
     throw new RelayError(`--mapping is not valid JSON: ${err.message}`);
   }
-  const translated = await translateFindings(auditJson, mapping, args.phase1Dir, args.verificationDir, args.checklist ?? [], args.auditDepth ?? 'full');
+  const translated = await translateFindings(auditJson, mapping, args.phase1Dir, args.verificationDir, args.checklist ?? [], args.auditDepth ?? 'full', args.exchangeRan === true);
   await fs.mkdir(path.dirname(args.out), { recursive: true });
   // Through a temp file: a later step treats findings.json as the finished audit.
   await writeFileAtomic(args.out, JSON.stringify(translated, null, 2) + '\n');
@@ -2557,6 +2616,8 @@ async function runAppendRebuttals(args) {
       for (const span of splitLineSpans(line, false)) if (span.code) checkCode(span.text, i + 1, 'inline code', line);
       if (REBUTTAL_HEADING_LIKE_RE.test(line.trim())) {
         problems.push(`--in:${i + 1}: "${line.trim()}" -- the raw file must hold only the entries; append-rebuttals writes the section heading itself`);
+      } else if (/^#{1,2}\s/.test(line) && !/^##\s+P\d+\b/.test(line)) {
+        problems.push(`--in:${i + 1}: the rebuttals file must hold only rebuttal entries; found heading "${line.trim()}"`);
       }
       return (/^##\s+P\d+\b/.test(line) ? `#${line}` : line) + eol;
     })
@@ -2603,15 +2664,7 @@ async function runAppendRebuttals(args) {
 function falsificationBreakdown(textsBySeat, mapping = null) {
   const out = { high_or_critical: 0, disputed: 0, conceded: 0, unaddressed: 0, disputed_ids: [] };
   for (const seat of ['A', 'B']) {
-    const actions = new Map();
-    for (const text of Object.values(textsBySeat)) {
-      const { lines } = parseFenceLines(text);
-      for (const s of rebuttalSections(lines).filter((sec) => sec.of === seat)) {
-        for (const e of parseRebuttalEntries(lines, seat, s.start, s.end)) {
-          if (!actions.has(e.id)) actions.set(e.id, e.action);
-        }
-      }
-    }
+    const actions = ownFileActions(textsBySeat[seat], seat).actions;
     for (const [id, block] of extractClaimBlocks(textsBySeat[seat]).blocks) {
       if (id[0] !== seat || (block.severity !== 'HIGH' && block.severity !== 'CRITICAL')) continue;
       out.high_or_critical += 1;
@@ -2648,12 +2701,26 @@ async function requireAppendedRebuttals(phase2Dir, texts) {
     } catch {
       continue;
     }
-    if (!/^## P\d+\b/m.test(peerView) || incomplete.includes(seat)) continue;
-    if (!new RegExp(`^## Rebuttals \\(from ${seat}\\) of ${peer} claims\\s*$`, 'm').test(texts[peer])) {
+    if (!/^##[ \t]+P\d+\b/m.test(peerView) || incomplete.includes(seat)) continue;
+    const headingRe = new RegExp(`^## Rebuttals \\(from ${seat}\\) of ${peer} claims\\s*$`);
+    if (!parseFenceLines(texts[peer]).lines.some(({ text, inFence }) => !inFence && headingRe.test(text))) {
       throw new RelayError(
         `seat ${seat} had peer claims to rebut (peer-view-for-${seat}.md), but ${peer}-findings.md has no ` +
           `"## Rebuttals (from ${seat}) of ${peer} claims" section: run review-run phase2 --wait until it succeeds ` +
           `(a seat that cannot finish its exchange makes the review incomplete); nothing written to --out-dir`
+      );
+    }
+  }
+}
+
+// Without --phase2-dir no exchange ran, so a rebuttal section in a Phase 1 file was written by the seat itself.
+function requireNoRebuttals(texts) {
+  for (const seat of ['A', 'B']) {
+    const forged = parseFenceLines(texts[seat]).lines.find(({ text, inFence }) => !inFence && /^##\s*rebuttals\b/i.test(text.trim()));
+    if (forged) {
+      throw new RelayError(
+        `seat ${seat}'s Phase 1 file holds a rebuttal section ("${forged.text.trim()}") but no exchange ran (no --phase2-dir); ` +
+          'a seat cannot write its own rebuttals -- return the file to the seat to remove it; nothing written to --out-dir'
       );
     }
   }
@@ -2708,6 +2775,7 @@ async function runAuditPrep(args, { renameFn = fs.rename } = {}) {
     throw new RelayError('--phase1-dir does not validate; nothing written to --out-dir');
   }
   if (args.phase2Dir) await requireAppendedRebuttals(args.phase2Dir, texts);
+  else requireNoRebuttals(texts);
   const peerIds = args.phase2Dir ? await readPhase2PeerIds(args.phase2Dir) : null;
   const finals = {};
   let blocked = 0;
@@ -2774,9 +2842,13 @@ async function runAuditPrep(args, { renameFn = fs.rename } = {}) {
 
 const HEADING_RE = /^(#{1,6})\s/;
 
+// The spaces after the # run do not matter, as the seat-file check accepts "##  A1".
+const oneSpace = (text) => text.replace(/^(#{1,6})[ \t]+/, '$1 ');
 function headingMatches(lineText, heading) {
-  if (!lineText.startsWith(heading)) return false;
-  const next = lineText[heading.length];
+  const line = oneSpace(lineText);
+  heading = oneSpace(heading);
+  if (!line.startsWith(heading)) return false;
+  const next = line[heading.length];
   return next === undefined || !/\w/.test(next);
 }
 
@@ -2811,7 +2883,7 @@ function spliceText(text, { heading, line }, replacementRaw) {
     if (inner) throw new RelayError(`the replacement contains another heading or a "---" break ("${inner.text}"); splice one block at a time`);
     // A claim replacement must itself be one well-formed claim block (the schema allows prose after
     // the Evidence fence, so trailing text is checked for structure, not refused outright).
-    if (/^## [AB]\d+\b/.test(repl[0])) {
+    if (/^##[ \t]+[AB]\d+\b/.test(repl[0])) {
       const { blocks } = extractClaimBlocks(repl.join('\n'));
       const problems = blocks.size === 1 ? claimBlockProblems([...blocks.values()][0]) : ['not exactly one claim block'];
       if (problems.length > 0) throw new RelayError(`the replacement is not a well-formed claim block (${problems.join('; ')}); nothing written`);
@@ -2887,8 +2959,9 @@ async function runSplice(args) {
   );
 }
 
+// Same control-character set as seat-file stripCtl (not imported: seat-file imports this module).
 function scorecardCell(value) {
-  return String(value ?? '').replace(/\s+/g, ' ').trim().replace(/\|/g, '\\|');
+  return String(value ?? '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').replace(/\s+/g, ' ').trim().replace(/\|/g, '\\|');
 }
 
 // The disputing seat's counter-fact, as the auditor copied it, so the reader sees what was claimed against the finding.
@@ -3019,7 +3092,7 @@ function scorecardMarkdown(doc, headingTags = null) {
       .join('; ');
     const check = f.auditor_check?.result ?? '';
     lines.push('| ' + [
-      f.id, f.title ?? f.summary ?? '', ...(tags ? [tags.join(', ')] : []), f.origins.join(', '), f.independently_discovered === true ? 'yes' : 'no',
+      f.id, (typeof f.title === 'string' && f.title.trim() !== '' ? f.title : f.summary) ?? '', ...(tags ? [tags.join(', ')] : []), f.origins.join(', '), f.independently_discovered === true ? 'yes' : 'no',
       f.severity_audited ? `${f.severity_audited} (claimed ${f.severity})` : f.severity, f.basis, f.evidence_strength, responses, check, f.final_state,
       [f.severity_audited && f.auditor_check?.severity_reason ? `severity ${f.severity_audited}: ${f.auditor_check.severity_reason}` : '', scorecardNote(f)].filter(Boolean).join('; '),
     ].map(scorecardCell).join(' | ') + ' |');
@@ -3091,6 +3164,7 @@ export {
   scanText,
   scanForKnownClaimIdLeaks,
   extractClaimBlocks,
+  extractClaimHeadings,
   claimBlockProblems,
   flipMapping,
   invertSeatMapping,

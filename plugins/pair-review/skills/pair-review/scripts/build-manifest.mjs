@@ -20,6 +20,8 @@
 // its own transcript and --seat-usage adds the duration, both as "seat_usage".
 
 import { readFile, writeFile, readdir, stat, mkdir } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { createInterface } from 'node:readline';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -100,6 +102,51 @@ async function pathExists(file) {
   } catch {
     return false;
   }
+}
+
+// The top-level timestamp of a JSONL line (a nested one in a tool input must not win); the first regex match only if the line does not parse.
+function lineTimestampMs(line) {
+  let top;
+  try {
+    top = JSON.parse(line)?.timestamp;
+  } catch {
+    const at = /"timestamp"\s*:\s*"([^"]+)"/.exec(line);
+    return at ? Date.parse(at[1]) : NaN;
+  }
+  return typeof top === 'string' ? Date.parse(top) : NaN;
+}
+
+// A transcript too large for one string, read line by line: its first line, the lines in [fromMs, toMs] (or with no
+// timestamp), the last Codex usage and turn_context lines before the window (the usage baseline), the result line of a
+// tool call made in the window but answered after it, and the last turn_context after it (the model a full read reports).
+export async function readWindowLines(file, fromMs, toMs) {
+  const kept = [];
+  let lastTokens = null;
+  let lastContext = null;
+  let laterContext = null;
+  const pending = new Set();
+  let n = 0;
+  for await (const line of createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity })) {
+    if (n++ === 0) { kept.push(line); continue; }
+    const ms = lineTimestampMs(line);
+    if (Number.isFinite(ms) && ms < fromMs) {
+      if (line.includes('"total_token_usage"')) lastTokens = line;
+      else if (line.includes('"turn_context"')) lastContext = line;
+      continue;
+    }
+    if (Number.isFinite(ms) && toMs !== null && ms > toMs) {
+      if (line.includes('"turn_context"')) laterContext = line;
+      if (pending.size > 0 && line.includes('"tool_use_id"')) {
+        const ids = [...line.matchAll(/"tool_use_id"\s*:\s*"([^"]+)"/g)].map((m) => m[1]).filter((id) => pending.has(id));
+        if (ids.length > 0) { kept.push(line); for (const id of ids) pending.delete(id); }
+      }
+      continue;
+    }
+    if (line.includes('"tool_use"')) for (const m of line.matchAll(/"type"\s*:\s*"tool_use"\s*,\s*"id"\s*:\s*"([^"]+)"/g)) pending.add(m[1]);
+    if (line.includes('"tool_use_id"')) for (const m of line.matchAll(/"tool_use_id"\s*:\s*"([^"]+)"/g)) pending.delete(m[1]);
+    kept.push(line);
+  }
+  return [kept[0], lastContext, lastTokens, ...kept.slice(1), laterContext].filter((l) => l != null).join('\n');
 }
 
 async function readJsonIfPresent(file) {
@@ -199,7 +246,21 @@ export async function initBody(descriptor, runDir) {
   // review-run phase1 --wait records seats whose own lines say a read or command was blocked.
   const blind = (await readJsonOrAbsent(path.join(runDir, 'seat-warnings-phase1.json')))?.blind ?? parsedBlind;
   // review-run records a CLI seat or auditor whose output stayed open after it was stopped past its answer.
-  const stopIncomplete = await readJsonOrAbsent(path.join(runDir, 'stop-incomplete.json'));
+  const stopIncomplete = { ...(await readJsonOrAbsent(path.join(runDir, 'stop-incomplete.json'))) };
+  // A replaced seat's records are kept under replaced/<n>-<role>/ and stay in the manifest.
+  const replacedEntries = await readdir(path.join(runDir, 'replaced'), { withFileTypes: true }).catch((err) => {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return [];
+    throw new RelayError(`cannot list ${path.join(runDir, 'replaced')}: ${err.code ?? err.message}`);
+  });
+  for (const entry of replacedEntries.filter((e) => e.isDirectory())) {
+    const kept = await readJsonOrAbsent(path.join(runDir, 'replaced', entry.name, 'stop-incomplete.json'));
+    for (const name of Object.keys(kept && typeof kept === 'object' ? kept : {})) {
+      // The same seat switched twice keeps both records.
+      let key = `replaced ${name}`;
+      for (let n = 2; Object.hasOwn(stopIncomplete, key); n += 1) key = `replaced ${name} #${n}`;
+      stopIncomplete[key] = kept[name];
+    }
+  }
   // review-run switch-seat records each seat it replaced; the manifest keeps the list and counts restarts per seat.
   const switchList = await readJsonIfPresent(path.join(runDir, 'seat-switches.json'));
   // An unfinished (pending) switch did not happen yet; review-run refuses the manifest over one, and it is never counted.
@@ -230,7 +291,7 @@ export async function initBody(descriptor, runDir) {
       // An older record has its counts but no appended list: its rebuttal sections decide, as with no record.
       blinded: exchangeResult !== null && typeof exchangeResult === 'object' && Array.isArray(exchangeResult.appended)
         ? exchangeResult.appended.length > 0
-        : (await Promise.all(['A', 'B'].map((role) => readFile(path.join(runDir, 'phase1', `${role}-findings.md`), 'utf8').catch(() => ''))))
+        : descriptor.flags.mode !== 'none' && (await Promise.all(['A', 'B'].map((role) => readFile(path.join(runDir, 'phase1', `${role}-findings.md`), 'utf8').catch(() => ''))))
           .some((text) => /^## Rebuttals \(from [A-Z]\) of [A-Z] claims\s*$/m.test(text)),
       ...(mapping ? { seat_to_audit_label: mapping } : {}),
       auditor_model_family: family,
@@ -259,6 +320,10 @@ async function collectFromRun(args) {
     if (args.init || !args.in) throw new RelayError(`--run-dir ${args.runDir}: ${err.message}`);
     return null;
   }
+  // A manifest or its body written over an unfinished switch-seat would block that switch from being finished.
+  const switchList = await readJsonIfPresent(path.join(runDir, 'seat-switches.json'));
+  const pending = Array.isArray(switchList) ? switchList.find((s) => s?.pending === true) : undefined;
+  if (pending) throw new RelayError(`--run-dir ${args.runDir}: the switch of seat ${pending.role} to ${pending.to?.model ?? 'the new model'} did not finish; finish it first by rerunning the same review-run switch-seat command`);
   const first = async (...candidates) => {
     for (const candidate of candidates) if (await pathExists(candidate)) return candidate;
     return null;
@@ -534,9 +599,12 @@ async function fillReviewers(manifest, reviewerResults, warnings = [], collectio
       }
       entry.permission_denials = { count: denials.length, tools: Object.fromEntries(tools) };
     }
-    if (isUnset(entry, 'commands')) {
-      const commands = await resultCommands(results);
-      if (commands) entry.commands = commands;
+    const needCommands = isUnset(entry, 'commands');
+    const needGap = isUnset(entry, 'longest_gap_s');
+    if (needCommands || needGap) {
+      const seen = await resultCommands(results);
+      if (needCommands && seen.commands) entry.commands = seen.commands;
+      if (needGap) entry.longest_gap_s = seen.longestGapS;
     }
   }
   return reviewers;
@@ -544,22 +612,29 @@ async function fillReviewers(manifest, reviewerResults, warnings = [], collectio
 
 // Shell commands a CLI seat tried over all its calls, each session or thread read once: a Claude CLI session transcript
 // (the result has a sessionId) or a Codex thread rollout. A call whose record cannot be found or read makes it unknown (null).
+// The same read gives the longest gap in seconds between two consecutive timestamped events of one record (null when unknown).
 async function resultCommands(results) {
+  const unknown = { commands: null, longestGapS: null };
   const sessionsDir = path.join(process.env.CODEX_HOME || path.join(homedir(), '.codex'), 'sessions');
   const seen = new Set();
   const sum = { tried: 0, failed: 0, source: null };
+  let longestGapS = null;
+  // One session is resumed across calls (Phase 2, a continuation), so its gap is measured only inside each call's run window.
+  const windowsOf = (id) => results.filter((x) => (x.sessionId ?? x.threadId) === id).map((x) => [Date.parse(x.startedAt), Date.parse(x.finishedAt)]);
   for (const r of results) {
     const claude = typeof r.sessionId === 'string';
     const id = claude ? r.sessionId : r.threadId;
-    if (typeof id !== 'string' || !id) return null;
+    if (typeof id !== 'string' || !id) return unknown;
     if (seen.has(id)) continue;
     seen.add(id);
     const files = claude ? await findSessionTranscripts(id) : [await findThreadRollout(id, sessionsDir)].filter(Boolean);
-    if (files.length !== 1) return null;
+    if (files.length !== 1) return unknown;
     const text = await readFile(files[0], 'utf8').catch(() => null);
     const counted = text === null ? null : claude ? transcriptCommands(text) : rolloutCommands(text);
     const source = claude ? 'claude-transcript' : 'codex-rollout';
-    if (!counted || (sum.source !== null && sum.source !== source)) return null;
+    if (!counted || (sum.source !== null && sum.source !== source)) return unknown;
+    const gap = longestEventGapS(text, windowsOf(id));
+    if (gap !== null && (longestGapS === null || gap > longestGapS)) longestGapS = gap;
     sum.tried += counted.tried;
     sum.failed += counted.failed;
     if (counted.scripts) {
@@ -568,7 +643,28 @@ async function resultCommands(results) {
     }
     sum.source = source;
   }
-  return sum.source === null ? null : sum;
+  return sum.source === null ? unknown : { commands: sum, longestGapS };
+}
+
+// Longest whole-second gap between consecutive "timestamp" lines inside one run window; null with fewer than two.
+// A window without readable start and finish times makes the whole file one window.
+function longestEventGapS(text, windows = []) {
+  const known = windows.length > 0 && windows.every(([a, b]) => Number.isFinite(a) && Number.isFinite(b));
+  const windowOf = (ms) => (known ? windows.findIndex(([a, b]) => ms >= a && ms <= b) : 0);
+  let previous = null;
+  let previousWindow = -1;
+  let longestMs = null;
+  for (const line of (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).split('\n')) {
+    if (!line.includes('"timestamp"')) continue;
+    let ms;
+    try { ms = Date.parse(JSON.parse(line)?.timestamp); } catch { continue; }
+    if (!Number.isFinite(ms)) continue;
+    const w = windowOf(ms);
+    if (previous !== null && w >= 0 && w === previousWindow) longestMs = Math.max(longestMs ?? 0, ms - previous);
+    previous = ms;
+    previousWindow = w;
+  }
+  return longestMs === null ? null : Math.round(longestMs / 1000);
 }
 
 // An agent id (the Agent tool's agentId) is looked up as <config>/projects/*/*/subagents/agent-<id>.jsonl, a Codex thread id as its rollout.
@@ -626,9 +722,13 @@ async function transcriptUsage(role, files) {
     for (const copy of copies) {
       let text;
       try {
-        text = await readFile(copy, 'utf8');
+        text = await readFile(copy, 'utf8').catch((err) => {
+          if (fromMs === null || !(err instanceof RangeError || err.code === 'ERR_STRING_TOO_LONG')) throw err;
+          return readWindowLines(copy, fromMs, toMs);
+        });
       } catch (err) {
-        throw new RelayError(`--seat-transcript ${role}: failed to read "${copy}": ${err.message}`);
+        const hint = fromMs === null && (err instanceof RangeError || err.code === 'ERR_STRING_TOO_LONG') ?'; pass the review window as <transcript>@<start>/<end> so only its lines are read' : '';
+        throw new RelayError(`--seat-transcript ${role}: failed to read "${copy}": ${err.message}${hint}`);
       }
       const lines = text.split('\n').filter((line) => line.trim());
       const latest = lines.reduce((max, line) => {

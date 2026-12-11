@@ -25,6 +25,7 @@ async function harness(t) {
   const bin = path.join(dir, 'bin');
   const target = path.join(dir, 'target');
   const temp = path.join(dir, 'temp');
+  const cache = path.join(dir, 'job-cache');
   await Promise.all([fs.mkdir(bin), fs.mkdir(target), fs.mkdir(temp)]);
   await fs.writeFile(path.join(target, 'a.txt'), 'x\n');
   await fs.copyFile(FAKE_CLAUDE, path.join(bin, 'fake-claude.mjs'));
@@ -47,8 +48,8 @@ async function harness(t) {
     await fs.writeFile(path.join(bin, `${name}.cmd`), `@echo off\r\n"${process.execPath}" "${path.join(bin, fake)}" %*\r\n`);
   }
   const gitDir = path.dirname(spawnSync('where', ['git'], { encoding: 'utf8' }).stdout.trim().split(/\r?\n/)[0]);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !['path', 'temp', 'tmp', 'review_seat_job'].includes(key.toLowerCase())));
-  Object.assign(env, { PATH: [bin, gitDir].join(path.delimiter), TEMP: temp, TMP: temp, REVIEW_ANSWER_GRACE_MS: '1000' });
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !['path', 'temp', 'tmp', 'review_seat_job', 'review_job_cache_dir'].includes(key.toLowerCase())));
+  Object.assign(env, { PATH: [bin, gitDir].join(path.delimiter), TEMP: temp, TMP: temp, REVIEW_JOB_CACHE_DIR: cache, REVIEW_ANSWER_GRACE_MS: '1000' });
   const pids = [];
   t.after(async () => {
     for (const pid of pids) spawnSync('taskkill', ['/pid', String(pid), '/T', '/F']);
@@ -73,7 +74,7 @@ async function harness(t) {
   };
   const launch = (args, extra = {}) => spawnSync(process.execPath, args, { cwd: dir, env: { ...env, ...extra }, encoding: 'utf8', timeout: 120000 });
   const record = async (s) => JSON.parse(await fs.readFile(s.result, 'utf8'));
-  return { dir, temp, seat, launch, record };
+  return { dir, temp, cache, seat, launch, record };
 }
 
 test('a seat CLI that answers and exits leaves an orphan holding its output: the job stops it, foreground claude and codex [slow]', WINDOWS, async (t) => {
@@ -128,10 +129,10 @@ for (const mode of ['wmi', 'plain']) {
 test('a job the wrapper cannot create is named in result.json, and the orphan warning stays [slow]', WINDOWS, async (t) => {
   const h = await harness(t);
   const first = await h.seat({});
-  assert.equal(h.launch(first.args).status, 0, 'a first run builds the job helper in the private TEMP');
-  const dll = (await fs.readdir(h.temp)).find((name) => /^review-preflight-job-.*\.dll$/.test(name));
+  assert.equal(h.launch(first.args).status, 0, 'a first run builds the job helper in the private cache folder');
+  const dll = (await fs.readdir(h.cache)).find((name) => /^review-preflight-job-.*\.dll$/.test(name));
   assert.ok(dll, 'the job helper DLL was built');
-  await fs.writeFile(path.join(h.temp, dll), 'not an assembly');
+  await fs.writeFile(path.join(h.cache, dll), 'not an assembly');
   const s = await h.seat({ orphanAfterResult: true });
   const run = h.launch(s.args);
   const pid = await s.orphan();
@@ -144,7 +145,7 @@ test('a job the wrapper cannot create is named in result.json, and the orphan wa
   assert.match(run.stderr, /its output was still open .* a process it started may still be running/);
   // Restructure round 1 F9: a seat stopped after its answer (it kept running) still records that its job was refused.
   // The wrapper deletes a DLL it cannot load (the next run rebuilds it), so break it again first.
-  await fs.writeFile(path.join(h.temp, dll), 'not an assembly');
+  await fs.writeFile(path.join(h.cache, dll), 'not an assembly');
   const hang = await h.seat({ hangAfterResult: true });
   const stopped = h.launch(hang.args);
   assert.equal(stopped.status, 0, stopped.stderr);

@@ -3,15 +3,15 @@
 </p>
 
 <p align="center">
-  <img alt="version 1.2.3" src="https://img.shields.io/badge/version-1.2.3-0d7c86">
+  <img alt="version 1.2.4" src="https://img.shields.io/badge/version-1.2.4-0d7c86">
   <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-0d7c86">
   <img alt="Node.js 22+" src="https://img.shields.io/badge/node-22%2B-0d7c86">
   <img alt="hosts: Claude Code and Codex" src="https://img.shields.io/badge/hosts-Claude%20Code%20%7C%20Codex-0d7c86">
 </p>
 
 **One AI reviewer misses things and sounds sure anyway. Two reviewers that check each other catch them.** In 160 reviews
-of my own work, the final check confirmed 2,135 findings: a Claude reviewer alone would have missed 28% of them, an OpenAI
-reviewer alone 43%.
+of my own work (counted on 31 October 2026), the final check confirmed 2,135 findings: a Claude reviewer alone would have
+missed 28% of them, an OpenAI reviewer alone 43%. One Claude model ran every final check, so it may favour Claude's findings.
 
 SkillArray is two Claude Code and Codex skills that review your code, design documents or other documents with two AI
 models instead of one. Each model reviews on its own. Then each one sees the other's findings, with names removed, and has
@@ -148,7 +148,7 @@ What SkillArray does, whichever you pick:
 
 - Real work: code changes across several repositories, design documents and website content. The largest single run
   covered 14 targets.
-- 65 complete reviews with a final audit, most of them run by separate sessions that reported back what broke, what was
+- More than 60 complete reviews with a final audit by 31 October 2026, most of them run by separate sessions that reported back what broke, what was
   slow and what it cost in tokens. I fixed what they found.
 - The skills reviewed their own code before this release, on Windows, Linux and macOS: earlier rounds on Windows, seven
   rounds on Linux and two on macOS, and the test suites passed on all three. Every finding was fixed, or recorded in the

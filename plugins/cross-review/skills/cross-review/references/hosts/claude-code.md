@@ -45,8 +45,8 @@ The model ids and the effort in the example are placeholders: use the models you
 may be `null` or left out. `role`, `sessionId`, `resultPath`, `worktreePath` and `outputDir`
 are filled in by preflight; leave them out. For a CLI seat A or auditor set `"transport":
 "cli"`. `flags` may be left out, or hold any of
-`falsification`, `mode`, `timeoutS` (whole seconds; absent or 0 means no limit, which is the default for every seat, the
-auditor and every resume; set a bound such as 600 for a smoke test, so a dead host cannot leave a seat running without end), `repoOnly` (`true` when the task packet says web verification is off: a CLI seat then gets no `--web`; `review-config seats --repo-only` sets it, and it cannot be added once run.json exists) and `checklists` (outside checklist names such as `TARGET`, passed as
+`falsification`, `mode`, `timeoutS` (whole seconds; absent means 3600, which applies to every CLI seat, the
+auditor, every resume and every verifier; 0 means no limit; set a smaller bound such as 600 for a smoke test), `repoOnly` (`true` when the task packet says web verification is off: a CLI seat then gets no `--web`; `review-config seats --repo-only` sets it, and it cannot be added once run.json exists) and `checklists` (outside checklist names such as `TARGET`, passed as
 `--checklist` to validate, exchange, audit-prep, scan and translate). A missing key takes the value shown. `verifiers` (a list of
 actors) and `sourceDirs` (absolute paths) are optional.
 

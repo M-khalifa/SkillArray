@@ -271,6 +271,8 @@ test('parseArgs: --timeout accepts a whole number (including 0) and rejects non-
   assert.equal(parseArgs([...common, '--timeout', '45']).timeout, 45);
   assert.throws(() => parseArgs([...common, '--timeout', 'abc']), /whole number of seconds/);
   assert.throws(() => parseArgs([...common, '--timeout', '5.5']), /whole number of seconds/);
+  assert.equal(parseArgs([...common, '--timeout', '2147483']).timeout, 2147483);
+  assert.throws(() => parseArgs([...common, '--timeout', '2147484']), /between 0 and 2147483/);
   // A value starting with "-" is consumed as the next flag by takeValue, not
   // as a negative number -- this is existing CLI-parsing behavior, exercised
   // here as "requires a value" rather than the numeric-format error.
@@ -370,8 +372,8 @@ test('spawnCli: the win32 branch runs under a shell and does not set detached', 
     captured = { cmdLine, opts };
     return new EventEmitter();
   };
-  spawnCli('codex', ['exec'], { cwd: '/tmp' }, { spawnFn: fakeSpawn, platform: 'win32' });
-  assert.match(captured.cmdLine, /"codex" "exec"/);
+  spawnCli('codex', ['exec'], { cwd: '/tmp', env: { PATH: 'C:\\tools' } }, { spawnFn: fakeSpawn, platform: 'win32', existsFn: (p) => p === 'C:\\tools\\codex.CMD' });
+  assert.match(captured.cmdLine, /"C:\\tools\\codex\.CMD" "exec"/);
   assert.equal(captured.opts.shell, true);
   assert.equal(captured.opts.detached, undefined);
 });
@@ -663,7 +665,8 @@ test('retryDeadline: reads a 12-hour clock time as today, or tomorrow when it is
   assert.deepEqual(retryDeadline('12:15 PM', now), new Date(2026, 8, 28, 12, 15));
   assert.deepEqual(retryDeadline('1:00 AM', new Date(2026, 8, 28, 23, 0)), new Date(2026, 8, 29, 1, 0));
   assert.deepEqual(retryDeadline('10:51 A.M.', now), new Date(2026, 8, 28, 10, 51));
-  for (const text of [null, '', '15:06', '13:06 PM', '3:66 PM', '0:30 AM', 'Sep 29th, 2026 3:06 PM', 'in 5 days']) {
+  assert.deepEqual(retryDeadline('Sep 29th, 2026 3:06 PM', now), new Date(2026, 8, 29, 15, 6), 'a Codex dated reset');
+  for (const text of [null, '', '15:06', '13:06 PM', '3:66 PM', '0:30 AM', 'Sep 29th, 2026', 'in 5 days']) {
     assert.equal(retryDeadline(text, now), null, JSON.stringify(text));
   }
 });

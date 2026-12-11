@@ -7,6 +7,7 @@
 - Provider validation
 - Helper commands
 - During an active review
+- Seat environment and sandbox
 
 The assistant conducts setup conversationally; the Node helper persists and
 validates data. It is not an interactive terminal wizard and does not discover
@@ -52,7 +53,8 @@ Each skill owns one versioned JSON file:
 
 Overrides must be absolute paths. Use the helper's returned path rather than
 guessing platform expansion. Preferences stay outside the skill installation
-and target repository. Do not publish user configuration. No credentials, source
+and target repository, so uninstalling or reinstalling the plugin keeps them, even when
+Claude Code warns that removal deletes plugin data. Do not publish user configuration. No credentials, source
 content, or global CLI settings are stored or changed.
 
 A corrupt file or unsupported schema stops resolution with an actionable error.
@@ -103,4 +105,18 @@ Changing saved preferences is allowed anytime and affects the next review.
 If the user explicitly wants new models on the current target, end the old run
 as superseded and start both independent passes in a new run directory. Preserve
 old artifacts; do not compare a new model's rebuttal with an old model's pass
-as if they came from one unchanged reviewer.
+as if they came from one unchanged reviewer. The one exception: before Phase 1
+is validated, `review-run switch-seat` replaces one CLI seat's model in the same
+run and keeps the other seat's finished pass; see
+[Stalled or unavailable seats](phase-1-independent-passes.md#stalled-or-unavailable-seats)
+for when it applies and when it is refused.
+
+## Seat environment and sandbox
+
+A CLI seat or auditor runs with a filtered environment (OS basics, proxy and certificate variables, its CLI's own config folder). A seat that needs more, such as `CLAUDE_CODE_USE_BEDROCK` and the `AWS_*` variables of a Bedrock seat, gets them from `review-config seats --env A=CLAUDE_CODE_USE_BEDROCK,AWS_REGION` (repeat for B or auditor; the auditor takes seat A's list unless it has its own), `--env-mode <role>=inherit` (the whole environment) or `--use-api-key <role>` (ANTHROPIC_API_KEY, Claude only). run.json stores the names, never the values: on Windows a seat's worker starts through WMI with the user's own environment, so set those variables for the user, not only in this shell.
+
+On Windows every CLI seat and CLI auditor runs inside a job object: a process its CLI starts (a server, a watcher) is stopped when the CLI ends, also one whose launcher has exited, and result.json `leftoversStopped` names it. The job adds a few seconds to each start. Where a sandbox refuses the job, result.json has `jobRefused` and the run warns that a process it started may still be running. On Linux and macOS the groups the CLI's tool commands lead are watched while it runs, and every process carrying the seat's run id (`REVIEW_SEAT_RUN_ID`, inherited also by one that left its group); what is still running when the CLI ends is stopped and named in `leftoversStopped`. On macOS the run id finds a job that is a non-Apple program (node, Homebrew python); an Apple system program (`/bin/sh`, `/bin/sleep`, `/usr/bin/perl`) hides its environment and is not found.
+
+A Codex CLI seat runs with every MCP server off (it lists them with `codex mcp list --json` and passes `-c mcp_servers.<name>.enabled=false` for each), because such a server (node_repl, cua_repl) runs code outside its read-only sandbox; if that list cannot be read nothing is started. A native seat keeps the host's or the user's servers.
+
+A Codex seat's read-only sandbox may not read a path outside the target, write a temp file (so test suites fail) or reach a port, as seen on Linux and Windows; on Windows its PowerShell may also run in Constrained Language mode, which refuses object creation (`ConversionSupportedOnlyToCoreTypes`). Its brief names no scratch folder and tells it to write no file, so give it executed test evidence another way: run the suite in preflight Tier 2 (`--exec`, `--compact`) and cite those logs in the packet, the way the packet template does; also paste the result lines (counts, failing tests) into the packet, because every brief holds the packet while a log outside the target may not be readable to this seat. To check what it can reach: `preflight --host ... --probe-reach --yes-paid` (one small paid call) checks the paths and ports the packet names, the second `preflight` and `phase1 --start` warn about paths outside the target on Linux and Windows, and a seat whose own lines say a read or command was blocked gets a "may have reviewed blind" warning and a report caveat. Preflight also runs `python` (`python3` on Linux and macOS), `rg` and `git` inside the Codex sandbox (`codex sandbox`, free) and warns about each one the seat cannot start (it checks that they start, not the target's packages: run the tests with --exec and paste the result lines), naming where this host has it (on Windows it runs them through PowerShell, the seat's shell, and the sandbox account cannot start a program installed under the user profile: install it for all users, or put a copy under Program Files on PATH; the per-user one can stay first; a WinGet `rg` is a link into a folder the sandbox cannot read, and the warning prints a command that makes a plain copy to put first on the system Path); `phase1 --start` repeats the warning (`seat-tools.json`); `--skip-codex-doctor` skips it too.

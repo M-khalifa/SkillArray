@@ -49,6 +49,9 @@ test('parseArgs: --exec may repeat, --timeout/--env-mode/--env-passthrough parse
 
 test('parseArgs: --env-mode rejects anything but filtered/inherit', () => {
   assert.throws(() => parseArgs(['--cd', '.', '--env-mode', 'bogus']), /filtered.*inherit/);
+  // Above 2147483 s the timer overflows and fires at once.
+  assert.equal(parseArgs(['--cd', '.', '--timeout', '2147483']).timeout, 2147483);
+  assert.throws(() => parseArgs(['--cd', '.', '--timeout', '2147484']), /between 0 and 2147483/);
 });
 
 test('run(): a non-git directory gets a content-hash inventory snapshotHash, so its Tier 1/Tier 2 evidence is still bound to exact file contents [slow]', async (t) => {
@@ -1202,19 +1205,21 @@ test('changeSizeWarning: a change over 500 files or 8,000 lines suggests scoped 
 
 test('restructure round 2 F3: an --exec command that times out with no job object still says a process it started may be running [slow]', { skip: process.platform !== 'win32' }, async (t) => {
   const temp = await realpath(await mkdtemp(path.join(tmpdir(), 'preflight-nojob-')));
-  const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP };
+  const cache = path.join(temp, 'job-cache');
+  const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP, REVIEW_JOB_CACHE_DIR: process.env.REVIEW_JOB_CACHE_DIR };
   process.env.TEMP = temp;
   process.env.TMP = temp;
+  process.env.REVIEW_JOB_CACHE_DIR = cache;
   t.after(async () => {
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
   const env = { ...process.env };
-  assert.equal((await runWithTimeout('exit 0', { cd: temp, env, timeout: 60 })).code, 0, 'a first run builds the job helper in the private TEMP');
+  assert.equal((await runWithTimeout('exit 0', { cd: temp, env, timeout: 60 })).code, 0, 'a first run builds the job helper in the private cache folder');
   const { readdir } = await import('node:fs/promises');
-  const dll = (await readdir(temp)).find((name) => /^review-preflight-job-.*\.dll$/.test(name));
+  const dll = (await readdir(cache)).find((name) => /^review-preflight-job-.*\.dll$/.test(name));
   assert.ok(dll, 'the job helper DLL was built');
-  await writeFile(path.join(temp, dll), 'not an assembly');
+  await writeFile(path.join(cache, dll), 'not an assembly');
   const written = [];
   const write = process.stderr.write.bind(process.stderr);
   process.stderr.write = (chunk, ...rest) => { written.push(String(chunk)); return write(chunk, ...rest); };
@@ -1304,6 +1309,12 @@ test('field feedback S2: the Codex seat tool probe names a tool the sandbox cann
   assert.match(missing.rg.why, /^rg : The term 'rg' is not recognized as the name of a cmdlet/);
   assert.equal(hostToolPath('tool', { env: { PATH: ['/a', '/b'].join(path.delimiter) }, platform: 'linux', exists: (p) => p === path.join('/b', 'tool') }), path.join('/b', 'tool'));
   assert.equal(hostToolPath('tool', { env: { PATH: '/a' }, platform: 'linux', exists: () => false }), null);
+  // A relative or drive-less PATH entry is never offered as the host copy.
+  if (process.platform === 'win32') {
+    const seen = [];
+    assert.equal(hostToolPath('rg', { env: { PATH: '.;sub;\\rooted;C:\\tools', PATHEXT: '.EXE' }, platform: 'win32', exists: (p) => { seen.push(p); return true; } }), path.join('C:\\tools', 'rg.EXE'));
+    assert.deepEqual(seen, [path.join('C:\\tools', 'rg.EXE')]);
+  }
 });
 
 test('the Codex sandbox PowerShell language mode probe warns only on ConstrainedLanguage, only on Windows, and never fails on a probe error', async () => {
@@ -1374,6 +1385,32 @@ test('field run: copyTarget keeps the reviewed files byte for byte, leaves out i
   assert.equal(big.copied, false);
   assert.match(big.reason, /3 file\(s\).*over the 2-file/);
   await assert.rejects(readFile(path.join(root, 'too-big', 'crlf.txt')), { code: 'ENOENT' });
+});
+
+test('copyTarget: an existing destination folder is reported, not thrown, and is never deleted', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'copy-target-exists-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const src = path.join(root, 'src');
+  const dest = path.join(root, 'run-target-copy');
+  await mkdir(src);
+  await mkdir(dest);
+  await writeFile(path.join(src, 'a.txt'), 'a');
+  await writeFile(path.join(dest, 'marker.txt'), 'keep');
+  const r = await copyTarget(src, dest);
+  assert.equal(r.copied, false);
+  assert.ok(r.reason.includes(dest) && /already exists/.test(r.reason), r.reason);
+  assert.equal(await readFile(path.join(dest, 'marker.txt'), 'utf8'), 'keep');
+  await assert.rejects(readFile(path.join(dest, 'a.txt')), { code: 'ENOENT' });
+});
+
+test('toolProbeWarnings: the rg copy command is given only for an .exe host path, never for a .CMD shim', () => {
+  const home = process.platform === 'win32' ? 'C:\\Users\\me' : '/home/me';
+  const warn = (host) => toolProbeWarnings({ rg: { ok: false, why: 'x', host } }, { home, platform: 'win32' })[0];
+  const shim = warn(path.join(home, 'AppData', 'Roaming', 'npm', 'rg.CMD'));
+  assert.doesNotMatch(shim, /Copy-Item/);
+  assert.match(shim, /run the tests in preflight --exec/);
+  assert.match(warn(path.join(home, 'AppData', 'Roaming', 'npm', 'rg.bat')), /^(?!.*Copy-Item)/);
+  assert.match(warn(path.join(home, 'bin', 'rg.EXE')), /Copy-Item/);
 });
 
 test('claudeProjectsWritable: a writable projects folder passes and keeps no probe file; a refused write names the folder before any paid call', async (t) => {

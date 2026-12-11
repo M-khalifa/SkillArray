@@ -194,14 +194,16 @@ export function preflightEvidence(result, file) {
   for (const r of Array.isArray(result?.repos) ? result.repos : []) {
     if (r?.head) lines.push(`- ${r.path}: ${r.branch ?? 'detached'} at ${r.head}${r.dirty ? ', with uncommitted changes' : ''}`);
   }
-  const tiers = [result?.tier2, ...(Array.isArray(result?.tier2Repos) ? result.tier2Repos : [])].filter((x) => x && Array.isArray(x.results));
+  const repoTiers = Array.isArray(result?.tier2Repos) ? result.tier2Repos : [];
+  const tiers = [result?.tier2, ...repoTiers].filter((x) => x && Array.isArray(x.results));
   for (const tier of tiers) {
+    const where = repoTiers.includes(tier) && tier.path ? ` (in ${tier.path})` : '';
     for (const r of tier.results) {
       const exit = r.timedOut ? `timed out after ${r.timeoutS ?? '?'} s` : `exit ${r.exitCode}`;
       // The last summary line, as preflight's own summary prints it (a test runner's fail count comes last).
       const last = [(r.stdout?.summary ?? []).at(-1), (r.stdout?.tail ?? []).at(-1)].find((l) => typeof l === 'string' && l.trim() !== '');
       const log = `${r.stdout?.log ? `; log ${r.stdout.log}` : ''}${r.stderr?.log && r.stderr.bytes !== 0 ? `; stderr log ${r.stderr.log}` : ''}`;
-      lines.push(`- \`${r.command}\`: ${exit}${last ? ` (${last.trim().slice(0, 120)})` : ''}${log}`);
+      lines.push(`- \`${r.command}\`${where}: ${exit}${last ? ` (${last.trim().slice(0, 120)})` : ''}${log}`);
       if (r.leftoverGroupStopped || r.leftoversStopped?.length > 0) lines.push(`- WARNING: \`${r.command}\` left process(es) running; preflight stopped them`);
       if (r.outputHeldOpen) lines.push(`- WARNING: \`${r.command}\` left a process holding its output open; it may still be running`);
     }

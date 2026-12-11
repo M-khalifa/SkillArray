@@ -170,7 +170,7 @@ test('wait-retry reports unreadable results, wrong status and unsupported retry 
     await fs.writeFile(h.result, JSON.stringify(record));
     const run = h.run(['--wait-retry', h.result]);
     assert.equal(run.status, 2);
-    assert.match(run.stderr, /no limit to wait for|not a plain clock time/);
+    assert.match(run.stderr, /no limit to wait for|not a time this script can read/);
   }
 });
 
@@ -179,6 +179,31 @@ test('retryDeadline preserves local clock rollover and the default wait bound', 
   assert.deepEqual(retryDeadline('1:00 AM',now), new Date(2026,8,29,1,0));
   assert.equal(retryDeadline('13:00 PM',now),null);
   assert.equal(DEFAULT_MAX_WAIT_S,540);
+});
+
+test('retryDeadline reads a weekday or month-day reset days ahead, and refuses a word it does not know', () => {
+  const now = new Date(2026,11,8,10,0); // Tuesday
+  assert.deepEqual(retryDeadline('Fri 9:00 AM',now), new Date(2026,11,11,9,0));
+  assert.deepEqual(retryDeadline('Friday 9:00 AM',now), new Date(2026,11,11,9,0));
+  assert.deepEqual(retryDeadline('Dec 11 9:00 AM',now), new Date(2026,11,11,9,0));
+  assert.deepEqual(retryDeadline('Dec 11, 9:00 AM',now), new Date(2026,11,11,9,0));
+  assert.deepEqual(retryDeadline('Jan 2 9:00 AM',new Date(2026,11,30,10,0)), new Date(2027,0,2,9,0));
+  assert.deepEqual(retryDeadline('Tue 11:00 AM',now,{ after: new Date(2026,11,8,10,0).toISOString() }), new Date(2026,11,8,11,0), 'the record day itself');
+  assert.deepEqual(retryDeadline('Tue 8:00 AM',now,{ after: new Date(2026,11,8,10,0).toISOString() }), new Date(2026,11,15,8,0), 'more than an hour behind the record is next week');
+  assert.deepEqual(retryDeadline('Tue 9:30 AM',now,{ after: new Date(2026,11,8,10,0).toISOString() }), new Date(2026,11,15,9,30), 'a named day earlier than the record, even by minutes, is next week');
+  assert.deepEqual(retryDeadline('9:30 AM',now,{ after: new Date(2026,11,8,10,0).toISOString() }), new Date(2026,11,8,9,30), 'a bare time keeps its hour of slack');
+  const sameMinute = { after: new Date(2026,11,8,10,0,20).toISOString() };
+  assert.deepEqual(retryDeadline('Tue 10:00 AM',now,sameMinute), new Date(2026,11,8,10,0), 'a record written in the reset minute is today');
+  assert.deepEqual(retryDeadline('Dec 8 10:00 AM',now,sameMinute), new Date(2026,11,8,10,0));
+  assert.deepEqual(retryDeadline('Dec 20th, 2026 1:51 PM',now), new Date(2026,11,20,13,51), 'Codex prints an ordinal day and a year');
+  assert.deepEqual(retryDeadline('Dec 20th 2026 at 1:51 PM',now), new Date(2026,11,20,13,51));
+  assert.equal(retryDeadline('Dec 20th, 2027 1:51 PM',now), null, 'a year that does not match is not read as this year');
+  assert.equal(retryDeadline('tomorrow 9:00 AM',now), null);
+  assert.equal(retryDeadline('Monthly 9:00 AM',now), null, 'a word that only starts like a day name is not one');
+  assert.deepEqual(retryDeadline('Thurs 9:00 AM',now), new Date(2026,11,10,9,0));
+  assert.deepEqual(retryDeadline('Sept 3 9:00 AM',new Date(2026,7,30,10,0)), new Date(2026,8,3,9,0));
+  assert.equal(retryDeadline('Fri 3 9:00 AM',now), null);
+  assert.equal(retryDeadline('Dec 9:00 AM',now), null);
 });
 
 function liveChild(t) {
@@ -477,4 +502,31 @@ test('Linux round linux-r2 F1: stopRecordedChild also stops what carries the CLI
   assert.equal(stopRecordedChild({ childPid: 4242, childStartToken: 't', childRunId: 'r2' }, { ...base, readToken: () => 'other' }), true, 'a reused pid is not signalled, the run id still is');
   assert.deepEqual(swept, ['r1', 'r2']);
   assert.equal(stopRecordedChild({ childPid: 4242, childStartToken: 't' }, { ...base, readToken: () => 'other', markedStop: () => { throw new Error('no run id, no sweep'); } }), false);
+});
+test('stopRecordedChild reports a failed stop through outcome and keeps its return value', () => {
+  const at = '2026-10-15T12:00:00.000Z';
+  const t0 = Date.parse(at);
+  const win = (o) => ({ platform: 'win32', ...o });
+  let outcome = {};
+  assert.equal(stopRecordedChild({ childPid: 50, childStartedAt: at }, win({ exists: () => true, readStart: () => t0, killTree: () => false, outcome })), false);
+  assert.equal(outcome.failed, true, 'a live recorded child that cannot be killed');
+  outcome = {};
+  assert.equal(stopRecordedChild({ childPid: 50, childStartedAt: at }, win({ exists: () => false, readChildren: () => null, outcome })), false);
+  assert.equal(outcome.failed, true, 'the ended shell\'s children could not be listed');
+  outcome = {};
+  const kids = () => [{ pid: 61, startMs: t0 }, { pid: 62, startMs: t0 }];
+  assert.equal(stopRecordedChild({ childPid: 50, childStartedAt: at }, win({ exists: () => false, readChildren: kids, killTree: (p) => p === 61, outcome })), true);
+  assert.equal(outcome.failed, true, 'one orphan was killed and one was not');
+  outcome = {};
+  assert.equal(stopRecordedChild({ childPid: 50, childStartedAt: at }, win({ exists: () => false, readChildren: () => [], outcome })), false);
+  assert.equal(outcome.failed, undefined, 'nothing left to stop is not a failure');
+  outcome = {};
+  const posix = { platform: 'linux', exists: () => true, readToken: () => 'ticks:1', readTable: () => null, outcome };
+  const denied = () => { throw Object.assign(new Error('x'), { code: 'EPERM' }); };
+  assert.equal(stopRecordedChild({ childPid: 100, childStartToken: 'ticks:1' }, { ...posix, kill: denied }), false);
+  assert.equal(outcome.failed, true, 'EPERM on a matching process');
+  outcome = {};
+  const gone = () => { throw Object.assign(new Error('x'), { code: 'ESRCH' }); };
+  assert.equal(stopRecordedChild({ childPid: 100, childStartToken: 'ticks:1' }, { ...posix, outcome, kill: gone }), false);
+  assert.equal(outcome.failed, undefined, 'ESRCH: already gone');
 });

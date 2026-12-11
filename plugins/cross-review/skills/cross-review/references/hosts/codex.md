@@ -71,7 +71,7 @@ from Codex, and Codex started from Claude Code, inherit each other's markers.
 node "<skill-dir>/scripts/preflight.mjs" --host codex --allow-trial --probe-claude-session --yes-paid --cd "<target>" --run-dir "<run-dir>" --seats seats.json
 ```
 
-`flags` also takes `timeoutS` (a bound in seconds for a smoke test; the default is no limit) and `repoOnly` (`true` when the packet says web verification is off); see the Claude Code host file for every key. For a smoke run set both. `timeoutS` bounds CLI seats only; a hung native agent is bounded by `--max-wait` on the orchestrator side, so give a native seat `--native-agent` and read its transcript.
+`flags` also takes `timeoutS` (a bound in seconds for a smoke test; absent means 3600 s, 0 means no limit) and `repoOnly` (`true` when the packet says web verification is off); see the Claude Code host file for every key. For a smoke run set both. `timeoutS` bounds CLI seats only; a hung native agent is bounded by `--max-wait` on the orchestrator side, so give a native seat `--native-agent` and read its transcript.
 
 Put the run folder inside the folder Codex was started in (the native agent inherits the Codex sandbox, so its
 output path must be inside it) but outside the target's git repository, or in a folder that repository

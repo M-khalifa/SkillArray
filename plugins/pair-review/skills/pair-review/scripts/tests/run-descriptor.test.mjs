@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
 import {
-  RunDescriptorError, readRunDescriptor, writeRunDescriptor, seatOutputDir, canonicalPath, channelFor, publishSeatOutput,
+  DEFAULT_TIMEOUT_S, RunDescriptorError, readRunDescriptor, writeRunDescriptor, rewriteRunDescriptor, seatOutputDir, canonicalPath, channelFor, publishSeatOutput,
   assertGrantsIsolated, seatTable,
 } from '../run-descriptor.mjs';
 
@@ -328,6 +328,22 @@ test('flags are validated: mode is an enum, the audit depth of an older run is l
   const none = await setup(t, { flags: { falsification: false, mode: 'adversarial' } });
   assert.equal((await readRunDescriptor(none.root)).flags.auditDepth, 'full');
   assert.equal((await readRunDescriptor(ok.root)).flags.auditDepth, 'light', 'an older run keeps the depth it ran with');
+});
+
+test('flags.timeoutS reads as DEFAULT_TIMEOUT_S when absent, as given otherwise, and a rewrite does not store the default', async (t) => {
+  const absent = await setup(t);
+  const read = await readRunDescriptor(absent.root);
+  assert.equal(DEFAULT_TIMEOUT_S, 3600);
+  assert.equal(read.flags.timeoutS, DEFAULT_TIMEOUT_S);
+  await rewriteRunDescriptor(absent.root, read);
+  assert.equal(Object.hasOwn(JSON.parse(await fs.readFile(path.join(absent.root, 'run.json'), 'utf8')).flags, 'timeoutS'), false);
+  for (const timeoutS of [0, 600, 3600]) {
+    const s = await setup(t, { flags: { ...descriptor('x', 'y').flags, timeoutS } });
+    const desc = await readRunDescriptor(s.root);
+    assert.equal(desc.flags.timeoutS, timeoutS);
+    await rewriteRunDescriptor(s.root, desc);
+    assert.equal(JSON.parse(await fs.readFile(path.join(s.root, 'run.json'), 'utf8')).flags.timeoutS, timeoutS, 'an explicit value is kept');
+  }
 });
 
 test('the skill layout rules apply to run.json: vendor, runtime, distinct models and mode', async (t) => {

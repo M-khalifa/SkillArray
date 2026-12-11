@@ -85,12 +85,12 @@ function taskkillTree(pid) {
   return spawnSync(exe, ['/pid', String(pid), '/T', '/F'], { windowsHide: true, timeout: 20000 }).status === 0;
 }
 
-// Children of a Windows pid as { pid, startMs }; they keep it as their parent id after it exits.
+// Children of a Windows pid as { pid, startMs }, or null when they could not be listed; they keep it as their parent id after it exits.
 function windowsChildren(pid) {
   const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const ps = `Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" | ForEach-Object { "$($_.ProcessId) $($_.CreationDate.ToUniversalTime().ToString('o'))" }`;
   const res = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', windowsHide: true, timeout: 20000 });
-  if (res.status !== 0) return [];
+  if (res.status !== 0) return null;
   return (res.stdout || '').split(/\r?\n/).map((l) => /^(\d+) (\S+)$/.exec(l.trim())).filter(Boolean)
     .map((m) => ({ pid: Number(m[1]), startMs: Date.parse(m[2]) })).filter((c) => !Number.isNaN(c.startMs));
 }
@@ -99,7 +99,7 @@ function windowsChildren(pid) {
 // beside whatever dispatches the seat again. The dispatchers record the child's pid, start token and start time in
 // result.json; this stops that process tree, but only while the pid is still the process that was recorded (a reused
 // pid has a different start token, or on Windows, which has no token, a start time outside the worker tolerance).
-export function stopRecordedChild(rec, { kill = (pid, sig) => process.kill(pid, sig), readToken = processStartToken, readStart = processStartMs, killTree = taskkillTree, readChildren = windowsChildren, exists = processExists, readTable = processTable, markedStop = stopMarkedProcesses, platform = process.platform } = {}) {
+export function stopRecordedChild(rec, { kill = (pid, sig) => process.kill(pid, sig), readToken = processStartToken, readStart = processStartMs, killTree = taskkillTree, readChildren = windowsChildren, exists = processExists, readTable = processTable, markedStop = stopMarkedProcesses, platform = process.platform, outcome = {} } = {}) {
   const pid = rec?.childPid;
   if (!Number.isInteger(pid) || pid <= 1) return false;
   if (platform === 'win32') {
@@ -108,12 +108,21 @@ export function stopRecordedChild(rec, { kill = (pid, sig) => process.kill(pid, 
     if (exists(pid)) {
       const start = readStart(pid);
       if (start == null || Math.abs(start - recorded) > START_TOLERANCE_MS) return false;
-      return killTree(pid);
+      const killed = killTree(pid);
+      if (!killed) outcome.failed = true;
+      return killed;
     }
     // The cmd.exe shell spawnCli runs the CLI under can end with the worker while the CLI keeps running. Its children are
     // found by the old parent id, and only those started soon after the recorded start (a reused pid's children start later).
-    const orphans = readChildren(pid).filter((c) => c.startMs >= recorded - START_TOLERANCE_MS && c.startMs <= recorded + START_TOLERANCE_MS);
-    return orphans.map((c) => killTree(c.pid)).some(Boolean);
+    const children = readChildren(pid);
+    if (children == null) {
+      outcome.failed = true;
+      return false;
+    }
+    const orphans = children.filter((c) => c.startMs >= recorded - START_TOLERANCE_MS && c.startMs <= recorded + START_TOLERANCE_MS);
+    const killed = orphans.map((c) => killTree(c.pid));
+    if (killed.includes(false)) outcome.failed = true;
+    return killed.some(Boolean);
   }
   // Linux and macOS: what the CLI left anywhere carries its run id, unique to that CLI run, so it is stopped whoever holds the pid.
   const marked = rec.childRunId ? markedStop(rec.childRunId, { platform, kill }) : [];
@@ -128,7 +137,7 @@ export function stopRecordedChild(rec, { kill = (pid, sig) => process.kill(pid, 
   const groups = [...new Set([pid, ...(table ? treeGroups(pid, table) : [])])];
   let stopped = false;
   for (const g of groups) {
-    try { kill(-g, 'SIGKILL'); stopped = true; } catch { /* that group is already gone */ }
+    try { kill(-g, 'SIGKILL'); stopped = true; } catch (err) { if (err?.code !== 'ESRCH') outcome.failed = true; }
   }
   return stopped || marked.length > 0;
 }
@@ -186,28 +195,47 @@ export function workerIsLive(pid, recordedStart, { readStart = processStartMs, r
   return true;
 }
 
-// A provider prints a reset time that is ahead of its message, so the deadline is the first minute, within 27 hours from
-// `after` (when the record was written) less an hour, whose local clock shows that time, or a spring-skipped time when the
-// clock jumps past it. Without a record time the walk starts 12 hours before now.
+// The deadline is the first minute, within 27 hours from `after` (record time) less an hour, or 12 hours before now without
+// one, whose local clock shows the reset time, or a spring-skipped time when the clock jumps past it.
+const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+// A day or month name, or its start of three letters or more ("Fri", "Thurs", "Sept"); "Monthly" is neither. A weekday
+// ("Fri 9:00 AM", within 8 days) or month and day ("Oct 3rd, 2026 1:51 PM", within 32 days) also requires that date.
+const nameIndex = (names, word) => names.findIndex((n) => word.length >= 3 && n.startsWith(word));
 export function retryDeadline(text, now = new Date(), { after = null } = {}) {
-  const m = /^\s*(\d{1,2}):(\d{2})\s*([AP])\.?M\.?\s*$/i.exec(text ?? '');
-  if (!m || Number(m[1]) < 1 || Number(m[1]) > 12 || Number(m[2]) > 59) return null;
-  const target = ((Number(m[1]) % 12) + (m[3].toUpperCase() === 'P' ? 12 : 0)) * 60 + Number(m[2]);
+  const m = /^\s*(?:([a-z]{3,9})\.?(?:\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?)?,?\s+(?:at\s+)?)?(\d{1,2}):(\d{2})\s*([AP])\.?M\.?\s*$/i.exec(text ?? '');
+  if (!m || Number(m[4]) < 1 || Number(m[4]) > 12 || Number(m[5]) > 59) return null;
+  let onDate = null;
+  let days = 27 / 24;
+  if (m[1]) {
+    const word = m[1].toLowerCase();
+    const wd = nameIndex(WEEKDAYS, word);
+    const mon = nameIndex(MONTHS, word);
+    const day = Number(m[2]);
+    const year = m[3] === undefined ? null : Number(m[3]);
+    if (m[2] === undefined && wd >= 0) { onDate = (at) => at.getDay() === wd; days = 8; }
+    else if (m[2] !== undefined && mon >= 0 && day >= 1 && day <= 31) {
+      onDate = (at) => at.getMonth() === mon && at.getDate() === day && (year === null || at.getFullYear() === year);
+      days = 32;
+    } else return null;
+  }
+  const target = ((Number(m[4]) % 12) + (m[6].toUpperCase() === 'P' ? 12 : 0)) * 60 + Number(m[5]);
   const written = after == null ? NaN : Date.parse(after);
   const from = Number.isNaN(written) ? new Date(now).getTime() : written;
-  const earliest = from - (Number.isNaN(written) ? 12 : 1) * 3600 * 1000;
+  // A named day gets 5 minutes of slack, not an hour: "Fri 9am" written Fri 9:00:20 is today, written Fri 9:30 next week.
+  const earliest = from - (Number.isNaN(written) ? 12 * 60 : onDate ? 5 : 60) * 60 * 1000;
   // Steps through real time and reads the local clock, so midnight and both daylight-saving changes need no special case;
   // a time the spring change skips is reached when the clock jumps past it.
   const first = Math.ceil(earliest / 60000) * 60000;
   // The minute before the first one, so a jump onto the first minute is seen.
   const before = new Date(first - 60000);
   let prev = before.getHours() * 60 + before.getMinutes();
-  for (let t = first; t < earliest + 27 * 3600 * 1000; t += 60000) {
+  for (let t = first; t < earliest + days * 24 * 3600 * 1000; t += 60000) {
     const at = new Date(t);
     const clock = at.getHours() * 60 + at.getMinutes();
     const step = (clock - prev + 1440) % 1440;
     const gap = (target - prev + 1440) % 1440;
-    if (clock === target || (step > 1 && step < 720 && gap > 0 && gap < step)) return at;
+    if ((clock === target || (step > 1 && step < 720 && gap > 0 && gap < step)) && (!onDate || onDate(at))) return at;
     prev = clock;
   }
   return null;
@@ -356,7 +384,7 @@ export function createDetachHandlers({ scriptPath, dispatch, runningRecord, atom
     }
     if (rec.status !== 'rate-limited') throw new RelayError(`${resultPath} has status "${rec.status}", not "rate-limited"; there is no limit to wait for`);
     const deadline = retryDeadline(rec.retryAfter, new Date(), { after: rec.finishedAt ?? rec.startedAt });
-    if (!deadline) throw new RelayError(`retryAfter ${JSON.stringify(rec.retryAfter)} is not a plain clock time such as "3:06 PM"; wait until then yourself`);
+    if (!deadline) throw new RelayError(`retryAfter ${JSON.stringify(rec.retryAfter)} is not a time this script can read (such as "3:06 PM" or "Oct 3rd, 2026 1:51 PM"); wait until then yourself`);
     const resume = rec.threadId ? `resume thread ${rec.threadId} with --session, or start a new dispatch` : 'no thread was started, so dispatch again';
     const began = Date.now();
     for (;;) {

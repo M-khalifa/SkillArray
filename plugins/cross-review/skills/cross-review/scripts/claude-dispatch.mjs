@@ -16,7 +16,9 @@ import { spawnCli, killTree as killTreeShared, completedRunRefusal, preserveEarl
 import { runCli, installSignalForwarding as installSignalForwardingShared } from './cli-run.mjs';
 import { GIT_C_LOCALE, gitRepoFromProbe, isMainModule, pathSpellingsOf } from './path-utils.mjs';
 
-const DEFAULT_TIMEOUT_S = 1800;
+const DEFAULT_TIMEOUT_S = 3600;
+// Turns off the reviewed repo's project hooks for the seat; a file because an inline JSON argument is refused on Windows.
+const SEAT_SETTINGS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'seat-settings.json');
 const CLAUDE_ENV_ALLOWLIST = [
   'HOME', 'USERPROFILE', 'SystemRoot', 'TEMP', 'TMP', 'CLAUDE_CONFIG_DIR',
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
@@ -56,7 +58,7 @@ dispatch is refused before any worktree is built (use it for the auditor and eve
 Submodules require --no-isolate. Non-git targets run in the target directory.
 File-tool writes are scoped to the output directory; shell writes are prompt-only.
 UNC paths are refused: use a mapped drive. No UNC permission syntax is assumed.
---timeout defaults to 1800 seconds; 0 is unlimited. Timeout and signals kill the tree.
+--timeout defaults to 3600 seconds; 0 is unlimited. Timeout and signals kill the tree.
 A claude still running 30 s after a successful result (REVIEW_ANSWER_GRACE_MS overrides) is
 stopped the same way; the run is "completed" with "stoppedAfterAnswer": true and a WARNING, plus
 "stopIncomplete": true when its output stayed open (a process it started left the tree, or claude had
@@ -184,7 +186,7 @@ function buildClaudeArgs({ model, effort, session, outDir, sourceDirs = [], web 
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', model];
   if (effort) args.push('--effort', effort);
   if (session) args.push('--resume', session);
-  args.push('--permission-mode', 'dontAsk', '--restricted', '--setting-sources', 'project', '--strict-mcp-config', '--disable-slash-commands',
+  args.push('--permission-mode', 'dontAsk', '--restricted', '--setting-sources', 'project', '--settings', SEAT_SETTINGS, '--strict-mcp-config', '--disable-slash-commands',
     '--tools', 'Read,Grep,Glob,Edit,Write,Bash' + (web ? ',WebFetch,WebSearch' : ''));
   // The brief names the typed path, which an allow rule must match as written and as resolved
   // (macOS /tmp is /private/tmp), so both spellings are granted.
@@ -444,9 +446,17 @@ async function dispatch(argv, { worker = null } = {}) {
   const detail = [reported, said, stream.stderr.trim().slice(-4000)].filter(Boolean).join('\n');
   const failureStatus = () => {
     if (!/\b(?:usage|rate|session|weekly|\d+-hour) limit\b|\brate_limit_error\b/i.test(detail)) return 'error';
-    const resets = /\bresets (\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b/i.exec(detail);
-    const clock = /\btry again at (\d{1,2}:\d{2}\s*[AP]\.?M\.?)/i.exec(detail)?.[1]?.replace(/\.$/, '')
-      ?? (resets ? `${resets[1]}:${resets[2] ?? '00'} ${resets[3].toUpperCase()}M` : null);
+    // A weekly reset can name a weekday or date before or after the time: "resets Fri 9am", "resets Dec 11th, 9am",
+    // "resets Friday at 9am", "resets 9am on Friday".
+    const resets = /\bresets (?:on )?(?:([a-z]{3,9})\.?(?: (\d{1,2})(?:st|nd|rd|th)?)?,? (?:at )?)?(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b(?:,? on ([a-z]{3,9})\.?(?: (\d{1,2})(?:st|nd|rd|th)?)?)?/i.exec(detail);
+    const named = resets?.[1] ? [resets[1], resets[2]] : resets?.[6] ? [resets[6], resets[7]] : null;
+    const day = named ? `${named[0]}${named[1] ? ` ${named[1]}` : ''} ` : '';
+    const bare = resets ? `${resets[3]}:${resets[4] ?? '00'} ${resets[5].toUpperCase()}M` : null;
+    // "today"/"tomorrow" before the time, or a word after "on" that is no day ("resets 3pm on your plan"), keeps the bare
+    // time; any other unreadable day word gives no reset time, since a bare time could fall days before a weekly reset.
+    const soonWord = resets?.[1] && /^(?:today|tonight|tomorrow)$/i.test(resets[1]);
+    const dated = bare && day && (retryDeadline(`${day}${bare}`) || (resets[1] && !soonWord)) ? `${day}${bare}` : bare;
+    const clock = /\btry again at (\d{1,2}:\d{2}\s*[AP]\.?M\.?)/i.exec(detail)?.[1]?.replace(/\.$/, '') ?? dated;
     record.retryAfter = retryDeadline(clock) ? clock : null;
     const zone = resets ? /\bresets [^(\n]*\(([^)\n]+)\)/i.exec(detail)?.[1] : null;
     record.retryAfterNote = `as printed by the Claude CLI, in this machine's local time; null when no clock time was reported${zone ? ` (the CLI named the zone ${zone})` : ''}`;

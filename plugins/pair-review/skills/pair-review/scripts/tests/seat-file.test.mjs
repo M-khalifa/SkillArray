@@ -2,6 +2,11 @@
 // with a stated reason, so a block can never hide behind a later "Blocked: none".
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseSeatFile, hasPassContent } from '../seat-file.mjs';
 
 const nl = String.fromCharCode(10);
@@ -17,6 +22,22 @@ test('restructure round 1 F3: Blocked text a claim quotes in an inline code span
   for (const bare of ['The port was blocked: by the proxy.', `It wrote ${bt}${bt}Blocked: x${bt} only.`, `${bt}a${bt} then Blocked: x`]) {
     assert.match(parseSeatFile(withLine(bare), 'B').problems.join(' '), /says "blocked:" outside the Blocked: line/, bare);
   }
+});
+
+test('control characters in seat text are dropped from the Blocked: line, the section lines and quoted problems', () => {
+  const esc = String.fromCharCode(27);
+  const p = parseSeatFile(file('## No findings', `- AC-1: x${esc}[2J ok`, `Blocked: rg${esc}[2J missing`), 'B');
+  assert.deepEqual([p.problems, p.blocked], [[], 'rg[2J missing']);
+  assert.ok(p.sectionLines.every((l) => !l.includes(esc)), 'section lines');
+  const bad = parseSeatFile(file('## No findings', `Blocked: none ${esc}[2J`), 'B').problems.join(' ');
+  assert.ok(bad.length > 0 && !bad.includes(esc), 'quoted problem text');
+  // A Blocked line made only of control characters is not a clean "none".
+  const C = String.fromCharCode;
+  for (const only of [esc, `${C(7)}${C(0)}`]) {
+    const q = parseSeatFile(file('## No findings', `Blocked: ${only}`), 'B');
+    assert.match(q.problems.join(' '), /names nothing readable/, JSON.stringify(only));
+  }
+  assert.equal(parseSeatFile(file('## No findings', `Blocked: ${C(0)}none`), 'B').blocked, '');
 });
 
 test('a strict file is read: its claims, its section and its one Blocked: line, none or the named block verbatim', () => {
@@ -129,4 +150,37 @@ test('step 4-5 review: a claim ends at a "---" break as validate reads it, so a 
   const text = file('## B1 — one', 'Severity: LOW', '', '---', '', 'Same shape elsewhere: none found', '', '## Checks performed', 'Blocked: none');
   assert.deepEqual(parseSeatFile(text, 'B').problems, ['claim B1 has no "Same shape elsewhere:" line (name the other places with the same shape, or write "none found" and what you searched)']);
   assert.deepEqual(parseSeatFile(text, 'B', { sameShape: false }).problems, []);
+});
+
+const CHECK = fileURLToPath(new URL('../seat-file.mjs', import.meta.url));
+const check = (...args) => spawnSync(process.execPath, [CHECK, ...args], { encoding: 'utf8' });
+
+test('--check: a good file prints OK and exits 0; a bad file prints each problem on its own line and exits 1; bad usage exits 2; nothing is written', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'seat check '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const good = path.join(dir, 'good file.md');
+  const bad = path.join(dir, 'bad.md');
+  await fs.writeFile(good, file(...claim, '', '## Checks performed', '- AC-1: ok. MET', 'Blocked: none'));
+  await fs.writeFile(bad, file(...claim, '', '## Checks performed', '- AC-1: ok. MET'));
+  const before = await fs.readdir(dir);
+  const ok = check('--check', good, '--role', 'B');
+  assert.deepEqual([ok.status, ok.stdout, ok.stderr], [0, `OK${nl}`, '']);
+  const refused = check('--check', bad, '--role', 'B');
+  assert.equal(refused.status, 1);
+  assert.deepEqual(refused.stdout.trimEnd().split(nl), parseSeatFile(await fs.readFile(bad, 'utf8'), 'B').problems);
+  assert.match(refused.stdout, /Blocked: none/);
+  const wrongRole = check('--check', good, '--role', 'A');
+  assert.equal(wrongRole.status, 1);
+  for (const argv of [[], ['--check', good], ['--check', good, '--role', 'C'], ['--role', 'B', '--check', good], ['--check', path.join(dir, 'missing.md'), '--role', 'B']]) {
+    const r = check(...argv);
+    assert.equal(r.status, 2, argv.join(' '));
+    assert.match(r.stderr, /usage: node seat-file\.mjs --check|cannot read/);
+  }
+  assert.deepEqual(await fs.readdir(dir), before, 'the check wrote nothing');
+});
+
+test('stripCtl drops C0, DEL and C1 characters but keeps tab and newline', async () => {
+  const { stripCtl } = await import('../seat-file.mjs');
+  const C = String.fromCharCode;
+  assert.equal(stripCtl(`a${C(0x1b)}b${C(7)}c${C(0x9b)}d${C(0)}e${C(0x7f)}f\t\n`), 'abcdef\t\n');
 });

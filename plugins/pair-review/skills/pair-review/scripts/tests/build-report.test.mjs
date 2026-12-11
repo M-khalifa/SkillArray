@@ -151,7 +151,24 @@ test('buildReport: a withdrawn HIGH is counted as withdrawn, not in the HIGH bar
   assert.ok(blockedSeat.caveats.some((c) => /^Seat B wrote "No findings" but says it was blocked/.test(c)), blockedSeat.caveats.join('\n'));
   assert.ok(refused.caveats.some((c) => /^Seat A's findings file was refused by the format check again after its one rewrite \(no "## Checks performed" heading after the claims\), so this is not a two-seat review\.$/.test(c)), refused.caveats.join('\n'));
   const open =buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, stop_incomplete: ['seat B (phase1)', 'auditor (audit)'] }, packetText: '', seatTexts: {} });
-  assert.ok(open.caveats.some((c) => /^Stopped after its answer, but its output stayed open: seat B \(phase1\), auditor \(audit\)\. .*check the process list/.test(c)), open.caveats.join('\n'));
+  assert.ok(open.caveats.some((c) => /^Its output stayed open after it stopped: seat B \(phase1\), auditor \(audit\)\. .*check the process list/.test(c)), open.caveats.join('\n'));
+});
+
+test('caveats are markdown-escaped, so seat text cannot open a tag or hide a later caveat', () => {
+  const report = buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, seat_blind_lines: { B: ['Blocked: <style>x'] }, source_write: ['x.py'] }, packetText: '', seatTexts: {} });
+  for (const out of [renderMarkdown(report), chatAll(report)]) {
+    assert.ok(out.includes('\\<style\\>x'), out);
+    assert.doesNotMatch(out, /[^\\]<style>/);
+    assert.match(out, /A write to the reviewed source was recorded/);
+  }
+});
+
+test('a caveat with a line break stays on its own list or quote line', () => {
+  const report = buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, seat_blind_lines: { B: ['Blocked: a\n- fake caveat\n\n# Fake heading'] } }, packetText: '', seatTexts: {} });
+  for (const out of [renderMarkdown(report), chatAll(report)]) {
+    assert.match(out, /Blocked: a - fake caveat \\# Fake heading/, out);
+    assert.doesNotMatch(out, /^(- fake caveat|# Fake heading)/m);
+  }
 });
 
 test('chat: under a light audit the CHECKED line says how many agreed findings were not re-checked, so 0 confirmed is not read as a failure', () => {
@@ -207,6 +224,16 @@ test('buildReport: refused tool calls of a seat or the auditor are named with th
   const zero = [{ role: 'A', permission_denials: { count: 0, tools: {} } }];
   assert.equal(buildReport({ ...base, manifest: { ...MANIFEST, reviewers: zero } }).caveats.filter((c) => /refused/.test(c)).length, 0);
   assert.equal(buildReport({ ...base, manifest: MANIFEST }).caveats.length, 0, 'no field, no line');
+});
+
+test('buildReport: a requested effort the CLI did not report is named; a resolved or default one adds no line', () => {
+  const base = { findingsDoc: { findings: [] } };
+  const reviewers = [{ role: 'A', effort_requested: 'high', effort_resolved: null }, { role: 'B', effort_requested: 'xhigh', effort_resolved: 'xhigh' }];
+  const actors = [{ role: 'auditor', effort_requested: 'max', effort_resolved: null }, { role: 'verifier-1', effort_requested: null, effort_resolved: null }];
+  const report = buildReport({ ...base, manifest: { ...MANIFEST, reviewers, actors } });
+  assert.deepEqual(report.caveats.filter((c) => /not confirmed/.test(c)), ['seat A effort high requested, not confirmed; auditor effort max requested, not confirmed (the CLI did not report the effort it ran).']);
+  const quiet = [{ role: 'A', effort_requested: 'default', effort_resolved: null }, { role: 'B', effort_requested: 'high', effort_resolved: 'high' }, { role: 'auditor', provider: 'anthropic', effort_requested: 'high', effort_resolved: null }];
+  assert.equal(buildReport({ ...base, manifest: { ...MANIFEST, reviewers: quiet } }).caveats.filter((c) => /not confirmed/.test(c)).length, 0);
 });
 
 test('buildReport: a native seat with no transcript says its model and usage are not recorded, and names the flag', () => {
@@ -1773,16 +1800,27 @@ test('drift accepted while the seats worked (step phase1/phase2) says a seat may
   assert.match(cav(null), /^The target changed after Phase 1 and the audit went on/, 'an older record without a step');
 });
 
-test('a seat switch is one minor note naming the models and the reason', () => {
+test('a seat switch is one minor note naming the models, their effort and the reason', () => {
   const switches = [
-    { role: 'B', reason: 'usage limit', from: { model: 'gpt-6.2-sol' }, to: { model: 'fable' } },
-    { role: 'A', reason: 'unavailable', from: { model: 'opus' }, to: { model: 'sonnet' } },
+    { role: 'B', reason: 'usage limit', from: { model: 'gpt-6.2-sol', effort: 'medium' }, to: { model: 'gpt-6.2-sol', effort: 'low' } },
+    { role: 'A', reason: 'unavailable', from: { model: 'opus' }, to: { model: 'sonnet', effort: null } },
   ];
   const report = buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, seat_switches: switches } });
-  assert.ok(report.caveats.includes('seat B switched from gpt-6.2-sol to fable: usage limit'));
-  assert.ok(report.caveats.includes('seat A switched from opus to sonnet: unavailable'));
-  assert.deepEqual(report.minorCaveats.filter((c) => /switched/.test(c.text)).map((c) => c.text), ['seat B switched from gpt-6.2-sol to fable: usage limit', 'seat A switched from opus to sonnet: unavailable']);
+  const b = 'seat B switched from gpt-6.2-sol (effort medium) to gpt-6.2-sol (effort low): usage limit';
+  const a = 'seat A switched from opus (effort default) to sonnet (effort default): unavailable';
+  assert.ok(report.caveats.includes(b), JSON.stringify(report.caveats));
+  assert.ok(report.caveats.includes(a));
+  assert.deepEqual(report.minorCaveats.filter((c) => /switched/.test(c.text)).map((c) => c.text), [b, a]);
   assert.ok(!buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST }).caveats.some((c) => /switched/.test(c)));
+});
+
+test('a seat switch with a missing route names an unknown model, never undefined', () => {
+  const caveats = (sw) => buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, seat_switches: [sw] } }).caveats.filter((c) => /switched/.test(c));
+  const noFrom = caveats({ role: 'A', from: null, to: { model: 'm' } });
+  assert.deepEqual(noFrom, ['seat A switched from unknown model to m (effort default): ']);
+  const noTo = caveats({ role: 'B', from: { model: 'm', effort: 'low' }, reason: 'x' });
+  assert.deepEqual(noTo, ['seat B switched from m (effort low) to unknown model: x']);
+  assert.ok(![...noFrom, ...noTo].some((c) => /undefined/.test(c)));
 });
 
 test('review rules changed by the reviewed change: one caveat naming the copy the seats used; none otherwise', () => {
@@ -2783,4 +2821,51 @@ test('short chat: the closing line lists dropped, pre-existing and fixed counts'
   const out = renderChat(report);
   assert.match(out, /, the cost; it also lists 2 findings dropped as not real, 1 fixed but not re-reviewed\./);
   assert.doesNotMatch(out, /requirements check/);
+});
+
+test('buildReport strips control characters from seat and note text in every renderer', () => {
+  const C = String.fromCharCode;
+  const dirty = (label) => `${label}${C(0x1b)}]8;;http://evil${C(7)}${C(0x1b)}[2J${C(0x1b)}[31m${C(0x9b)}${C(0)}end`;
+  const doc = { findings: [finding({
+    title: dirty('title'), summary: dirty('summary'), recommended_fix: dirty('fix'),
+    trigger: [dirty('A1: trig')], same_shape: [dirty('A1: shape')],
+  })] };
+  const report = buildReport({
+    findingsDoc: doc, manifest: { ...MANIFEST, seat_switches: [{ role: 'A', from: { model: 'a' }, to: { model: 'b' }, reason: dirty('reason') }] },
+    packetText: PACKET, seatTexts: { A: SEAT_A, B: SEAT_B },
+    notesText: `## Open items\n${dirty('open')}\n\n## Decisions needed\n${dirty('decide')}\n\n## Why\n${dirty('why')}\n`,
+  });
+  const bad = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
+  for (const [name, out] of [['text', renderText(report, { color: false })], ['markdown', renderMarkdown(report)], ['chat', chatAll(report)]]) {
+    assert.doesNotMatch(out, bad, name);
+  }
+  assert.match(renderText(report, { color: false }), /Why: why\]8;;http:\/\/evil\[2J\[31mend/);
+  assert.match(renderText(report, { color: true }), /\x1b\[0m/, 'the painter keeps its own colour codes');
+});
+
+test('S2-1: unopenedWebConcedes counts headingless "Claim:" entries the same as "###" ones', () => {
+  const entry = (id, head) => lines(...(head ? [`### ${id}`] : []), `Claim: ${id}`, 'Action: CONCEDE', 'Basis: STATIC_TRACE', 'Evidence:', '```', 'agreed', '```', '');
+  const make = (head) => lines('# A', '', webClaim('A1', 'SOURCE_CITATION', 'https://a.test/x'), webClaim('A2', 'SOURCE_CITATION', 'https://a.test/y'),
+    '## Rebuttals (from B) of A claims', '', entry('A1', head), entry('A2', head));
+  assert.deepEqual(unopenedWebConcedes({ A: make(true) }), { B: 2 });
+  assert.deepEqual(unopenedWebConcedes({ A: make(false) }), { B: 2 });
+});
+
+test('S2-5: an array recommended_fix is joined as seat lines, not with a bare comma', () => {
+  const report = buildReport({ findingsDoc: { findings: [finding({ id: 'F1', recommended_fix: ['A1: first fix', 'B2: second fix'] })] }, manifest: MANIFEST, packetText: PACKET, seatTexts: { A: SEAT_A, B: SEAT_B } });
+  assert.equal(report.findings[0].fix, 'A1: first fix | B2: second fix');
+});
+
+test('S2-6: a blank title falls through to the summary in shortTitle', () => {
+  assert.equal(shortTitle({ title: '', summary: 'From summary.' }), 'From summary.');
+  assert.equal(shortTitle({ title: '   ', summary: 'From summary.' }), 'From summary.');
+  assert.equal(shortTitle({ title: 'Own title', summary: 'From summary.' }), 'Own title');
+});
+
+test('S2-7: the auditor priority (1-3) is kept and shown in the Markdown report; other values are dropped', () => {
+  const report = buildReport({ findingsDoc: { findings: [finding({ id: 'F1', priority: 1 }), finding({ id: 'F2', priority: 7 })] }, manifest: MANIFEST, packetText: PACKET, seatTexts: { A: SEAT_A, B: SEAT_B } });
+  assert.deepEqual(report.findings.map((f) => f.priority), [1, null]);
+  const md = renderMarkdown(report);
+  assert.match(md, /^ {2}Priority: 1 \(fix before the next release; the auditor's\)$/m);
+  assert.equal((md.match(/Priority:/g) ?? []).length, 1);
 });

@@ -101,7 +101,7 @@ test('success sends the brief only on stdin and records provider result, model a
   assert.equal(record.effortRequested, 'high');
   assert.equal(record.effortResolved, null);
   assert.equal(record.costUsd, 0.01);
-  assert.equal(record.timeoutS, 1800);
+  assert.equal(record.timeoutS, 3600);
   assert.equal(record.envMode, 'filtered');
   assert.deepEqual(record.permissionDenials, []);
   assert.deepEqual(record.touchedFiles, []);
@@ -123,6 +123,14 @@ test('success sends the brief only on stdin and records provider result, model a
   assert.deepEqual(await fs.readFile(out), Buffer.from(record.finalMessage));
 });
 
+test('the seat turns off project hooks through a static settings file', async () => {
+  const { buildClaudeArgs } = await adapter();
+  const args = buildClaudeArgs({ model: 'm', outDir: os.tmpdir() });
+  const settings = args[args.indexOf('--settings') + 1];
+  assert.ok(path.isAbsolute(settings) && path.basename(settings) === 'seat-settings.json', settings);
+  assert.deepEqual(JSON.parse(await fs.readFile(settings, 'utf8')), { disableAllHooks: true });
+});
+
 test('resume launches repeat every lean flag, source grants and rules with only the Phase 2 output folder [slow]', async t => {
   const h = await harness(t);
   const s = await h.seat('phase2 seat', { text: 'rebuttal' });
@@ -139,7 +147,7 @@ test('resume launches repeat every lean flag, source grants and rules with only 
   assert.deepEqual(observed.argv, [
     '-p', '--output-format', 'stream-json', '--verbose', '--model', 'claude-fixture',
     '--effort', 'high', '--resume', 'phase1-session', '--permission-mode', 'dontAsk', '--restricted',
-    '--setting-sources', 'project', '--strict-mcp-config', '--disable-slash-commands',
+    '--setting-sources', 'project', '--settings', observed.argv[observed.argv.indexOf('--settings') + 1], '--strict-mcp-config', '--disable-slash-commands',
     '--tools', 'Read,Grep,Glob,Edit,Write,Bash,WebFetch,WebSearch',
     ...outs.flatMap(dir => ['--add-dir', dir]), '--add-dir', source,
     '--allowedTools', 'Read', 'Grep', 'Glob', 'Bash', ...outs.map(dir => 'Edit(' + permission(dir) + '/**)'), 'WebFetch', 'WebSearch',
@@ -245,6 +253,26 @@ for (const envMode of ['filtered', 'inherit']) {
       assert.equal((await h.record(s)).envMode, envMode);
     });
   }
+}
+
+for (const envMode of ['filtered', 'inherit']) {
+  test(`the seat gets REVIEW_STARTED_AT and REVIEW_DEADLINE in ${envMode} mode, and no deadline without a timeout [slow]`, async t => {
+    const h = await harness(t);
+    const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+    const s = await h.seat('timed');
+    const before = Date.now() - 1000;
+    assert.equal(h.launch([...s.args, '--env-mode', envMode, '--timeout', '90']).status, 0);
+    const env = JSON.parse((await h.record(s)).finalMessage).env;
+    assert.match(env.REVIEW_STARTED_AT, ISO);
+    assert.match(env.REVIEW_DEADLINE, ISO);
+    assert.equal(Date.parse(env.REVIEW_DEADLINE) - Date.parse(env.REVIEW_STARTED_AT), 90000);
+    assert.ok(Date.parse(env.REVIEW_STARTED_AT) >= before && Date.parse(env.REVIEW_STARTED_AT) <= Date.now());
+    const none = await h.seat('untimed');
+    assert.equal(h.launch([...none.args, '--env-mode', envMode, '--timeout', '0']).status, 0);
+    const bare = JSON.parse((await h.record(none)).finalMessage).env;
+    assert.match(bare.REVIEW_STARTED_AT, ISO);
+    assert.ok(!('REVIEW_DEADLINE' in bare));
+  });
 }
 
 test('Claude allowlist preserves OS, proxy and certificate basics, but no unrelated secrets', async () => {
@@ -439,7 +467,7 @@ test('UNC arguments refuse before filesystem access or launch', async t => {
 test('argument validation rejects missing values and incompatible flags without dispatching', async () => {
   const { parseArgs } = await adapter();
   const common = ['--brief', 'brief.txt', '--cd', '.', '--model', 'fixture'];
-  assert.equal(parseArgs(common).timeout, 1800);
+  assert.equal(parseArgs(common).timeout, 3600);
   assert.equal(parseArgs([...common, '--timeout', '0']).timeout, 0);
   for (const flag of ['--brief', '--cd', '--model', '--effort', '--session', '--resume', '--worktree', '--source-dir', '--out-dir', '--final-message-out', '--env-mode', '--env-passthrough', '--timeout']) assert.throws(() => parseArgs([...common, flag]), /requires a value/);
   for (const extra of [['--timeout', '1.5'], ['--env-mode', 'bad'], ['--env-passthrough', 'bad-name'], ['--effort', 'default'], ['--model', 'x & bad'], ['--no-isolate', '--worktree', 'wt'], ['--isolate', '--no-isolate'], ['--bogus']]) assert.throws(() => parseArgs([...common, ...extra]));
@@ -994,6 +1022,32 @@ test('field run: a 5-hour or weekly limit text is rate-limited with its reset ti
   const weekly = await h.record(week);
   assert.equal(weekly.status, 'rate-limited');
   assert.equal(weekly.retryAfter, '9:00 AM');
+});
+
+test('field run: a weekly limit whose reset names a weekday or date keeps that day in retryAfter', async t => {
+  const h = await harness(t);
+  // A date three days ahead, so the reset is always in the future whenever the test runs.
+  const soon = new Date(Date.now() + 3 * 86400 * 1000);
+  const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][soon.getMonth()];
+  const d = soon.getDate();
+  const cases = [
+    [`You've hit your weekly limit · resets ${mon} ${d}, 9am (America/Chicago)`, `${mon} ${d} 9:00 AM`],
+    ["You've hit your weekly limit · resets Fri 9am (America/Chicago)", 'Fri 9:00 AM'],
+    ['Weekly limit reached ∙ resets Friday at 9:30pm', 'Friday 9:30 PM'],
+    ["You've hit your weekly limit · resets 9am on Friday (America/Chicago)", 'Friday 9:00 AM'],
+    [`You've hit your weekly limit · resets ${mon} ${d}th, 9am (America/Chicago)`, `${mon} ${d} 9:00 AM`],
+    ["You've hit your session limit · resets 3pm on your current plan", '3:00 PM'],
+    ['5-hour limit reached ∙ resets tomorrow 9am', '9:00 AM'],
+    ['Weekly limit reached ∙ resets Weds 9am', null],
+    ['Weekly limit reached ∙ resets on the 11th, 9am', null],
+  ];
+  for (const [i, [text, want]] of cases.entries()) {
+    const seat = await h.seat(`weekly-dated-${i}`, { isError: true, errors: [], text, exitCode: 1 });
+    assert.equal(h.launch(seat.args).status, 1);
+    const record = await h.record(seat);
+    assert.equal(record.status, 'rate-limited');
+    assert.equal(record.retryAfter, want, text);
+  }
 });
 
 test('field run: a session limit given as the error result text is rate-limited with its reset time, and --wait says why', async t => {

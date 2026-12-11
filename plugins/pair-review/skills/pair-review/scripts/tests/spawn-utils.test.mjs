@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertWin32Safe, winQuote, posixKillTree, killGroupOnExit, killTree, spawnCli, preserveEarlierResult, processTable, psBinary, stopMarkedProcesses, treeGroups, watchTreeGroups, atomicWriteJson, renameRetrying, jobSpawn } from '../spawn-utils.mjs';
+import { assertWin32Safe, winQuote, posixKillTree, killGroupOnExit, killTree, spawnCli, preserveEarlierResult, processTable, psBinary, stopMarkedProcesses, treeGroups, watchTreeGroups, atomicWriteJson, renameRetrying, jobSpawn, readJobReport } from '../spawn-utils.mjs';
 
 const IS_WIN32 = process.platform === 'win32';
 
@@ -25,6 +26,11 @@ test('preserveEarlierResult: renames result.json and result.stderr.log to the fi
 
 test('assertWin32Safe: rejects a trailing backslash (escapes the closing quote, merges the next argv entry) (platform injected, runs on every OS)', () => {
   assert.throws(() => assertWin32Safe('C:\\repo\\', { platform: 'win32' }), /unsafe to pass through cmd\.exe/);
+});
+
+test('assertWin32Safe: rejects a line break (cmd.exe ends the /c command line there) (platform injected, runs on every OS)', () => {
+  assert.throws(() => assertWin32Safe('abc\r\ndef', { platform: 'win32' }), /unsafe to pass through cmd\.exe/);
+  assert.throws(() => assertWin32Safe('abc\ndef', { platform: 'win32' }), /unsafe to pass through cmd\.exe/);
 });
 
 test('assertWin32Safe: rejects an embedded double quote (can re-expose shell metacharacters) (platform injected, runs on every OS)', () => {
@@ -80,8 +86,8 @@ test('spawnCli: the win32 branch runs under a shell and does not set detached', 
     captured = { cmdLine, opts };
     return new EventEmitter();
   };
-  spawnCli('codex', ['exec'], { cwd: '/tmp' }, { spawnFn: fakeSpawn, platform: 'win32' });
-  assert.match(captured.cmdLine, /"codex" "exec"/);
+  spawnCli('codex', ['exec'], { cwd: '/tmp', env: { PATH: 'C:\\tools' } }, { spawnFn: fakeSpawn, platform: 'win32', existsFn: () => true });
+  assert.match(captured.cmdLine, /^"C:\\tools\\codex\.COM" "exec"$/);
   assert.equal(captured.opts.shell, true);
   assert.equal(captured.opts.detached, undefined);
   // A caller with no console (a detached worker, an agent's tool shell) would otherwise open a window per child (field report).
@@ -115,6 +121,89 @@ test('spawnCli: an injected win32 platform actually reaches assertWin32Safe, so 
   assert.doesNotThrow(
     () => spawnCli('codex', ['x" & echo injected'], { cwd: '/tmp' }, { spawnFn: fakeSpawn, platform: 'linux' })
   );
+});
+
+const winCapture = (opts, extra) => {
+  let captured = null;
+  spawnCli('git', ['status'], opts, { spawnFn: (cmdLine, o) => { captured = { cmdLine, opts: o }; return new EventEmitter(); }, platform: 'win32', ...extra });
+  return captured;
+};
+
+test('spawnCli win32: a bare command resolves to the first PATHEXT hit in an absolute PATH entry, never the working directory', () => {
+  const seen = [];
+  const existsFn = (p) => { seen.push(p); return p === 'C:\\tools\\git.EXE' || p === 'C:\\tools\\git.CMD'; };
+  const c = winCapture({ cwd: 'C:\\repo', env: { PATH: '.;C:\\tools', PATHEXT: '.COM;.EXE;.CMD' } }, { existsFn });
+  assert.equal(c.cmdLine, '"C:\\tools\\git.EXE" "status"');
+  assert.ok(seen.every((p) => p.startsWith('C:\\tools\\')), `probed only absolute entries: ${seen}`);
+});
+
+test('spawnCli win32: relative PATH entries are skipped and the PATH key is matched case-insensitively', () => {
+  const seen = [];
+  const existsFn = (p) => { seen.push(p); return p === 'C:\\rel\\git.EXE'; };
+  const c = winCapture({ cwd: 'C:\\repo', env: { Path: '.;;rel;..\\x;C:\\rel;C:\\tools' } }, { existsFn });
+  assert.equal(c.cmdLine, '"C:\\rel\\git.EXE" "status"');
+  assert.ok(!seen.some((p) => !/^C:\\/.test(p)), `no relative candidate probed: ${seen}`);
+});
+
+test('spawnCli win32: a command with a PATHEXT extension is also tried as given; a command not on PATH keeps its bare name with the cwd search off', () => {
+  let line = null;
+  spawnCli('git.bat', [], { cwd: 'C:\\repo', env: { PATH: 'C:\\tools' } }, { spawnFn: (l) => { line = l; return new EventEmitter(); }, platform: 'win32', existsFn: (p) => p === 'C:\\tools\\git.bat' });
+  assert.equal(line, '"C:\\tools\\git.bat"');
+  let opts = null;
+  spawnCli('claude', [], { cwd: 'C:\\repo', env: { PATH: 'C:\\tools' } }, { spawnFn: (l, o) => { line = l; opts = o; return new EventEmitter(); }, platform: 'win32', existsFn: () => false });
+  assert.equal(line, '"claude"');
+  assert.equal(opts.env.NoDefaultCurrentDirectoryInExePath, '1');
+});
+
+test('spawnCli win32: an absolute command is used as given', () => {
+  let captured = null;
+  spawnCli('C:\\bin\\node.exe', [], { cwd: 'C:\\repo', env: {} }, { spawnFn: (l) => { captured = l; return new EventEmitter(); }, platform: 'win32', existsFn: () => false });
+  assert.equal(captured, '"C:\\bin\\node.exe"');
+});
+
+test('spawnCli win32: the child env keeps the caller env and sets NoDefaultCurrentDirectoryInExePath, in the shell and job paths', (t) => {
+  const env = { PATH: 'C:\\tools', KEEP: 'yes', nodefaultcurrentdirectoryinexepath: '0' };
+  const c = winCapture({ cwd: 'C:\\repo', env }, { existsFn: () => true });
+  assert.equal(c.opts.env.NoDefaultCurrentDirectoryInExePath, '1');
+  assert.equal(c.opts.env.KEEP, 'yes');
+  assert.equal(Object.keys(c.opts.env).filter((k) => k.toLowerCase() === 'nodefaultcurrentdirectoryinexepath').length, 1);
+  assert.equal(env.nodefaultcurrentdirectoryinexepath, '0');
+  let jobOpts = null;
+  const child = spawnCli('git', [], { cwd: 'C:\\repo', env }, { spawnFn: (shell, a, o) => { jobOpts = o; return new EventEmitter(); }, platform: 'win32', job: true, existsFn: () => true });
+  t.after(() => fs.rm(child.jobDir, { recursive: true, force: true }));
+  assert.equal(jobOpts.env.NoDefaultCurrentDirectoryInExePath, '1');
+  assert.equal(jobOpts.env.PREFLIGHT_EXEC_COMMAND, '"C:\\tools\\git.COM"');
+});
+
+test('spawnCli win32: a git.bat in the working directory does not run instead of the one on PATH [slow]', { skip: !IS_WIN32 && 'needs cmd.exe' }, async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spawn-cwd-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const target = path.join(root, 'target');
+  const pathdir = path.join(root, 'pathdir');
+  await fs.mkdir(target);
+  await fs.mkdir(pathdir);
+  await fs.writeFile(path.join(target, 'git.bat'), `@echo off\r\necho x> "${path.join(root, 'marker-target')}"\r\n`);
+  await fs.writeFile(path.join(pathdir, 'git.bat'), `@echo off\r\necho x> "${path.join(root, 'marker-path')}"\r\n`);
+  const sys32 = path.join(process.env.SystemRoot, 'System32');
+  const env = { SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD', PATH: `${pathdir};${sys32}` };
+  const res = spawnCli('git', [], { cwd: target, env }, { spawnFn: spawnSync, platform: 'win32' });
+  assert.equal(res.status, 0);
+  await fs.access(path.join(root, 'marker-path'));
+  await assert.rejects(fs.access(path.join(root, 'marker-target')));
+  // Not on PATH at all: cmd.exe reports it missing and still does not run the working-directory copy.
+  const missing = spawnCli('git', [], { cwd: target, env: { ...env, PATH: sys32 } }, { spawnFn: spawnSync, platform: 'win32' });
+  assert.notEqual(missing.status, 0);
+  await assert.rejects(fs.access(path.join(root, 'marker-target')));
+  // A relative PATH entry is searched from the cwd, so it is dropped from the child's PATH.
+  const relative = spawnCli('git', [], { cwd: target, env: { ...env, PATH: `.;${sys32}` } }, { spawnFn: spawnSync, platform: 'win32' });
+  assert.notEqual(relative.status, 0);
+  await assert.rejects(fs.access(path.join(root, 'marker-target')));
+});
+
+test('spawnCli win32: the child PATH keeps only absolute entries', () => {
+  let opts = null;
+  spawnCli('git', [], { cwd: 'C:\\repo', env: { Path: '.;C:\\tools;sub;"C:\\q d";node_modules\\.bin;\\rooted' } }, { spawnFn: (l, o) => { opts = o; return new EventEmitter(); }, platform: 'win32', existsFn: (p) => p === 'C:\\tools\\git.EXE' });
+  assert.equal(opts.env.Path, 'C:\\tools;"C:\\q d"');
 });
 
 function fakeChild(pid = 4242) {
@@ -444,4 +533,75 @@ test('jobSpawn: the command sees the PSModulePath of the env it was given, or no
     assert.equal(code, 0);
     assert.equal(out.trim(), want);
   }
+});
+
+// A job helper DLL that a sandboxed process could replace would run as the operator, so it lives in a protected per-user folder.
+async function runInJob(cache, command) {
+  const saved = process.env.REVIEW_JOB_CACHE_DIR;
+  process.env.REVIEW_JOB_CACHE_DIR = cache;
+  let job;
+  try { job = jobSpawn(command, { cwd: os.tmpdir() }); } finally { if (saved === undefined) delete process.env.REVIEW_JOB_CACHE_DIR; else process.env.REVIEW_JOB_CACHE_DIR = saved; }
+  job.child.stdout.resume();
+  job.child.stderr.resume();
+  const code = await new Promise((resolve) => job.child.on('close', resolve));
+  const report = readJobReport(job.report);
+  await fs.rm(job.dir, { recursive: true, force: true });
+  return { code, report };
+}
+
+const WIN_ONLY = { skip: !IS_WIN32 && 'Windows job wrapper' };
+
+test('jobSpawn: the job helper DLL is built in the redirected cache folder, not in TEMP, and the folder ACL is protected [slow]', WIN_ONLY, async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-cache-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const cache = path.join(root, 'job');
+  const run = await runInJob(cache, 'exit 3');
+  assert.equal(run.code, 3);
+  assert.ok(run.report.left, `the job was entered: ${JSON.stringify(run.report)}`);
+  const dlls = (await fs.readdir(cache)).filter((n) => /^review-preflight-job-.*\.dll$/.test(n));
+  assert.equal(dlls.length, 1, `one DLL and no leftover .tmp: ${dlls}`);
+  assert.equal((await fs.readdir(os.tmpdir())).includes(dlls[0]), false, 'no copy in TEMP');
+  const acl = spawnSync('icacls', [cache], { encoding: 'utf8' }).stdout;
+  assert.doesNotMatch(acl, /\(I\)/, `inheritance is removed:\n${acl}`);
+  assert.doesNotMatch(acl, /CodexSandboxUsers|Everyone|BUILTIN\\Users|Authenticated Users/, `no sandbox, Users or Everyone rule:\n${acl}`);
+});
+
+test('jobSpawn: a cache folder another group can write is not trusted: a planted DLL is not loaded and the command still runs [slow]', WIN_ONLY, async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-cache-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const good = path.join(root, 'good');
+  assert.equal((await runInJob(good, 'exit 0')).code, 0);
+  const [name] = (await fs.readdir(good)).filter((n) => /\.dll$/.test(n));
+  const cache = path.join(root, 'open');
+  await fs.mkdir(cache);
+  const grant = spawnSync('icacls', [cache, '/grant', '*S-1-5-32-545:(OI)(CI)M'], { encoding: 'utf8' });
+  assert.equal(grant.status, 0, grant.stderr);
+  await fs.writeFile(path.join(cache, name), 'not an assembly');
+  const run = await runInJob(cache, 'exit 5');
+  assert.equal(run.code, 5, 'the command ran and kept its exit code');
+  assert.ok(run.report.left, `the job was entered without the planted file: ${JSON.stringify(run.report)}`);
+  assert.equal(await fs.readFile(path.join(cache, name), 'utf8'), 'not an assembly', 'the planted file was neither loaded nor replaced');
+});
+
+test('jobSpawn: a DLL left in a cache folder before it was locked down, or one another group can write, is never loaded [slow]', WIN_ONLY, async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'job-cache-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const good = path.join(root, 'good');
+  assert.equal((await runInJob(good, 'exit 0')).code, 0);
+  const [name] = (await fs.readdir(good)).filter((n) => /\.dll$/.test(n));
+  // The folder inherits TEMP's rules, so it is not locked down until the wrapper runs.
+  const stale = path.join(root, 'stale');
+  await fs.mkdir(stale);
+  await fs.writeFile(path.join(stale, name), 'not an assembly');
+  const first = await runInJob(stale, 'exit 4');
+  assert.equal(first.code, 4);
+  assert.ok(first.report.left, `the job was entered: ${JSON.stringify(first.report)}`);
+  assert.notEqual(await fs.readFile(path.join(stale, name), 'latin1'), 'not an assembly', 'the planted DLL was replaced by a fresh build');
+  // A locked-down folder holding a DLL that another group can write.
+  await fs.writeFile(path.join(stale, name), 'not an assembly');
+  const grant = spawnSync('icacls', [path.join(stale, name), '/grant', '*S-1-5-32-545:M'], { encoding: 'utf8' });
+  assert.equal(grant.status, 0, grant.stderr);
+  const second = await runInJob(stale, 'exit 6');
+  assert.equal(second.code, 6);
+  assert.ok(second.report.left, `the job was entered without the writable DLL: ${JSON.stringify(second.report)}`);
 });

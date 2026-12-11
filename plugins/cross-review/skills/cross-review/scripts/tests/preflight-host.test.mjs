@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { resolveHost, missingDispatchers, leanFlagGaps, codexSandboxFailure, codexSandboxProbe, pluginCopyDrift, packetReach, packetPorts, readReviewRules, reviewRulesEarlyWarnings, peerLabelLines, packetProfile, isCodeProfile } from '../preflight.mjs';
+import { runFolderInRepo, resolveHost,missingDispatchers, leanFlagGaps, codexSandboxFailure, codexSandboxProbe, pluginCopyDrift, packetReach, packetPorts, readReviewRules, reviewRulesEarlyWarnings, peerLabelLines, packetProfile, isCodeProfile } from '../preflight.mjs';
 import { readRunDescriptor } from '../run-descriptor.mjs';
 import { approvedRulesFile } from '../review-config.mjs';
 import { createHash } from 'node:crypto';
@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 const SCRIPTS = fileURLToPath(new URL('../', import.meta.url));
 const SKILL = path.basename(path.dirname(path.resolve(SCRIPTS)));
 const LEAN = [
-  '--restricted', '--setting-sources', '--strict-mcp-config', '--disable-slash-commands', '--tools', '--add-dir',
+  '--restricted', '--setting-sources', '--settings', '--strict-mcp-config', '--disable-slash-commands', '--tools', '--add-dir',
   '--allowedTools', '--permission-mode', '--append-system-prompt', '--resume', '--output-format', '--model',
 ];
 const HELP = `Usage: claude [options]\n${LEAN.map((flag) => `  ${flag} <value>  option`).join('\n')}\n`;
@@ -139,7 +139,7 @@ test('--host writes run.json with the descriptor fields, the fingerprint and the
   assert.equal(desc.skill, SKILL);
   assert.equal(desc.targetDir, path.resolve(h.target));
   // Linux round linux-r1 F3: the run folder's file system was probed for letter case.
-  assert.deepEqual(desc.flags, { auditDepth: 'full', falsification: false, mode: 'adversarial', foldsCase: process.platform === 'win32' || process.platform === 'darwin' }, 'every audit is full');
+  assert.deepEqual(desc.flags, { auditDepth: 'full', falsification: false, mode: 'adversarial', foldsCase: process.platform === 'win32' || process.platform === 'darwin', timeoutS: 3600 }, 'every audit is full; a new run states the default seat time limit');
   assert.equal(JSON.parse(await fs.readFile(path.join(h.run, 'run.json'), 'utf8')).flags.auditDepth, 'full', 'run.json names the one depth');
   assert.equal(desc.matchedTools, 'Agent, SendMessage');
   assert.equal(desc.seatA.outputDir, path.join(path.resolve(h.run), 'phase1', 'seat-A'));
@@ -703,7 +703,7 @@ async function acceptSample(t, sample, label) {
   assert.equal(r.status, 0, `${label}: ${r.stderr}`);
   const desc = await readRunDescriptor(h.run);
   assert.equal(desc.seatA.role, 'A');
-  assert.deepEqual(Object.keys(desc.flags).sort(), ['auditDepth', 'falsification', 'foldsCase', 'mode']);
+  assert.deepEqual(Object.keys(desc.flags).sort(), ['auditDepth', 'falsification', 'foldsCase', 'mode', 'timeoutS']);
 }
 
 test('every json sample in references/hosts/claude-code.md parses and passes the validation preflight --host uses [slow]', async (t) => {
@@ -1580,23 +1580,24 @@ test('round 4 F2: on Windows a background process an --exec command leaves runni
 });
 
 test('on Windows the job helper DLL is built once, replaced when it cannot load, and its path never reaches the command', { skip: process.platform !== 'win32' }, async (t) => {
-  // A private TEMP keeps this test off the shared cached DLL.
+  // A private cache folder keeps this test off the shared cached DLL.
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'preflight-jobdll-'));
   t.after(() => fs.rm(temp, { recursive: true, force: true }));
   await fs.writeFile(path.join(temp, 'envs.js'), "console.log(Object.keys(process.env).filter((k) => /^PREFLIGHT_EXEC_/i.test(k)).join(',') || 'none');\n");
   const out = path.join(temp, 'pre.json');
+  const cache = path.join(temp, 'job-cache');
   const run = () => {
-    const r = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--cd', temp, '--exec', `"${process.execPath}" envs.js`, '--out', out], { encoding: 'utf8', timeout: 120000, env: { ...process.env, TEMP: temp, TMP: temp } });
+    const r = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--cd', temp, '--exec', `"${process.execPath}" envs.js`, '--out', out], { encoding: 'utf8', timeout: 120000, env: { ...process.env, TEMP: temp, TMP: temp, REVIEW_JOB_CACHE_DIR: cache } });
     assert.equal(r.status, 0, r.stderr);
     return r;
   };
-  const dlls = async () => (await fs.readdir(temp)).filter((n) => /^review-preflight-job-.*\.dll/.test(n));
+  const dlls = async () => (await fs.readdir(cache)).filter((n) => /^review-preflight-job-.*\.dll/.test(n));
   const first = run();
   assert.doesNotMatch(first.stderr, /could not run in a job object/);
   assert.equal(JSON.parse(await fs.readFile(out, 'utf8')).tier2.results[0].stdout.trim(), 'none');
   const built = await dlls();
   assert.equal(built.length, 1, `one DLL and no leftover .tmp: ${built}`);
-  await fs.writeFile(path.join(temp, built[0]), 'not an assembly');
+  await fs.writeFile(path.join(cache, built[0]), 'not an assembly');
   const broken = run();
   assert.match(broken.stderr, /could not run in a job object/);
   assert.deepEqual(await dlls(), [], 'the broken DLL was removed');
@@ -1653,6 +1654,18 @@ test('field run: --keep-target-copy writes <run-dir>-target-copy and target-copy
   assert.equal(h.launch([], { runDir: plainRun }).status, 0);
   await assert.rejects(fs.access(`${plainRun}-target-copy`), { code: 'ENOENT' });
   await assert.rejects(fs.access(path.join(plainRun, 'target-copy.json')), { code: 'ENOENT' });
+});
+
+test('runFolderInRepo: with --keep-target-copy the <run-dir>-target-copy folder is checked too', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'run folder copy '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const git = (...a) => assert.equal(spawnSync('git', a, { cwd: dir, encoding: 'utf8' }).status, 0);
+  git('init', '-q');
+  await fs.writeFile(path.join(dir, '.gitignore'), 'run/\nrun-audit-input/\n');
+  const run = path.join(dir, 'run');
+  const seats = { seatA: { runtime: 'claude', transport: 'cli' }, seatB: { runtime: 'codex', transport: 'cli' }, auditor: { runtime: 'codex', transport: 'cli' }, verifiers: [] };
+  assert.equal(await runFolderInRepo(dir, run, seats), null);
+  assert.equal(await runFolderInRepo(dir, run, seats, true), `${run}-target-copy`);
 });
 
 test('readReviewRules: a --cd deep in a repository also reads the REVIEW.md of each folder between it and the root, nearest first, each once', async (t) => {

@@ -33,7 +33,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { buildChildEnv, NETWORK_ENV_ALLOWLIST } from './env-filter.mjs';
 import { DEFAULT_MAX_FILES, diffInventories, hashInventory, isCachePath } from './snapshot-utils.mjs';
-import { afterJobSettles, hasExited, jobSpawn, killGroupOnExit, killTree as killTreeShared, readJobReport, spawnCli, stopMarkedProcesses } from './spawn-utils.mjs';
+import { afterJobSettles, hasExited, isDriveOrUncPath, jobSpawn, killGroupOnExit, killTree as killTreeShared, readJobReport, spawnCli, stopMarkedProcesses } from './spawn-utils.mjs';
 
 // An exited child is not signalled again: its pid may belong to another process by now.
 const killTree = (child, options) => (hasExited(child) ? Promise.resolve() : killTreeShared(child, options));
@@ -58,7 +58,7 @@ function assertNodeVersion(version = process.versions.node) {
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const HOSTS = ['claude-code', 'codex'];
 const LEAN_FLAGS = [
-  '--restricted', '--setting-sources', '--strict-mcp-config', '--disable-slash-commands', '--tools', '--add-dir',
+  '--restricted', '--setting-sources', '--settings', '--strict-mcp-config', '--disable-slash-commands', '--tools', '--add-dir',
   '--allowedTools', '--permission-mode', '--append-system-prompt', '--resume', '--output-format', '--model',
 ];
 const PROBE_MODEL = 'haiku';
@@ -152,7 +152,7 @@ Usage:
                      "--cd <path> --check-stale <hash>". Same opt-in as --exec; with --compact
                      the command logs continue the command-N numbering after --exec's.
 --timeout <seconds>  Per --exec/--exec-in command timeout. 0 means unlimited.
-                     Default: 1800 (matches the dispatchers' own default).
+                     Default: 1800.
 --env-mode <mode>    "filtered" (default) keeps only the OS basics and the proxy and CA
                      variables (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY, NODE_EXTRA_CA_CERTS,
                      NODE_USE_SYSTEM_CA, SSL_CERT_FILE, SSL_CERT_DIR, REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE),
@@ -350,7 +350,7 @@ function parseArgs(argv) {
       for (const command of readCommandFile(takeValue(), tok)) args.execIn.push({ dir, command });
     } else if (tok === '--timeout') {
       const v = takeValue();
-      if (!/^[0-9]+$/.test(v)) throw new RelayError('--timeout must be a whole number of seconds, 0 for unlimited');
+      if (!/^[0-9]+$/.test(v) || Number(v) > 2147483) throw new RelayError('--timeout must be a whole number of seconds between 0 and 2147483, 0 for unlimited');
       args.timeout = Number(v);
     } else if (tok === '--env-mode') args.envMode = takeValue();
     else if (tok === '--env-passthrough') args.envPassthrough = takeValue().split(',').map((s) => s.trim()).filter(Boolean);
@@ -445,8 +445,8 @@ async function isGitRepo(cwd) {
   }
 }
 
-// Tier 1: pure repository-state inspection, no execution of anything the
-// target repo defines. Runs unconditionally, no opt-in required.
+// Tier 1: runs git read commands only; git applies the target's own .git config (filter drivers),
+// so a .git folder you did not create is trusted like code. Runs unconditionally, no opt-in required.
 // inventory: an already computed sourceInventory(cd) for a plain folder, so run() hashes it once.
 async function runTier1(cd, inventory = null, base = null) {
   const gitTracked = await isGitRepo(cd);
@@ -1376,7 +1376,9 @@ function sandboxRun(tool, cwd, args = sandboxArgs(tool)) {
 // Where a tool is on this host's PATH, or null.
 export function hostToolPath(tool, { env = process.env, platform = process.platform, exists = existsSync } = {}) {
   const exts = platform === 'win32' ? (env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';').filter(Boolean) : [''];
-  for (const dir of String(env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean)) {
+  // A relative PATH entry names a folder under the cwd, never a host tool to copy.
+  const absolute = (dir) => (platform === 'win32' ? isDriveOrUncPath(dir) : path.posix.isAbsolute(dir));
+  for (const dir of String(env.PATH ?? env.Path ?? '').split(path.delimiter).filter(absolute)) {
     for (const ext of exts) if (exists(path.join(dir, `${tool}${ext}`))) return path.join(dir, `${tool}${ext}`);
   }
   return null;
@@ -1423,7 +1425,7 @@ export function toolProbeWarnings(results, { home = homedir(), platform = proces
     // A WinGet rg is a link into a Packages folder the sandbox account cannot read; a plain copy of the program runs.
     const rgCopy = `New-Item -ItemType Directory -Force 'C:\\Program Files\\ripgrep' | Out-Null; Copy-Item -ErrorAction Stop '${String(host).replaceAll("'", "''")}' 'C:\\Program Files\\ripgrep\\rg.exe'`;
     const fix = host === null ? `${tool} is not on this host's PATH either: install it, or run the tests`
-      : tool === 'rg' && needsCopy ? `This host has it at ${host}; give the sandbox a plain copy: run once in an admin PowerShell ${rgCopy}, put C:\\Program Files\\ripgrep first in the system Path (System Properties, Environment Variables) and open a new terminal; or run the tests`
+      : tool === 'rg' && needsCopy && /\.exe$/i.test(String(host)) ? `This host has it at ${host}; give the sandbox a plain copy: run once in an admin PowerShell ${rgCopy}, put C:\\Program Files\\ripgrep first in the system Path (System Properties, Environment Variables) and open a new terminal; or run the tests`
       : inProfile ? `This host has it under the user profile (${host}), which the Windows sandbox account cannot start: install it for all users, or put a copy under Program Files on PATH (the per-user one can stay first), or run the tests`
         : 'Run the tests';
     return `the Codex seat's sandbox cannot run ${tool} (${why}); a seat that needs it reviews by reading only.${tool === 'rg' ? ' Without rg the seat searches more slowly; this matters mostly on large targets.' : ''} ${fix} in preflight --exec and paste the result lines into the packet (every seat's brief holds the packet; a log outside the target may not be readable).`;
@@ -1457,7 +1459,13 @@ export async function copyTarget(cd, dest, { maxFiles = DEFAULT_MAX_FILES, maxBy
   if (files.length > maxFiles || bytes > maxBytes) {
     return { copied: false, reason: `the target has ${files.length} file(s), ${bytes} byte(s) to copy, over the ${maxFiles}-file or ${maxBytes}-byte limit; review it as several scoped runs` };
   }
-  await mkdir(dest);
+  // An existing folder is never deleted: it may hold an earlier run's copy.
+  try {
+    await mkdir(dest);
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
+    return { copied: false, reason: `${dest} already exists (left from an earlier run?); delete it or pick another run name` };
+  }
   try {
     for (const e of files) {
       await mkdir(path.dirname(e.to), { recursive: true });
@@ -1907,11 +1915,11 @@ const RUN_FILE_PROBES = ['run.json', 'task-packet.md', 'report.html', 'transcrip
 
 // A Claude CLI seat builds a worktree that fingerprints and copies the whole repository holding --cd, so a run
 // folder there (not git-ignored) breaks the Phase 2 reuse and is copied into the seat's snapshot. Returns that folder, or null.
-async function runFolderInRepo(cdAbs, runDir, seats) {
+async function runFolderInRepo(cdAbs, runDir, seats, keepTargetCopy = false) {
   const actors = [seats.seatA, seats.seatB, seats.auditor, ...(Array.isArray(seats.verifiers) ? seats.verifiers : [])];
   if (!actors.some((a) => a?.runtime === 'claude' && a?.transport === 'cli')) return null;
   if (!(await isGitRepo(cdAbs))) return null;
-  for (const dir of [runDir, `${runDir}-audit-input`]) {
+  for (const dir of [runDir, `${runDir}-audit-input`, ...(keepTargetCopy ? [`${runDir}-target-copy`] : [])]) {
     // Exit 0: some are ignored; 1: none; 128: the folder is outside the repository. File paths inside the folder are probed, not the
     // folder (they need not exist): with CRLF line endings and a blank line in .gitignore, git reports every folder path as ignored.
     const probes = RUN_FILE_PROBES.map((p) => path.join(dir, ...p.split('/')));
@@ -2054,6 +2062,12 @@ export function isCodeProfile(profile) {
   return profile === null || /\bcode\b/i.test(profile);
 }
 
+// The bytes of a regular file; null when it is missing, unreadable, or a link, folder or other non-file (a link could point outside the repository).
+export async function readRegularFile(file) {
+  const info = await lstat(file).catch(() => null);
+  return info !== null && info.isFile() ? readFile(file).catch(() => null) : null;
+}
+
 // Each repository's REVIEW.md. head: the copy at the merge-base with origin/HEAD (so a branch cannot rewrite its own rules), or
 // HEAD when no default branch resolves (baseUnknown); worktree: the file on disk; plain folders from disk. A file is "changed"
 // when the branch (since the merge-base) or the working tree changed it; a file only the change added is not used in head mode.
@@ -2076,7 +2090,7 @@ export async function readReviewRules(dirs, mode = 'head', warnings = []) {
   };
   for (const dir of dirs) {
     if (!(await isGitRepo(dir))) {
-      const bytes = await readFile(path.join(dir, 'REVIEW.md')).catch(() => null);
+      const bytes = await readRegularFile(path.join(dir, 'REVIEW.md'));
       if (bytes) files.push({ dir, path: 'REVIEW.md', ref: 'not versioned', text: decode(bytes), changed: false, used: true });
       continue;
     }
@@ -2094,7 +2108,7 @@ export async function readReviewRules(dirs, mode = 'head', warnings = []) {
       if (files.some((f) => f.dir === top && f.path === rel)) continue;
       const spec = `:(top)${rel}`;
       const atRef = await runCapture('git', ['show', `${ref}:${rel}`], dir);
-      const disk = await readFile(path.join(top, rel)).catch(() => null);
+      const disk = await readRegularFile(path.join(top, rel));
       const bytes = mode === 'worktree' ? disk : atRef.code === 0 ? atRef.stdout : null;
       const gitDiffers = (await runCapture('git', ['diff', '--quiet', ref, '--', spec], dir)).code !== 0;
       const changed = gitDiffers || (atRef.code !== 0 && disk !== null);
@@ -2169,7 +2183,7 @@ async function hostPreflight(args) {
   // own files as target writes.
   const inTarget = [runDir, `${runDir}-audit-input`].find((dir) => isInsidePath(dir, cdAbs));
   if (inTarget) throw new RelayError(`host ${host} refused: "${inTarget}" is inside the target --cd "${cdAbs}"; the dispatchers' write check would count the run's own files as target writes. Put the run folder (and the evidence and work folders) outside the target; nothing was run`);
-  const inRepo = await runFolderInRepo(cdAbs, runDir, seats);
+  const inRepo = await runFolderInRepo(cdAbs, runDir, seats, args.keepTargetCopy);
   if (inRepo) throw new RelayError(`host ${host} refused: "${inRepo}" is inside the git repository that holds --cd and is not git-ignored; a Claude CLI seat snapshots that whole repository, so the run's own files would break the Phase 2 resume and be copied into the seat's snapshot. Put the run folder (and the evidence and work folders) outside the repository, or in a folder the repository ignores; nothing was run`);
   const usesClaude = seatRuntimes(seats).has('claude');
   if (usesClaude) {

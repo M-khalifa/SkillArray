@@ -66,8 +66,9 @@ its exit code.
 `scripts/preflight.mjs` against the target directory and include its output
 in the task packet as a citable evidence source both seats may reference. By
 default (no `--exec`) this runs Tier 1 only: `git diff`, `git status`, and the
-changed-file list — pure repository-state inspection, never execution of
-anything the target defines. Tier 2 (running the target's own test/lint/build
+changed-file list — git read commands only; git applies the target's own
+`.git` config (filter drivers), so a `.git` folder you did not create is trusted
+like code. Tier 2 (running the target's own test/lint/build
 commands) requires the explicit `--exec "<command>"` flag per run; it is never
 enabled silently. Every Tier 2 result is bound to a `snapshotHash` of the
 target's exact state at capture time (git HEAD + diff + untracked contents for
@@ -219,9 +220,10 @@ the host file names, with full tools so it keeps web access. `--wait` waits for 
 file-channel CLI seat's file to `phase1/<role>-findings.md`, compares the two resolved model IDs
 (Claude: `init`; Codex: the thread rollout; native seats: the requested IDs, recorded as
 `family-distinct`) and stops if they are equal, then runs the completion gate below. When a CLI
-seat ended badly (an error, or a detached worker that died), the next `--wait` dispatches that seat
-again as a new session in the same worktree (the one its failed attempt recorded); it does not
-resume the failed session. Both briefs carry review-protocol.md's "Web verification: reviewer
+seat ended badly (an error, or a detached worker that died), the next `--wait` resumes the failed
+session in the same worktree with a short continuation brief (`continue-brief.txt`), or dispatches the
+seat again as a new session when the failed call recorded no session id. A time-out stops the step, and a second failure of any kind stops it too;
+`--redispatch` starts the seat again. Both briefs carry review-protocol.md's "Web verification: reviewer
 rules" subsection unless `run.json` `flags.repoOnly` is true (`review-config seats --repo-only`) —
 both pair-review seats come from one vendor, so this capability is symmetric between seats by
 construction. While both run, report status about every 10
@@ -306,8 +308,8 @@ started it; if that session ended, resume the session first
 not wait out, a lost login). Field case: several Codex seats ran at the same
 time and hit one usage limit while the Claude seats finished. Use
 `node "<skill-dir>/scripts/review-run.mjs" switch-seat --run-dir "<run-dir>" --seat A|B --model <id> --reason "<why>"`
-(`--provider`, `--runtime` and `--effort` are optional; the provider is taken
-from the model catalog when the catalog lists the model under one provider).
+(`--effort` is optional. `--provider` and `--runtime` are optional only when the
+model catalog lists the model under exactly one provider; otherwise give both).
 Run one `review-run` command at a time per run folder. Rules:
 
 - CLI seats only: both seats must run as CLI seats, so build the seats file with
@@ -329,21 +331,25 @@ Run one `review-run` command at a time per run folder. Rules:
   cross-review sets the mode to `adversarial`.
 - The finished seat is kept. The switched seat always starts over. The command
   moves, and never deletes, that seat's dispatch folder, `seat-<role>` folder,
-  findings file and brief into `<run-dir>/replaced/<n>-<role>/`, and removes its
-  worktree. It appends `seat-switches.json` (time, role, reason, old and new
+  findings file, brief and its warning records into `<run-dir>/replaced/<n>-<role>/`.
+  It removes the seat's worktree when the dispatcher marked it complete; any other
+  worktree is named in a warning, to remove with `git worktree remove`. It appends `seat-switches.json` (time, role, reason, old and new
   seat, both skills, where the files went). The manifest copies it to
   `seat_switches` and adds `"restarts"` to that reviewer.
 - The kept seat's stored brief must equal the brief this skill builds now. If one
   line differs, the command refuses and names it: the kept pass would have
   followed other rules, so start a new run. A kept pass made under an older
   release is refused this way.
-- Other refusals: the replaced seat's worker is still running (stop it first);
+- Other refusals: the replaced seat's worker is still running, or its CLI could not
+  be stopped (stop it first); the seat already finished its pass (move its findings
+  file and `result.json` aside to replace it anyway; a seat whose file was refused twice
+  can be switched as it is);
   the target changed since the Phase 1 snapshot; the new table fails the pairing
   or host rules (auditor and verifiers included). A Codex seat in a run that
   never probed Codex gets a warning: run `preflight` with `--run-dir` to
   check sandbox tools and codex doctor.
-- A switch that stopped half way is finished by the same command; `phase1 --start`
-  names it and prints the command with every route flag.
+- A switch that stopped half way is finished by the same command; `phase1 --start`,
+  `phase1 --wait` and `status` name it and print the command with every route flag.
 - Then run `review-run phase1 --run-dir "<run-dir>" --start`: it starts only the
   new seat.
 
