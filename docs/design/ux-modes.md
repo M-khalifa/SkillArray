@@ -22,7 +22,7 @@ Checked against the code on 2026-11-01 (1.2.0 with its 2026-11-02 update).
 - Status exists: `review-run status --run-dir <a> [--run-dir <b>]` prints each run's step and each seat's progress and
   runs nothing.
 - Resume partly exists: `review-run` keeps its state in the run folder, and a CLI seat that stopped part way (a
-  reboot, a crash, a killed worker) is dispatched again by the next `--wait` of its phase, alone. A native seat is
+  reboot, a crash, a killed worker) is dispatched again by the next `--wait` of its phase, alone, only when its call never reached the CLI; otherwise it stops as an unknown outcome until `--redispatch`. A native seat is
   resumed by its agent id. Not shown: resuming when the orchestrator session itself is lost and a native seat's agent
   is gone.
 - Scope: `ready.mjs --base <commit>` lists the work committed since that commit, as evidence for the task packet.
