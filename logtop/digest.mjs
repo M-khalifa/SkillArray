@@ -363,6 +363,7 @@ const NORMALISERS = [
   [MAC_DOT_RE, '<mac>'],
   [IPV6_RE, (m) => (isIpv6(m) ? '<ip>' : m)],
   [IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? '<ip>' : m)],
+  [URL_HOST_RE, (m) => (hostLike(m) ? '<host>' : m)],
   [HOST_RE, (m) => (hostLike(m) ? '<host>' : m)],
   [/(?<![0-9A-Za-z])0x[0-9a-fA-F]+(?![0-9A-Za-z])|(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{8,}(?![0-9A-Za-z])/gi, '<hex>'],
   [/(?:[A-Za-z]:)?(?:[\\/][\w.@+~-]+){3,}/g, (m) => {
