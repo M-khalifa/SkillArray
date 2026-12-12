@@ -13,7 +13,7 @@ async function digestWith(dir, repo, options = {}) {
   const id = raw.signatures[0].id;
   const correlation = {
     info: { repo, since: null, until: null, commits_considered: 1, note: null },
-    candidates: { [id]: [{ sha: 'a'.repeat(40), author_time: '2025-03-10T00:00:00.000Z', subject: 'x', matched_files: ['srv/db01.corp.example.com.log', 'src/app.py'], reason: 'time-only' }] },
+    candidates: { [id]: [{ sha: 'a'.repeat(40), author_time: '2025-03-10T00:00:00.000Z', subject: 'x', matched_files: ['srv/db01.corp.example.com.log', 'src/app.py', 'etc/db01.corp.example.com.conf'], reason: 'time-only' }] },
   };
   return finalizeDigest(raw, correlation);
 }
@@ -40,6 +40,6 @@ test('matched_files are host-masked', async () => {
   await withDir(async (dir) => {
     const d = await digestWith(dir, '.');
     const c = d.signatures[0].candidates[0];
-    assert.deepEqual(c.matched_files, ['srv/<masked:hostname>.log', 'src/app.py']);
+    assert.deepEqual(c.matched_files, ['srv/<masked:hostname>.log', 'src/app.py', 'etc/<masked:hostname>.conf']);
   });
 });

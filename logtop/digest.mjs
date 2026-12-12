@@ -305,13 +305,15 @@ const IPV6_RE = /(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|
 const IP_DASH_RE = /(?<![A-Za-z0-9])ip-\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}(?![0-9])/gi;
 const IPV4_RE = /(?<![0-9]|[0-9]\.)(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.[0-9])/g;
 const HOST_RE = /(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,24}(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_])(?!\()/g;
-const HOST_FILE_RE = /(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.){2,}[A-Za-z]{2,24}(?=\.(?:log|gz|txt|out|err|json|jsn|bak|tmp|zip|tgz)(?![A-Za-z0-9_]))/g;
 const URL_HOST_RE = /(?<=\b[a-z][a-z0-9+.-]{1,15}:\/\/(?:[^\s\/@]*@)?)(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,24}(?=[:\/?#\s"')\]]|$)/g;
 const LOCALHOST_EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@localhost(?![A-Za-z0-9_.-])/g;
 
 const FILE_EXTENSIONS = new Set(('java json log txt cfg conf yaml yml xml html htm bash mjs cjs js jsx ts tsx go rb php cpp hpp ' +
   'class jar sql ini lock pid csv tsv toml gz tar png jpg jpeg svg css kt scala war ear dll exe bat ps1 tmp bak out err sock').split(' '));
 const AMBIGUOUS_EXTENSIONS = new Set(['py', 'sh', 'rs', 'md', 'pl', 'ps', 'cs', 'cc', 'so', 'zip', 'mov']);
+// A dotted host name directly followed by a file extension (db01.corp.example.com.conf).
+const HOST_FILE_EXTENSIONS = [...new Set([...FILE_EXTENSIONS, 'jsn', 'zip', 'tgz'])];
+const HOST_FILE_RE = new RegExp(String.raw`(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.){2,}[A-Za-z]{2,24}(?=\.(?:${HOST_FILE_EXTENSIONS.join('|')})(?![A-Za-z0-9_]))`, 'g');
 const METHOD_WORDS = new Set(('get set put exec call send read write open close start stop init main load save push pop add remove ' +
   'update create emit then catch finally map filter apply bind connect fetch parse join split keys values length size count text ' +
   'data body done next end log debug warn error trace fatal').split(' '));
@@ -330,6 +332,11 @@ function hostLike(m) {
   if (parts.length >= 3 && PACKAGE_ROOTS.has(parts[0]) && !STRONG_TLDS.has(lower)) return false;
   if (parts.length === 2 && /^[A-Z][a-z]+(?:[A-Z][a-z]+)*$/.test(parts[0]) && !STRONG_TLDS.has(lower)) return false;
   return true;
+}
+
+function hostFileLike(m) {
+  const dot = m.lastIndexOf('.');
+  return hostLike(m) && (KNOWN_TLDS.has(m.slice(dot + 1).toLowerCase()) || m.length - dot === 3);
 }
 
 const VERSION_CUE_RE = /(?<![A-Za-z0-9_])(?:v|ver|version|release|build|rev|revision)\s*[:=]?\s*$|[=<>~!]=\s*$/i;
@@ -363,6 +370,7 @@ const NORMALISERS = [
   [MAC_DOT_RE, '<mac>'],
   [IPV6_RE, (m) => (isIpv6(m) ? '<ip>' : m)],
   [IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? '<ip>' : m)],
+  [HOST_FILE_RE, (m) => (hostFileLike(m) ? '<host>' : m)],
   [URL_HOST_RE, (m) => (hostLike(m) ? '<host>' : m)],
   [HOST_RE, (m) => (hostLike(m) ? '<host>' : m)],
   [/(?<![0-9A-Za-z])0x[0-9a-fA-F]+(?![0-9A-Za-z])|(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{8,}(?![0-9A-Za-z])/gi, '<hex>'],
@@ -441,7 +449,7 @@ function maskText(text, counts, { hosts = true } = {}) {
   s = s.replace(IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? hit('ipv4')() : m));
   s = s.replace(URL_HOST_RE, hit('hostname'));
   if (hosts) {
-    s = s.replace(HOST_FILE_RE, (m) => (hostLike(m) && (KNOWN_TLDS.has(m.slice(m.lastIndexOf('.') + 1).toLowerCase()) || m.length - m.lastIndexOf('.') === 3) ? hit('hostname')() : m));
+    s = s.replace(HOST_FILE_RE, (m) => (hostFileLike(m) ? hit('hostname')() : m));
     s = s.replace(HOST_RE, (m) => (hostLike(m) ? hit('hostname')() : m));
   }
   return s;
