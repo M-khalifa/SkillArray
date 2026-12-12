@@ -165,7 +165,7 @@ What SkillArray does, whichever you pick:
 - There is no protection against prompt injection hidden in the reviewed material.
 - A review uses millions of tokens, mostly cached reads, and a large codebase uses more. The manifest of each run records
   every seat's usage, so you can see what a review cost.
-- I have not benchmarked this against a single reviewer yet. The `bench/` folder has the start of that work.
+- A first benchmark (15 small programs, 33 planted bugs) found all 33 with a Claude reviewer alone, an OpenAI reviewer alone and the full review, after matching by hand. So it shows no advantage over a single reviewer yet; the cases were too easy. In that run the final check saw the reviewers' exchange and used the same model as one reviewer. The `bench/` folder holds the tools; harder cases come next.
 
 <details>
 <summary><b>Install on Codex (Windows, macOS, Linux)</b></summary>
