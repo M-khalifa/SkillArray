@@ -12,7 +12,7 @@ import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { correlate, CorrelateError } from './correlate.mjs';
 import { parseStructured, MAX_JSON_CHARS } from './formats.mjs';
-import { newBuckets, addToBuckets, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
+import { newBuckets, addToBuckets, noteLineBucket, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
 import { extractIds, normalizeIdValues } from './ids.mjs';
 
 const SCHEMA = 'logtop-digest/1';
@@ -104,6 +104,8 @@ const LEVEL_WORDS = new Set(['FATAL', 'CRITICAL', 'CRIT', 'SEVERE', 'ERROR', 'WA
 const ISO_RE = /^\s*[[(<]?\s*(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(Z|[+-]\d{2}(?::?\d{2})?)?(?!\d)/;
 const SYSLOG_RE = /^\s*(?:<\d+>)?([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})(?!\d)/;
 const APACHE_TS_RE = /^\[[A-Z][a-z]{2} ([A-Z][a-z]{2}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))? (\d{4})\]/;
+const YEAR_WRAP_MONTHS = 6;
+const ANCHOR_SCAN_LINES = 5000;
 const SYSLOG_START_RE = /^\s*(?:<\d+>)?[A-Z][a-z]{2}\s/;
 
 function zoneOffsetMs(z) {
@@ -157,16 +159,28 @@ function syslogYear(yearArg, mon, day) {
   if (typeof yearArg === 'number') return { year: yearArg };
   const c = yearArg;
   if (c.prevMonth === null) {
+    if (c.anchorMs !== null) {
+      let best = c.year;
+      for (const y of [c.year - 1, c.year + 1]) {
+        if (Math.abs(Date.UTC(y, mon, day, 12) - c.anchorMs) < Math.abs(Date.UTC(best, mon, day, 12) - c.anchorMs)) best = y;
+      }
+      return { year: best, first: true };
+    }
     if (c.mtimeMs !== null && Date.UTC(c.year, mon, day) > c.mtimeMs + 86400000) return { year: c.year - 1, first: true };
     return { year: c.year };
   }
-  if (c.prevMonth >= 10 && mon <= 1) return { year: c.year + 1, rolled: true };
-  if (c.rolled && c.prevMonth <= 1 && mon >= 10) return { year: c.year - 1, late: true };
+  if (c.prevMonth - mon > YEAR_WRAP_MONTHS) return { year: c.year + 1, rolled: true };
+  if (c.rolled && mon - c.prevMonth > YEAR_WRAP_MONTHS) return { year: c.year - 1, late: true };
   return { year: c.year };
+}
+
+function isLeap(y) {
+  return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
 }
 
 function acceptSyslog(c, ts) {
   if (typeof c === 'number' || ts.kind !== 'syslog') return;
+  c.years.add(ts.year);
   if (ts.first || ts.rolled) c.year = ts.year;
   if (ts.rolled) c.rolled = true;
   if (!ts.late) c.prevMonth = ts.mon;
@@ -177,7 +191,12 @@ function parseSyslog(head, yearArg) {
   if (!m) return null;
   const mon = MONTHS[m[1].toLowerCase()];
   if (mon === undefined) return null;
-  const y = syslogYear(yearArg, mon, +m[2]);
+  let y = syslogYear(yearArg, mon, +m[2]);
+  if (mon === 1 && +m[2] === 29 && !isLeap(y.year)) {
+    let ly = y.year - 1;
+    while (!isLeap(ly)) ly -= 1;
+    y = { year: ly };
+  }
   if (!validParts(y.year, mon + 1, +m[2], +m[3], +m[4], +m[5])) return null;
   return { ms: Date.UTC(y.year, mon, +m[2], +m[3], +m[4], +m[5]), text: m[0].trimStart(), kind: 'syslog', unknownZone: null, mon, ...y };
 }
@@ -581,6 +600,7 @@ function noteLine(state, ms, host) {
   const r = state.lineRange;
   if (r.start === null || ms < r.start) r.start = ms;
   if (r.end === null || ms > r.end) r.end = ms;
+  noteLineBucket(state.buckets, ms);
   if (!host) return;
   const h = state.hostStats.get(host);
   if (h) {
@@ -688,7 +708,7 @@ async function scanFile(state, file, year, size) {
   const fileStat = {
     file, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0, unknown_zones: [],
     parsed_lines: 0, unparsed_lines: 0, unparsed_samples: [], read_error: null, ids: new Map(),
-    budget_stop: null, skipped: null,
+    budget_stop: null, skipped: null, year_inferred: null,
   };
   state.logs.push(fileStat);
   if (state.logs.length > 1 && Date.now() >= state.deadline) {
@@ -803,17 +823,46 @@ async function scanFile(state, file, year, size) {
   }
   flush();
   fileStat.truncated_lines = ctx.truncatedLines;
+  if (typeof year !== 'number' && year.source !== 'option' && year.years.size) {
+    fileStat.year_inferred = { years: [...year.years].sort(), source: year.source };
+  }
 }
 
 // Per-file syslog year context: --year is the year of the file's first syslog line; without it the
 // modified time gives the year of the last line and the first line is placed before it.
+// A time with an explicit year near the top of the same file wins over the modified time.
+async function findAnchor(file) {
+  const deps = { parseIso, detectLevel };
+  const ctx = { truncatedLines: 0 };
+  let seen = 0;
+  try {
+    for await (const batch of readLineBatches(file, ctx)) {
+      for (const line of batch) {
+        const t = parseTimestamp(line, 2000);
+        if (t && t.kind !== 'syslog') return t.ms;
+        if (!t) {
+          const st = parseStructured(line, deps);
+          if (st && st.ts !== null) return st.ts;
+        }
+        if (++seen >= ANCHOR_SCAN_LINES) return null;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 async function yearFor(file, explicit) {
-  if (explicit) return { year: explicit, prevMonth: null, rolled: false, mtimeMs: null };
+  const base = { prevMonth: null, rolled: false, mtimeMs: null, anchorMs: null, years: new Set(), source: 'option' };
+  if (explicit) return { ...base, year: explicit };
+  const anchorMs = await findAnchor(file);
+  if (anchorMs !== null) return { ...base, year: new Date(anchorMs).getUTCFullYear(), anchorMs, source: 'file-dates' };
   try {
     const mtimeMs = (await stat(file)).mtimeMs;
-    return { year: new Date(mtimeMs).getUTCFullYear(), prevMonth: null, rolled: false, mtimeMs };
+    return { ...base, year: new Date(mtimeMs).getUTCFullYear(), mtimeMs, source: 'mtime' };
   } catch {
-    return { year: new Date().getUTCFullYear(), prevMonth: null, rolled: false, mtimeMs: null };
+    return { ...base, year: new Date().getUTCFullYear(), source: 'clock' };
   }
 }
 
@@ -867,11 +916,12 @@ async function scanLogs(files, options = {}) {
     await scanFile(state, file, await yearFor(file, opts.year), st.size);
   }
   const sigs = [...state.sigs.values()];
-  const { bursts } = analyzeSignatures(sigs, state);
+  const { bursts, sparse } = analyzeSignatures(sigs, state);
   return {
     opts,
     logs: state.logs,
     bursts,
+    sparse,
     hosts: { known: state.hostStats.size, capped: state.hostsCapped, quiet: quietHosts(state) },
     baseline: state.baseline,
     knownIds: state.allIds.size,
@@ -983,6 +1033,7 @@ function finalizeDigest(raw, correlation = null) {
     if (!shareOk) warnings.push({ type: 'low-parsed-share', file, parsed_share: share, unparsed_lines: l.unparsed_lines, min: PARSED_SHARE_MIN });
     if (l.skipped) warnings.push({ type: 'file-skipped', file, reason: l.skipped });
     if (l.budget_stop) warnings.push({ type: 'time-budget', file, ...l.budget_stop, unread_bytes: l.budget_stop.bytes_total - l.budget_stop.bytes_read });
+    if (l.year_inferred) warnings.push({ type: 'syslog-year-inferred', file, year: l.year_inferred.years[0], years: l.year_inferred.years, source: l.year_inferred.source });
     if (l.read_error) warnings.push({ type: 'read-error', file, message: l.read_error });
     return {
       file, lines: l.lines, records: l.records, no_timestamp_records: l.no_timestamp_records,
@@ -1014,6 +1065,7 @@ function finalizeDigest(raw, correlation = null) {
   if (t.dropped_occurrences > 0) {
     warnings.push({ type: 'signatures-capped', max_signatures: t.max_signatures, dropped_signatures: t.dropped_signatures, dropped_signatures_is_lower_bound: t.dropped_signatures_is_lower_bound, dropped_occurrences: t.dropped_occurrences });
   }
+  if (raw.sparse) warnings.push({ type: 'range-sparse', ...raw.sparse });
   if (raw.hosts.capped) warnings.push({ type: 'hosts-capped', max_hosts: raw.opts.maxHosts });
   if (raw.idsCapped) warnings.push({ type: 'ids-capped', max_ids: raw.opts.maxIds });
   if (raw.bucketCoarsened > 0) warnings.push({ type: 'bucket-coarsened', bucket_seconds: raw.bucketSeconds });

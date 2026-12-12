@@ -54,7 +54,7 @@ still works. Removing or retyping a field would make it `/2`.
   `unparsed_lines`, `parsed_share`, `parsed_share_ok`, `unparsed_samples`.
 - `warnings[]`: `line-truncated` (lines cut at 2000 chars; JSON lines at 32k), `unknown-zone` (e.g. CET),
   `low-parsed-share`, `read-error`, `time-budget`, `file-skipped`, `signatures-capped`,
-  `hosts-capped`, `ids-capped`, `bucket-coarsened`, `id-list-large`.
+  `hosts-capped`, `ids-capped`, `bucket-coarsened`, `id-list-large`, `syslog-year-inferred` (file, `year`, all `years` used, `source`: `file-dates`, `mtime` or `clock`), `range-sparse` (the log range is over 4x the time actually covered by lines; `range_seconds`, `covered_seconds`).
 - `totals`, `options`, `masking` (`enabled`, per-kind counts, `total`).
 - `truncation`: `max_signatures`, `max_sample_lines`, `dropped_signatures`
   (lower bound when the tracker is full), `dropped_occurrences`, `sample_lines_omitted`.
@@ -152,7 +152,7 @@ be a `logtop-digest/` file with signature keys; anything else exits 1.
 
 Error records are counted per minute (buckets double in size if more than 2000 are
 occupied; `bucket_seconds` says what was used). A bucket is a burst bucket when it holds
-at least max(5, 3x the median bucket of the whole log range, empty buckets counting as zero); buckets up to one empty bucket apart merge
+at least max(5, 3x the median bucket of the covered time, empty buckets counting as zero; covered time = minutes with any timed line plus gaps of up to 60 minutes between them, so one stray far-away line does not stretch the baseline); buckets up to one empty bucket apart merge
 into one window. Each window is compared with the window of equal length just before it
 (never before the log starts): `rose` = 3+ records and at least 3x the earlier count;
 `fell_silent` = 3+ records before and none during. A signature with 3+ records in a burst,
@@ -202,8 +202,8 @@ review the digest before sharing it. Fixtures are synthetic (`example.com`,
   Output lines are cut at 500 characters (after masking).
 - Timestamps must start the line. No zone means UTC; `CET` or a spaced `+0200` is
   read as UTC and reported as `unknown-zone`. Syslog lines have no year: `--year` is the year of the file's first syslog
-  line, else the file's modified time gives the year of the last line. A drop from Nov/Dec to Jan/Feb
-  rolls the year forward; a December line after that stays in the old year. Logs longer than a year are not handled.
+  line; else a time with an explicit year in the first 5000 lines of the same file anchors it (the year closest to that time); else the file's modified time gives the year of the last line. A drop of more than 6 months in the month number (Nov to Mar, Dec to Jan)
+  rolls the year forward; Feb 29 in a non-leap year is read in the nearest earlier leap year; a December line after that stays in the old year. Logs longer than a year are not handled.
 - A bare exception line with no blank line before it joins the previous record.
 
 ## Feeding a SkillArray review (later step)

@@ -26,12 +26,16 @@ const MAX_QUIET_HOSTS = 20;
 const CLOCK_MIN_SHARED = 3;
 const CLOCK_MIN_MS = 1000;
 const WHOLE_HOUR_TOLERANCE_MS = 2000;
+const MAX_LINE_BUCKETS = 2000000;
+const COVER_GAP_BUCKETS = 60;
+const SPARSE_RANGE_FACTOR = 4;
+const SPARSE_MIN_EXTRA_BUCKETS = 60;
 const MAX_IDS_LISTED = 150;
 const IDS_IMPLAUSIBLE_SHARE = 1 / 3;
 const RARITY = { 'new-since-baseline': 0, anomaly: 1, intermittent: 2, unclassified: 2, baseline: 3 };
 
 function newBuckets() {
-  return { ms: BUCKET_MS, coarsened: 0, global: new Map(), sigMaps: new Set() };
+  return { ms: BUCKET_MS, coarsened: 0, global: new Map(), lines: new Map(), sigMaps: new Set() };
 }
 
 function rebin(map, merge) {
@@ -49,6 +53,12 @@ function coarsen(b) {
   b.coarsened += 1;
   rebin(b.global, (a, c) => ({ n: a.n + c.n, min: Math.min(a.min, c.min), max: Math.max(a.max, c.max) }));
   for (const m of b.sigMaps) rebin(m, (a, c) => a + c);
+  rebin(b.lines, (a) => a);
+}
+
+// Marks the bucket of any timed line (error or not) as observed time.
+function noteLineBucket(b, ts) {
+  if (b.lines.size < MAX_LINE_BUCKETS) b.lines.set(Math.floor(ts / b.ms), 1);
 }
 
 // Adds one timed record to the shared global series and to the signature's own series.
@@ -81,6 +91,18 @@ function medianWithZeros(vals, total) {
   return total % 2 ? at(mid) : (at(mid - 1) + at(mid)) / 2;
 }
 
+// Buckets that count as observed time: occupied ones plus empty ones in gaps of at most
+// COVER_GAP_BUCKETS; a longer hole between occupied buckets is not counted as quiet time.
+function coveredBuckets(keys) {
+  if (keys.length === 0) return 0;
+  let total = 1;
+  for (let i = 1; i < keys.length; i++) {
+    const gap = keys[i] - keys[i - 1];
+    total += gap <= COVER_GAP_BUCKETS + 1 ? gap : 1;
+  }
+  return total;
+}
+
 function seriesStats(sig, ctx) {
   const q = [0, 0, 0, 0];
   const th = [0, 0, 0];
@@ -95,7 +117,7 @@ function seriesStats(sig, ctx) {
     vals.push(n);
     if (n > peak) peak = n;
   }
-  return { q, th, timed, peak, medianAll: medianWithZeros(vals, Math.floor(ctx.range / ctx.ms) + 1) };
+  return { q, th, timed, peak, medianAll: medianWithZeros(vals, Math.max(ctx.covered, vals.length)) };
 }
 
 function sumKeys(map, from, to) {
@@ -109,7 +131,7 @@ function detectBursts(scan, sigs) {
   const b = scan.buckets;
   const keys = [...b.global.keys()].sort((x, y) => x - y);
   const { start, end } = scan.lineRange;
-  const total = Math.floor((end - start) / b.ms) + 1;
+  const total = Math.max(scan.covered, keys.length);
   const thr = Math.max(BURST_MIN_COUNT, BURST_FACTOR * medianWithZeros([...b.global.values()].map((g) => g.n), total));
   const windows = [];
   for (const k of keys) {
@@ -190,6 +212,10 @@ function classLabel(sig) {
   return sig.class === 'baseline' ? 'baseline noise' : 'intermittent';
 }
 
+function range(scan) {
+  return scan.lineRange.end - scan.lineRange.start;
+}
+
 function rankReason(sig, totalHosts) {
   const hosts = totalHosts === 0 ? 'no host data' : `${sig.hosts_hit} host${sig.hosts_hit === 1 ? '' : 's'} hit`;
   const first = sig.first_seen_ms === null ? 'first seen unknown' : `first seen ${new Date(sig.first_seen_ms).toISOString()}`;
@@ -235,6 +261,13 @@ function analyzeSignatures(sigs, scan) {
     totalHosts: scan.hostStats.size,
     valid: start !== null && end - start >= MIN_RANGE_BUCKETS * scan.buckets.ms,
   };
+  const covered = coveredBuckets([...scan.buckets.lines.keys()].sort((x, y) => x - y));
+  ctx.covered = covered;
+  scan.covered = covered;
+  const totalBuckets = start === null ? 0 : Math.floor(range(scan) / scan.buckets.ms) + 1;
+  const sparse = covered > 0 && totalBuckets > SPARSE_RANGE_FACTOR * covered && totalBuckets - covered >= SPARSE_MIN_EXTRA_BUCKETS
+    ? { range_seconds: Math.round((end - start) / 1000), covered_seconds: Math.round((covered * scan.buckets.ms) / 1000) }
+    : null;
   if (scan.baseline) for (const s of sigs) s.new_since_baseline = !scan.baseline.sigs.has(s.hash);
   const windows = ctx.valid ? detectBursts(scan, sigs) : [];
   for (const s of sigs) classify(s, ctx);
@@ -261,7 +294,7 @@ function analyzeSignatures(sigs, scan) {
       prior_window: { start: iso(w.priorFrom * scan.buckets.ms), end: iso(Math.min(w.start, (w.priorTo + 1) * scan.buckets.ms)) },
     };
   });
-  return { ctx, bursts };
+  return { ctx, bursts, sparse };
 }
 
 // Hosts that logged a fair amount and then stopped well before the log ended.
@@ -303,4 +336,4 @@ function clockOffsets(files) {
   return out;
 }
 
-export { quietHosts, clockOffsets, SEVERITY, newBuckets, addToBuckets, analyzeSignatures, median, MAX_BUCKETS };
+export { noteLineBucket, quietHosts, clockOffsets, SEVERITY, newBuckets, addToBuckets, analyzeSignatures, median, MAX_BUCKETS };
