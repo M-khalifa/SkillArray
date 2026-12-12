@@ -1,0 +1,468 @@
+#!/usr/bin/env node
+// Logbook: writes the change paperwork (commit message, PR text, work-item comment, before/after table, JSON record)
+// for a change reviewed with SkillArray, from files that already exist. Anything it cannot find becomes a "FILL:" line.
+import { promises as fs, statSync, existsSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { loadRun, generatorLine, outcomeOf, evidenceLocations, groupFindings } from './build-report.mjs';
+
+const SCHEMA = 'skillarray-logbook/1';
+const TYPES = ['fix', 'feat', 'refactor', 'docs', 'test', 'chore'];
+const OUTPUTS = ['commit-message.txt', 'pr.md', 'ado-comment.md', 'before-after.md', 'logbook.json'];
+const MAX_FILE_BULLETS = 20;
+
+class UsageError extends Error {}
+
+const USAGE = `Usage: node logbook.mjs --run-dir <review run dir> --out <dir> [--evidence <preflight evidence json>]
+         [--repo <git repo> --base <commit>] [--ticket <id>] [--component <name>] [--type ${TYPES.join('|')}]
+Writes commit-message.txt, pr.md, ado-comment.md, before-after.md and logbook.json into --out (existing files are never overwritten;
+all files are written beside --out first and moved in together, so a failure leaves nothing behind).
+Missing inputs become "FILL:" lines and a warning on stderr (exit 0). A missing --run-dir or unreadable required file exits 2.`;
+
+export function parseArgs(argv) {
+  const args = { runDir: null, evidence: null, repo: null, base: null, ticket: null, component: null, type: null, out: null, help: false };
+  const flags = { '--run-dir': 'runDir', '--evidence': 'evidence', '--repo': 'repo', '--base': 'base', '--ticket': 'ticket', '--component': 'component', '--type': 'type', '--out': 'out' };
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '-h' || argv[i] === '--help') { args.help = true; continue; }
+    const key = flags[argv[i]];
+    if (!key) throw new UsageError(`unknown argument "${argv[i]}"`);
+    const value = argv[++i];
+    if (value === undefined || value.startsWith('--')) throw new UsageError(`${argv[i - 1]} needs a value`);
+    args[key] = value;
+  }
+  if (args.help) return args;
+  if (!args.runDir) throw new UsageError('--run-dir <review run dir> is required');
+  if (!args.out) throw new UsageError('--out <dir> is required');
+  if (args.type && !TYPES.includes(args.type)) throw new UsageError(`--type must be one of ${TYPES.join(', ')}, got "${args.type}"`);
+  if (args.repo && !args.base && !args.evidence) throw new UsageError('--repo needs --base <commit>');
+  return args;
+}
+
+// One line: every control character, line or paragraph separator and run of white space becomes one space.
+const flat = (text) => String(text ?? '').replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, ' ').trim();
+const MARK = '<redacted>';
+const SHAPES = [
+  /\bsk-[A-Za-z0-9_-]{16,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+];
+const KEYED = /\b([A-Za-z0-9_-]*(?:key|token|secret|passw(?:or)?d|pwd)\s*=\s*)(?:"[A-Za-z0-9+/=_-]{16,}"|'[A-Za-z0-9+/=_-]{16,}'|[A-Za-z0-9+/=_-]{16,})/gi;
+export function redact(text) {
+  let out = String(text);
+  for (const re of SHAPES) out = out.replace(re, MARK);
+  return out.replace(KEYED, `$1${MARK}`);
+}
+// NAME=value words in front of a command (also after && ; |) hide their value.
+const ENV_WORD = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|\S*)/;
+export function redactCommand(command) {
+  const parts = String(command).split(/(&&|\|\||;|\|)/);
+  const masked = parts.map((part) => {
+    let rest = part;
+    let out = '';
+    for (let m = ENV_WORD.exec(rest); m; m = ENV_WORD.exec(rest)) {
+      out += `${m[1]}${m[2]}=${MARK}`;
+      rest = rest.slice(m[0].length);
+    }
+    return out + rest;
+  });
+  return redact(masked.join(''));
+}
+
+// Paths: under the repo or the run's target they are shown relative; else the home folder shows as ~.
+let scrubRoots = [];
+const rxEscape = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const slashForms = (dir) => [...new Set([dir, dir.replace(/\\/g, '/'), dir.replace(/\//g, '\\')])];
+const rxFlags = process.platform === 'win32' ? 'gi' : 'g';
+function stripRoot(text, dir) {
+  let out = text;
+  for (const v of slashForms(dir.replace(/[\\/]+$/, ''))) out = out.replace(new RegExp(`${rxEscape(v)}(?:[\\\\/]+|(?![\\w.-]))`, rxFlags), '');
+  return out;
+}
+function swapHome(text) {
+  const home = os.homedir();
+  if (!home) return text;
+  let out = text;
+  for (const v of slashForms(home.replace(/[\\/]+$/, ''))) out = out.replace(new RegExp(`${rxEscape(v)}(?=[\\\\/]|(?![\\w.-]))`, rxFlags), '~');
+  return out;
+}
+const scrubPaths = (text) => swapHome(scrubRoots.reduce((acc, root) => stripRoot(acc, root), text));
+const homeRel = (p) => swapHome(path.resolve(p)).replace(/\\/g, '/');
+// Any evidence or user string for the outputs: one line, no secrets, no machine paths.
+const oneLine = (text) => redact(scrubPaths(flat(text)));
+const oneLineCommand = (text) => redactCommand(scrubPaths(flat(text)));
+
+// A title longer than 100 characters is cut at a word boundary and ends with "...".
+export function cutTitle(text, max = 100) {
+  if (text.length <= max) return text;
+  let room = text.slice(0, max - 3);
+  if (text[max - 3] !== ' ') {
+    const cut = room.lastIndexOf(' ');
+    if (cut > 0) room = room.slice(0, cut);
+  }
+  return `${room.trimEnd()}...`;
+}
+
+// A code span whose fence is longer than any backtick run inside.
+const code = (text) => {
+  const t = String(text);
+  const fence = '`'.repeat(Math.max(0, ...(t.match(/`+/g) ?? []).map((r) => r.length)) + 1);
+  const pad = t.startsWith('`') || t.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${t}${pad}${fence}`;
+};
+const cell = (text) => oneLine(text).replace(/\\(?=\|)/g, '\\\\').replace(/\|/g, '\\|');
+// "<" never reaches markdown raw; the redaction marker is ours.
+const mdOut = (text) => text.replace(/</g, '&lt;').replaceAll('&lt;redacted>', MARK);
+const fill = (what) => `FILL: ${what}`;
+
+async function readJsonFile(file, what) {
+  let text;
+  try {
+    text = await fs.readFile(file, 'utf8');
+  } catch (err) {
+    throw new UsageError(`cannot read ${what} ${file}: ${err.message}`);
+  }
+  try {
+    return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+  } catch (err) {
+    throw new UsageError(`${what} ${file} is not valid JSON: ${err.message}`);
+  }
+}
+
+function gitRaw(repo, args) {
+  return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, maxBuffer: 256 * 1024 * 1024 });
+}
+const git = (repo, args) => gitRaw(repo, args).trim();
+
+// Pass and fail totals a test runner printed (node:test, TAP, pytest); null for a count the output does not show.
+export function testCounts(result) {
+  const out = result?.stdout;
+  const lines = typeof out === 'string' ? out.split(/\r?\n/) : [...(Array.isArray(out?.summary) ? out.summary : []), ...(Array.isArray(out?.tail) ? out.tail : [])];
+  const last = (res) => {
+    let found = null;
+    for (const line of lines) for (const re of res) { const m = re.exec(line); if (m) found = Number(m[1]); }
+    return found;
+  };
+  return { pass: last([/(?:ℹ|#)\s+pass\s+(\d+)/, /\b(\d+)\s+passed\b/, /\b(\d+)\s+passing\b/]), fail: last([/(?:ℹ|#)\s+fail\s+(\d+)/, /\b(\d+)\s+failed\b/, /\b(\d+)\s+failing\b/]) };
+}
+
+export function testLines(evidence) {
+  const tiers = [evidence?.tier2, ...(Array.isArray(evidence?.tier2Repos) ? evidence.tier2Repos : [])].filter((t) => t && Array.isArray(t.results));
+  const lines = [];
+  for (const t of tiers) {
+    for (const r of t.results) {
+      const c = testCounts(r);
+      const parts = [r.timedOut ? `timed out after ${r.timeoutS ?? '?'} s` : `exit ${r.exitCode}`];
+      if (c.pass !== null) parts.push(`${c.pass} passed`);
+      if (c.fail !== null) parts.push(`${c.fail} failed`);
+      lines.push(`${code(oneLineCommand(r.command))}: ${parts.join(', ')}`);
+    }
+  }
+  return lines;
+}
+
+// Changed files against the base commit and the working tree, from NUL-separated git output so names are never quoted;
+// a rename arrives as "add<TAB>del<TAB>" then the old and new name.
+export function parseNumstatZ(raw) {
+  const tok = raw.split('\0');
+  const files = [];
+  for (let i = 0; i < tok.length; i++) {
+    const m = /^(-|\d+)\t(-|\d+)\t([\s\S]*)$/.exec(tok[i]);
+    if (!m) continue;
+    const counts = { added: m[1] === '-' ? null : Number(m[1]), deleted: m[2] === '-' ? null : Number(m[2]) };
+    if (m[3] === '') {
+      const from = tok[++i];
+      files.push({ file: tok[++i], from, ...counts, note: null });
+    } else files.push({ file: m[3], from: null, ...counts, note: null });
+  }
+  return files;
+}
+
+function changedFiles(repo, base, outDir) {
+  const tracked = parseNumstatZ(gitRaw(repo, ['-c', 'core.quotePath=false', 'diff', '--numstat', '-z', '-M', base]));
+  const untracked = gitRaw(repo, ['-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter((f) => f !== '');
+  const top = git(repo, ['rev-parse', '--show-toplevel']);
+  const inOut = (f) => { const rel = path.relative(outDir, path.resolve(top, f)); return !rel.startsWith('..') && !path.isAbsolute(rel); };
+  return [...tracked, ...untracked.filter((f) => !inOut(f)).map((file) => ({ file, from: null, added: null, deleted: null, note: 'new, untracked' }))];
+}
+
+// A file:line in evidence text. A path with spaces is rebuilt from the words before the match when that file exists under the
+// repo or the target; a quoted or backticked path is taken whole.
+function locationIn(text, searchRoots) {
+  const line = flat(text);
+  const quoted = /[`"']([^`"'\n]+?\.[A-Za-z][A-Za-z0-9]{0,5}:\d+)[`"']/.exec(line);
+  if (quoted) return quoted[1];
+  const loc = evidenceLocations([line])[0];
+  if (!loc) return null;
+  const present = (cand) => { const file = cand.replace(/:\d+$/, ''); return path.isAbsolute(file) ? existsSync(file) : searchRoots.some((r) => existsSync(path.resolve(r, file))); };
+  if (present(loc)) return loc;
+  const words = line.slice(0, line.indexOf(loc)).split(' ').filter((w) => w !== '');
+  for (let k = 1; k <= Math.min(8, words.length); k++) {
+    const cand = `${words.slice(-k).join(' ').replace(/^[`"'(]+/, '')} ${loc}`;
+    if (present(cand)) return cand;
+  }
+  return loc;
+}
+const locationOf = (raw, searchRoots) => {
+  for (const group of [raw.evidence, [raw.auditor_check?.evidence], [raw.summary]]) {
+    for (const entry of Array.isArray(group) ? group : []) {
+      const found = locationIn(entry ?? '', searchRoots);
+      if (found) return found;
+    }
+  }
+  return null;
+};
+
+// What the report prints as caveats, from its own model: status, open blockers, ticket verdicts, fixes not re-reviewed.
+export function caveatLines(report) {
+  const groups = groupFindings(report);
+  const lines = [];
+  if (report.status === 'NOT FINAL') lines.push('Review status: NOT FINAL (status, pass counts and cost are unknown or stale).');
+  else if (report.status === 'INCOMPLETE') lines.push('Review status: INCOMPLETE.');
+  const blockers = [...groups.fixNow, ...groups.decide].filter((f) => f.blocker).map((f) => f.id);
+  if (blockers.length > 0) lines.push(`Open blockers: ${blockers.join(', ')} (not fixed and not withdrawn).`);
+  const tickets = report.criteria?.tickets ?? [];
+  for (const t of tickets.some((x) => x.verdict) ? tickets : []) {
+    lines.push(`Ticket ${t.id}: ${t.verdict ?? 'NO VERDICT'}${new Set(Object.values(t.seats ?? {})).size > 1 ? ' (reviewers disagree)' : ''}`);
+  }
+  if (groups.fixed.length > 0) lines.push(`Fixed but not re-reviewed: ${groups.fixed.map((f) => f.id).join(', ')}.`);
+  for (const caveat of report.caveats ?? []) if (!/^Changes made after the reviewed snapshot/.test(caveat)) lines.push(caveat);
+  return lines.map(oneLine);
+}
+
+export async function buildLogbook(args, warn) {
+  const runDir = path.resolve(args.runDir);
+  try {
+    if (!(await fs.stat(runDir)).isDirectory()) throw new Error('not a directory');
+  } catch (err) {
+    throw new UsageError(`--run-dir ${runDir} is not readable: ${err.message}`);
+  }
+  let report;
+  try {
+    report = await loadRun(runDir);
+  } catch (err) {
+    throw new UsageError(`cannot read the review run in ${runDir}: ${err.message}`);
+  }
+  const findingsFile = path.join(runDir, 'phase3', 'findings.json');
+  const notesFile = path.join(runDir, 'phase3', 'report-notes.md');
+  const manifestFile = path.join(runDir, 'manifest.json');
+  let rawById = new Map();
+  try {
+    const doc = JSON.parse(await fs.readFile(findingsFile, 'utf8'));
+    rawById = new Map((Array.isArray(doc.findings) ? doc.findings : []).map((f) => [f.id, f]));
+  } catch (err) {
+    warn(`phase3/findings.json not readable (${err.message}); file:line and failure text fall back to the report titles`);
+  }
+  let evidence = null;
+  if (args.evidence) evidence = await readJsonFile(path.resolve(args.evidence), '--evidence file');
+  else warn('no --evidence file: the test line is a FILL: placeholder');
+
+  const repoDir = args.repo ? path.resolve(args.repo) : null;
+  let targetDir = null;
+  try {
+    const t = JSON.parse(await fs.readFile(path.join(runDir, 'run.json'), 'utf8'))?.targetDir;
+    if (typeof t === 'string' && t !== '') targetDir = path.resolve(t);
+  } catch { /* no run.json: no target folder to show paths against */ }
+  scrubRoots = [repoDir, targetDir].filter(Boolean);
+  const searchRoots = scrubRoots;
+
+  const sources = new Set();
+  const fields = {};
+  const set = (name, value, from, via = null) => {
+    const own = [...new Set((from ?? []).filter((s) => existsSync(s)))];
+    for (const s of own) sources.add(s);
+    fields[name] = { value, source: own.map(homeRel), ...(via ? { via } : {}) };
+    return value;
+  };
+
+  // Fixed and not fixed are the report's own grouping, so a withdrawn or refuted finding is never counted fixed.
+  const groups = groupFindings(report);
+  const fixed = groups.fixed;
+  const fixedIds = new Set(fixed.map((f) => f.id));
+  const outcomeWord = (f) => {
+    if (fixedIds.has(f.id)) return 'fixed';
+    const word = outcomeOf(f.status)?.word ?? null;
+    return word === 'fixed' ? 'withdrawn' : word;
+  };
+  if (!existsFile(notesFile)) warn('phase3/report-notes.md not found: no outcome is recorded, so no finding counts as fixed (record them with review-run outcome)');
+  else if (fixed.length === 0) warn('no finding is marked fixed in phase3/report-notes.md');
+  const outcomeCounts = {};
+  for (const f of report.findings) { const w = outcomeWord(f) ?? 'no outcome recorded'; outcomeCounts[w] = (outcomeCounts[w] ?? 0) + 1; }
+  if (report.status === 'NOT FINAL') warn('the review run is not final (NOT FINAL): the paperwork carries that caveat; run review-run manifest and the report again, then rerun logbook');
+
+  const fullTitle = (f) => oneLine(rawById.get(f.id)?.title?.trim?.() || rawById.get(f.id)?.summary || f.title);
+  const titleOf = (f) => cutTitle(fullTitle(f));
+  const noteOf = (f) => { const o = outcomeOf(f.status); return oneLine(o ? o.reason : f.status ?? ''); };
+
+  // Changed files and commits.
+  const outDir = path.resolve(args.out);
+  let base = args.base ?? evidence?.tier1?.base ?? null;
+  let head = null;
+  let baseCommit = null;
+  let files = null;
+  let filesSource = null;
+  let filesVia = null;
+  if (repoDir) {
+    try {
+      head = git(repoDir, ['rev-parse', 'HEAD']);
+      if (base) baseCommit = git(repoDir, ['rev-parse', '--verify', `${base}^{commit}`]);
+      if (baseCommit) { files = changedFiles(repoDir, baseCommit, outDir); filesVia = `git diff --numstat -z ${baseCommit} (base to working tree) and git ls-files --others --exclude-standard in ${repoDir}`; }
+    } catch (err) {
+      warn(`git failed in ${repoDir}: ${flat(err.stderr || err.message)}`);
+    }
+  } else if (!base) {
+    warn('no --repo and --base: the files come from the evidence file when it lists them');
+  }
+  if (!files && Array.isArray(evidence?.tier1?.changedFiles)) {
+    files = evidence.tier1.changedFiles.map((file) => ({ file, from: null, added: null, deleted: null, note: null }));
+    filesSource = path.resolve(args.evidence);
+    filesVia = 'tier1.changedFiles of the evidence file';
+  }
+  if (!files) warn('no changed-file list found: the file lines are FILL: placeholders');
+  const fileText = (x) => {
+    const name = x.from ? `${oneLine(x.from)} -> ${oneLine(x.file)}` : oneLine(x.file);
+    return `${name}${x.added === null ? '' : ` (+${x.added}/-${x.deleted})`}${x.note ? ` (${x.note})` : ''}`;
+  };
+  const diffRange = baseCommit && files && !filesSource ? { range: `${baseCommit}..working tree`, head: 'working tree', headCommit: head } : null;
+
+  const tests = evidence ? testLines(evidence) : [];
+  const evidenceSrc = args.evidence ? [path.resolve(args.evidence)] : null;
+  if (evidence && tests.length === 0) warn('the evidence file holds no test command result (no --exec was run?)');
+  const testSummary = tests.length > 0 ? tests.join('; ') : fill('test command and result (no evidence file or no command in it)');
+
+  // Subject.
+  const type = args.type ?? fill('type');
+  const component = args.component ? oneLine(args.component) : fill('component');
+  if (!args.type) warn('no --type: FILL: placeholder in the subject');
+  if (!args.component) warn('no --component: FILL: placeholder in the subject');
+  const summary = fixed.length === 1 ? titleOf(fixed[0]) : fixed.length > 1 ? `address ${fixed.length} review findings (${fixed.map((f) => oneLine(f.id)).join(', ')})` : fill('short summary');
+  const subject = set('subject', `${type}(${component}): ${summary}`, fixed.length > 0 ? [findingsFile, notesFile] : null);
+
+  const bullets = [
+    ...fixed.map((f) => `- ${oneLine(f.id)}: ${titleOf(f)}`),
+    ...(files ? files.slice(0, MAX_FILE_BULLETS).map((x) => `- Changed ${fileText(x)}`) : [`- ${fill('list of changed files')}`]),
+    ...(files && files.length > MAX_FILE_BULLETS ? [`- ... and ${files.length - MAX_FILE_BULLETS} more files`] : []),
+  ];
+  if (fixed.length === 0) bullets.unshift(`- ${fill('what changed (no finding is marked fixed)')}`);
+  const commitMessage = set('commit_message', `${subject}\n\n${bullets.join('\n')}\n\nTested with ${fill('simulator | real env')}: ${testSummary}.\n`, [...(fixed.length > 0 ? [findingsFile, notesFile] : []), ...(filesSource ? [filesSource] : []), ...(evidenceSrc ?? [])], filesVia);
+
+  const attribution = generatorLine(report.generator);
+  const c = report.counts;
+  const severityText = [`${c.critical} critical`, `${c.high} high`, `${c.medium} medium`, `${c.low} low`, ...(c.other > 0 ? [`${c.other} other`] : []), ...(c.withdrawn > 0 ? [`${c.withdrawn} withdrawn`] : [])].join(', ');
+  const outcomeText = Object.entries(outcomeCounts).map(([w, n]) => `${n} ${w}`).join(', ') || 'none';
+  const reviewLines = [
+    `- Review status: ${report.status}; ${report.total} finding(s): ${severityText}.`,
+    `- Author outcomes: ${outcomeText}.`,
+    `- ${attribution}`,
+  ];
+  set('review', reviewLines.join('\n'), [findingsFile, manifestFile, notesFile]);
+  const ticket = args.ticket ? oneLine(args.ticket) : fill('work item id (--ticket)');
+  if (!args.ticket) warn('no --ticket: FILL: placeholder in the Work item line');
+  const caveats = caveatLines(report);
+  const caveatBlock = caveats.length > 0 ? caveats.map((l) => `- ${l}`).join('\n') : '';
+
+  const fileList = files ? files.map((x) => `- ${fileText(x)}`).join('\n') || '- (no changed files)' : `- ${fill('list of changed files')}`;
+  const rangeLine = diffRange ? `Diff range: ${diffRange.range} (HEAD ${head})\n\n` : '';
+  const rootCause = fixed.length > 0 ? fixed.map((f) => `- ${oneLine(f.id)}: ${oneLine(rawById.get(f.id)?.summary ?? f.title)}`).join('\n') : `- ${fill('root cause (no finding is marked fixed)')}`;
+  const fixSummary = fixed.length > 0 ? fixed.map((f) => `- ${oneLine(f.id)}: marked fixed by the author${noteOf(f) ? ` (${noteOf(f)})` : ''}.`).join('\n') : `- ${fill('fix summary')}`;
+  const testingBlock = tests.length > 0 ? tests.map((t) => `- ${t}`).join('\n') : `- ${testSummary}`;
+  const prTitle = `${component} - ${summary}`;
+  const pr = mdOut(`# ${prTitle}\n\n## Root cause\n\n${rootCause}\n\n## Fix summary\n\n${fixSummary}\n\n## Testing evidence\n\n${testingBlock}\n\n## Files changed\n\n${rangeLine}${fileList}\n\n## Review\n\n${reviewLines.join('\n')}\n${caveatBlock ? `\n## Caveats\n\n${caveatBlock}\n` : ''}\n## Work item\n\n- ${ticket}\n`);
+  set('pr_title', prTitle, fixed.length > 0 ? [findingsFile, notesFile] : null);
+
+  const ado = mdOut(`**${summary}**\n\n- Fixed: ${fixed.length > 0 ? fixed.map((f) => `${oneLine(f.id)} ${titleOf(f)}`).join('; ') : fill('what was fixed')}\n- Tested: ${testSummary}\n- Review: ${report.status}, ${report.total} finding(s) (${severityText}); outcomes: ${outcomeText}\n${caveatBlock ? `\n**Caveats**\n\n${caveatBlock}\n\n` : ''}- Commit: ${fill('commit link')}\n- PR: ${fill('PR link')}\n`);
+
+  const rows = fixed.map((f) => {
+    const raw = rawById.get(f.id) ?? {};
+    const where = oneLine(locationOf(raw, searchRoots) ?? fill('file:line'));
+    const before = oneLine(raw.summary ?? f.title);
+    const after = `fixed${noteOf(f) ? ` (${noteOf(f)})` : ''}; ${tests.length > 0 ? `tests: ${tests.join('; ')}` : `tests: ${fill('test evidence')}`}`;
+    return { id: oneLine(f.id), where, before, after };
+  });
+  const table = rows.length > 0
+    ? ['| Finding | File:line | Before | After |', '|---|---|---|---|', ...rows.map((r) => `| ${r.id} | ${cell(r.where)} | ${cell(r.before)} | ${cell(r.after)} |`)].join('\n')
+    : `No finding is marked fixed in the run's outcome records; ${fill('rows')}`;
+  const beforeAfter = mdOut(`# Before and after\n\n${table}\n`);
+  set('before_after', rows, rows.length > 0 ? [findingsFile, notesFile, ...(evidenceSrc ?? [])] : null);
+  set('ticket', args.ticket ? oneLine(args.ticket) : null, null);
+  set('tests', tests, evidenceSrc);
+  set('files', files, filesSource ? [filesSource] : null, filesVia);
+  set('attribution', attribution, [manifestFile]);
+  set('caveats', caveats, [findingsFile, manifestFile, notesFile]);
+
+  for (const s of [findingsFile, manifestFile, notesFile]) if (existsSync(s)) sources.add(s);
+  const record = {
+    schema: SCHEMA,
+    homeNote: 'Paths under the user home folder are written with ~; other absolute paths are kept as they are.',
+    runDir: homeRel(runDir),
+    repo: repoDir ? homeRel(repoDir) : null,
+    base: baseCommit ?? base,
+    head: diffRange ? diffRange.head : null,
+    headCommit: head,
+    range: diffRange ? diffRange.range : null,
+    ticket: args.ticket ? oneLine(args.ticket) : null,
+    component: args.component ? oneLine(args.component) : null,
+    type: args.type ?? null,
+    reviewStatus: report.status,
+    fixed: fixed.map((f) => f.id),
+    findings: report.findings.map((f) => ({ id: f.id, severity: f.severity, title: fullTitle(f), outcome: outcomeWord(f) })),
+    fields,
+    sources: [...sources].map(homeRel),
+  };
+  return { files: { 'commit-message.txt': commitMessage, 'pr.md': pr, 'ado-comment.md': ado, 'before-after.md': beforeAfter }, record };
+}
+
+const existsFile = (p) => { try { return statSync(p).isFile(); } catch { return false; } };
+
+// All files go to a folder beside --out first and are moved in one by one; a failure removes what was moved.
+async function writeAll(outDir, all) {
+  const outExisted = existsSync(outDir);
+  const parent = path.dirname(outDir);
+  await fs.mkdir(parent, { recursive: true });
+  const stage = path.join(parent, `.logbook-tmp-${randomUUID()}`);
+  await fs.mkdir(stage);
+  const moved = [];
+  try {
+    for (const [name, text] of Object.entries(all)) await fs.writeFile(path.join(stage, name), text, { encoding: 'utf8', flag: 'wx' });
+    await fs.mkdir(outDir, { recursive: true });
+    for (const name of Object.keys(all)) {
+      const dest = path.join(outDir, name);
+      if (existsFile(dest)) throw new UsageError(`refusing to overwrite ${dest}; choose another --out`);
+      await fs.rename(path.join(stage, name), dest);
+      moved.push(dest);
+    }
+  } catch (err) {
+    for (const f of moved) await fs.rm(f, { force: true });
+    if (!outExisted) await fs.rmdir(outDir).catch(() => {});
+    throw err;
+  } finally {
+    await fs.rm(stage, { recursive: true, force: true });
+  }
+}
+
+export async function main(argv, io = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) }) {
+  try {
+    const args = parseArgs(argv);
+    if (args.help) { io.out(`${USAGE}\n`); return 0; }
+    const outDir = path.resolve(args.out);
+    const existing = OUTPUTS.filter((n) => existsFile(path.join(outDir, n)));
+    if (existing.length > 0) throw new UsageError(`refusing to overwrite ${existing.map((n) => path.join(outDir, n)).join(', ')}; choose another --out`);
+    const warn = (m) => io.err(`logbook: warning: ${m}\n`);
+    const { files, record } = await buildLogbook(args, warn);
+    await writeAll(outDir, { ...files, 'logbook.json': `${JSON.stringify(record, null, 2)}\n` });
+    io.out(`logbook: wrote ${OUTPUTS.join(', ')} in ${outDir}\n`);
+    return 0;
+  } catch (err) {
+    io.err(`logbook: ${err instanceof UsageError ? '' : 'unexpected error: '}${err.message}\n${err instanceof UsageError ? `${USAGE}\n` : ''}`);
+    return 2;
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main(process.argv.slice(2));
+}
