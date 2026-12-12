@@ -316,8 +316,9 @@ const MAC_KEYED_RE = /(?<![A-Za-z0-9_])((?:mac(?:addr(?:ess)?)?|hwaddr|ether)(?:
 const IPV6_RE = /(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})(?:(?![\w:])|(?=:\d{1,5}(?![\w:])))/g;
 const IP_DASH_RE = /(?<![A-Za-z0-9])ip-\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}(?![0-9])/gi;
 const IPV4_RE = /(?<![0-9]|[0-9]\.)(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.[0-9])/g;
-const HOST_RE = /(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,24}(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_])(?!\()/g;
-const URL_HOST_RE = /(?<=\b[a-z][a-z0-9+.-]{1,15}:\/\/(?:[^\s\/@]*@)?)(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,24}(?=[:\/?#\s"')\]]|$)/g;
+const HOST_RE = /(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,24}(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_<])(?!\()/g;
+// scheme://[userinfo@]host[:port][,host[:port]...]: the host list of a URL, one or several hosts.
+const URL_AUTH_RE = /(\b([a-z][a-z0-9+.-]{1,15}):\/\/(?:[^\s\/@]*@)?)([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*(?::\d{1,5})?(?:,[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*(?::\d{1,5})?)*)/g;
 const LOCALHOST_EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@localhost(?![A-Za-z0-9_.-])/g;
 
 const FILE_EXTENSIONS = new Set(('java json log txt cfg conf yaml yml xml html htm bash mjs cjs js jsx ts tsx go rb php cpp hpp ' +
@@ -346,9 +347,30 @@ function hostLike(m) {
   return true;
 }
 
+const CONFIG_FIRST_LABELS = new Set('app application appsettings config settings messages strings translations locale locales i18n lang labels resources logging'.split(' '));
+const ENV_LAST_LABELS = new Set('local dev prod production test staging development default example sample override'.split(' '));
+
+// app.config.local.ini and messages.pt.br.json are config and locale files, not host names.
 function hostFileLike(m) {
   const dot = m.lastIndexOf('.');
-  return hostLike(m) && (KNOWN_TLDS.has(m.slice(dot + 1).toLowerCase()) || m.length - dot === 3);
+  const last = m.slice(dot + 1).toLowerCase();
+  if (CONFIG_FIRST_LABELS.has(m.slice(0, m.indexOf('.')).toLowerCase()) && (ENV_LAST_LABELS.has(last) || last.length === 2)) return false;
+  return hostLike(m) && (KNOWN_TLDS.has(last) || m.length - dot === 3);
+}
+
+const NETWORK_SCHEMES = new Set(('http https ftp ftps sftp ssh ws wss tcp udp amqp amqps redis rediss postgres postgresql mysql mongodb ldap ldaps smtp ' +
+  'smtps imap kafka nats grpc jdbc').split(' '));
+
+// Masks each host of a URL host list: dotted names that look like hosts, and single-label names when
+// the URL has credentials or a network scheme (never localhost). `mark()` returns the replacement text.
+function replaceUrlHosts(pre, scheme, hosts, mark) {
+  const creds = pre.includes('@');
+  return hosts.split(',').map((h) => {
+    const [name, port = ''] = h.split(/(?=:\d)/);
+    const dotted = name.includes('.');
+    const hit = name.toLowerCase() !== 'localhost' && !/^\d+$/.test(name) && (dotted ? creds || hostLike(name) : creds || NETWORK_SCHEMES.has(scheme));
+    return hit ? mark() + port : h;
+  }).join(',');
 }
 
 const VERSION_CUE_RE = /(?<![A-Za-z0-9_])(?:v|ver|version|release|build|rev|revision)\s*[:=]?\s*$|[=<>~!]=\s*$/i;
@@ -383,7 +405,7 @@ const NORMALISERS = [
   [IPV6_RE, (m) => (isIpv6(m) ? '<ip>' : m)],
   [IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? '<ip>' : m)],
   [HOST_FILE_RE, (m) => (hostFileLike(m) ? '<host>' : m)],
-  [URL_HOST_RE, (m) => (hostLike(m) ? '<host>' : m)],
+  [URL_AUTH_RE, (m, pre, scheme, hosts) => pre + replaceUrlHosts(pre, scheme, hosts, () => '<host>')],
   [HOST_RE, (m) => (hostLike(m) ? '<host>' : m)],
   [/(?<![0-9A-Za-z])0x[0-9a-fA-F]+(?![0-9A-Za-z])|(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{8,}(?![0-9A-Za-z])/gi, '<hex>'],
   [/(?:[A-Za-z]:)?(?:[\\/][\w.@+~-]+){3,}/g, (m) => {
@@ -410,24 +432,81 @@ function newMaskCounts() {
   return { email: 0, mac: 0, ipv6: 0, ipv4: 0, hostname: 0, secret: 0, query: 0 };
 }
 
+// A lone word after "key:" is prose (a status or function word, or more words follow it), not a value.
+const PROSE_WORDS = new Set(('a an the is are was were be been not no cannot can could should must may might will would shall needs need needed ' +
+  'required requires invalid missing empty expired expiring disabled enabled incorrect wrong mismatch rejected failed failure unknown unset none null ' +
+  'undefined true false consent policy reset changed updated update hash hashed length check validation authentication authorization scheme auth ' +
+  'credentials header type realm manager rotation rotated too short long weak strong same old accepted denied provided supplied specified found set ' +
+  'used ignored redacted hidden masked encrypted configuration for in of to on at and or but if when while with without').split(' '));
+const SCHEME_WORDS = /^(?:Bearer|Basic|Digest|Token|ApiKey|NTLM|Negotiate)$/i;
+
+function isProse(token, after) {
+  if (!/^[A-Za-z]+$/.test(token)) return false;
+  return PROSE_WORDS.has(token.toLowerCase()) || /^[ \t]+[A-Za-z(]/.test(after);
+}
+
+const KEY_WORDS = String.raw`(?:password|passwd|passphrase|secret(?:[_-]?(?:access[_-]?)?key)?|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credentials?)`;
+const VALUE_ALT = String.raw`\\"(?:[^"\\]|\\(?!"))*\\"|"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s,;&"'}\])]+`;
+const KEY_TAIL = String.raw`(?:\\?["'])?[ \t]*(=>|=|:)[ \t]*)(${VALUE_ALT})`;
+const SECRET_KEY_RE = new RegExp(String.raw`(?<![A-Za-z0-9_.-])([\w.-]*?${KEY_WORDS}${KEY_TAIL}`, 'gi');
+const PWD_KEY_RE = new RegExp(String.raw`(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9]+[_-])?pwd${KEY_TAIL}`, 'gi');
+const SID_KEY_RE = new RegExp(String.raw`(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9]+[_-])?sid${KEY_TAIL}`, 'gi');
+const SESSION_KEY_RE = new RegExp(String.raw`(?<![A-Za-z0-9_.-])((?:sessionid|session_id|jsessionid|phpsessid|sess_id)${KEY_TAIL}`, 'gi');
+const COOKIE_RE = /(?<![A-Za-z0-9_-])((?:Set-Cookie|Cookie|cookies?)(?:\\?["'])?[ \t]*(=>|=|:)[ \t]*)((?:"[^"\n]*"|'[^'\n]*'|[^\s;]+)(?:;[ \t]*[^\s;]+)*)/gi;
+const PATHISH_RE = /^(?:["']?\/|["']?[A-Za-z]:[\\/])/;
+const OPEN_QUOTE_RE = /^\\?["']/;
+
+// Replacer for a "key separator value" hit; null keeps the text. A bare value after ":" is tested for prose.
+function keyed(opts = {}) {
+  return (mark, m, head, sep, value, offset, whole) => {
+    const q = OPEN_QUOTE_RE.exec(value)?.[0] ?? '';
+    const inner = q ? value.replace(OPEN_QUOTE_RE, '').replace(/\\?["']$/, '') : value;
+    if (q === '' && sep === ':') {
+      if (isProse(inner, whole.slice(offset + m.length, offset + m.length + 40))) return null;
+      if (opts.numberOk && /^\d+$/.test(inner)) return null;
+    }
+    if (opts.notPath && PATHISH_RE.test(value)) return null;
+    if (opts.minLen && inner.length < opts.minLen) return null;
+    if (q === '' && /^<(?:masked:secret|secret|n|str|id|uuid|hex)>$/.test(inner)) return null;
+    return `${head}${mark}`;
+  };
+}
+
+// [regex, replacer(mark, match, ...groups, offset, whole)]; the replacer returns the new text or null to leave the match.
 const SECRET_RULES = [
-  [/\b((?:[Bb]earer|[Bb]asic|BEARER|BASIC)\s+)(?=[A-Za-z0-9._~+\/=-]*(?:[0-9=+\/]|[a-z][A-Z])|[A-Za-z0-9._~+\/=-]{16})[A-Za-z0-9._~+\/=-]{8,}/g, '$1'],
-  [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, ''],
-  [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, ''],
-  [/(?<![A-Za-z0-9])(secret(?:[_ -]?(?:access[_ -]?)?key)?\s*[=: ]\s*["']?)[A-Za-z0-9\/+=]{40}(?![A-Za-z0-9\/+=])/gi, '$1'],
-  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, ''],
-  [/(?<![A-Za-z0-9])((?:password|passwd)(?:\s*=\s*|:(?=\S)|\s*:\s*(?=["'])))(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi, '$1'],
-  [/(?<![A-Za-z0-9])(pwd(?:\s*=\s*|:(?=\S)|\s*:\s*(?=["'])))(?!\/|[A-Za-z]:[\\\/])(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi, '$1'],
-  [/(?<![A-Za-z0-9])((?:token|secret|api[_-]?key|apikey|client[_-]?secret|access[_-]?key)\s*=\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi, '$1'],
-  [/(\b[a-z][a-z0-9+.-]{1,15}:\/\/)[^\s\/@:]+:[^\s\/@]+@/g, '$1', '@'],
-  [/\b((?:Set-Cookie|Cookie|cookies?)(?:\s*=\s*|\s*:\s*(?=[^\s;]*=|["'])))[^\s;]+(?:;[ \t]*[^\s;]+)*/gi, '$1'],
-  [/\b((?:sessionid|session_id|jsessionid|phpsessid)\s*=\s*)[^\s;,&"']+/gi, '$1'],
+  [/(?<![A-Za-z0-9_-])((?:Proxy-)?Authorization(?:\\?["'])?[ \t]*[:=][ \t]*(?:(?:Bearer|Basic|Digest|Token|ApiKey|NTLM|Negotiate)[ \t]+)?)("[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi,
+    (mark, m, head, value) => (SCHEME_WORDS.test(value) || /^<(?:masked:)?secret>$/.test(value) ? null : `${head}${mark}`)],
+  [/(?<![A-Za-z0-9_])((?:Bearer|Basic)[ \t]+)([A-Za-z0-9._~+\/=-]{6,})/gi,
+    (mark, m, head, tok, offset, whole) => (isProse(tok, whole.slice(offset + m.length, offset + m.length + 40)) ? null : `${head}${mark}`)],
+  [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, (mark) => mark],
+  [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, (mark) => mark],
+  [/(?<![A-Za-z0-9])(secret(?:[_ -]?(?:access[_ -]?)?key)?\s*[=: ]\s*["']?)[A-Za-z0-9\/+=]{40}(?![A-Za-z0-9\/+=])/gi, (mark, m, head) => `${head}${mark}`],
+  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, (mark) => mark],
+  [SECRET_KEY_RE, keyed()],
+  [PWD_KEY_RE, keyed({ notPath: true })],
+  [SID_KEY_RE, keyed({ minLen: 8 })],
+  [SESSION_KEY_RE, keyed()],
+  [COOKIE_RE, keyed({ numberOk: true })],
+  [/(\b[a-z][a-z0-9+.-]{1,15}:\/\/)[^\s\/@:]*:[^\s\/]+@/g, (mark, m, head) => `${head}${mark}@`],
 ];
+
+// Applies every rule once, in order; `mark` replaces a secret and `onHit` is called per replacement.
+function applySecretRules(text, mark, onHit) {
+  let s = text;
+  for (const [re, fn] of SECRET_RULES) {
+    s = s.replace(re, (...a) => {
+      const r = fn(mark, ...a);
+      if (r === null) return a[0];
+      onHit();
+      return r;
+    });
+  }
+  return s;
+}
+
 // Signature text is built from digits-normalised text, so secrets must go before normalisation.
 function redactSecrets(text) {
-  let s = text;
-  for (const [re, keep, tail = ''] of SECRET_RULES) s = s.replace(re, (m, g1) => `${keep === '' ? '' : g1}<secret>${tail}`);
-  return s;
+  return applySecretRules(text, '<secret>', () => {});
 }
 
 const QUERY_RE = /\b((?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+[^\s?"]*)\?[^\s"]*/g;
@@ -439,12 +518,9 @@ function maskText(text, counts, { hosts = true } = {}) {
     return `<masked:${kind}>`;
   };
   let s = String(text);
-  for (const [re, keep, tail = ''] of SECRET_RULES) {
-    s = s.replace(re, (m, g1) => {
-      counts.secret += 1;
-      return `${keep === '' ? '' : g1}<masked:secret>${tail}`;
-    });
-  }
+  s = applySecretRules(s, '<masked:secret>', () => {
+    counts.secret += 1;
+  });
   s = s.replace(QUERY_RE, (m, head) => {
     counts.query += 1;
     return `${head}?<masked:query>`;
@@ -459,7 +535,7 @@ function maskText(text, counts, { hosts = true } = {}) {
   s = s.replace(MAC_RE, hit('mac')).replace(MAC_DOT_RE, hit('mac'));
   s = s.replace(IPV6_RE, (m) => (isIpv6(m) ? hit('ipv6')() : m));
   s = s.replace(IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? hit('ipv4')() : m));
-  s = s.replace(URL_HOST_RE, hit('hostname'));
+  s = s.replace(URL_AUTH_RE, (m, pre, scheme, hosts) => pre + replaceUrlHosts(pre, scheme, hosts, hit('hostname')));
   if (hosts) {
     s = s.replace(HOST_FILE_RE, (m) => (hostFileLike(m) ? hit('hostname')() : m));
     s = s.replace(HOST_RE, (m) => (hostLike(m) ? hit('hostname')() : m));
