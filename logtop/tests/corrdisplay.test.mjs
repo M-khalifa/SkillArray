@@ -43,3 +43,16 @@ test('matched_files are host-masked', async () => {
     assert.deepEqual(c.matched_files, ['srv/<masked:hostname>.log', 'src/app.py', 'etc/<masked:hostname>.conf']);
   });
 });
+
+test('--repo path: host-shaped parts are masked and an absolute path outside home shows as <path>/name', async () => {
+  await withDir(async (dir) => {
+    const outside = path.join(path.parse(os.homedir()).root, 'srv', 'db01.corp.example.com', 'repo');
+    assert.equal((await digestWith(dir, outside)).correlation.repo, '<path>/repo');
+    const inHome = path.join(os.homedir(), 'db01.corp.example.com', 'repo');
+    if (path.relative(process.cwd(), inHome).startsWith('..')) {
+      assert.equal((await digestWith(dir, inHome)).correlation.repo, '~/<masked:hostname>/repo');
+    }
+    assert.equal((await digestWith(dir, path.resolve('db01.corp.example.com'))).correlation.repo, '<masked:hostname>');
+    assert.equal((await digestWith(dir, outside, { mask: false })).correlation.repo, outside);
+  });
+});

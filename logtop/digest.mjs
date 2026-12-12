@@ -1166,7 +1166,7 @@ function buildViews(signatures, withBaseline) {
   return views;
 }
 
-// Relative to the working folder when inside it, else with ~ for the home folder.
+// Relative to the working folder when inside it, with ~ for the home folder, else <path>/name.
 function displayRepo(repo) {
   const abs = path.resolve(repo);
   const rel = path.relative(process.cwd(), abs);
@@ -1174,7 +1174,7 @@ function displayRepo(repo) {
   const home = os.homedir();
   const fromHome = path.relative(home, abs);
   if (!fromHome.startsWith('..') && !path.isAbsolute(fromHome)) return `~${fromHome === '' ? '' : `/${fromHome.split(path.sep).join('/')}`}`;
-  return abs;
+  return `<path>/${path.basename(abs)}`;
 }
 
 function finalizeDigest(raw, correlation = null) {
@@ -1297,7 +1297,7 @@ function finalizeDigest(raw, correlation = null) {
       resolved_total: resolved.length,
     };
   }
-  if (correlation) digest.correlation = { ...correlation.info, repo: on ? displayRepo(correlation.info.repo) : correlation.info.repo };
+  if (correlation) digest.correlation = { ...correlation.info, repo: on ? m(displayRepo(correlation.info.repo)) : correlation.info.repo };
   return digest;
 }
 

@@ -73,7 +73,7 @@ still works. Removing or retyping a field would make it `/2`.
   `sample_truncated_lines`, `frames[]` (file, line, function), `source_files`,
   `functions`, `logs`, and with `--repo` `candidates[]`.
 - `candidate`: `sha`, `author_time`, `subject`, `matched_files`, `reason`.
-- `correlation` (with `--repo`): `repo` (relative to the working folder, or with `~` for the home folder; as given with `--no-mask`), window `since`/`until`, `commits_considered`, `note`. `matched_files` are host-masked.
+- `correlation` (with `--repo`): `repo` (relative to the working folder, or with `~` for the home folder, else `<path>/name`; host-shaped parts masked; as given with `--no-mask`), window `since`/`until`, `commits_considered`, `note`. `matched_files` are host-masked.
 
 ## Ranking
 
