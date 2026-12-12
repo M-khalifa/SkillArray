@@ -7,6 +7,7 @@ import { createReadStream } from 'node:fs';
 import { stat, writeFile, mkdir, readFile, open } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { createGunzip } from 'node:zlib';
+import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
@@ -1047,6 +1048,17 @@ function buildViews(signatures, withBaseline) {
   return views;
 }
 
+// Relative to the working folder when inside it, else with ~ for the home folder.
+function displayRepo(repo) {
+  const abs = path.resolve(repo);
+  const rel = path.relative(process.cwd(), abs);
+  if (!rel.startsWith('..') && !path.isAbsolute(rel)) return rel === '' ? '.' : rel.split(path.sep).join('/');
+  const home = os.homedir();
+  const fromHome = path.relative(home, abs);
+  if (!fromHome.startsWith('..') && !path.isAbsolute(fromHome)) return `~${fromHome === '' ? '' : `/${fromHome.split(path.sep).join('/')}`}`;
+  return abs;
+}
+
 function finalizeDigest(raw, correlation = null) {
   const counts = newMaskCounts();
   const on = raw.opts.mask;
@@ -1092,7 +1104,7 @@ function finalizeDigest(raw, correlation = null) {
     if (raw.baseline) out.vs_baseline = baselineStatus(s, raw);
     if (correlation) {
       out.candidates = (correlation.candidates[s.id] ?? []).map((c) => ({
-        ...c, subject: m(c.subject), matched_files: c.matched_files.map(code),
+        ...c, subject: m(c.subject), matched_files: c.matched_files.map(m),
       }));
     }
     if (s.affected_ids && s.affected_ids.implausible) idWarnings.push({ type: 'id-list-large', signature: s.id, total: s.affected_ids.total, known_ids: raw.knownIds });
@@ -1160,7 +1172,7 @@ function finalizeDigest(raw, correlation = null) {
       resolved_total: resolved.length,
     };
   }
-  if (correlation) digest.correlation = correlation.info;
+  if (correlation) digest.correlation = { ...correlation.info, repo: on ? displayRepo(correlation.info.repo) : correlation.info.repo };
   return digest;
 }
 
