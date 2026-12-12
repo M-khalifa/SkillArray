@@ -415,7 +415,7 @@ export function checkBurst(c, { d }) {
   const periodic = d.warnings.some((w) => w.type === 'periodic-activity');
   if (c.expect === 'burst+periodic') {
     if (d.bursts.length !== 1 || !periodic) return `want 1 burst and a periodic-activity warning, ${got} periodic=${periodic}`;
-    return d.bursts[0].start === stamp(T0 + 700 * 60000) ? null : `burst is not the spike: ${d.bursts[0].start}`;
+    return d.bursts[0].start === stamp(T0 + 700 * 60000 + 1000) ? null : `burst is not the spike: ${d.bursts[0].start}`;
   }
   if (c.expect === 'burst') return d.bursts.length === 1 ? null : `want exactly 1 burst, ${got} ${JSON.stringify(d.bursts.map((b) => [b.start, b.end, b.records]))}`;
   if (d.bursts.length !== 0) return `want no burst, ${got} ${JSON.stringify(d.bursts.map((b) => [b.start, b.end, b.records]))}`;

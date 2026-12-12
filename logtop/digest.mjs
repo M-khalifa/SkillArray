@@ -432,17 +432,16 @@ function newMaskCounts() {
   return { email: 0, mac: 0, ipv6: 0, ipv4: 0, hostname: 0, secret: 0, query: 0 };
 }
 
-// A lone word after "key:" is prose (a status or function word, or more words follow it), not a value.
+// A lone word after "key:" or after Bearer/Basic is prose only when it is a status or filler word; any other word is the value.
 const PROSE_WORDS = new Set(('a an the is are was were be been not no cannot can could should must may might will would shall needs need needed ' +
   'required requires invalid missing empty expired expiring disabled enabled incorrect wrong mismatch rejected failed failure unknown unset none null ' +
   'undefined true false consent policy reset changed updated update hash hashed length check validation authentication authorization scheme auth ' +
   'credentials header type realm manager rotation rotated too short long weak strong same old accepted denied provided supplied specified found set ' +
-  'used ignored redacted hidden masked encrypted configuration for in of to on at and or but if when while with without').split(' '));
+  'used ignored redacted hidden masked encrypted configuration token realm for in of to on at and or but if when while with without').split(' '));
 const SCHEME_WORDS = /^(?:Bearer|Basic|Digest|Token|ApiKey|NTLM|Negotiate)$/i;
 
-function isProse(token, after) {
-  if (!/^[A-Za-z]+$/.test(token)) return false;
-  return PROSE_WORDS.has(token.toLowerCase()) || /^[ \t]+[A-Za-z(]/.test(after);
+function isProse(token) {
+  return /^[A-Za-z]+$/.test(token) && PROSE_WORDS.has(token.toLowerCase());
 }
 
 const KEY_WORDS = String.raw`(?:password|passwd|passphrase|secret(?:[_-]?(?:access[_-]?)?key)?|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credentials?)`;
@@ -458,11 +457,11 @@ const OPEN_QUOTE_RE = /^\\?["']/;
 
 // Replacer for a "key separator value" hit; null keeps the text. A bare value after ":" is tested for prose.
 function keyed(opts = {}) {
-  return (mark, m, head, sep, value, offset, whole) => {
+  return (mark, m, head, sep, value) => {
     const q = OPEN_QUOTE_RE.exec(value)?.[0] ?? '';
     const inner = q ? value.replace(OPEN_QUOTE_RE, '').replace(/\\?["']$/, '') : value;
     if (q === '' && sep === ':') {
-      if (isProse(inner, whole.slice(offset + m.length, offset + m.length + 40))) return null;
+      if (isProse(inner)) return null;
       if (opts.numberOk && /^\d+$/.test(inner)) return null;
     }
     if (opts.notPath && PATHISH_RE.test(value)) return null;
@@ -477,7 +476,7 @@ const SECRET_RULES = [
   [/(?<![A-Za-z0-9_-])((?:Proxy-)?Authorization(?:\\?["'])?[ \t]*[:=][ \t]*(?:(?:Bearer|Basic|Digest|Token|ApiKey|NTLM|Negotiate)[ \t]+)?)("[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi,
     (mark, m, head, value) => (SCHEME_WORDS.test(value) || /^<(?:masked:)?secret>$/.test(value) ? null : `${head}${mark}`)],
   [/(?<![A-Za-z0-9_])((?:Bearer|Basic)[ \t]+)([A-Za-z0-9._~+\/=-]{6,})/gi,
-    (mark, m, head, tok, offset, whole) => (isProse(tok, whole.slice(offset + m.length, offset + m.length + 40)) ? null : `${head}${mark}`)],
+    (mark, m, head, tok) => (isProse(tok) ? null : `${head}${mark}`)],
   [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, (mark) => mark],
   [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, (mark) => mark],
   [/(?<![A-Za-z0-9])(secret(?:[_ -]?(?:access[_ -]?)?key)?\s*[=: ]\s*["']?)[A-Za-z0-9\/+=]{40}(?![A-Za-z0-9\/+=])/gi, (mark, m, head) => `${head}${mark}`],

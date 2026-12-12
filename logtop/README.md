@@ -159,7 +159,7 @@ The nominal span (first to last line) can be far longer than the observed time (
 A window is reported as a burst only when: at least 30 minutes of observed quiet time remain outside the windows; the windows together are
 at most 20% of observed time (a long error period is an outage, not a burst); and they are not 3 or more windows of similar length (within 2x) at regular spacing
 (within 1.5x), which is a schedule such as a nightly batch or an hourly job. If the quiet time is too short the digest adds an
-`insufficient-baseline` warning instead of a burst; a schedule adds `periodic-activity`. Limit: a schedule plus one real spike in the same log is not separated (the windows are all kept). Each window is compared with the window of equal length just before it
+`insufficient-baseline` warning instead of a burst; a schedule adds `periodic-activity`. When a schedule and a spike share a log, a window with 3x the typical record count of the windows stays a burst and the rest are reported as `periodic-activity`. Limit: a spike under 3x the typical window is kept as part of the schedule check, and an irregular schedule is not recognised (its windows stay bursts). Each window is compared with the window of equal length just before it
 (never before the log starts): `rose` = 3+ records and at least 3x the earlier count;
 `fell_silent` = 3+ records before and none during. A signature with 3+ records in a burst,
 and at least half of its records there, gets the `burst` reason. Up to 20 bursts, largest first
@@ -197,15 +197,14 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
   (`DB_PASSWORD`, `PGPASSWORD`, `client_secret`, `refresh_token`, `X-Api-Key`, `AWS_SECRET_ACCESS_KEY`), also `pwd` (not a path),
   `sid` (value of 8+ characters), `sessionid`/`session_id`/`jsessionid`/`phpsessid`, `Cookie`/`Set-Cookie`/`cookie`, `Authorization`.
   Separators `=`, `:` and `=>`; values bare, in single or double quotes, or JSON text escaped inside a JSON string; JSON and
-  JSON-lines at any depth. After `=` or `=>` the value is always masked. After `:` a lone word is kept only when it is a status or
-  filler word (`password: must contain 8`, `cookies: 3 rejected`, `password: is required`) or more words follow it; any other value is masked.
-  Also `Bearer`/`Basic` tokens in any letter case (a plain word right after them is masked unless words follow it: `Basic authentication failed`
+  JSON-lines at any depth. After `=` or `=>` the value is always masked. After `:` the value is masked unless its first word is a status or
+  filler word from a fixed list (`password: must contain 8`, `password: is required`, `token: expired`, `cookies: 3 rejected`); any other word is the value, even when more words follow (`password: opensesame for admin`).
+  Also `Bearer`/`Basic` tokens in any letter case (the next token is masked unless it is a known non-credential word: `Basic authentication failed`
   stays; after `Authorization:` it is always masked), JWTs (`eyJ...`), AWS key ids (`AKIA`/`ASIA`), `ghp_`-style GitHub tokens,
   `scheme://user:pass@` credentials (also an empty user, or an `@` inside the password), and query strings in request lines
   (`GET /path?<masked:query>`). URL hosts are masked for every host of `scheme://u:p@h1,h2:port/`, and single-label hosts when the URL
   has credentials or a network scheme (not `localhost`). Signature messages redact the same secrets as `<secret>`.
-- Known secret limits: a password written as a plain word followed by more words (`password: opensesame for admin`, `Bearer abcdefghij for user`)
-  is read as prose and stays; `password: <status word>` stays; an `&` ends an unquoted value (`passwd=a&b` masks `a`); a secret with no key
+- Known secret limits: a password that is itself a stop-list word (`password: required`) stays; an `&` ends an unquoted value (`passwd=a&b` masks `a`); a secret with no key
   (a bare token on its own, an id such as `request_id=...`, `user_id=...`) is not masked: ids are listed on purpose. Basic-auth user names in
   `user@host` form without a password are not masked.
 - A four-part dotted number is an IPv4 address unless an octet is above 255, a version word or operator sits right before

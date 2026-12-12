@@ -34,6 +34,7 @@ const BURST_MIN_BASELINE_MS = 1800000;
 const PERIODIC_MIN_WINDOWS = 3;
 const PERIODIC_SPACING_RATIO = 1.5;
 const PERIODIC_DURATION_RATIO = 2;
+const BURST_SPIKE_FACTOR = 3;
 const SPARSE_RANGE_FACTOR = 4;
 const SPARSE_MIN_EXTRA_BUCKETS = 60;
 const MAX_IDS_LISTED = 150;
@@ -157,15 +158,27 @@ function isPeriodic(windows) {
 function vetWindows(scan, windows) {
   if (windows.length === 0) return windows;
   const b = scan.buckets;
-  const winBuckets = windows.reduce((n, w) => n + w.to - w.from + 1, 0);
-  const baseline = scan.covered - winBuckets;
+  const allBuckets = windows.reduce((n, w) => n + w.to - w.from + 1, 0);
   const minBase = Math.max(2, Math.ceil(BURST_MIN_BASELINE_MS / b.ms));
   const seconds = (n) => Math.round((n * b.ms) / 1000);
-  if (isPeriodic(windows)) {
-    const gaps = windows.slice(1).map((w, i) => w.from - windows[i].from);
-    scan.burstSuppressed = { type: 'periodic-activity', windows: windows.length, period_seconds: seconds(median(gaps)) };
-    return [];
+  const records = (w) => {
+    let n = 0;
+    for (let k = w.from; k <= w.to; k++) n += b.global.get(k)?.n ?? 0;
+    return n;
+  };
+  // A schedule is set aside; a window with BURST_SPIKE_FACTOR times the typical record count stays a candidate.
+  const typical = median(windows.map(records));
+  const spikes = windows.filter((w) => records(w) >= BURST_SPIKE_FACTOR * typical);
+  const series = windows.filter((w) => !spikes.includes(w));
+  const schedule = isPeriodic(windows) ? windows : isPeriodic(series) ? series : null;
+  if (schedule) {
+    const gaps = schedule.slice(1).map((w, i) => w.from - schedule[i].from);
+    scan.burstSuppressed = { type: 'periodic-activity', windows: schedule.length, period_seconds: seconds(median(gaps)) };
+    windows = schedule === windows ? [] : spikes;
+    if (windows.length === 0) return [];
   }
+  const winBuckets = windows.reduce((n, w) => n + w.to - w.from + 1, 0);
+  const baseline = scan.covered - allBuckets;
   if (baseline < minBase) {
     scan.burstSuppressed = {
       type: 'insufficient-baseline', candidate_windows: windows.length, range_seconds: Math.round((scan.lineRange.end - scan.lineRange.start) / 1000),
