@@ -18,7 +18,8 @@ dependencies (Node 22+). A later step hands the digest to a SkillArray review.
 ```
 node logtop/digest.mjs --log app.log [--log other.log] --out digest.json \
   [--md digest.md] [--repo <git repo> [--since <ISO time or commit>]] \
-  [--max-signatures 200] [--max-sample-lines 20] [--year 2025] [--no-mask]
+  [--max-signatures 200] [--max-sample-lines 20] [--year 2025] [--no-mask] \
+  [--time-budget 540]
 ```
 
 Exit 0 ok, 1 runtime error (unreadable log, a directory as `--log`, not a git repo, bad
@@ -27,7 +28,9 @@ Exit 0 ok, 1 runtime error (unreadable log, a directory as `--log`, not a git re
 ## Output (`logtop-digest/1`)
 
 - `logs[]`: file (masked basename), lines, records, no-timestamp and truncated lines.
-- `warnings[]`: `line-truncated` (lines cut at 2000 chars), `unknown-zone` (e.g. CET).
+- `warnings[]`: `line-truncated` (lines cut at 2000 chars; JSON lines at 32k), `unknown-zone` (e.g. CET),
+  `low-parsed-share`, `read-error`, `time-budget`, `file-skipped`, `signatures-capped`,
+  `hosts-capped`, `ids-capped`, `bucket-coarsened`, `id-list-large`.
 - `totals`, `options`, `masking` (`enabled`, per-kind counts, `total`).
 - `truncation`: `max_signatures`, `max_sample_lines`, `dropped_signatures`
   (lower bound when the tracker is full), `dropped_occurrences`, `sample_lines_omitted`.
@@ -140,6 +143,12 @@ review the digest before sharing it. Fixtures are synthetic (`example.com`,
 
 ## Limits
 
+- Time budget: `--time-budget` (default 540 s). When it runs out the current file stops at the
+  next 64 KB read, later files are skipped, and `time-budget` / `file-skipped` warnings give
+  lines read, `bytes_read`, `bytes_total` and `unread_bytes` (compressed bytes for `.gz`).
+  The first file always gets its first read.
+- Caps, each reported as a warning when hit: 200 signatures, 20,000 hosts tracked, 200,000
+  ids tracked, 2,000 occupied time buckets (the bucket width doubles).
 - Signatures keep the first 200 seen (configurable); later new ones are only counted.
 - Samples come from the first occurrence: first lines, an "omitted" marker, last 5 lines.
   Output lines are cut at 500 characters (after masking).

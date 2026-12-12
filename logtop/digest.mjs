@@ -23,6 +23,7 @@ const MAX_RAW_LINE_CHARS = 2000;
 const MAX_FRAMES_PER_RECORD = 100;
 const MAX_LIST = 20;
 const MAX_DROPPED_TRACKED = 10000;
+const DEFAULT_TIME_BUDGET_MS = 540000;
 const MAX_IDS_PER_FILE = 50000;
 const MAX_IDS_TRACKED = 200000;
 const MAX_ID_RECS_PER_SIG = 5000;
@@ -39,7 +40,7 @@ function printUsageAndExit(code) {
   process.stderr.write(
     `Usage: node logtop/digest.mjs --log <file> [--log <file>...] --out <digest.json>\n` +
       `  [--md <digest.md>] [--repo <git repo> [--since <ISO time or commit>]]\n` +
-      `  [--max-signatures N] [--max-sample-lines N] [--year YYYY] [--no-mask]\n\n` +
+      `  [--max-signatures N] [--max-sample-lines N] [--year YYYY] [--no-mask] [--time-budget SECONDS]\n\n` +
       `--log: a log file; repeat for several. Read line by line, never loaded whole.\n` +
       `--out: digest JSON path (parent folders are created).\n` +
       `--md: also write a Markdown version.\n` +
@@ -47,6 +48,7 @@ function printUsageAndExit(code) {
       `--max-signatures: default ${DEFAULT_MAX_SIGNATURES}. --max-sample-lines: default ${DEFAULT_MAX_SAMPLE_LINES}.\n` +
       `--year: year for syslog timestamps (no year in the line). Default: the log file's modified year.\n` +
       `--no-mask: keep IP/MAC/email/hostname values (masking is on by default).\n` +
+      `--time-budget: stop reading after this many seconds (default ${DEFAULT_TIME_BUDGET_MS / 1000}); the unread rest is reported in warnings.\n` +
       `Timestamps without a zone are read as UTC.\n`
   );
   process.exit(code);
@@ -56,6 +58,7 @@ function parseArgs(argv) {
   const args = {
     logs: [], out: null, md: null, repo: null, since: null, mask: true,
     maxSignatures: DEFAULT_MAX_SIGNATURES, maxSampleLines: DEFAULT_MAX_SAMPLE_LINES, year: null,
+    timeBudgetMs: DEFAULT_TIME_BUDGET_MS,
   };
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
@@ -78,6 +81,7 @@ function parseArgs(argv) {
     else if (tok === '--max-signatures') args.maxSignatures = takeInt(1);
     else if (tok === '--max-sample-lines') args.maxSampleLines = takeInt(1);
     else if (tok === '--year') args.year = takeInt(1970);
+    else if (tok === '--time-budget') args.timeBudgetMs = takeInt(1) * 1000;
     else if (tok === '-h' || tok === '--help') printUsageAndExit(0);
     else throw new DigestError(`unrecognized argument: ${tok}`);
   }
@@ -463,7 +467,7 @@ function commitRecord(state, rec, fileStat) {
 // Remembers every id seen (for the share check) and, with several logs, its first-seen time per file.
 function trackIds(state, fileStat, line, ms) {
   for (const id of extractIds(line)) {
-    if (state.allIds.size < MAX_IDS_TRACKED) state.allIds.add(id);
+    if (state.allIds.size < state.opts.maxIds) state.allIds.add(id);
     else state.idsCapped = true;
     if (state.multiFile && ms !== null && !fileStat.ids.has(id) && fileStat.ids.size < MAX_IDS_PER_FILE) fileStat.ids.set(id, ms);
   }
@@ -501,7 +505,7 @@ function noteLine(state, ms, host) {
     h.lines += 1;
     if (ms > h.last) h.last = ms;
     if (ms < h.first) h.first = ms;
-  } else if (state.hostStats.size < MAX_HOSTS_TRACKED) state.hostStats.set(host, { first: ms, last: ms, lines: 1 });
+  } else if (state.hostStats.size < state.opts.maxHosts) state.hostStats.set(host, { first: ms, last: ms, lines: 1 });
   else state.hostsCapped = true;
 }
 
@@ -529,11 +533,15 @@ async function* openContent(file, ctx) {
     raw.on('error', (e) => src.destroy(e));
     raw.pipe(src);
   }
-  for await (const chunk of src) {
+  try {
+    for await (const chunk of src) {
+      ctx.bytesRead = raw.bytesRead;
+      yield chunk;
+    }
     ctx.bytesRead = raw.bytesRead;
-    yield chunk;
+  } finally {
+    raw.destroy();
   }
-  ctx.bytesRead = raw.bytesRead;
 }
 
 // Yields arrays of lines. A line longer than MAX_RAW_LINE_CHARS is cut while streaming
@@ -593,13 +601,18 @@ async function* readLineBatches(file, ctx) {
   if (partial !== '' || cut) yield [finishLine()];
 }
 
-async function scanFile(state, file, year) {
+async function scanFile(state, file, year, size) {
   const cap = state.opts.maxSampleLines;
   const fileStat = {
     file, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0, unknown_zones: [],
     parsed_lines: 0, unparsed_lines: 0, unparsed_samples: [], read_error: null, ids: new Map(),
+    budget_stop: null, skipped: null,
   };
   state.logs.push(fileStat);
+  if (state.logs.length > 1 && Date.now() >= state.deadline) {
+    fileStat.skipped = 'time-budget';
+    return;
+  }
   const ctx = { truncatedLines: 0 };
   let cur = null;
   const flush = () => {
@@ -690,6 +703,10 @@ async function scanFile(state, file, year) {
         } else if (bareExc) cur.exc = line.trim();
       }
     }
+    if (Date.now() >= state.deadline && ctx.bytesRead < size) {
+      fileStat.budget_stop = { lines_read: fileStat.lines, bytes_read: ctx.bytesRead, bytes_total: size };
+      break;
+    }
   }
   } catch (err) {
     if (!/^Z_|ERR_/.test(String(err.code ?? '')) && !/zlib|gzip|unexpected end/i.test(String(err.message))) throw err;
@@ -715,8 +732,12 @@ async function scanLogs(files, options = {}) {
     maxSampleLines: options.maxSampleLines ?? DEFAULT_MAX_SAMPLE_LINES,
     year: options.year ?? null,
     mask: options.mask !== false,
+    timeBudgetMs: options.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS,
+    maxHosts: options.maxHosts ?? MAX_HOSTS_TRACKED,
+    maxIds: options.maxIds ?? MAX_IDS_TRACKED,
   };
   const state = newState(opts);
+  state.deadline = Date.now() + opts.timeBudgetMs;
   state.multiFile = files.length > 1;
   for (const file of files) {
     let st;
@@ -726,7 +747,7 @@ async function scanLogs(files, options = {}) {
       throw new DigestError(`cannot read log file: ${file}`);
     }
     if (st.isDirectory()) throw new DigestError(`--log needs a file, not a directory: ${file}`);
-    await scanFile(state, file, await yearFor(file, opts.year));
+    await scanFile(state, file, await yearFor(file, opts.year), st.size);
   }
   const sigs = [...state.sigs.values()];
   const { bursts } = analyzeSignatures(sigs, state);
@@ -738,6 +759,9 @@ async function scanLogs(files, options = {}) {
     bursts,
     hosts: { known: state.hostStats.size, capped: state.hostsCapped, quiet: quietHosts(state) },
     knownIds: state.allIds.size,
+    idsCapped: state.idsCapped,
+    bucketCoarsened: state.buckets.coarsened,
+    bucketSeconds: state.buckets.ms / 1000,
     clockOffsets: state.multiFile ? clockOffsets(state.logs) : [],
     signatures: sigs,
     totals: {
@@ -814,6 +838,8 @@ function finalizeDigest(raw, correlation = null) {
     const share = seen === 0 ? null : Math.round((l.parsed_lines / seen) * 10000) / 10000;
     const shareOk = share === null || share >= PARSED_SHARE_MIN;
     if (!shareOk) warnings.push({ type: 'low-parsed-share', file, parsed_share: share, unparsed_lines: l.unparsed_lines, min: PARSED_SHARE_MIN });
+    if (l.skipped) warnings.push({ type: 'file-skipped', file, reason: l.skipped });
+    if (l.budget_stop) warnings.push({ type: 'time-budget', file, ...l.budget_stop, unread_bytes: l.budget_stop.bytes_total - l.budget_stop.bytes_read });
     if (l.read_error) warnings.push({ type: 'read-error', file, message: l.read_error });
     return {
       file, lines: l.lines, records: l.records, no_timestamp_records: l.no_timestamp_records,
@@ -828,6 +854,7 @@ function finalizeDigest(raw, correlation = null) {
       max_signatures: raw.opts.maxSignatures,
       max_sample_lines: raw.opts.maxSampleLines,
       mask: raw.opts.mask,
+      time_budget_seconds: raw.opts.timeBudgetMs / 1000,
     },
     logs,
     totals: raw.totals,
@@ -839,6 +866,13 @@ function finalizeDigest(raw, correlation = null) {
     clock_offsets: raw.clockOffsets.map((c) => ({ ...c, files: c.files.map(logName) })),
     signatures,
   };
+  const t = raw.truncation;
+  if (t.dropped_occurrences > 0) {
+    warnings.push({ type: 'signatures-capped', max_signatures: t.max_signatures, dropped_signatures: t.dropped_signatures, dropped_signatures_is_lower_bound: t.dropped_signatures_is_lower_bound, dropped_occurrences: t.dropped_occurrences });
+  }
+  if (raw.hosts.capped) warnings.push({ type: 'hosts-capped', max_hosts: raw.opts.maxHosts });
+  if (raw.idsCapped) warnings.push({ type: 'ids-capped', max_ids: raw.opts.maxIds });
+  if (raw.bucketCoarsened > 0) warnings.push({ type: 'bucket-coarsened', bucket_seconds: raw.bucketSeconds });
   if (correlation) digest.correlation = correlation.info;
   return digest;
 }
@@ -920,7 +954,7 @@ async function main() {
   try {
     const digest = await buildDigest(args.logs, {
       maxSignatures: args.maxSignatures, maxSampleLines: args.maxSampleLines, year: args.year,
-      mask: args.mask, repo: args.repo, since: args.since,
+      mask: args.mask, repo: args.repo, since: args.since, timeBudgetMs: args.timeBudgetMs,
     });
     await writeOut(args.out, `${JSON.stringify(digest, null, 2)}\n`);
     if (args.md) await writeOut(args.md, renderMarkdown(digest));
