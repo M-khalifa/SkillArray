@@ -22,6 +22,8 @@ without reviewing what commands it may execute.
 
 ## Execution policy and sandboxing
 
+**Warning:** `--exec` runs the target's own code on this machine: for a repository you do not trust, run it inside a VM or container, or leave out `--exec` and give test output as evidence. The environment is filtered but there is no OS sandbox.
+
 Neither skill sandboxes beyond what the underlying provider CLI or harness
 guarantees.
 
