@@ -351,7 +351,10 @@ and must be set for the user (SKILL.md, Quickstart). Read `result.json` as UTF-8
 
 **A seat that ended badly.** When a CLI seat's call ended with an error, or its detached worker
 died and left `status: "running"` behind (for example the harness stopped a background shell for
-low memory), the next `review-run phase1 --wait` resumes the failed session in the same worktree
+low memory), a call that never reached its CLI, or that the CLI refused before running (login, model,
+flag), is dispatched again by the next `review-run phase1 --wait`. Any other ending has an UNKNOWN
+OUTCOME (the call may have run and been charged): `--wait` stops, and `--redispatch` (a possible
+duplicate charge) resumes the failed session in the same worktree
 with a short continuation brief (`continue-brief.txt`), or dispatches the seat again as a new session
 when the failed call recorded no session id, and keeps the earlier `result.json` as
 `result.attempt-1.json` (then `-2`, ...), so nothing needs renaming by hand. A time-out, or a second

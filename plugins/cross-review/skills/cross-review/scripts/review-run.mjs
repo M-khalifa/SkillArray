@@ -12,7 +12,7 @@ import {
   RunDescriptorError, readRunDescriptor, rewriteRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
   assertGrantsIsolated, DEFAULT_TIMEOUT_S,
 } from './run-descriptor.mjs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { actorWithDefaults, runFolderInRepo, computeSnapshotHash, snapshotMatches, driftedFiles, fingerprintFiles, isCodeProfile, isGitRepo, outsideReadWarning, packetProfile, packetReach, readReviewRules } from './ready.mjs';
 import { approvedRulesFile, defaultRuntimeOf, inferProvider, readApprovedRules, validateConfig } from './review-config.mjs';
 import { evaluateSupport } from './host-support.mjs';
@@ -24,8 +24,9 @@ import { OUTCOMES, compactTokens, finalSeverity, seatLines, runStep as reportSte
 import { collectHistory, forecastFromRows, formatForecast } from './cost-forecast.mjs';
 import { notesOutcomes, runStep as recheckStep } from './build-recheck-packet.mjs';
 import { parseSeatFile, hasPassContent, stripCtl } from './seat-file.mjs';
-import { processExists, recordedChildMayRun, recordedWorkerProven, workerIsLive, retryDeadline, stopRecordedChild, stopRecordedWorker } from './detach-utils.mjs';
-import { findAgentTranscripts, agentState, agentLastReply, agentStats } from './native-agent.mjs';
+import { START_WINDOW_MS, dispatchOutcome, processExists, processStartMs, processStartToken, recordedChildMayRun, recordedWorkerProven, workerGone, workerIsLive, retryDeadline, stopRecordedChild, stopRecordedWorker } from './detach-utils.mjs';
+import { findAgentTranscripts, findSessionTranscripts, agentState, agentLastReply, agentStats } from './native-agent.mjs';
+import { findThreadRollout } from './rollout-utils.mjs';
 import { comparablePath, foldsCase, isInsidePath, isMainModule, setFoldsCase } from './path-utils.mjs';
 import { isCachePath } from './snapshot-utils.mjs';
 import { preserveEarlierResult } from './spawn-utils.mjs';
@@ -82,7 +83,7 @@ auditor brief, dispatches a CLI auditor (a native auditor is spawned by you: rer
 --limit-passed (phase1 --wait, phase2 --wait, audit --finish): the user says a usage limit is over, so a rate-limited seat
 or auditor is dispatched again before its reset time, or when the CLI gave no time the script can read (that case stops without it).
 Seat letters limit it to those seats: name only the seats whose provider limit the user says is over.
---redispatch (phase1 --wait, phase2 --wait, audit --finish): start again a seat or auditor that timed out or failed twice; without it the step stops and says so.
+--redispatch (phase1 --wait, phase2 --wait, audit --finish): start again a seat or auditor that timed out, failed twice, or has an unknown outcome (its CLI may have run and been charged, so a new start may be a duplicate charge); without it the step stops and says so.
 --accept-drift (phase1 --wait, phase2, audit --finish): a target that changed after the Phase 1 snapshot (for example another
 session's edit to files outside this review) is recorded in phase3/drift-accepted.json, which the manifest and the report
 show, instead of stopping the step; without it the refusal names the changed files. phase1 --start never accepts it.
@@ -341,15 +342,6 @@ async function readResultAt(file) {
   }
 }
 
-const START_WINDOW_MS = 120000;
-
-// A detached worker that left result.json at running: its pid is gone or reused, or it never recorded a pid in the start window.
-function workerGone(record) {
-  if (!record || record.status !== 'running') return false;
-  if (record.workerPid) return !workerIsLive(record.workerPid, record.workerStartedAt, { recordedToken: record.workerStartToken });
-  return Date.now() - Date.parse(record.startedAt) > START_WINDOW_MS;
-}
-
 // A worker that finished between the read and the liveness check looks gone; it wrote its final record before it exited, so
 // result.json is read once more before anything acts on a gone worker.
 async function recheckGone(file, record) {
@@ -407,15 +399,52 @@ async function failedAttempts(dir) {
   return failed;
 }
 
-// Without --redispatch an actor that timed out, or failed a second time, is not started again: each start is a new paid session.
+// The attempt's receipts: its session or thread id, and where the CLI's own log of it is (transcript or rollout, else the worker log).
+async function attemptReceipts(record) {
+  const id = record.sessionId ?? record.threadId ?? null;
+  let log = null;
+  try {
+    if (record.sessionId) log = (await findSessionTranscripts(record.sessionId))[0] ?? null;
+    else if (record.threadId) log = await findThreadRollout(record.threadId, path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'));
+  } catch {
+    log = null;
+  }
+  log ??= record.stderrLog ?? record.workerLog ?? null;
+  return { id, log, text: `${id ? `${record.sessionId ? 'session' : 'thread'} ${id}` : 'no session or thread id'}${log ? `, log ${log}` : ''}` };
+}
+
+// Completion evidence an attempt with an unknown outcome may already have left: a findings file written after it started that
+// the format check accepts (accept), or a transcript or rollout whose last turn ended with a reply. Null when there is none.
+async function completionEvidence(record, files, accept, receipts) {
+  const since = Date.parse(record.startedAt ?? '');
+  for (const file of files) {
+    const stat = await fs.stat(file).catch(() => null);
+    if (!stat?.isFile() || (!Number.isNaN(since) && stat.mtimeMs < since)) continue;
+    const text = await fs.readFile(file, 'utf8').catch(() => '');
+    if (text.length > 0 && accept(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text)) return `${file} holds a complete answer`;
+  }
+  if (receipts.log && (await agentState(receipts.log)) === 'done' && (await agentLastReply(receipts.log)) !== null) {
+    return `${receipts.log} shows its last turn ended with a reply`;
+  }
+  return null;
+}
+
+// Without --redispatch an actor that timed out, failed a second time, or whose outcome is unknown (its CLI may have run and been
+// charged) is not started again: each start is a new paid session. Only an attempt that never reached the CLI, or one the CLI
+// refused before running, is started again by a plain rerun.
 // Returns the error to throw (after the caller has stopped the old child and checked its writes), or null when the actor may start.
-async function redispatchGate(label, dir, record, desc, args, next, alt = '') {
+// evidence = [files, accept]: where a finished answer of this actor would be, and the check that file must pass.
+async function redispatchGate(label, dir, record, desc, args, next, alt = '', evidence = [[], () => false]) {
   if (args.redispatch || !record || record.status === 'rate-limited') return null;
-  const stop = (message) => Object.assign(new StepError(label, message),
-    { next: `rerun ${next} --redispatch to start it again with the same limit${alt}; or report the review incomplete (rule 4: review-run manifest, then report)` });
-  if (record.status === 'timed-out') {
+  const stop = (message, advice = 'rerun ' + next + ' --redispatch to start it again with the same limit') => Object.assign(new StepError(label, message),
+    { next: `${advice}${alt}; or report the review incomplete (rule 4: review-run manifest, then report)` });
+  if (dispatchOutcome(record) === 'unknown') {
+    const receipts = await attemptReceipts(record);
+    const found = await completionEvidence(record, evidence[0], evidence[1], receipts);
     const limit = desc.flags.timeoutS > 0 ? `${desc.flags.timeoutS} seconds` : 'its time limit';
-    return stop(`${label} stopped at the run's time limit (${limit}) and was not started again`);
+    const what = record.status === 'timed-out' ? `${label} stopped at the run's time limit (${limit}) and was not started again; UNKNOWN OUTCOME` : `${label} ended with an UNKNOWN OUTCOME (status ${endedAs(record)}) and was not started again`;
+    const message = `${what}: its CLI may have run and been charged; the attempt is kept in ${path.join(dir, 'result.json')} (${receipts.text})${found ? `; completion evidence exists: ${found}` : ''}. A new start may be charged again even if the first call finished (possible duplicate charge)`;
+    return stop(message, found ? `read what was found, it may be the finished answer; to start it again anyway rerun ${next} --redispatch (possible duplicate charge)` : `rerun ${next} --redispatch to start it again (possible duplicate charge)`);
   }
   if (await failedAttempts(dir) >= 1) return stop(`${label} failed twice (this attempt ended with status ${endedAs(record)}) and was not started a third time`);
   return null;
@@ -431,8 +460,73 @@ async function rerunText(dir, record, who) {
     }
     return `rerunning this command does not start ${who} before the usage limit resets${record.retryAfter ? ` (${record.retryAfter})` : ''}; ${flag} starts it once the user says the limit is over`;
   }
+  if (record && record.status !== 'completed' && dispatchOutcome(record) === 'unknown') return 'rerunning this command stops: unknown outcome (its CLI may have been charged); --redispatch starts it';
   if (record && await failedAttempts(dir) >= 1) return 'rerunning this command stops: second failure; --redispatch starts it';
   return `rerunning this command dispatches ${who} again`;
+}
+
+// This process's start time, as the dispatch lock records it: a start token where the OS has one, else the start time
+// (the same reading a detached worker records, so workerIsLive judges both alike).
+let ownStart = null;
+function ownProcessStart() {
+  ownStart ??= { startedAt: new Date((process.platform === 'win32' ? processStartMs(process.pid) : null) ?? Date.now() - process.uptime() * 1000).toISOString(), startToken: processStartToken(process.pid) };
+  return ownStart;
+}
+
+// One review-run at a time may dispatch an actor: the lock is an exclusive-create file in the actor's dispatch folder holding
+// the owner's pid, start token and time. A lock whose owner is gone (or whose pid another process holds) is taken over.
+// Runs fn while holding it; a lock held by a live process stops this one (exit 3), as does a result.json that changed
+// while the lock was being taken (stillSame false), since another review-run has already dispatched the actor.
+async function withDispatchLock(dir, label, report, stillSame, fn) {
+  const lock = path.join(dir, 'dispatch.lock');
+  const owner = randomUUID();
+  const busy = (held) => new StillRunning(`${label} is being dispatched by another review-run (pid ${held?.pid ?? 'unknown'}, since ${held?.at ?? 'unknown'}); rerun this command`);
+  await fs.mkdir(dir, { recursive: true });
+  let taken = false;
+  for (let tries = 0; tries < 3 && !taken; tries++) {
+    try {
+      await fs.writeFile(lock, `${JSON.stringify({ owner, pid: process.pid, ...ownProcessStart(), at: new Date().toISOString() })}\n`, { flag: 'wx' });
+      taken = true;
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+    const held = await readResultAt(lock);
+    const young = (await fs.stat(lock).catch(() => null))?.mtimeMs > Date.now() - 10000;
+    // An empty or half-written lock is a writer still at work; an old one belongs to a crash.
+    if (held ? workerIsLive(held.pid, held.startedAt, { recordedToken: held.startToken }) : young) throw busy(held);
+    const aside = `${lock}.stale-${process.pid}-${randomUUID().slice(0, 8)}`;
+    try {
+      await fs.rename(lock, aside);
+    } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      throw err;
+    }
+    // What was moved must be the lock that was judged stale, not a live one written in between.
+    if (JSON.stringify(await readResultAt(aside)) !== JSON.stringify(held)) {
+      await fs.rename(aside, lock).catch(() => {});
+      throw busy(await readResultAt(lock));
+    }
+    await fs.rm(aside, { force: true });
+    report.lines.push(`${label}: took over a stale dispatch lock (owner pid ${held?.pid ?? 'unknown'} is gone)`);
+  }
+  if (!taken) throw busy(await readResultAt(lock));
+  try {
+    if (!(await stillSame())) throw new StillRunning(`${label} was dispatched by another review-run while this one decided; rerun this command`);
+    return await fn();
+  } finally {
+    if ((await readResultAt(lock))?.owner === owner) await fs.rm(lock, { force: true });
+  }
+}
+
+// Two reads of one result.json agree when it is the same attempt in the same state.
+const sameAttempt = (a, b) => (!a && !b) || (Boolean(a) && Boolean(b) && [a.status, a.startedAt, a.finishedAt, a.workerPid].join('|') === [b.status, b.startedAt, b.finishedAt, b.workerPid].join('|'));
+
+// --redispatch over an attempt whose outcome is unknown starts a second paid call that may repeat the first.
+function noteDuplicateRisk(report, label, record, dir) {
+  if (record && record.status !== 'rate-limited' && dispatchOutcome(record) === 'unknown') {
+    report.lines.push(`warning: ${label}: its previous attempt had an UNKNOWN OUTCOME (${endedAs(record)}), so this start may be charged again for a call that finished (possible duplicate charge); the attempt and its receipts are kept as a result.attempt-<n>.json in ${dir}`);
+  }
 }
 
 async function agentTranscript(value, role) {
@@ -839,42 +933,46 @@ async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nati
       // A format rewrite that failed is dispatched again as the rewrite, on the same session, not as a new pass.
       const rewriteBrief = path.join(dispatchDir(desc, phase, role), 'rewrite-brief.txt');
       const rewriting = phase === 'phase1' && Boolean((await readResultAt(rewritesFile(desc)))?.[role]) && (await exists(rewriteBrief));
-      const gateStop = ended ? await redispatchGate(`seat ${role}`, dispatchDir(desc, phase, role), ended, desc, args, again, alt) : null;
+      const answerFiles = [...(channelFor(actor, desc.host) === 'file' ? [privateOutputPath(desc, phase, role)] : []), canonicalPath(desc, phase, role)];
+      const gateStop = ended ? await redispatchGate(`seat ${role}`, dispatchDir(desc, phase, role), ended, desc, args, again, alt, [answerFiles, (text) => hasClaimHeading(text, phase, role)]) : null;
       if (ended || neverStarted) {
         stopRecordedChild(prior);
         const earlier = prior ? await checkTouched(`seat ${role}`, resultFile(desc, phase, role), nativePeer) : '';
         if (earlier) report.lines.push(`seat ${role}: earlier attempt: ${earlier}`);
         if (gateStop) throw gateStop;
-        await assertFingerprint(desc, { report, step: phase });
-        await assertDescriptorUnchanged(desc);
-        // A file beside a worker that died still "running" may be a finished answer (a final-message seat's file is written only
-        // after the dispatcher's checks pass; a file-channel seat writes its own during the run), so the step stops instead of paying again.
-        // After a real failure the file is kept as an attempt file, as the auditor's leftover is.
-        const leftover = canonicalPath(desc, phase, role);
-        // A file-channel CLI seat writes its own copy first; the canonical file exists only after a completed wait publishes it.
-        const written = channelFor(actor, desc.host) === 'file' ? privateOutputPath(desc, phase, role) : leftover;
-        // Only a worker that ran (a recorded pid) and a file written after this attempt started can be its answer.
-        const leftoverMs = (await fs.stat(written).catch(() => null))?.mtimeMs;
-        if (ended?.status === 'running' && ended.workerPid && leftoverMs !== undefined && leftoverMs >= Date.parse(ended.startedAt ?? '')) {
-          throw Object.assign(new StepError(`seat ${role}`, `seat ${role}'s worker stopped after writing ${written} but before its final record, so that file is probably a finished answer with no status record`), {
-            next: `read ${written}; to dispatch seat ${role} again (a new paid run) move it aside first, then rerun: review-run ${phase} --run-dir ${cmdPath(desc.runDir)} --wait; or report the review incomplete (rule 4)`,
-          });
-        }
-        if (ended && await exists(leftover)) {
-          const ext = path.extname(leftover);
-          let n = 1;
-          while (await exists(`${leftover.slice(0, -ext.length)}.attempt-${n}${ext}`)) n += 1;
-          const kept = `${leftover.slice(0, -ext.length)}.attempt-${n}${ext}`;
-          await fs.rename(leftover, kept);
-          report.lines.push(`seat ${role}: the stopped attempt's file is kept as ${path.basename(kept)}`);
-        }
-        let resumed = false;
-        if (rewriting) await startSeat(desc, role, phase, rewriteBrief, { resume: true, previousResult: path.join(dispatchDir(desc, phase, role), 'result.before-rewrite.json') });
-        else if (phase === 'phase1' && ended && !neverStarted && (ended.sessionId ?? ended.threadId)) resumed = await continueSeat(desc, role, ended, report);
-        if (!rewriting && !resumed) await startSeat(desc, role, phase, brief);
-        report.lines.push(prior
-          ? `seat ${role}: previous attempt ended with status ${endedAs(ended ?? prior)}; ${resumed ? 'resumed its session' : 'dispatched again'} (the earlier result is kept as an attempt file)`
-          : `seat ${role}: not started by an earlier --start (no result.json); dispatched now`);
+        await withDispatchLock(dispatchDir(desc, phase, role), `seat ${role}`, report, async () => sameAttempt(await readResultAt(resultFile(desc, phase, role)), ended ?? null), async () => {
+          await assertFingerprint(desc, { report, step: phase });
+          await assertDescriptorUnchanged(desc);
+          // A file beside a worker that died still "running" may be a finished answer (a final-message seat's file is written only
+          // after the dispatcher's checks pass; a file-channel seat writes its own during the run), so the step stops instead of paying again.
+          // After a real failure the file is kept as an attempt file, as the auditor's leftover is.
+          const leftover = canonicalPath(desc, phase, role);
+          // A file-channel CLI seat writes its own copy first; the canonical file exists only after a completed wait publishes it.
+          const written = channelFor(actor, desc.host) === 'file' ? privateOutputPath(desc, phase, role) : leftover;
+          // Only a worker that ran (a recorded pid) and a file written after this attempt started can be its answer.
+          const leftoverMs = (await fs.stat(written).catch(() => null))?.mtimeMs;
+          if (ended?.status === 'running' && ended.workerPid && leftoverMs !== undefined && leftoverMs >= Date.parse(ended.startedAt ?? '')) {
+            throw Object.assign(new StepError(`seat ${role}`, `seat ${role}'s worker stopped after writing ${written} but before its final record, so that file is probably a finished answer with no status record`), {
+              next: `read ${written}; to dispatch seat ${role} again (a new paid run) move it aside first, then rerun: review-run ${phase} --run-dir ${cmdPath(desc.runDir)} --wait; or report the review incomplete (rule 4)`,
+            });
+          }
+          if (ended && await exists(leftover)) {
+            const ext = path.extname(leftover);
+            let n = 1;
+            while (await exists(`${leftover.slice(0, -ext.length)}.attempt-${n}${ext}`)) n += 1;
+            const kept = `${leftover.slice(0, -ext.length)}.attempt-${n}${ext}`;
+            await fs.rename(leftover, kept);
+            report.lines.push(`seat ${role}: the stopped attempt's file is kept as ${path.basename(kept)}`);
+          }
+          if (args.redispatch) noteDuplicateRisk(report, `seat ${role}`, ended, dispatchDir(desc, phase, role));
+          let resumed = false;
+          if (rewriting) await startSeat(desc, role, phase, rewriteBrief, { resume: true, previousResult: path.join(dispatchDir(desc, phase, role), 'result.before-rewrite.json') });
+          else if (phase === 'phase1' && ended && !neverStarted && (ended.sessionId ?? ended.threadId)) resumed = await continueSeat(desc, role, ended, report);
+          if (!rewriting && !resumed) await startSeat(desc, role, phase, brief);
+          report.lines.push(prior
+            ? `seat ${role}: previous attempt ended with status ${endedAs(ended ?? prior)}; ${resumed ? 'resumed its session' : 'dispatched again'} (the earlier result is kept as an attempt file)`
+            : `seat ${role}: not started by an earlier --start (no result.json); dispatched now`);
+        });
       }
       const redispatched = Boolean(prior) && Boolean(ended || neverStarted);
       let done;
@@ -1704,24 +1802,29 @@ async function dispatchAuditor(desc, args, report, briefPath, outputExists) {
   if (!prior && outputExists) throw new StepError('auditor output', `the auditor output exists but there is no result.json at ${result}, so the CLI auditor's completion cannot be confirmed; remove the output file to dispatch the auditor again`);
   const ended = prior ? await endedBadlyNow(result, prior) : null;
   if (ended) rateLimitGate('the auditor', 'auditor', ended, args, again);
-  const gateStop = ended ? await redispatchGate('the auditor', dir, ended, desc, args, again) : null;
+  const auditFile = path.join(auditInputDir(desc), 'findings.audit.json');
+  const answerLooksComplete = (text) => { try { const doc = JSON.parse(text); return doc !== null && typeof doc === 'object' && !Array.isArray(doc); } catch { return false; } };
+  const gateStop = ended ? await redispatchGate('the auditor', dir, ended, desc, args, again, '', [[auditFile], answerLooksComplete]) : null;
   const redispatch = !prior || Boolean(ended);
   if (redispatch) {
     stopRecordedChild(prior);
     const earlier = prior ? await checkTouched('auditor', result) : '';
     if (earlier) report.lines.push(`auditor: earlier attempt: ${earlier}`);
     if (gateStop) throw gateStop;
-    await assertFingerprint(desc, { acceptDrift: args.acceptDrift, report, step: 'audit' });
-    const leftover = path.join(auditInputDir(desc), 'findings.audit.json');
-    if (await exists(leftover)) report.lines.push(`auditor: the failed attempt's output is kept as ${await archiveAuditOutput(path.join(desc.runDir, 'phase3'), leftover)}`);
-    const argv = auditor.runtime === 'claude'
-      ? ['--brief', briefPath, '--cd', desc.targetDir, '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), '--out-dir', auditInputDir(desc),
-        ...sourceFlags(desc), ...(auditor.worktreePath ? ['--worktree', auditor.worktreePath] : []), ...timeoutFlags(desc),
-        ...(channelFor(auditor, desc.host) === 'final-message' ? ['--final-message-out', path.join(auditInputDir(desc), 'findings.audit.json')] : []), '--detach']
-      : ['--brief', briefPath, '--cd', desc.targetDir, '--sandbox', 'read-only', '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), ...timeoutFlags(desc),
-        '--final-message-out', path.join(auditInputDir(desc), 'findings.audit.json'), '--detach'];
-    await runScript('auditor dispatch', dispatcher, argv);
-    report.lines.push(prior ? `auditor: previous attempt ended with status ${endedAs(ended ?? prior)}; dispatched again (the earlier result is kept as an attempt file)` : `auditor: dispatched (cli ${auditor.runtime})`);
+    await withDispatchLock(dir, 'the auditor', report, async () => sameAttempt(await readResultAt(result), ended ?? prior ?? null), async () => {
+      await assertFingerprint(desc, { acceptDrift: args.acceptDrift, report, step: 'audit' });
+      if (args.redispatch) noteDuplicateRisk(report, 'the auditor', ended, dir);
+      const leftover = path.join(auditInputDir(desc), 'findings.audit.json');
+      if (await exists(leftover)) report.lines.push(`auditor: the failed attempt's output is kept as ${await archiveAuditOutput(path.join(desc.runDir, 'phase3'), leftover)}`);
+      const argv = auditor.runtime === 'claude'
+        ? ['--brief', briefPath, '--cd', desc.targetDir, '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), '--out-dir', auditInputDir(desc),
+          ...sourceFlags(desc), ...(auditor.worktreePath ? ['--worktree', auditor.worktreePath] : []), ...timeoutFlags(desc),
+          ...(channelFor(auditor, desc.host) === 'final-message' ? ['--final-message-out', path.join(auditInputDir(desc), 'findings.audit.json')] : []), '--detach']
+        : ['--brief', briefPath, '--cd', desc.targetDir, '--sandbox', 'read-only', '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), ...timeoutFlags(desc),
+          '--final-message-out', path.join(auditInputDir(desc), 'findings.audit.json'), '--detach'];
+      await runScript('auditor dispatch', dispatcher, argv);
+      report.lines.push(prior ? `auditor: previous attempt ended with status ${endedAs(ended ?? prior)}; dispatched again (the earlier result is kept as an attempt file)` : `auditor: dispatched (cli ${auditor.runtime})`);
+    });
   }
   if (redispatch || prior.status === 'running') {
     let waited;
@@ -1996,7 +2099,10 @@ export async function seatStatusLines(desc, phase, nativeAgents = {}, nowMs = Da
         lines.push(`seat ${role}: ${actor.runtime} cli, no status record yet`);
       } else if (gone && recordedChildMayRun(record)) {
         const second = await failedAttempts(dispatchDir(desc, phase, role)) >= 1;
-        lines.push(`seat ${role}: ${actor.runtime} worker gone, CLI still running (pid ${record.childPid}); ${phase} --wait stops it and ${second ? 'stops the seat (its second failure; --redispatch starts it again)' : 'dispatches the seat again'}`);
+        const unknown = dispatchOutcome(record) === 'unknown';
+        lines.push(`seat ${role}: ${actor.runtime} worker gone, CLI still running (pid ${record.childPid}); ${phase} --wait stops it and ${unknown ? 'then stops the seat (unknown outcome: it may have been charged; --redispatch starts it again, possible duplicate charge)' : second ? 'stops the seat (its second failure; --redispatch starts it again)' : 'dispatches the seat again'}`);
+      } else if (gone && dispatchOutcome(record) === 'unknown') {
+        lines.push(`seat ${role}: ${actor.runtime} unknown outcome: its worker${record.workerPid ? ` (pid ${record.workerPid})` : ''} is gone without a final result and its CLI may have run and been charged; ${phase} --wait stops; --redispatch starts it again (possible duplicate charge)`);
       } else if (gone) {
         const second = await failedAttempts(dispatchDir(desc, phase, role)) >= 1;
         lines.push(`seat ${role}: ${actor.runtime} stopped: its worker${record.workerPid ? ` (pid ${record.workerPid})` : ''} is gone without a final result; ${phase} --wait ${second ? 'stops (its second failure; --redispatch starts it again)' : 'dispatches it again'}`);
@@ -2006,7 +2112,8 @@ export async function seatStatusLines(desc, phase, nativeAgents = {}, nowMs = Da
         const failures = execFailureCount(live);
         lines.push(`seat ${role}: ${actor.runtime} running ${formatElapsed(nowMs - Date.parse(record.startedAt))}${failures > 0 ? `, ${failures} exec_command failure(s) so far` : ''}${actor.runtime === 'codex' ? await quietFor(liveFile, nowMs, Date.parse(record.startedAt), 'stderr') : ''}`);
       } else {
-        lines.push(`seat ${role}: ${actor.runtime} ${record.status}${Number.isFinite(record.durationMs) ? ` in ${formatElapsed(record.durationMs)}` : ''}`);
+        const unknown = record.status !== 'completed' && record.status !== 'rate-limited' && dispatchOutcome(record) === 'unknown';
+        lines.push(`seat ${role}: ${actor.runtime} ${record.status}${Number.isFinite(record.durationMs) ? ` in ${formatElapsed(record.durationMs)}` : ''}${unknown ? '; unknown outcome: its CLI may have been charged, --redispatch starts it again (possible duplicate charge)' : ''}`);
       }
     } else if (nativeAgents[role]) {
       const file = await agentTranscript(nativeAgents[role], role).catch(() => null);

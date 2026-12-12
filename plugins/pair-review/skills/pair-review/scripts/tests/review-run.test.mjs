@@ -1791,7 +1791,7 @@ test('R2-F16: a failed Phase 1 seat with a session id is resumed on it in the sa
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'error', error: 'boom', sessionId: 'sess-failed', worktreePath: wt, touchedFiles: [] }));
   const before = (await s.calls()).length;
-  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch')).code, 0);
   const start = (await s.calls()).slice(before).find((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach'));
   assert.equal(s.flag(start, '--session'), 'sess-failed', 'a Phase 1 retry resumes the failed session');
   assert.equal(s.flag(start, '--worktree'), wt);
@@ -1807,7 +1807,7 @@ test('a failed Phase 1 Claude seat with a session id is resumed with a continuat
   await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify(failed));
   await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'));
   const before = (await s.calls()).length;
-  const r = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
   assert.equal(r.code, 0, r.out + r.err);
   const start = (await s.calls()).slice(before).find((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach'));
   assert.equal(s.flag(start, '--session'), 'sess-failed');
@@ -1826,7 +1826,7 @@ test('a failed Phase 1 Claude seat with a session id is resumed with a continuat
   const calls = (await s.calls()).length;
   const twice = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
   assert.equal(twice.code, 1, twice.out);
-  assert.match(twice.out, /seat A failed twice/);
+  assert.match(twice.out, /seat A ended with an UNKNOWN OUTCOME/);
   assert.equal((await s.calls()).slice(calls).some((c) => c.argv.includes('--detach')), false, 'nothing is started');
 });
 
@@ -1836,7 +1836,7 @@ test('a failed Phase 1 Codex seat with a thread id is resumed with --session and
   const dir = path.join(s.run, 'phase1', 'B');
   await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ status: 'failed', error: 'boom', threadId: 'thread-failed' }));
   const before = (await s.calls()).length;
-  const r = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
   assert.equal(r.code, 0, r.out + r.err);
   const start = (await s.calls()).slice(before).find((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
   assert.equal(s.flag(start, '--session'), 'thread-failed');
@@ -1964,7 +1964,7 @@ test('final-F3: a failed Phase 1 seat with no worktree in run.json is retried in
   assert.equal(first.argv.includes('--worktree'), false, 'the first dispatch lets the dispatcher choose');
   await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'error', error: 'boom', sessionId: 'sess-failed', worktreePath: wt, touchedFiles: [] }));
   const before = (await s.calls()).length;
-  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch')).code, 0);
   const start = (await s.calls()).slice(before).find((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach'));
   assert.equal(s.flag(start, '--session'), 'sess-failed', 'a Phase 1 retry resumes the failed session');
   assert.equal(s.flag(start, '--worktree'), wt, 'the retry reuses the failed attempt\'s worktree');
@@ -3200,7 +3200,7 @@ test('closing round 2: a CLI seat stopped after its answer is noted, and one who
   const lost = await setup(t);
   await lost.ctl({ finalB, recordB: { status: 'failed', stopIncomplete: true }, codexWait: 1 });
   assert.equal((await lost.rr('phase1', '--run-dir', lost.run, '--start')).code, 0);
-  const l = await lost.rr('phase1', '--run-dir', lost.run, '--wait');
+  const l = await lost.rr('phase1', '--run-dir', lost.run, '--wait', '--redispatch');
   assert.notEqual(l.code, 0, l.out);
   assert.match(l.out, /warning: seat B exited without an answer, but its output stayed open: a process it started may still be running/);
   assert.doesNotMatch(l.out, /ran on past its final answer/);
@@ -3302,7 +3302,7 @@ test('the strict format: a refused seat file goes back to its seat once (a CLI s
   await failing.ctl({ finalB: file('## No findings'), recordB: { status: 'failed' } });
   assert.equal((await failing.rr('phase1', '--run-dir', failing.run, '--wait')).code, 3);
   await failing.ctl({ finalB: file('## No findings', 'Blocked: none') });
-  const retried = await failing.rr('phase1', '--run-dir', failing.run, '--wait');
+  const retried = await failing.rr('phase1', '--run-dir', failing.run, '--wait', '--redispatch');
   assert.match(retried.out, /seat B: previous attempt ended with status failed; dispatched again/, retried.out);
   const redo = (await failing.calls()).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach')).at(-1);
   assert.equal(failing.flag(redo, '--brief'), path.join(failing.run, 'phase1', 'B', 'rewrite-brief.txt'));
@@ -5118,7 +5118,7 @@ test('a failed seat whose result.json holds a session id that is not an id is no
   await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'error', error: 'boom', sessionId: '--dangerous x', touchedFiles: [] }));
   await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'));
   const before = (await s.calls()).length;
-  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1', '--redispatch');
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /holds a session id that is not an id/);
   assert.equal((await s.calls()).slice(before).some((c) => c.argv.includes('--session')), false);
@@ -5593,4 +5593,168 @@ test('the default forecast root also looks one folder up, never at a drive root,
   assert.equal(widerRunsRoot(path.join(os.tmpdir(), 'a'), { home: path.join(os.tmpdir(), 'home'), tmp: os.tmpdir() }), null);
   assert.equal(widerRunsRoot(path.join(os.homedir(), 'topic'), { home: os.homedir(), tmp: os.tmpdir() }), null);
   assert.equal(widerRunsRoot(path.join(path.parse(process.cwd()).root, 'topic')), null);
+});
+
+// Conservative retry: a call that may have reached its CLI is not dispatched again without --redispatch.
+const dispatchedAt = () => new Date().toISOString();
+async function seatWithRecord(t, record, attempts = {}) {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const dir = path.join(s.run, 'phase1', 'A');
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ startedAt: new Date(Date.now() - 5000).toISOString(), touchedFiles: [], ...record }));
+  for (const [n, earlier] of Object.entries(attempts)) await fs.writeFile(path.join(dir, `result.attempt-${n}.json`), JSON.stringify(earlier));
+  await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), { force: true });
+  return s;
+}
+async function waitForSeat(s, ...extra) {
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1', ...extra);
+  return { r, started: (await s.calls()).slice(before).some((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach')) };
+}
+
+test('D7 crash windows: a worker killed before the intent write is dispatched again; after it the outcome is unknown and only --redispatch starts the seat', async (t) => {
+  const running = { status: 'running', workerPid: deadPid() };
+  const windows = [
+    ['before the intent write', running, true],
+    ['after the intent, before the spawn', { ...running, dispatch: { state: 'intent', at: dispatchedAt() } }, false],
+    ['after the spawn, before the receipt', { ...running, dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } }, false],
+    ['after the receipt', { ...running, sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } }, false],
+  ];
+  for (const [name, record, dispatchedAgain] of windows) {
+    const s = await seatWithRecord(t, record);
+    const { r, started } = await waitForSeat(s);
+    assert.equal(started, dispatchedAgain, `${name}: ${r.out}`);
+    if (dispatchedAgain) {
+      assert.equal(r.code, 0, `${name}: ${r.out}`);
+      continue;
+    }
+    assert.equal(r.code, 1, `${name}: ${r.out}`);
+    assert.match(r.out, /seat A ended with an UNKNOWN OUTCOME \(status running \(its worker is gone\)\) and was not started again/, name);
+    assert.match(r.out, /may be charged again even if the first call finished \(possible duplicate charge\)/, name);
+    assert.match(r.lines.at(-1), /^next: rerun review-run phase1 --run-dir .* --wait --redispatch/, name);
+    assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'phase1', 'A', 'result.json'), 'utf8')).status, 'running', `${name}: the attempt is kept as it was`);
+  }
+  const receipt = await seatWithRecord(t, { ...running, sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } });
+  assert.match((await waitForSeat(receipt)).r.out, /\(session sess-1/, 'the stop names the receipt');
+  const timedOut = await seatWithRecord(t, { status: 'timed-out', error: 'limit', dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } });
+  const stopped = await waitForSeat(timedOut);
+  assert.equal(stopped.started, false);
+  assert.match(stopped.r.out, /seat A stopped at the run's time limit .*and was not started again; UNKNOWN OUTCOME/);
+});
+
+test('D7: --redispatch starts an attempt of unknown outcome with a duplicate-charge warning; a plain rerun after a pre-execution rejection or a never-sent call dispatches once, a second failure stops', async (t) => {
+  const unknown = await seatWithRecord(t, { status: 'error', error: 'boom', sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } });
+  assert.equal((await waitForSeat(unknown)).started, false, 'a failure after the receipt is unknown');
+  const forced = await waitForSeat(unknown, '--redispatch');
+  assert.equal(forced.started, true);
+  assert.equal(forced.r.code, 0, forced.r.out);
+  assert.ok(forced.r.lines.some((l) => /^warning: seat A: its previous attempt had an UNKNOWN OUTCOME \(error\).*possible duplicate charge.*result\.attempt-<n>\.json/.test(l)), forced.r.out);
+  const refusals = ['claude -p exited with code 1\nInvalid API key · Please run /login', 'claude reported error: unknown model "claude-x"', "error: unknown option '--bad'"];
+  for (const error of refusals) {
+    const s = await seatWithRecord(t, { status: 'error', error, dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } });
+    const { r, started } = await waitForSeat(s);
+    assert.equal(started, true, `${error}: ${r.out}`);
+    assert.equal(r.code, 0, r.out);
+  }
+  const neverSpawned = await seatWithRecord(t, { status: 'error', error: 'failed to spawn "claude": ENOENT', dispatch: { state: 'not-spawned', at: dispatchedAt() } });
+  assert.equal((await waitForSeat(neverSpawned)).started, true, 'a call the CLI never received is dispatched again');
+  const twice = await seatWithRecord(t, { status: 'error', error: refusals[0], dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } }, { 1: { status: 'error' } });
+  const second = await waitForSeat(twice);
+  assert.equal(second.started, false);
+  assert.match(second.r.out, /seat A failed twice/);
+  for (const [name, record] of [
+    ['a rejection text after a session existed', { status: 'error', error: refusals[0], sessionId: 'sess-2', dispatch: { state: 'receipt', at: dispatchedAt() } }],
+    ['another error with no session', { status: 'error', error: 'claude -p exited with code 1\nsomething else', dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } }],
+  ]) {
+    const s = await seatWithRecord(t, record);
+    const { r, started } = await waitForSeat(s);
+    assert.equal(started, false, `${name}: ${r.out}`);
+    assert.match(r.out, /UNKNOWN OUTCOME/, name);
+  }
+});
+
+test('D7: a usage limit keeps its own gate and is never an unknown outcome', async (t) => {
+  const s = await seatWithRecord(t, { status: 'rate-limited', retryAfter: null, finishedAt: dispatchedAt(), sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } });
+  const held = await waitForSeat(s);
+  assert.equal(held.started, false);
+  assert.match(held.r.out, /hit a usage limit with no reset time this script can read/);
+  assert.doesNotMatch(held.r.out, /UNKNOWN OUTCOME/);
+  const passed = await waitForSeat(s, '--limit-passed', 'A');
+  assert.equal(passed.started, true, 'the user saying the limit is over still dispatches it');
+});
+
+test('D7: completion evidence of an unknown outcome is reported and nothing is dispatched; a header-only file is no evidence', async (t) => {
+  const record = { status: 'running', workerPid: deadPid(), sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } };
+  const done = await seatWithRecord(t, record);
+  await fs.writeFile(path.join(done.run, 'phase1', 'seat-A', 'A-findings.md'), '# findings from A\n\n## No findings\n\nBlocked: none\n');
+  const found = await waitForSeat(done);
+  assert.equal(found.started, false);
+  assert.match(found.r.out, /completion evidence exists: .*A-findings\.md holds a complete answer/);
+  assert.match(found.r.lines.at(-1), /^next: read what was found, it may be the finished answer; to start it again anyway rerun review-run phase1 .* --wait --redispatch \(possible duplicate charge\)/);
+  const bare = await seatWithRecord(t, record);
+  await fs.writeFile(path.join(bare.run, 'phase1', 'seat-A', 'A-findings.md'), '# findings from A\n');
+  const none = await waitForSeat(bare);
+  assert.equal(none.started, false);
+  assert.doesNotMatch(none.r.out, /completion evidence exists/);
+});
+
+test('D7: a CLI auditor with an unknown outcome is not dispatched again without --redispatch; one that never reached the CLI is', async (t) => {
+  const unknown = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: dispatchedAt(), dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } }, { output: false });
+  const held = await unknown.rr('audit', '--run-dir', unknown.run, '--finish');
+  assert.equal(held.code, 1, held.out);
+  assert.match(held.out, /the auditor ended with an UNKNOWN OUTCOME \(status running \(its worker is gone\)\) and was not started again/);
+  assert.match(held.lines.at(-1), /^next: rerun review-run audit --run-dir .* --finish --redispatch/);
+  assert.equal((await dispatches(unknown)).length, 0);
+  assert.equal((await unknown.rr('audit', '--run-dir', unknown.run, '--finish', '--redispatch')).code, 0);
+  assert.equal((await dispatches(unknown)).length, 1);
+  const fresh = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: dispatchedAt() }, { output: false });
+  assert.equal((await fresh.rr('audit', '--run-dir', fresh.run, '--finish')).code, 0);
+  assert.equal((await dispatches(fresh)).length, 1, 'no intent was recorded: the call cannot have been sent');
+});
+
+test('D7: two --wait calls at once dispatch the seat once; a live dispatch lock stops the second, a stale one is taken over', async (t) => {
+  const s = await seatWithRecord(t, { status: 'error', error: 'boom' });
+  const before = (await s.calls()).length;
+  const run = () => s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  const results = await Promise.all([run(), run()]);
+  const starts = (await s.calls()).slice(before).filter((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach'));
+  assert.equal(starts.length, 1, results.map((r) => r.out).join('\n'));
+  assert.ok(results.some((r) => r.code === 0), results.map((r) => r.out).join('\n'));
+  assert.ok(results.every((r) => r.code === 0 || r.code === 3), results.map((r) => r.out).join('\n'));
+  await assert.rejects(fs.access(path.join(s.run, 'phase1', 'A', 'dispatch.lock')), 'the lock is released');
+
+  const held = await seatWithRecord(t, { status: 'error', error: 'boom' });
+  const lock = path.join(held.run, 'phase1', 'A', 'dispatch.lock');
+  const owner = liveChild(t);
+  await fs.writeFile(lock, JSON.stringify({ owner: 'someone', pid: owner.pid, startedAt: new Date().toISOString(), at: dispatchedAt() }));
+  const busy = await waitForSeat(held);
+  assert.equal(busy.r.code, 3, busy.r.out);
+  assert.equal(busy.started, false);
+  assert.match(busy.r.out, /seat A is being dispatched by another review-run \(pid \d+, since /);
+  assert.ok(await fs.access(lock).then(() => true, () => false), 'a live owner keeps its lock');
+
+  await fs.writeFile(lock, JSON.stringify({ owner: 'someone', pid: deadPid(), startedAt: new Date(Date.now() - 60000).toISOString(), at: dispatchedAt() }));
+  const taken = await waitForSeat(held);
+  assert.equal(taken.r.code, 0, taken.r.out);
+  assert.equal(taken.started, true);
+  assert.ok(taken.r.lines.some((l) => /^seat A: took over a stale dispatch lock \(owner pid \d+ is gone\)/.test(l)), taken.r.out);
+  await assert.rejects(fs.access(lock));
+});
+
+test('D7: status shows unknown outcome for a seat whose call may have been charged, and not for one that never reached its CLI', async (t) => {
+  const descOf = async (s) => ({ ...JSON.parse(await fs.readFile(path.join(s.run, 'run.json'), 'utf8')), runDir: s.run });
+  const gone = deadPid();
+  const unknown = await seatWithRecord(t, { status: 'running', workerPid: gone, dispatch: { state: 'intent', at: dispatchedAt() } });
+  assert.match((await seatStatusLines(await descOf(unknown), 'phase1'))[0], /^seat A: claude unknown outcome: its worker \(pid \d+\) is gone without a final result and its CLI may have run and been charged; phase1 --wait stops; --redispatch starts it again \(possible duplicate charge\)$/);
+  const failed = await seatWithRecord(t, { status: 'error', sessionId: 'sess-1', durationMs: 3000, dispatch: { state: 'receipt', at: dispatchedAt() } });
+  assert.match((await seatStatusLines(await descOf(failed), 'phase1'))[0], /^seat A: claude error in 3s; unknown outcome: its CLI may have been charged, --redispatch starts it again/);
+  const never = await seatWithRecord(t, { status: 'running', workerPid: gone });
+  assert.match((await seatStatusLines(await descOf(never), 'phase1'))[0], /^seat A: claude stopped: its worker \(pid \d+\) is gone without a final result; phase1 --wait dispatches it again$/);
+});
+
+test('D7: review-run status prints the unknown outcome of a seat, through the command', async (t) => {
+  const s = await seatWithRecord(t, { status: 'running', workerPid: deadPid(), dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } });
+  const r = await s.rr('status', '--run-dir', s.run);
+  assert.match(r.out, /seat A: claude unknown outcome: its worker \(pid \d+\) is gone without a final result and its CLI may have run and been charged; phase1 --wait stops; --redispatch starts it again/, r.out);
+  assert.doesNotMatch(r.out, /seat A: claude stopped: .*dispatches it again/);
 });

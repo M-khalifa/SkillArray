@@ -2075,3 +2075,21 @@ test('--init: a mode none run records no exchange even when a Phase 1 file holds
   assert.equal(await run(parseArgs(['--init', '--run-dir', runDir, '--out', out])), null);
   assert.equal(JSON.parse(await fs.readFile(out, 'utf8')).exchange.blinded, false);
 });
+
+test('D7: --run-dir lists an attempt whose CLI may have been charged but did not complete as unknown_outcomes, with a warning; a call that never reached its CLI or hit a limit is not listed', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  const write = async (rel, obj) => {
+    const f = path.resolve(runDir, rel);
+    await fs.mkdir(path.dirname(f), { recursive: true });
+    await fs.writeFile(f, JSON.stringify(obj));
+  };
+  const call = (extra, status = 'error') => ({ status, modelRequested: 'opus', usageSemantics: 'per-call', usage: { input_tokens: 1 }, durationMs: 1, ...extra });
+  await write('phase1/B/result.json', call({}, 'completed'));
+  await write('phase2/B/result.attempt-1.json', call({ sessionId: 'sess-9', dispatch: { state: 'receipt' } }));
+  await write('phase2/B/result.json', call({}, 'completed'));
+  await write('phase2/A/result.attempt-1.json', call({ dispatch: { state: 'not-spawned' } }));
+  await write('phase3/redact-A/result.attempt-1.json', call({ sessionId: 'sess-8', dispatch: { state: 'receipt' } }, 'rate-limited'));
+  const manifest = await run(parseArgs(['--run-dir', runDir]));
+  assert.deepEqual(manifest.unknown_outcomes, [{ actor: 'B', file: 'phase2/B/result.attempt-1.json', status: 'error', session_id: 'sess-9' }]);
+  assert.ok(manifest.warnings.some((w) => /^UNKNOWN_OUTCOME: B \(phase2\/B\/result\.attempt-1\.json\) ended with an unknown outcome/.test(w)), manifest.warnings.join('\n'));
+});

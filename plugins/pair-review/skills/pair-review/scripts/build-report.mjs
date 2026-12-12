@@ -1050,6 +1050,9 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
       if (Array.isArray(lines) && lines.length > 0) caveats.push(`Seat ${seat} may have reviewed blind: it reported a blocked read or command ("${String(lines[0]).slice(0, 140)}"). Check whether the task packet already gave seat ${seat} that evidence; if it did, the block matters less.`);
     }
   }
+  if (Array.isArray(m.unknown_outcomes) && m.unknown_outcomes.length > 0) {
+    caveats.push(`UNKNOWN_OUTCOME: ${m.unknown_outcomes.map((u) => `${u?.actor} (${String(u?.file).slice(0, 80)})`).join(', ')} ended without a completed result and its CLI may still have run and been charged, so the cost may be higher than shown.`);
+  }
   for (const seat of Array.isArray(m.blocked_no_findings) ? m.blocked_no_findings : []) {
     caveats.push(`Seat ${seat} wrote "No findings" but says it was blocked, so its pass is not a clean result and this is not a two-seat review.`);
   }
