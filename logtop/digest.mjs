@@ -211,8 +211,10 @@ function parseTimestamp(line, year = new Date().getUTCFullYear()) {
 const WORD_LEVEL_RE = /(?<![A-Za-z0-9_])(FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)(?![A-Za-z0-9_])/;
 const BRACKET_LEVEL_RE = /\[(?:\w+:)?(fatal|crit|critical|error|warn|warning|info|debug|notice|emerg|alert)\]/i;
 const LEVEL_START_RE = /^\s*\[?(?:FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)\]?[:\s]/;
-const EXC_START_RE = /^(?:Exception in thread "[^"]*" )?(?:[\w$]+\.)*(?:[A-Z][\w$]*)?(?:Error|Exception)(?:: |:$|$)/;
+const EXC_START_RE = /^(?:Exception in thread "[^"]*" )?(?:[\w$]+\.)*(?:[A-Z][\w$]*)?(?:Error|Exception|ExceptionGroup)(?:: |:$|$)/;
 const TRACE_HEADER_RE = /^Traceback \(most recent call last\):/;
+const GROUP_HEADER_RE = /^\s*\+\s+Exception Group Traceback \(most recent call last\):/;
+const GROUP_LINE_RE = /^\s*[+|]/;
 const CHAIN_NOTE_RE = /^(?:During handling of the above exception|The above exception was the direct cause)/;
 const CAUSED_BY_RE = /^Caused by:/;
 const PKG_SUFFIX = String.raw`\s*(?:~?\[[^\]]*\])?\s*$`;
@@ -372,9 +374,20 @@ function clip(line) {
 
 function newRecord(level, ts, headline, bare, line, logFile, host = null) {
   return {
-    level, ts, host, headline, bare, exc: null, rootCause: null, pyTrace: false, hadTrace: false, chainPending: false, blank: false,
+    level, ts, host, headline, bare, exc: null, rootCause: null, inGroup: false, pyTrace: false, hadTrace: false, chainPending: false, blank: false,
     head: [line], tail: [], omitted: 0, frames: [], logFile,
   };
+}
+
+// Python 3.11 ExceptionGroup output: "+ ..." separators and "| ..." text. The first unindented
+// exception line is the group itself; frames of the sub-tracebacks are collected too.
+function absorbGroupLine(rec, line) {
+  if (/^\s*\+/.test(line)) return;
+  const inner = line.replace(/^\s*\|\s?/, '');
+  const fr = parseFrame(inner);
+  if (fr) {
+    if (rec.frames.length < MAX_FRAMES_PER_RECORD) rec.frames.push(fr);
+  } else if (rec.exc === null && !/^\s/.test(inner) && EXC_START_RE.test(inner)) rec.exc = inner.trim();
 }
 
 function addLine(rec, line, cap) {
@@ -665,6 +678,10 @@ async function scanFile(state, file, year, size) {
         let consumed = false;
         if (cur.blank && !(isHeader || isChain || isFrame || isCausedBy)) {
           consumed = false;
+        } else if (GROUP_HEADER_RE.test(line) || (cur.inGroup && GROUP_LINE_RE.test(line))) {
+          consumed = true;
+          cur.inGroup = true;
+          absorbGroupLine(cur, line);
         } else if (cur.pyTrace) {
           if (/^\s/.test(line)) {
             consumed = true;
@@ -721,7 +738,8 @@ async function scanFile(state, file, year, size) {
       const lv = detectLevel(line);
       const header = TRACE_HEADER_RE.test(line);
       const bareExc = !lv && EXC_START_RE.test(line);
-      if (lv || header || bareExc) {
+      const groupHead = !lv && GROUP_HEADER_RE.test(line);
+      if (lv || header || bareExc || groupHead) {
         if (ts && ts.unknownZone) {
           fileStat.unknown_zone_records += 1;
           if (!fileStat.unknown_zones.includes(ts.unknownZone) && fileStat.unknown_zones.length < 5) fileStat.unknown_zones.push(ts.unknownZone);
@@ -730,7 +748,8 @@ async function scanFile(state, file, year, size) {
         if (header) {
           cur.pyTrace = true;
           cur.hadTrace = true;
-        } else if (bareExc) cur.exc = line.trim();
+        } else if (groupHead) cur.inGroup = true;
+        else if (bareExc) cur.exc = line.trim();
       }
     }
     if (Date.now() >= state.deadline && ctx.bytesRead < size) {
