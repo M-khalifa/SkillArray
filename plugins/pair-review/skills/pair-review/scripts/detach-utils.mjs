@@ -195,6 +195,35 @@ export function workerIsLive(pid, recordedStart, { readStart = processStartMs, r
   return true;
 }
 
+export const START_WINDOW_MS = 120000;
+
+// A detached worker that left result.json at running: its pid is gone or reused, or it never recorded a pid in the start window.
+export function workerGone(record) {
+  if (!record || record.status !== 'running') return false;
+  if (record.workerPid) return !workerIsLive(record.workerPid, record.workerStartedAt, { recordedToken: record.workerStartToken });
+  return Date.now() - Date.parse(record.startedAt) > START_WINDOW_MS;
+}
+
+// What the CLIs (or the shell that starts them) print when they refuse a call before running it: a login or key problem, an unknown model, a bad flag, a CLI that is not installed.
+const PRE_EXECUTION_REJECTION = /not logged in|please run \/login|invalid api key|invalid x-api-key|not authenticated|authentication[ _](?:failed|error)|unauthori[sz]ed|\b401\b|unknown model|invalid model|unsupported model|no such model|model\b[^\n]{0,60}(?:not found|does not exist|is not supported)|unknown (?:option|flag)|unrecognized (?:option|argument)|unexpected argument|invalid value for|is not recognized as an internal or external command|: command not found/i;
+
+export function preExecutionRejection(text) {
+  return typeof text === 'string' && PRE_EXECUTION_REJECTION.test(text);
+}
+
+// How far a dispatch got, from the record its worker left (dispatch.state: intent, spawned, receipt, not-spawned):
+// 'never-sent' (no intent was written, or the CLI never started), 'rejected' (the CLI exited before any session or thread
+// existed, with a known pre-execution refusal), else 'unknown': the CLI may have run and been charged. A record from before
+// the dispatch field counts a session or thread id as a receipt.
+export function dispatchOutcome(record) {
+  const d = record?.dispatch;
+  if (record?.status === 'timed-out') return 'unknown';
+  const receipt = Boolean(record?.sessionId || record?.threadId || d?.state === 'receipt');
+  if (!receipt && (!d || d.state === 'not-spawned')) return 'never-sent';
+  if (!receipt && record?.status === 'error' && d?.state === 'spawned' && preExecutionRejection(record.error)) return 'rejected';
+  return 'unknown';
+}
+
 // The deadline is the first minute, within 27 hours from `after` (record time) less an hour, or 12 hours before now without
 // one, whose local clock shows the reset time, or a spring-skipped time when the clock jumps past it.
 const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -353,7 +382,7 @@ export function createDetachHandlers({ scriptPath, dispatch, runningRecord, atom
         waitExit(
           `relay: worker ${rec.workerPid} is gone but result.json still says "running"` +
             (stopped ? '; the seat process it had started was still running and has been stopped with the process groups it led' + (rec.childRunId && process.platform !== 'win32' ? '' : ' (a process it had moved out of its own tree cannot be found)') : '') +
-            (rec.threadId ? `; resume thread ${rec.threadId} with --session` : rec.sessionId ? `; resume session ${rec.sessionId} with --session` : '; no thread was started, so dispatch again') +
+            (rec.threadId ? `; resume thread ${rec.threadId} with --session` : rec.sessionId ? `; resume session ${rec.sessionId} with --session` : rec.dispatch ? '; the CLI may have been sent the call before the worker stopped, so a new dispatch may be charged again (review-run asks for --redispatch)' : '; no thread was started, so dispatch again') +
             `. Its log: ${rec.workerLog ?? WORKER_LOG}\n`,
           1
         );

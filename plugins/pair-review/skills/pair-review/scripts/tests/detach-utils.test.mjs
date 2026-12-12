@@ -530,3 +530,21 @@ test('stopRecordedChild reports a failed stop through outcome and keeps its retu
   assert.equal(stopRecordedChild({ childPid: 100, childStartToken: 'ticks:1' }, { ...posix, outcome, kill: gone }), false);
   assert.equal(outcome.failed, undefined, 'ESRCH: already gone');
 });
+
+test('D7 dispatchOutcome: no intent or a never-started CLI is never-sent, a refusal before any session is rejected, everything else that did not complete is unknown', async () => {
+  const { dispatchOutcome, preExecutionRejection } = await import('../detach-utils.mjs');
+  const at = '2026-12-12T00:00:00.000Z';
+  assert.equal(dispatchOutcome({ status: 'running', workerPid: 1 }), 'never-sent', 'killed before the intent write');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'x', dispatch: { state: 'not-spawned', at } }), 'never-sent');
+  assert.equal(dispatchOutcome({ status: 'running', dispatch: { state: 'intent', at } }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'running', dispatch: { state: 'spawned', childPid: 5, at } }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'running', sessionId: 's', dispatch: { state: 'receipt', at } }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', threadId: 't' }), 'unknown', 'a record from before the dispatch field: a thread id is a receipt');
+  assert.equal(dispatchOutcome({ status: 'timed-out' }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'Invalid API key', dispatch: { state: 'spawned', childPid: 5, at } }), 'rejected');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'Invalid API key', sessionId: 's', dispatch: { state: 'receipt', at } }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'boom', dispatch: { state: 'spawned', childPid: 5, at } }), 'unknown');
+  for (const text of ['Please run /login', 'unknown model "x"', "error: unknown option '--y'", '"claude" is not recognized as an internal or external command']) assert.equal(preExecutionRejection(text), true, text);
+  assert.equal(preExecutionRejection('claude -p exited with code 1'), false);
+  assert.equal(preExecutionRejection(undefined), false);
+});

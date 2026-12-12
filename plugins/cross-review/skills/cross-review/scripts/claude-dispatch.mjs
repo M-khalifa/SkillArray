@@ -374,10 +374,15 @@ async function dispatch(argv, { worker = null } = {}) {
       record.touchedFilesNote = `baseline capture failed: ${error.message}`;
       log(record.touchedFilesNote);
     }
+    // Written and awaited before the CLI starts: a crash after this point may have sent the call, one before it cannot have.
+    record.dispatch = { state: 'intent', at: new Date().toISOString() };
+    if (worker) await atomicWriteJson(resultPath, { ...record });
     stream = await runClaude({
       ...args, cwd, outDir, sourceDirs, briefText,
       // A detached worker records its child so that a worker killed with SIGKILL does not leave the seat running unseen.
       onSpawn: child => {
+        // A spawn that failed leaves no pid; its error arrives next and the dispatch stays at intent.
+        if (Number.isInteger(child.pid)) record.dispatch = { ...record.dispatch, state: 'spawned', childPid: child.pid, at: new Date().toISOString() };
         if (!worker) return;
         record.childPid = child.pid;
         record.childStartToken = processStartToken(child.pid);
@@ -389,11 +394,14 @@ async function dispatch(argv, { worker = null } = {}) {
       onInit: state => {
         record.sessionId = state.sessionId;
         record.modelResolved = state.modelResolved;
+        record.dispatch = { ...record.dispatch, state: 'receipt', at: new Date().toISOString() };
         runningWrite = runningWrite.then(() => atomicWriteJson(resultPath, { ...record }))
           .catch(error => log(`could not write the in-progress result.json: ${error.message}`));
       },
     });
   } catch (error) {
+    // Still at intent: the CLI was never started (the spawn failed or an argument was refused first).
+    if (record.dispatch?.state === 'intent') record.dispatch = { ...record.dispatch, state: 'not-spawned' };
     return finish('error', error.message);
   }
   await runningWrite;

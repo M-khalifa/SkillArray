@@ -789,7 +789,7 @@ const RESULT_REQUIRED_KEYS = [
 ];
 
 // Provider fields for both foreground and detached in-progress records.
-function runningRecord(args, { startedAt, threadId = null, worker = null, child = null }) {
+function runningRecord(args, { startedAt, threadId = null, worker = null, child = null, dispatch = null }) {
   return {
     threadId, finalMessage: '', touchedFiles: null,
     touchedFilesNote: 'run still in progress; touchedFiles is computed when codex exits',
@@ -804,6 +804,7 @@ function runningRecord(args, { startedAt, threadId = null, worker = null, child 
     usage: buildUsageField(null), envMode: args.envMode,
     ...(worker ?? {}),
     ...(child ?? {}),
+    ...(dispatch ? { dispatch } : {}),
   };
 }
 
@@ -881,6 +882,8 @@ async function dispatch(argv, { worker = null } = {}) {
     const kept = await preserveEarlierResult(resultPath);
     if (kept) log(`kept the earlier result.json as ${path.basename(kept)}`);
   }
+  // How far the call got: intent (written before the CLI starts), spawned, receipt (a thread id was seen), not-spawned.
+  let dispatchState = null;
   const timingFields = (usage = null) => {
     const finishedAt = new Date().toISOString();
     return {
@@ -905,6 +908,7 @@ async function dispatch(argv, { worker = null } = {}) {
         webAccess: args.web,
         host: null, transport: 'cli', readOnly: codexReadOnly(args),
         ...(worker ?? {}),
+        ...(dispatchState ? { dispatch: dispatchState } : {}),
         status: 'error',
         error: message,
         ...timingFields(),
@@ -969,7 +973,7 @@ async function dispatch(argv, { worker = null } = {}) {
   const writeRunningResult = (threadId) => {
     lastThreadId = threadId;
     // Chained: the spawn and thread-start writes share one temp file, so two at once collide on its rename.
-    runningWrite = runningWrite.then(() => atomicWriteJson(resultPath, runningRecord(args, { startedAt, threadId, worker, child })))
+    runningWrite = runningWrite.then(() => atomicWriteJson(resultPath, runningRecord(args, { startedAt, threadId, worker, child, dispatch: dispatchState })))
       .catch((err) => log(`could not write the in-progress result.json: ${err.message}`));
   };
 
@@ -981,10 +985,18 @@ async function dispatch(argv, { worker = null } = {}) {
         throw new RelayError(`${err.message}; a seat runs with every MCP server off, so nothing was started (update the Codex CLI until "codex mcp list --json" works)`);
       });
     }
+    // Written and awaited before the CLI starts: a crash after this point may have sent the call, one before it cannot have.
+    dispatchState = { state: 'intent', at: new Date().toISOString() };
+    if (worker) await atomicWriteJson(resultPath, runningRecord(args, { startedAt, threadId: null, worker, dispatch: dispatchState }));
     codexResult = await runCodex({
       mcpOverrides,
-      onThreadStarted: writeRunningResult,
+      onThreadStarted: (threadId) => {
+        dispatchState = { ...dispatchState, state: 'receipt', at: new Date().toISOString() };
+        writeRunningResult(threadId);
+      },
       onSpawn: (spawned) => {
+        // A spawn that failed leaves no pid; its error arrives next and the dispatch stays at intent.
+        if (Number.isInteger(spawned.pid)) dispatchState = { ...dispatchState, state: 'spawned', childPid: spawned.pid, at: new Date().toISOString() };
         if (!worker) return;
         child = { childPid: spawned.pid, childStartToken: processStartToken(spawned.pid), childStartedAt: new Date().toISOString(), ...(spawned.reviewRunId ? { childRunId: spawned.reviewRunId } : {}) };
         writeRunningResult(lastThreadId);
@@ -1008,6 +1020,8 @@ async function dispatch(argv, { worker = null } = {}) {
     const msg = err instanceof RelayError ? err.message : String(err);
     log(msg);
     await runningWrite;
+    // Still at intent: the CLI was never started (the spawn failed or an argument was refused first).
+    if (dispatchState?.state === 'intent') dispatchState = { ...dispatchState, state: 'not-spawned' };
     await writeErrorResult(msg);
     process.exit(1);
   }
@@ -1052,6 +1066,7 @@ async function dispatch(argv, { worker = null } = {}) {
     webAccess: args.web,
     host: null, transport: 'cli', readOnly: codexReadOnly(args),
     ...(worker ?? {}),
+    ...(dispatchState ? { dispatch: dispatchState } : {}),
     ...timingFields(codexResult.usage),
   };
   if (touchedFiles === null && touchedFilesNote) {
