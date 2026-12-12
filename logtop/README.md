@@ -151,7 +151,7 @@ be a `logtop-digest/` file with signature keys; anything else exits 1.
 
 Error records are counted per minute (buckets double in size if more than 2000 are
 occupied; `bucket_seconds` says what was used). A bucket is a burst bucket when it holds
-at least max(5, 3x the median non-empty bucket); buckets up to one empty bucket apart merge
+at least max(5, 3x the median bucket of the whole log range, empty buckets counting as zero); buckets up to one empty bucket apart merge
 into one window. Each window is compared with the window of equal length just before it
 (never before the log starts): `rose` = 3+ records and at least 3x the earlier count;
 `fell_silent` = 3+ records before and none during. A signature with 3+ records in a burst,
@@ -180,6 +180,10 @@ A four-part dotted number is an IPv4 address unless an octet is above 255, a ver
 word or operator sits right before it (`version`, `ver`, `v`, `release`, `build`, `rev`, `==`, `>=`),
 or a `-tag` / `+build` suffix follows it (`1.2.3.4-rc1`). When in doubt it is masked: `myhost/10.0.0.5`
 and `node/1.2.3.4` are masked; `Chrome/120.0.6099.109` is not an address (octet above 255).
+Known limit: the rule fails open for real addresses written as `ping -v 10.0.0.1`,
+`ip == 10.0.0.1`, `10.0.0.5-eth0` or `version 10.0.0.1` (a version word right before an
+address): those stay unmasked. IPv6 forms without `::` and fewer than 8 groups (`1:2:3:4:5:6:7`)
+are not masked, because they look like times and ratios.
 Masking is pattern based, so names, tokens and ids in free text can remain:
 review the digest before sharing it. Fixtures are synthetic (`example.com`,
 `192.0.2.x`, `2001:db8::`). No real logs in git.

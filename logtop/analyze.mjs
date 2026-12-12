@@ -108,7 +108,9 @@ function sumKeys(map, from, to) {
 function detectBursts(scan, sigs) {
   const b = scan.buckets;
   const keys = [...b.global.keys()].sort((x, y) => x - y);
-  const thr = Math.max(BURST_MIN_COUNT, BURST_FACTOR * median([...b.global.values()].map((g) => g.n)));
+  const { start, end } = scan.lineRange;
+  const total = Math.floor((end - start) / b.ms) + 1;
+  const thr = Math.max(BURST_MIN_COUNT, BURST_FACTOR * medianWithZeros([...b.global.values()].map((g) => g.n), total));
   const windows = [];
   for (const k of keys) {
     if (b.global.get(k).n < thr) continue;

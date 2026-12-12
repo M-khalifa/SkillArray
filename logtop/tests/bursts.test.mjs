@@ -57,3 +57,13 @@ test('bursts are listed in the Markdown output', async () => {
   assert.match(md, /## Bursts/);
   assert.match(md, /B1 2025-03-10T01:30:00/);
 });
+
+test('a burst is found when it is the only error activity in the log', async () => {
+  const lines = [];
+  for (let m = 0; m < 120; m += 10) lines.push(sys(Math.floor(m / 60), m % 60, 'h1', 'INFO tick'));
+  for (let m = 50; m < 55; m++) for (let s = 0; s < 20; s++) lines.push(sys(0, m, 'h1', 'ERROR only burst', s * 2));
+  const d = await digestOfText(`${lines.join('\n')}\n`);
+  assert.equal(d.bursts.length, 1);
+  assert.equal(d.bursts[0].start, '2025-03-10T00:50:00.000Z');
+  assert.equal(d.bursts[0].records, 100);
+});
