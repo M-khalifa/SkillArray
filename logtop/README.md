@@ -182,7 +182,8 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
   `shop.example.md`, `ip-10-1-2-3` (as IPv4), host names inside log file names and paths
   (`db01.corp.example.com.log`), and URL hosts everywhere, stack frames, `frames[].file` and `source_files[]` included.
 - Host fields (`signatures[].hosts[]`, `hosts.quiet[]`) become stable pseudonyms `HOST-01`, `HOST-02`, ... in
-  first-seen order, the same name for the same host across the whole digest, so host counts and spread are kept.
+  sorted host-name order (the order of `--log` does not matter), the same name for the same host across the whole digest, so host counts and spread are kept.
+  A known host name inside a sample line is replaced by its pseudonym too.
   With `--no-mask` the real names stay. Host names written in free message text are masked by the hostname rule
   only when they look like an FQDN; a bare `web1` in text is not.
 - Secrets (`<masked:secret>`): `Bearer`/`Basic` tokens (a token shape: 16+ characters, or with a digit, `=`, `+`, `/` or inner capital; `Basic authentication` is text), JWTs (`eyJ...`), AWS access key ids (`AKIA`/`ASIA`) and

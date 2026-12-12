@@ -75,7 +75,7 @@ test('signature messages carry no secret fragments', async () => {
   for (const sig of d.signatures) assert.ok(!/eyJ|AKIA|wJalr|NiJ/.test(sig.message), sig.message);
 });
 
-test('hosts are pseudonyms HOST-01, HOST-02 in first-seen order, stable across the digest; --no-mask keeps names', async () => {
+test('hosts are pseudonyms HOST-01, HOST-02 in sorted name order, stable across the digest; --no-mask keeps names', async () => {
   const lines = [];
   for (let i = 0; i < 12; i++) {
     lines.push(sys(10, i, 'web-b.example.com', 'ERROR upstream down'), sys(10, i, 'alpha', 'INFO ok'));
@@ -87,10 +87,10 @@ test('hosts are pseudonyms HOST-01, HOST-02 in first-seen order, stable across t
   const dump = JSON.stringify(d) + renderMarkdown(d);
   for (const real of ['web-b', 'alpha', 'zeta']) assert.ok(!dump.includes(real), real);
   const s = d.signatures[0];
-  assert.deepEqual(s.hosts.map((h) => h.host), ['HOST-01', 'HOST-03']);
+  assert.deepEqual(s.hosts.map((h) => h.host), ['HOST-02', 'HOST-03']);
   assert.equal(s.hosts_hit, 2);
   assert.equal(d.hosts.known, 3);
-  assert.deepEqual(d.hosts.quiet.map((h) => h.host), ['HOST-01']);
+  assert.deepEqual(d.hosts.quiet.map((h) => h.host), ['HOST-02']);
   const off = await digestOfFiles({ 'x.log': text }, { mask: false });
   assert.deepEqual(off.signatures[0].hosts.map((h) => h.host), ['web-b.example.com', 'zeta']);
 });

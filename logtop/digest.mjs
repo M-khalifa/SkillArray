@@ -1187,9 +1187,14 @@ function finalizeDigest(raw, correlation = null) {
     if (!pseudonyms.has(h)) pseudonyms.set(h, `HOST-${String(pseudonyms.size + 1).padStart(2, '0')}`);
     return pseudonyms.get(h);
   };
-  for (const h of raw.hostOrder) host(h);
+  const knownHosts = new Set(raw.hostOrder);
+  for (const h of [...knownHosts].sort()) host(h);
+  const hostTokens = (s) => (on && knownHosts.size ? s.replace(/(?<![\w.-])[A-Za-z0-9][\w.-]*/g, (tok) => {
+    const core = tok.replace(/[.-]+$/, '');
+    return knownHosts.has(core) ? host(core) + tok.slice(core.length) : tok;
+  }) : s);
   const code = on ? (s) => maskText(s, counts, { hosts: false }) : (s) => s;
-  const line = (s) => clip(on ? maskText(s, counts, { hosts: !isFrameLine(s) }) : s);
+  const line = (s) => clip(on ? maskText(hostTokens(s), counts, { hosts: !isFrameLine(s) }) : s);
   const logName = (file) => (on ? maskText(path.basename(file), counts) : file);
   const idWarnings = [];
   const signatures = raw.signatures.map((s) => {
