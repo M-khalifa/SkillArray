@@ -1,0 +1,8 @@
+{
+  "id": "eval-pager",
+  "description": "Pagination arithmetic helpers.",
+  "target": "bench/targets/pager",
+  "scope": null,
+  "kind": "clean",
+  "split": "eval"
+}

@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "Refill multiplies elapsed milliseconds by tokens per second without converting to seconds, so buckets refill 1000 times too fast.",
+      "severity": "HIGH",
+      "matches": [
+        "elapsedMs * this.refillPerSec",
+        "ms to seconds",
+        "milliseconds to seconds",
+        "1000 times"
+      ],
+      "file": "limiter.mjs",
+      "line": 31
+    },
+    {
+      "id": "D2",
+      "description": "retryAfterMs is rounded down instead of up, so a caller that waits exactly that long is still denied.",
+      "severity": "MEDIUM",
+      "matches": [
+        "math.floor((missing",
+        "rounded down",
+        "rounds down",
+        "math.ceil"
+      ],
+      "file": "limiter.mjs",
+      "line": 49
+    },
+    {
+      "id": "D3",
+      "description": "sweep uses a strict greater-than, so buckets idle for exactly idleMs are kept although the spec says at least idleMs.",
+      "severity": "LOW",
+      "matches": [
+        "> idlems",
+        "exactly idlems",
+        "idle for exactly",
+        "at least idlems"
+      ],
+      "file": "limiter.mjs",
+      "line": 62
+    }
+  ]
+}

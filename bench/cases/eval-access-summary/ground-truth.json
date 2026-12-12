@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "Timestamps are UTC but time.mktime reads them as local time, so the later gmtime hour buckets shift with the machine time zone.",
+      "severity": "HIGH",
+      "matches": [
+        "time.mktime",
+        "as local time",
+        "machine's time zone",
+        "depends on the time zone"
+      ],
+      "file": "summary.py",
+      "line": 19
+    },
+    {
+      "id": "D2",
+      "description": "The nearest-rank index is off by one: it uses floor(p*n) as a 0-based index instead of ceil(p*n)-1, so p95 is too high.",
+      "severity": "MEDIUM",
+      "matches": [
+        "nearest-rank",
+        "nearest rank",
+        "percentile index",
+        "ceil(0.95"
+      ],
+      "file": "summary.py",
+      "line": 35
+    },
+    {
+      "id": "D3",
+      "description": "Ties are returned in insertion order instead of alphabetical order by path.",
+      "severity": "LOW",
+      "matches": [
+        "most_common",
+        "tie-break",
+        "tie break",
+        "alphabetical order"
+      ],
+      "file": "summary.py",
+      "line": 63
+    }
+  ]
+}

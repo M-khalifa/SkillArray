@@ -1,0 +1,8 @@
+{
+  "id": "eval-gradebook",
+  "description": "Weighted course grade calculator.",
+  "target": "bench/targets/gradebook",
+  "scope": null,
+  "kind": "clean",
+  "split": "eval"
+}

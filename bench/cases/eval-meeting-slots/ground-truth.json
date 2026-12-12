@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "Local time is computed by subtracting the offset, so zones east of UTC are shifted the wrong way and working hours are wrong.",
+      "severity": "HIGH",
+      "matches": [
+        "epochms - tzoffsetmin",
+        "east of utc",
+        "offset is subtracted",
+        "wrong way"
+      ],
+      "file": "slots.mjs",
+      "line": 6
+    },
+    {
+      "id": "D2",
+      "description": "overlaps treats touching intervals as overlapping, but busy intervals are half-open so adjacent slots are free.",
+      "severity": "MEDIUM",
+      "matches": [
+        "<= and >=",
+        "<= instead of <",
+        "touching",
+        "half-open"
+      ],
+      "file": "slots.mjs",
+      "line": 14
+    },
+    {
+      "id": "D3",
+      "description": "The loop stops only after pushing limit + 1 slots, so findSlots returns one slot more than limit.",
+      "severity": "LOW",
+      "matches": [
+        "slots.length > limit",
+        "limit + 1",
+        "one more than",
+        "one extra"
+      ],
+      "file": "slots.mjs",
+      "line": 61
+    }
+  ]
+}

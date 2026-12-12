@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "The writer does not quote fields containing line breaks, so records with embedded newlines do not round-trip.",
+      "severity": "HIGH",
+      "matches": [
+        "_quote",
+        "line feed",
+        "line break",
+        "embedded newline"
+      ],
+      "file": "csvlite.py",
+      "line": 65
+    },
+    {
+      "id": "D2",
+      "description": "Only short rows are rejected; rows with more fields than the header are silently truncated by zip.",
+      "severity": "MEDIUM",
+      "matches": [
+        "longer than the header",
+        "more fields than",
+        "extra fields",
+        "len(row) <"
+      ],
+      "file": "csvlite.py",
+      "line": 58
+    },
+    {
+      "id": "D3",
+      "description": "Duplicate header names are not rejected, so later columns silently overwrite earlier ones in the record dicts.",
+      "severity": "LOW",
+      "matches": [
+        "duplicate header",
+        "duplicate column",
+        "repeated column",
+        "overwrites the first"
+      ],
+      "file": "csvlite.py",
+      "line": 55
+    }
+  ]
+}
