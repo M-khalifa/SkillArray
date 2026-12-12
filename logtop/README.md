@@ -104,7 +104,7 @@ PRI value or a level word, host from the header); JSON lines (time, level, messa
 and stack under the usual key names; numeric pino/bunyan levels; epoch seconds or ms;
 lines up to 32k characters); `key=value` lines with a `level=` word and `msg=`;
 Apache/Nginx access lines (5xx = ERROR, message `HTTP 500 GET /path`, query dropped, 4xx ignored).
-Lines end with LF, CRLF or a lone CR. `.gz` is unpacked by its magic bytes; UTF-8 BOM and UTF-16 with BOM are read.
+Lines end with LF, CRLF (also CR CR LF, one line end) or a lone CR. `.gz` is unpacked by its magic bytes; UTF-8 BOM and UTF-16 with BOM are read.
 A damaged `.gz` keeps what was read and adds a `read-error` warning.
 
 Parsed share: per log, `parsed_share` = lines with a time, a structured format or a

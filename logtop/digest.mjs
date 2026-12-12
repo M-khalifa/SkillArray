@@ -741,12 +741,29 @@ async function* readLineBatches(file, ctx) {
     cut = false;
     return line;
   };
-  let crPending = false;
-  const split = (text) => {
+  // CR LF and CR CR LF are one line end; a lone CR is one. A run of CRs at the end of a chunk
+  // waits for the next chunk: `crPending` is the number of its CRs that are not yet line ends.
+  let crPending = -1;
+  const settleCr = (text) => {
     const out = [];
-    let start = crPending && text.charCodeAt(0) === 10 ? 1 : 0;
-    crPending = false;
-    const re = /[\r\n]/g;
+    if (crPending < 0) return { out, start: 0, waiting: false };
+    let i = 0;
+    while (text.charCodeAt(i) === 13) i += 1;
+    if (i === text.length) {
+      crPending += i;
+      return { out, start: i, waiting: true };
+    }
+    const joined = text.charCodeAt(i) === 10;
+    if (!joined) for (let k = 0; k < crPending; k++) out.push('');
+    crPending = -1;
+    return { out, start: joined ? i + 1 : 0, waiting: false };
+  };
+  const split = (text) => {
+    const settled = settleCr(text);
+    const out = settled.out;
+    if (settled.waiting) return out;
+    let start = settled.start;
+    const re = /\r+\n|\r|\n/g;
     re.lastIndex = start;
     for (;;) {
       const m = re.exec(text);
@@ -756,16 +773,19 @@ async function* readLineBatches(file, ctx) {
       }
       append(text.slice(start, m.index));
       out.push(finishLine());
-      if (text.charCodeAt(m.index) === 13) {
-        if (m.index + 1 === text.length) {
-          crPending = true;
+      if (m[0] === '\r') {
+        let end = m.index;
+        while (text.charCodeAt(end) === 13) end += 1;
+        if (end === text.length) {
+          crPending = end - m.index - 1;
           return out;
         }
-        start = text.charCodeAt(m.index + 1) === 10 ? m.index + 2 : m.index + 1;
-      } else start = m.index + 1;
+      }
+      start = m.index + m[0].length;
       re.lastIndex = start;
     }
   };
+  const flushCr = () => (crPending > 0 ? Array.from({ length: crPending }, () => '') : []);
   for await (const chunk of openContent(file, ctx)) {
     let buf = chunk;
     if (!decoder) {
@@ -780,6 +800,7 @@ async function* readLineBatches(file, ctx) {
   }
   if (!decoder) decoder = new TextDecoder(detectEncoding(head));
   const rest = split(decoder.decode(head && head.length ? head : undefined));
+  rest.push(...flushCr());
   if (rest.length) yield rest;
   if (partial !== '' || cut) yield [finishLine()];
 }
