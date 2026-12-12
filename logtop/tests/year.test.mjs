@@ -84,3 +84,24 @@ test('Feb 29 as the first syslog line re-anchors the whole file to the leap year
   assert.equal(d.signatures.find((s) => s.message.includes('next day')).first_seen, '2024-03-01T10:00:00.000Z');
   assert.equal(d.warnings.some((x) => x.type === 'invalid-date'), false);
 });
+
+test('syslog lines after an explicit date stay in its year or the next, never before it', async () => {
+  const d = await digestOfFiles({ 'f.log': '2025-06-01T00:00:00Z INFO start\nDec 31 23:00:00 h1 app: ERROR dec\nJan  1 01:00:00 h1 app: ERROR jan\n' }, opt);
+  const at = (word) => d.signatures.find((s) => s.message.includes(word)).first_seen;
+  assert.equal(at('dec'), '2025-12-31T23:00:00.000Z');
+  assert.equal(at('jan'), '2026-01-01T01:00:00.000Z');
+});
+
+test('with only the modified time, the last line is not after it', async () => {
+  const d = await digestOfFiles({ 'g.log': 'Nov 30 10:00:00 h1 app: ERROR a\nMar  2 10:00:00 h1 app: ERROR gap\n' }, opt);
+  const at = (word) => d.signatures.find((s) => s.message.includes(word)).first_seen;
+  assert.equal(at('gap'), '2026-03-02T10:00:00.000Z');
+  assert.equal(at('a'), '2025-11-30T10:00:00.000Z');
+  assert.ok(Date.parse(at('gap')) <= MTIME.getTime());
+});
+
+test('the most common explicit year anchors, not a stray date at the top', async () => {
+  const many = await digestOfFiles({ 'c.log': '2019-06-01 12:00:00 INFO build stamp\n2025-03-01 09:00:00 INFO a\n2025-03-01 09:30:00 INFO b\nMar  1 10:00:00 h1 app: ERROR x\n' }, opt);
+  assert.equal(many.signatures[0].first_seen, '2025-03-01T10:00:00.000Z');
+  assert.equal(many.warnings.find((w) => w.type === 'syslog-year-inferred').source, 'file-dates');
+});

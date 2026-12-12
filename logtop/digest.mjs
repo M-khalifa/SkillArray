@@ -163,10 +163,15 @@ function syslogYear(yearArg, mon, day) {
   if (c.prevMonth === null) {
     if (c.anchorMs !== null) {
       let best = c.year;
-      for (const y of [c.year - 1, c.year + 1]) {
+      const candidates = c.lineNo > c.anchorLine ? [c.year + 1] : [c.year - 1, c.year + 1];
+      for (const y of candidates) {
         if (Math.abs(Date.UTC(y, mon, day, 12) - c.anchorMs) < Math.abs(Date.UTC(best, mon, day, 12) - c.anchorMs)) best = y;
       }
       return { year: best, first: true };
+    }
+    if (c.tail) {
+      const later = mon > c.tail.mon || (mon === c.tail.mon && day > c.tail.day);
+      return { year: later ? c.tail.year - 1 : c.tail.year, first: true };
     }
     if (c.mtimeMs !== null && Date.UTC(c.year, mon, day) > c.mtimeMs + 86400000) return { year: c.year - 1, first: true };
     return { year: c.year };
@@ -843,6 +848,7 @@ async function scanFile(state, file, year, size) {
     for (const rawLine of batch) {
       fileStat.lines += 1;
       const line = stripContainerPrefix(rawLine);
+      if (typeof year !== 'number') year.lineNo = fileStat.lines;
       if (line.trim() === '') {
         if (cur) cur.blank = true;
         continue;
@@ -961,42 +967,90 @@ async function scanFile(state, file, year, size) {
   }
 }
 
-// Per-file syslog year context: --year is the year of the file's first syslog line; without it the
-// modified time gives the year of the last line and the first line is placed before it.
-// A time with an explicit year near the top of the same file wins over the modified time.
-async function findAnchor(file) {
+// Per-file syslog year context: --year is the year of the file's first syslog line; without it an
+// explicit date in the first ANCHOR_SCAN_LINES lines anchors it; else the modified time gives the year
+// of the last line, and the first line is placed before it.
+// Anchor: the first line with the most common explicit year, so one stray date (a build stamp) does not
+// win over the rest. Explicit dates after line ANCHOR_SCAN_LINES are not looked at.
+async function findAnchor(file, deadline) {
   const deps = { parseIso, detectLevel };
   const ctx = { truncatedLines: 0 };
+  const found = [];
   let seen = 0;
   try {
-    for await (const batch of readLineBatches(file, ctx)) {
-      for (const line of batch) {
+    scan: for await (const batch of readLineBatches(file, ctx)) {
+      for (const raw of batch) {
+        seen += 1;
+        const line = stripContainerPrefix(raw);
         const t = parseTimestamp(line, 2000);
-        if (t && t.kind !== 'syslog') return t.ms;
-        if (!t) {
+        if (t && t.kind !== 'syslog') found.push({ ms: t.ms, line: seen });
+        else if (!t) {
           const st = parseStructured(line, deps);
-          if (st && st.ts !== null) return st.ts;
+          if (st && st.ts !== null) found.push({ ms: st.ts, line: seen });
         }
-        if (++seen >= ANCHOR_SCAN_LINES) return null;
+        if (seen >= ANCHOR_SCAN_LINES) break scan;
       }
+      if (Date.now() >= deadline) break;
     }
   } catch {
     return null;
   }
+  if (found.length === 0) return null;
+  const counts = new Map();
+  for (const f of found) counts.set(new Date(f.ms).getUTCFullYear(), (counts.get(new Date(f.ms).getUTCFullYear()) ?? 0) + 1);
+  const top = Math.max(...counts.values());
+  const pick = found.find((f) => counts.get(new Date(f.ms).getUTCFullYear()) === top);
+  return pick;
+}
+
+const TAIL_BYTES = 65536;
+
+// Month, day and time of the last syslog line in the file's last 64 KB (plain files only), else null.
+async function readTailSyslog(file) {
+  let fh = null;
+  try {
+    fh = await open(file, 'r');
+    const { size } = await fh.stat();
+    const len = Math.min(size, TAIL_BYTES);
+    const buf = Buffer.alloc(len);
+    await fh.read(buf, 0, len, size - len);
+    if ((buf[0] === 0x1f && buf[1] === 0x8b && size === len) || buf.includes(0)) return null;
+    let lines = buf.toString('utf8').split(/\r\n|\r|\n/);
+    if (size > len) lines = lines.slice(1);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const m = SYSLOG_RE.exec(stripContainerPrefix(lines[i]));
+      const mon = m ? MONTHS[m[1].toLowerCase()] : undefined;
+      if (mon !== undefined) return { mon, day: +m[2], h: +m[3], mi: +m[4], s: +m[5] };
+    }
+  } catch {
+    return null;
+  } finally {
+    if (fh) await fh.close();
+  }
   return null;
 }
 
-async function yearFor(file, explicit) {
-  const base = { prevMonth: null, rolled: false, mtimeMs: null, anchorMs: null, years: new Set(), lastYear: null, source: 'option' };
+async function yearFor(file, explicit, deadline) {
+  const base = { prevMonth: null, rolled: false, mtimeMs: null, anchorMs: null, anchorLine: 0, lineNo: 0, years: new Set(), lastYear: null, tail: null, source: 'option' };
   if (explicit) return { ...base, year: explicit };
-  const anchorMs = await findAnchor(file);
-  if (anchorMs !== null) return { ...base, year: new Date(anchorMs).getUTCFullYear(), anchorMs, source: 'file-dates' };
+  let mtimeMs = null;
   try {
-    const mtimeMs = (await stat(file)).mtimeMs;
-    return { ...base, year: new Date(mtimeMs).getUTCFullYear(), mtimeMs, source: 'mtime' };
+    mtimeMs = (await stat(file)).mtimeMs;
   } catch {
-    return { ...base, year: new Date().getUTCFullYear(), source: 'clock' };
+    mtimeMs = null;
   }
+  const anchor = await findAnchor(file, deadline);
+  if (anchor !== null) return { ...base, year: new Date(anchor.ms).getUTCFullYear(), anchorMs: anchor.ms, anchorLine: anchor.line, source: 'file-dates' };
+  if (mtimeMs === null) return { ...base, year: new Date().getUTCFullYear(), source: 'clock' };
+  const mtimeYear = new Date(mtimeMs).getUTCFullYear();
+  const last = await readTailSyslog(file);
+  let tail = null;
+  if (last) {
+    let year = mtimeYear;
+    if (Date.UTC(year, last.mon, last.day, last.h, last.mi, last.s) > mtimeMs + 86400000) year -= 1;
+    tail = { mon: last.mon, day: last.day, year };
+  }
+  return { ...base, year: mtimeYear, mtimeMs, tail, source: 'mtime' };
 }
 
 async function loadBaseline(file) {
@@ -1046,7 +1100,7 @@ async function scanLogs(files, options = {}) {
       throw new DigestError(`cannot read log file: ${file}`);
     }
     if (st.isDirectory()) throw new DigestError(`--log needs a file, not a directory: ${file}`);
-    await scanFile(state, file, await yearFor(file, opts.year), st.size);
+    await scanFile(state, file, await yearFor(file, opts.year, state.deadline), st.size);
   }
   const sigs = [...state.sigs.values()];
   const { bursts, sparse } = analyzeSignatures(sigs, state);
