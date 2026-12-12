@@ -13,7 +13,7 @@ const FIELD = '\x1f';
 const IGNORED_FRAME_PARTS = ['/site-packages/', '/dist-packages/', '/node_modules/', '/lib/python'];
 
 function runGit(repo, args) {
-  const res = spawnSync('git', ['--no-optional-locks', '-C', repo, ...args], {
+  const res = spawnSync('git', ['--no-optional-locks', '-c', 'log.showSignature=false', '-C', repo, ...args], {
     encoding: 'utf8',
     maxBuffer: 256 * 1024 * 1024,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
@@ -87,7 +87,7 @@ function parseCommits(stdout, marker) {
 function readCommits(repo, { sinceMs = null, untilMs = null } = {}) {
   assertGitRepo(repo);
   const marker = `@@${randomUUID()}@@`;
-  const args = ['-c', 'core.quotepath=off', 'log', '--no-merges', '--name-only', `--format=${marker}%H${FIELD}%at${FIELD}%ct${FIELD}%s`];
+  const args = ['-c', 'core.quotepath=off', '-c', 'log.showSignature=false', 'log', '--no-merges', '--name-only', `--format=${marker}%H${FIELD}%at${FIELD}%ct${FIELD}%s`];
   if (sinceMs !== null) args.push(`--since=${toIso(sinceMs)}`);
   if (untilMs !== null) args.push(`--until=${toIso(untilMs)}`);
   if (sinceMs === null && untilMs === null) args.push(`-n${NO_TIME_COMMIT_CAP}`);
