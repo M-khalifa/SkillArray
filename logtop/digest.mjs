@@ -1,0 +1,1134 @@
+#!/usr/bin/env node
+// Deterministic log digest: streams logs, groups errors into signatures,
+// masks sensitive tokens, and (with --repo) lists candidate git commits.
+// No model calls, no network. Design: logtop/README.md.
+
+import { createReadStream } from 'node:fs';
+import { stat, writeFile, mkdir, readFile, open } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { createGunzip } from 'node:zlib';
+import path from 'node:path';
+import process from 'node:process';
+import { pathToFileURL } from 'node:url';
+import { correlate, CorrelateError } from './correlate.mjs';
+import { parseStructured, MAX_JSON_CHARS } from './formats.mjs';
+import { newBuckets, addToBuckets, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
+import { extractIds, normalizeIdValues } from './ids.mjs';
+
+const SCHEMA = 'logtop-digest/1';
+const DEFAULT_MAX_SIGNATURES = 200;
+const DEFAULT_MAX_SAMPLE_LINES = 20;
+const MAX_LINE_CHARS = 500;
+const MAX_RAW_LINE_CHARS = 2000;
+const MAX_FRAMES_PER_RECORD = 100;
+const MAX_LIST = 20;
+const MAX_DROPPED_TRACKED = 10000;
+const DEFAULT_TIME_BUDGET_MS = 540000;
+const RISE_FACTOR = 2;
+const TREND_MIN_COUNT = 5;
+const MAX_RESOLVED_LISTED = 50;
+const MAX_IDS_PER_FILE = 50000;
+const MAX_IDS_TRACKED = 200000;
+const MAX_ID_RECS_PER_SIG = 5000;
+const MAX_SIG_HOSTS_LISTED = 10;
+const MAX_UNPARSED_SAMPLES = 3;
+const MAX_UNPARSED_CHARS = 200;
+const PARSED_SHARE_MIN = 0.95;
+const MAX_HOSTS_TRACKED = 20000;
+const MAX_HOSTS_PER_SIG = 1000;
+
+class DigestError extends Error {}
+
+function printUsageAndExit(code) {
+  process.stderr.write(
+    `Usage: node logtop/digest.mjs --log <file> [--log <file>...] --out <digest.json>\n` +
+      `  [--md <digest.md>] [--repo <git repo> [--since <ISO time or commit>]]\n` +
+      `  [--max-signatures N] [--max-sample-lines N] [--year YYYY] [--no-mask] [--time-budget SECONDS]\n` +
+      `  [--baseline <earlier digest.json>]\n\n` +
+      `--log: a log file; repeat for several. Read line by line, never loaded whole.\n` +
+      `--out: digest JSON path (parent folders are created).\n` +
+      `--md: also write a Markdown version.\n` +
+      `--repo/--since: list candidate commits per signature; --since needs --repo.\n` +
+      `--max-signatures: default ${DEFAULT_MAX_SIGNATURES}. --max-sample-lines: default ${DEFAULT_MAX_SAMPLE_LINES}.\n` +
+      `--year: year for syslog timestamps (no year in the line). Default: the log file's modified year.\n` +
+      `--no-mask: keep IP/MAC/email/hostname values (masking is on by default).\n` +
+      `--baseline: an earlier digest of the same system; marks errors that are new since then.\n` +
+      `--time-budget: stop reading after this many seconds (default ${DEFAULT_TIME_BUDGET_MS / 1000}); the unread rest is reported in warnings.\n` +
+      `Timestamps without a zone are read as UTC.\n`
+  );
+  process.exit(code);
+}
+
+function parseArgs(argv) {
+  const args = {
+    logs: [], out: null, md: null, repo: null, since: null, mask: true,
+    maxSignatures: DEFAULT_MAX_SIGNATURES, maxSampleLines: DEFAULT_MAX_SAMPLE_LINES, year: null,
+    timeBudgetMs: DEFAULT_TIME_BUDGET_MS, baseline: null,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    const takeValue = () => {
+      const v = argv[++i];
+      if (v === undefined || v.startsWith('--')) throw new DigestError(`${tok} requires a value`);
+      return v;
+    };
+    const takeInt = (min) => {
+      const v = takeValue();
+      if (!/^[0-9]+$/.test(v) || Number(v) < min) throw new DigestError(`${tok} must be an integer >= ${min}`);
+      return Number(v);
+    };
+    if (tok === '--log') args.logs.push(takeValue());
+    else if (tok === '--out') args.out = takeValue();
+    else if (tok === '--md') args.md = takeValue();
+    else if (tok === '--repo') args.repo = takeValue();
+    else if (tok === '--since') args.since = takeValue();
+    else if (tok === '--no-mask') args.mask = false;
+    else if (tok === '--max-signatures') args.maxSignatures = takeInt(1);
+    else if (tok === '--max-sample-lines') args.maxSampleLines = takeInt(1);
+    else if (tok === '--year') args.year = takeInt(1970);
+    else if (tok === '--baseline') args.baseline = takeValue();
+    else if (tok === '--time-budget') args.timeBudgetMs = takeInt(1) * 1000;
+    else if (tok === '-h' || tok === '--help') printUsageAndExit(0);
+    else throw new DigestError(`unrecognized argument: ${tok}`);
+  }
+  if (args.logs.length === 0) throw new DigestError('at least one --log <file> is required');
+  if (!args.out) throw new DigestError('--out <digest.json> is required');
+  if (args.since && !args.repo) throw new DigestError('--since needs --repo');
+  return args;
+}
+
+// ---------- timestamps ----------
+
+const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+const LEVEL_WORDS = new Set(['FATAL', 'CRITICAL', 'CRIT', 'SEVERE', 'ERROR', 'WARN', 'WARNING', 'INFO', 'DEBUG', 'TRACE', 'NOTICE']);
+const ISO_RE = /^\s*[[(<]?\s*(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(Z|[+-]\d{2}(?::?\d{2})?)?(?!\d)/;
+const SYSLOG_RE = /^\s*(?:<\d+>)?([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})(?!\d)/;
+const APACHE_TS_RE = /^\[[A-Z][a-z]{2} ([A-Z][a-z]{2}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))? (\d{4})\]/;
+const SYSLOG_START_RE = /^\s*(?:<\d+>)?[A-Z][a-z]{2}\s/;
+
+function zoneOffsetMs(z) {
+  if (!z || z === 'Z') return 0;
+  const sign = z[0] === '-' ? -1 : 1;
+  const digits = z.slice(1).replace(':', '');
+  return sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2, 4) || '0')) * 60000;
+}
+
+function validParts(y, mo, d, h, mi, s) {
+  if (y < 1970 || mo < 1 || mo > 12 || h > 23 || mi > 59 || s > 59) return false;
+  const day = new Date(Date.UTC(y, mo - 1, d));
+  return day.getUTCMonth() === mo - 1 && day.getUTCDate() === d;
+}
+
+function parseIso(head) {
+  const m = ISO_RE.exec(head);
+  if (!m) return null;
+  const [y, mo, d, h, mi, s] = [m[1], m[2], m[3], m[4], m[5], m[6]].map(Number);
+  if (!validParts(y, mo, d, h, mi, s)) return null;
+  const frac = m[7] ? Math.round(Number(`0.${m[7]}`) * 1000) : 0;
+  let end = m[0].length;
+  let zone = m[8] ?? null;
+  let unknownZone = null;
+  if (zone === null) {
+    const rest = head.slice(end);
+    let z;
+    if ((z = /^ (Z|UTC|GMT)(?![A-Za-z])/.exec(rest))) {
+      zone = 'Z';
+      end += z[0].length;
+    } else if ((z = /^ ([+-]\d{2}:\d{2})(?!\d)/.exec(rest))) {
+      zone = z[1];
+      end += z[0].length;
+    } else if ((z = /^ ([+-]\d{4})(?!\d)/.exec(rest))) {
+      unknownZone = z[1];
+      end += z[0].length;
+    } else if ((z = /^ ([A-Z]{3,5})(?![A-Za-z])/.exec(rest)) && !LEVEL_WORDS.has(z[1])) {
+      unknownZone = z[1];
+      end += z[0].length;
+    }
+  }
+  const close = /^[\])>]/.exec(head.slice(end));
+  if (close) end += 1;
+  const ms = Date.UTC(y, mo - 1, d, h, mi, s, frac) - zoneOffsetMs(zone);
+  return { ms, text: head.slice(0, end), kind: 'iso', unknownZone };
+}
+
+// `yearArg` is a number, or a per-file context { year, prevMonth, rolled, mtimeMs } that follows
+// December to January rollovers (syslog lines carry no year).
+function syslogYear(yearArg, mon, day) {
+  if (typeof yearArg === 'number') return { year: yearArg };
+  const c = yearArg;
+  if (c.prevMonth === null) {
+    if (c.mtimeMs !== null && Date.UTC(c.year, mon, day) > c.mtimeMs + 86400000) return { year: c.year - 1, first: true };
+    return { year: c.year };
+  }
+  if (c.prevMonth >= 10 && mon <= 1) return { year: c.year + 1, rolled: true };
+  if (c.rolled && c.prevMonth <= 1 && mon >= 10) return { year: c.year - 1, late: true };
+  return { year: c.year };
+}
+
+function acceptSyslog(c, ts) {
+  if (typeof c === 'number' || ts.kind !== 'syslog') return;
+  if (ts.first || ts.rolled) c.year = ts.year;
+  if (ts.rolled) c.rolled = true;
+  if (!ts.late) c.prevMonth = ts.mon;
+}
+
+function parseSyslog(head, yearArg) {
+  const m = SYSLOG_RE.exec(head);
+  if (!m) return null;
+  const mon = MONTHS[m[1].toLowerCase()];
+  if (mon === undefined) return null;
+  const y = syslogYear(yearArg, mon, +m[2]);
+  if (!validParts(y.year, mon + 1, +m[2], +m[3], +m[4], +m[5])) return null;
+  return { ms: Date.UTC(y.year, mon, +m[2], +m[3], +m[4], +m[5]), text: m[0].trimStart(), kind: 'syslog', unknownZone: null, mon, ...y };
+}
+
+function parseApacheTs(head) {
+  const m = APACHE_TS_RE.exec(head);
+  if (!m) return null;
+  const mon = MONTHS[m[1].toLowerCase()];
+  const [d, h, mi, s, y] = [m[2], m[3], m[4], m[5], m[7]].map(Number);
+  if (mon === undefined || !validParts(y, mon + 1, d, h, mi, s)) return null;
+  const frac = m[6] ? Math.round(Number(`0.${m[6]}`) * 1000) : 0;
+  return { ms: Date.UTC(y, mon, d, h, mi, s, frac), text: m[0], kind: 'apache', unknownZone: null };
+}
+
+// Returns { ms, text, kind, unknownZone } or null. Anchored at the line start; `year` is only for syslog lines.
+function parseTimestamp(line, year = new Date().getUTCFullYear()) {
+  const head = line.slice(0, 120);
+  if (SYSLOG_START_RE.test(head)) {
+    const s = parseSyslog(head, year);
+    if (s) return s;
+  }
+  if (head.charCodeAt(0) === 91) {
+    const a = parseApacheTs(head);
+    if (a) return a;
+  }
+  return parseIso(head);
+}
+
+// ---------- levels and record shapes ----------
+
+const WORD_LEVEL_RE = /(?<![A-Za-z0-9_])(FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)(?![A-Za-z0-9_])/;
+const BRACKET_LEVEL_RE = /\[(?:\w+:)?(fatal|crit|critical|error|warn|warning|info|debug|notice|emerg|alert)\]/i;
+const LEVEL_START_RE = /^\s*\[?(?:FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)\]?[:\s]/;
+const EXC_START_RE = /^(?:Exception in thread "[^"]*" )?(?:[\w$]+\.)*(?:[A-Z][\w$]*)?(?:Error|Exception|ExceptionGroup)(?:: |:$|$)/;
+const TRACE_HEADER_RE = /^Traceback \(most recent call last\):/;
+const GROUP_HEADER_RE = /^\s*\+\s+Exception Group Traceback \(most recent call last\):/;
+const GROUP_LINE_RE = /^\s*[+|]/;
+const CHAIN_NOTE_RE = /^(?:During handling of the above exception|The above exception was the direct cause)/;
+const CAUSED_BY_RE = /^Caused by:/;
+const PKG_SUFFIX = String.raw`\s*(?:~?\[[^\]]*\])?\s*$`;
+const JAVA_FRAME_RE = new RegExp(String.raw`^\s+at\s+([\w$.<>/]+)\(([^()]*)\)${PKG_SUFFIX}`);
+const SHAPED_FRAME_RE = new RegExp(String.raw`^\s+at\s+.*\((?:<anonymous>|native|Native Method|Unknown Source|node:[^()]+|[^()]*\.[A-Za-z0-9_]{1,10}(?::\d+)*)\)${PKG_SUFFIX}`);
+const JDK_FUNCTION_RE = /^(?:[\w.$-]+\/)?(?:java|javax|sun|jdk)\./;
+
+// Returns { level, index, length } for an error-class level, else null.
+function detectLevel(line) {
+  const prefix = line.slice(0, 120);
+  const a = WORD_LEVEL_RE.exec(prefix);
+  const b = BRACKET_LEVEL_RE.exec(prefix);
+  let hit = null;
+  if (a && (!b || a.index <= b.index)) hit = { word: a[1], index: a.index, length: a[1].length };
+  else if (b) hit = { word: b[1], index: b.index, length: b[0].length };
+  if (!hit) return null;
+  const w = hit.word.toUpperCase();
+  let level = null;
+  if (w === 'FATAL' || w === 'EMERG' || w === 'ALERT') level = 'FATAL';
+  else if (w === 'CRITICAL' || w === 'CRIT') level = 'CRITICAL';
+  else if (w === 'ERROR' || w === 'SEVERE') level = 'ERROR';
+  else if (w === 'WARN' || w === 'WARNING') level = 'WARN';
+  return level ? { level, index: hit.index, length: hit.length } : null;
+}
+
+function parseFrame(line) {
+  let m = /^\s*File "([^"]+)", line (\d+)(?:, in (.+))?$/.exec(line);
+  if (m) return { file: m[1], line: Number(m[2]), function: m[3] ?? null };
+  m = JAVA_FRAME_RE.exec(line);
+  if (m) {
+    const inner = /^([^:]+?)(?::(\d+))?$/.exec(m[2]);
+    if (inner && /\.\w+$/.test(inner[1])) {
+      return { file: inner[1], line: inner[2] ? Number(inner[2]) : null, function: m[1] };
+    }
+    return null;
+  }
+  m = /^\s+at\s+(?:async\s+)?(?:(.+?)\s+\()?([^\s()][^()]*?):(\d+)(?::(\d+))?\)?\s*$/.exec(line);
+  if (m && /\.[A-Za-z0-9_]{1,10}$/.test(m[2])) return { file: m[2], line: Number(m[3]), function: m[1] ?? null };
+  return null;
+}
+
+// A real stack-frame shape; "  at least 3 retries:5" is not one.
+function isFrameLine(line) {
+  if (/^\s*\.\.\. \d+ (?:more|common frames omitted)/.test(line)) return true;
+  if (/^\s+File "/.test(line)) return true;
+  if (!/^\s+at\s/.test(line)) return false;
+  return parseFrame(line) !== null || SHAPED_FRAME_RE.test(line);
+}
+
+function isJdkFrame(f) {
+  return f.function !== null && f.function !== undefined && JDK_FUNCTION_RE.test(f.function);
+}
+
+function usableFrame(f) {
+  return f && f.file && !f.file.startsWith('<') && !f.file.startsWith('node:');
+}
+
+// ---------- shared token patterns (linear: every start is anchored by a lookbehind) ----------
+
+const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+(?:@|%40)(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9_-])/g;
+const EMAIL_BRACKET_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+(?:@|%40)\[[0-9A-Fa-f:.]{2,45}\]/g;
+const MAC_RE = /(?<![0-9A-Fa-f:-])[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}(?![0-9A-Fa-f:-])/g;
+const MAC_DOT_RE = /(?<![0-9A-Fa-f.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![0-9A-Fa-f.])/g;
+const MAC_KEYED_RE = /(?<![A-Za-z0-9_])((?:mac(?:addr(?:ess)?)?|hwaddr|ether)(?:\s*[=:]\s*|\s+))[0-9A-Fa-f]{12}(?![0-9A-Fa-f])/gi;
+const IPV6_RE = /(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})(?:(?![\w:])|(?=:\d{1,5}(?![\w:])))/g;
+const IPV4_RE = /(?<![0-9]|[0-9]\.)(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.[0-9])/g;
+const HOST_RE = /(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.)+(?:[a-z]{2,24}|[A-Z]{2,24})(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_])(?!\()/g;
+
+const FILE_EXTENSIONS = new Set(('java json log txt cfg conf yaml yml md xml html htm bash mjs cjs js jsx ts tsx go rb php cpp hpp ' +
+  'class jar sql ini lock pid csv tsv toml gz tar png jpg jpeg svg css kt scala war ear dll exe bat ps1 tmp bak out err sock').split(' '));
+const AMBIGUOUS_EXTENSIONS = new Set(['py', 'sh', 'rs', 'md', 'pl', 'ps', 'cs', 'cc', 'so', 'zip', 'mov']);
+const METHOD_WORDS = new Set(('get set put exec call send read write open close start stop init main load save push pop add remove ' +
+  'update create emit then catch finally map filter apply bind connect fetch parse join split keys values length size count text ' +
+  'data body done next end log debug warn error trace fatal').split(' '));
+const PACKAGE_ROOTS = new Set(['com', 'org', 'net', 'io', 'java', 'javax', 'jakarta', 'sun', 'jdk', 'android', 'kotlin', 'scala']);
+
+// Decides whether a dotted match is a hostname rather than a file, member call, class or package name.
+function hostLike(m) {
+  const parts = m.split('.');
+  const last = parts[parts.length - 1];
+  const lower = last.toLowerCase();
+  if (FILE_EXTENSIONS.has(lower) || METHOD_WORDS.has(lower)) return false;
+  if (parts.length === 2 && AMBIGUOUS_EXTENSIONS.has(lower)) return false;
+  if (parts.length >= 3 && PACKAGE_ROOTS.has(parts[0])) return false;
+  if (parts.length === 2 && /^[A-Z][a-z]+(?:[A-Z][a-z]+)*$/.test(parts[0])) return false;
+  return true;
+}
+
+const VERSION_CUE_RE = /(?<![A-Za-z0-9])(?:v|ver|version|release|rel|build|rev|revision)\s*[:=]?\s*$|[=<>~!]=\s*$/i;
+const VERSION_SUFFIX_RE = /^(?:-[A-Za-z]|\+[A-Za-z0-9])/;
+
+// A four-part dotted number is an IPv4 address unless an octet is above 255, a version word or
+// operator comes right before it (version, v, build, ==, >=), or a -tag / +build suffix follows it.
+function isIpv4(m, offset, whole) {
+  if (m.split('.').some((o) => Number(o) > 255)) return false;
+  if (VERSION_CUE_RE.test(whole.slice(Math.max(0, offset - 16), offset))) return false;
+  return !VERSION_SUFFIX_RE.test(whole.slice(offset + m.length, offset + m.length + 2));
+}
+
+function isIpv6(s) {
+  if (!/[0-9A-Fa-f]/.test(s)) return false;
+  const colons = (s.match(/:/g) || []).length;
+  if (s.includes('::')) return true;
+  return s.includes('.') ? colons >= 6 : colons >= 7;
+}
+
+// ---------- normalisation (signature keys) ----------
+
+const MAX_MESSAGE_CHARS = 2000;
+
+const NORMALISERS = [
+  [/"[^"\n]*"|(?<![\w])'[^'\n]*'(?!\w)|`[^`\n]*`/g, '<str>'],
+  [/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>'],
+  [EMAIL_BRACKET_RE, '<email>'],
+  [EMAIL_RE, '<email>'],
+  [MAC_RE, '<mac>'],
+  [MAC_DOT_RE, '<mac>'],
+  [IPV6_RE, (m) => (isIpv6(m) ? '<ip>' : m)],
+  [IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? '<ip>' : m)],
+  [HOST_RE, (m) => (hostLike(m) ? '<host>' : m)],
+  [/(?<![0-9A-Za-z])0x[0-9a-fA-F]+(?![0-9A-Za-z])|(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{8,}(?![0-9A-Za-z])/gi, '<hex>'],
+  [/(?:[A-Za-z]:)?(?:[\\/][\w.@+~-]+){3,}/g, (m) => {
+    const sep = m.includes('\\') ? '\\' : '/';
+    const parts = m.split(/[\\/]/).filter(Boolean);
+    const lead = /^[A-Za-z]:/.test(m) ? '' : sep;
+    return `${lead}${parts.slice(0, 2).join(sep)}${sep}<path>`;
+  }],
+  [/\d+(?:\.\d+)?/g, '<n>'],
+];
+
+function normalizeMessage(text) {
+  let s = normalizeIdValues(String(text).slice(0, MAX_MESSAGE_CHARS));
+  for (const [re, rep] of NORMALISERS) s = s.replace(re, rep);
+  s = s.replace(/\s+/g, ' ').trim();
+  return s.length > 300 ? `${s.slice(0, 300)}...` : s;
+}
+
+// ---------- masking ----------
+
+function newMaskCounts() {
+  return { email: 0, mac: 0, ipv6: 0, ipv4: 0, hostname: 0 };
+}
+
+// `hosts: false` is for code identifiers (frames, function names, file paths), where dotted names are not hosts.
+function maskText(text, counts, { hosts = true } = {}) {
+  const hit = (kind) => () => {
+    counts[kind] += 1;
+    return `<masked:${kind}>`;
+  };
+  let s = String(text);
+  s = s.replace(EMAIL_BRACKET_RE, hit('email')).replace(EMAIL_RE, hit('email'));
+  s = s.replace(MAC_KEYED_RE, (m, key) => {
+    counts.mac += 1;
+    return `${key}<masked:mac>`;
+  });
+  s = s.replace(MAC_RE, hit('mac')).replace(MAC_DOT_RE, hit('mac'));
+  s = s.replace(IPV6_RE, (m) => (isIpv6(m) ? hit('ipv6')() : m));
+  s = s.replace(IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? hit('ipv4')() : m));
+  if (hosts) s = s.replace(HOST_RE, (m) => (hostLike(m) ? hit('hostname')() : m));
+  return s;
+}
+
+// ---------- scanning ----------
+
+function clip(line) {
+  return line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}...` : line;
+}
+
+function newRecord(level, ts, headline, bare, line, logFile, host = null) {
+  return {
+    level, ts, host, headline, bare, exc: null, rootCause: null, inGroup: false, pyTrace: false, hadTrace: false, chainPending: false, blank: false,
+    head: [line], tail: [], omitted: 0, frames: [], logFile,
+  };
+}
+
+// Python 3.11 ExceptionGroup output: "+ ..." separators and "| ..." text. The first unindented
+// exception line is the group itself; frames of the sub-tracebacks are collected too.
+function absorbGroupLine(rec, line) {
+  if (/^\s*\+/.test(line)) return;
+  const inner = line.replace(/^\s*\|\s?/, '');
+  const fr = parseFrame(inner);
+  if (fr) {
+    if (rec.frames.length < MAX_FRAMES_PER_RECORD) rec.frames.push(fr);
+  } else if (rec.exc === null && !/^\s/.test(inner) && EXC_START_RE.test(inner)) rec.exc = inner.trim();
+}
+
+function addLine(rec, line, cap) {
+  const headCap = cap >= 8 ? cap - 6 : cap;
+  if (rec.head.length < headCap) {
+    rec.head.push(line);
+    return;
+  }
+  if (cap < 8) {
+    rec.omitted += 1;
+    return;
+  }
+  rec.tail.push(line);
+  if (rec.tail.length > 5) {
+    rec.tail.shift();
+    rec.omitted += 1;
+  }
+}
+
+function recordSample(rec) {
+  if (rec.omitted === 0) return [...rec.head, ...rec.tail];
+  return [...rec.head, `... ${rec.omitted} lines omitted ...`, ...rec.tail];
+}
+
+function headlineOf(line, ts, lv) {
+  let s = line;
+  if (ts) {
+    s = s.replace(ts.text, ' ');
+    if (ts.kind === 'syslog') s = s.replace(/^\s*(?:<\d+>)?\s*\S+\s+/, '');
+  }
+  if (lv) {
+    const idx = detectLevel(s);
+    if (idx) s = `${s.slice(0, idx.index)} ${s.slice(idx.index + idx.length)}`;
+  }
+  return s.replace(/^[\s\-:|,]+/, '').trim();
+}
+
+function signatureText(rec) {
+  if (rec.bare) return normalizeMessage(rec.exc ?? rec.headline);
+  let s = normalizeMessage(rec.headline);
+  if (rec.exc) s += ` :: ${normalizeMessage(rec.exc)}`;
+  if (rec.rootCause) s += ` <= ${normalizeMessage(rec.rootCause)}`;
+  return s;
+}
+
+function pushUnique(list, value) {
+  if (value && !list.includes(value) && list.length < MAX_LIST) list.push(value);
+}
+
+function newState(opts) {
+  return {
+    opts,
+    sigs: new Map(),
+    dropped: new Set(),
+    droppedCapped: false,
+    droppedOccurrences: 0,
+    levelCounts: {},
+    droppedByLevel: {},
+    sampleLinesTruncated: 0,
+    logs: [],
+    buckets: newBuckets(),
+    lineRange: { start: null, end: null },
+    hostStats: new Map(),
+    hostsCapped: false,
+    multiFile: false,
+    allIds: new Set(),
+    idsCapped: false,
+  };
+}
+
+function noteDropped(state, key, level, n) {
+  state.droppedOccurrences += n;
+  state.droppedByLevel[level] = (state.droppedByLevel[level] ?? 0) + n;
+  if (!state.dropped.has(key)) {
+    if (state.dropped.size < MAX_DROPPED_TRACKED) state.dropped.add(key);
+    else state.droppedCapped = true;
+  }
+}
+
+// At the cap, a new signature may replace the least severe, least frequent kept one, but only if it is more severe.
+function evictionVictim(state, level) {
+  let victim = null;
+  for (const s of state.sigs.values()) {
+    if (SEVERITY[s.level] <= SEVERITY[level]) continue;
+    if (!victim || SEVERITY[s.level] > SEVERITY[victim.level] || (s.level === victim.level && (s.count < victim.count || (s.count === victim.count && s.key > victim.key)))) victim = s;
+  }
+  return victim;
+}
+
+function dropSignature(state, sig) {
+  state.sigs.delete(sig.key);
+  state.buckets.sigMaps.delete(sig.buckets);
+  noteDropped(state, sig.key, sig.level, sig.count);
+}
+
+function commitRecord(state, rec, fileStat) {
+  fileStat.records += 1;
+  if (rec.ts === null) fileStat.no_timestamp_records += 1;
+  const sigText = signatureText(rec);
+  const key = `${rec.level}|${sigText}`;
+  let sig = state.sigs.get(key);
+  state.levelCounts[rec.level] = (state.levelCounts[rec.level] ?? 0) + 1;
+  if (!sig) {
+    if (state.sigs.size >= state.opts.maxSignatures) {
+      const victim = evictionVictim(state, rec.level);
+      if (victim) dropSignature(state, victim);
+      else {
+        noteDropped(state, key, rec.level, 1);
+        return;
+      }
+    }
+    state.dropped.delete(key);
+    const frames = rec.frames.filter(usableFrame);
+    state.sampleLinesTruncated += rec.omitted;
+    sig = {
+      key, hash: createHash('sha1').update(key).digest('hex').slice(0, 12), level: rec.level, message: sigText, count: 0, first_seen_ms: null, last_seen_ms: null,
+      no_timestamp_count: 0, sample: recordSample(rec), sample_truncated_lines: rec.omitted,
+      frames: frames.slice(0, MAX_LIST), source_files: [], functions: [], logs: [],
+      buckets: new Map(), hosts: new Map(), idRecs: [], idRecsDropped: 0,
+      match_text: [rec.headline, rec.exc, rec.rootCause].filter(Boolean).join('\n'),
+    };
+    state.sigs.set(key, sig);
+    state.buckets.sigMaps.add(sig.buckets);
+  }
+  sig.count += 1;
+  if (rec.ts !== null) {
+    const ids = extractIds(rec.head.join('\n'));
+    if (ids.length) {
+      if (sig.idRecs.length < MAX_ID_RECS_PER_SIG) sig.idRecs.push([rec.ts, ids]);
+      else sig.idRecsDropped += 1;
+    }
+  }
+  if (rec.host && (sig.hosts.has(rec.host) || sig.hosts.size < MAX_HOSTS_PER_SIG)) sig.hosts.set(rec.host, (sig.hosts.get(rec.host) ?? 0) + 1);
+  if (rec.ts === null) sig.no_timestamp_count += 1;
+  else {
+    if (sig.first_seen_ms === null || rec.ts < sig.first_seen_ms) sig.first_seen_ms = rec.ts;
+    if (sig.last_seen_ms === null || rec.ts > sig.last_seen_ms) sig.last_seen_ms = rec.ts;
+    addToBuckets(state.buckets, sig.buckets, rec.ts);
+  }
+  for (const f of rec.frames) {
+    if (!usableFrame(f) || isJdkFrame(f)) continue;
+    pushUnique(sig.source_files, f.file);
+    pushUnique(sig.functions, f.function);
+  }
+  pushUnique(sig.logs, rec.logFile);
+}
+
+// Remembers every id seen (for the share check) and, with several logs, its first-seen time per file.
+function trackIds(state, fileStat, line, ms) {
+  for (const id of extractIds(line)) {
+    if (state.allIds.size < state.opts.maxIds) state.allIds.add(id);
+    else state.idsCapped = true;
+    if (state.multiFile && ms !== null && !fileStat.ids.has(id) && fileStat.ids.size < MAX_IDS_PER_FILE) fileStat.ids.set(id, ms);
+  }
+}
+
+function commitStructured(state, st, line, file, fileStat, cap) {
+  const frames = [];
+  let exc = null;
+  for (const l of st.stack ?? []) {
+    const fr = parseFrame(l);
+    if (fr && frames.length < MAX_FRAMES_PER_RECORD) frames.push(fr);
+    else if (exc === null && !fr && EXC_START_RE.test(l.trim())) exc = l.trim();
+  }
+  const rec = newRecord(st.level, st.ts, st.message, false, line.slice(0, MAX_RAW_LINE_CHARS), file, st.host);
+  rec.exc = exc;
+  rec.frames = frames;
+  commitRecord(state, rec, fileStat);
+}
+
+// Host name from a syslog line (the token after the timestamp), else null.
+function hostOf(line, ts) {
+  if (ts.kind !== 'syslog') return null;
+  const at = line.indexOf(ts.text);
+  const m = /^\s+([A-Za-z0-9][\w.-]*)(?=\s)/.exec(line.slice(at + ts.text.length, at + ts.text.length + 80));
+  return m && !LEVEL_WORDS.has(m[1]) ? m[1] : null;
+}
+
+function noteLine(state, ms, host) {
+  const r = state.lineRange;
+  if (r.start === null || ms < r.start) r.start = ms;
+  if (r.end === null || ms > r.end) r.end = ms;
+  if (!host) return;
+  const h = state.hostStats.get(host);
+  if (h) {
+    h.lines += 1;
+    if (ms > h.last) h.last = ms;
+    if (ms < h.first) h.first = ms;
+  } else if (state.hostStats.size < state.opts.maxHosts) state.hostStats.set(host, { first: ms, last: ms, lines: 1 });
+  else state.hostsCapped = true;
+}
+
+function detectEncoding(head) {
+  if (head[0] === 0xff && head[1] === 0xfe) return 'utf-16le';
+  if (head[0] === 0xfe && head[1] === 0xff) return 'utf-16be';
+  return 'utf-8';
+}
+
+// Raw byte chunks of the file; gzip is detected by its magic bytes and unpacked on the fly.
+async function* openContent(file, ctx) {
+  const fh = await open(file, 'r');
+  let gz = false;
+  try {
+    const magic = Buffer.alloc(2);
+    const { bytesRead } = await fh.read(magic, 0, 2, 0);
+    gz = bytesRead === 2 && magic[0] === 0x1f && magic[1] === 0x8b;
+  } finally {
+    await fh.close();
+  }
+  const raw = createReadStream(file, { highWaterMark: 1 << 16 });
+  let src = raw;
+  if (gz) {
+    src = createGunzip();
+    raw.on('error', (e) => src.destroy(e));
+    raw.pipe(src);
+  }
+  try {
+    for await (const chunk of src) {
+      ctx.bytesRead = raw.bytesRead;
+      yield chunk;
+    }
+    ctx.bytesRead = raw.bytesRead;
+  } finally {
+    raw.destroy();
+  }
+}
+
+// Yields arrays of lines. A line longer than MAX_RAW_LINE_CHARS is cut while streaming
+// (only the first MAX_RAW_LINE_CHARS characters are kept) and counted in ctx.truncatedLines.
+async function* readLineBatches(file, ctx) {
+  let decoder = null;
+  let head = Buffer.alloc(0);
+  let partial = '';
+  let cut = false;
+  const append = (piece) => {
+    const limit = (partial.length ? partial.charCodeAt(0) : piece.charCodeAt(0)) === 123 ? MAX_JSON_CHARS : MAX_RAW_LINE_CHARS;
+    if (partial.length < limit) {
+      const room = limit - partial.length;
+      partial += piece.length > room ? piece.slice(0, room) : piece;
+      if (piece.length > room) cut = true;
+    } else if (piece.length > 0) {
+      cut = true;
+    }
+  };
+  const finishLine = () => {
+    let line = partial;
+    if (!cut && line.endsWith('\r')) line = line.slice(0, -1);
+    if (cut) ctx.truncatedLines += 1;
+    partial = '';
+    cut = false;
+    return line;
+  };
+  const split = (text) => {
+    const out = [];
+    let start = 0;
+    for (;;) {
+      const nl = text.indexOf('\n', start);
+      if (nl === -1) {
+        append(text.slice(start));
+        return out;
+      }
+      append(text.slice(start, nl));
+      out.push(finishLine());
+      start = nl + 1;
+    }
+  };
+  for await (const chunk of openContent(file, ctx)) {
+    let buf = chunk;
+    if (!decoder) {
+      head = Buffer.concat([head, chunk]);
+      if (head.length < 3) continue;
+      decoder = new TextDecoder(detectEncoding(head));
+      buf = head;
+      head = null;
+    }
+    const lines = split(decoder.decode(buf, { stream: true }));
+    if (lines.length) yield lines;
+  }
+  if (!decoder) decoder = new TextDecoder(detectEncoding(head));
+  const rest = split(decoder.decode(head && head.length ? head : undefined));
+  if (rest.length) yield rest;
+  if (partial !== '' || cut) yield [finishLine()];
+}
+
+async function scanFile(state, file, year, size) {
+  const cap = state.opts.maxSampleLines;
+  const fileStat = {
+    file, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0, unknown_zones: [],
+    parsed_lines: 0, unparsed_lines: 0, unparsed_samples: [], read_error: null, ids: new Map(),
+    budget_stop: null, skipped: null,
+  };
+  state.logs.push(fileStat);
+  if (state.logs.length > 1 && Date.now() >= state.deadline) {
+    fileStat.skipped = 'time-budget';
+    return;
+  }
+  const ctx = { truncatedLines: 0 };
+  let cur = null;
+  const flush = () => {
+    if (cur) commitRecord(state, cur, fileStat);
+    cur = null;
+  };
+  const deps = { parseIso, detectLevel };
+  try {
+  for await (const batch of readLineBatches(file, ctx)) {
+    for (const line of batch) {
+      fileStat.lines += 1;
+      if (line.trim() === '') {
+        if (cur) cur.blank = true;
+        continue;
+      }
+      if (cur) {
+        const isHeader = TRACE_HEADER_RE.test(line);
+        const isChain = CHAIN_NOTE_RE.test(line);
+        const isFrame = isFrameLine(line);
+        const isCausedBy = CAUSED_BY_RE.test(line);
+        let consumed = false;
+        if (cur.blank && !(isHeader || isChain || isFrame || isCausedBy)) {
+          consumed = false;
+        } else if (GROUP_HEADER_RE.test(line) || (cur.inGroup && GROUP_LINE_RE.test(line))) {
+          consumed = true;
+          cur.inGroup = true;
+          absorbGroupLine(cur, line);
+        } else if (cur.pyTrace) {
+          if (/^\s/.test(line)) {
+            consumed = true;
+            const fr = parseFrame(line);
+            if (fr && cur.frames.length < MAX_FRAMES_PER_RECORD) cur.frames.push(fr);
+          } else if (!isHeader && !LEVEL_START_RE.test(line) && parseTimestamp(line, year) === null) {
+            cur.exc = line.trim();
+            cur.pyTrace = false;
+            consumed = true;
+          }
+        } else if (isHeader) {
+          if (!cur.hadTrace || cur.chainPending) {
+            cur.pyTrace = true;
+            cur.hadTrace = true;
+            cur.chainPending = false;
+            consumed = true;
+          }
+        } else if (isFrame || isCausedBy || isChain) {
+          consumed = true;
+          if (isChain) cur.chainPending = true;
+          if (isCausedBy) cur.rootCause = line.replace(CAUSED_BY_RE, '').trim();
+          const fr = isFrame ? parseFrame(line) : null;
+          if (fr && cur.frames.length < MAX_FRAMES_PER_RECORD) cur.frames.push(fr);
+        } else if (cur.frames.length === 0 && cur.exc === null && EXC_START_RE.test(line) && !detectLevel(line) && !line.startsWith('Exception in thread')) {
+          cur.exc = line.trim();
+          consumed = true;
+        }
+        if (consumed) {
+          cur.blank = false;
+          fileStat.parsed_lines += 1;
+          addLine(cur, line, cap);
+          continue;
+        }
+        flush();
+      }
+      const st = parseStructured(line, deps);
+      if (st) {
+        fileStat.parsed_lines += 1;
+        if (st.ts !== null) noteLine(state, st.ts, st.host);
+        trackIds(state, fileStat, line, st.ts);
+        if (st.level) commitStructured(state, st, line, file, fileStat, cap);
+        continue;
+      }
+      const ts = parseTimestamp(line, year);
+      if (ts) acceptSyslog(year, ts);
+      trackIds(state, fileStat, line, ts ? ts.ms : null);
+      if (ts) fileStat.parsed_lines += 1;
+      else {
+        fileStat.unparsed_lines += 1;
+        if (fileStat.unparsed_samples.length < MAX_UNPARSED_SAMPLES) fileStat.unparsed_samples.push(line.slice(0, MAX_UNPARSED_CHARS));
+      }
+      const host = ts ? hostOf(line, ts) : null;
+      if (ts) noteLine(state, ts.ms, host);
+      const lv = detectLevel(line);
+      const header = TRACE_HEADER_RE.test(line);
+      const bareExc = !lv && EXC_START_RE.test(line);
+      const groupHead = !lv && GROUP_HEADER_RE.test(line);
+      if (lv || header || bareExc || groupHead) {
+        if (ts && ts.unknownZone) {
+          fileStat.unknown_zone_records += 1;
+          if (!fileStat.unknown_zones.includes(ts.unknownZone) && fileStat.unknown_zones.length < 5) fileStat.unknown_zones.push(ts.unknownZone);
+        }
+        cur = newRecord(lv ? lv.level : 'ERROR', ts ? ts.ms : null, headlineOf(line, ts, lv), !lv, line, file, host);
+        if (header) {
+          cur.pyTrace = true;
+          cur.hadTrace = true;
+        } else if (groupHead) cur.inGroup = true;
+        else if (bareExc) cur.exc = line.trim();
+      }
+    }
+    if (Date.now() >= state.deadline && ctx.bytesRead < size) {
+      fileStat.budget_stop = { lines_read: fileStat.lines, bytes_read: ctx.bytesRead, bytes_total: size };
+      break;
+    }
+  }
+  } catch (err) {
+    if (!/^Z_|ERR_/.test(String(err.code ?? '')) && !/zlib|gzip|unexpected end/i.test(String(err.message))) throw err;
+    fileStat.read_error = String(err.message).slice(0, 200);
+  }
+  flush();
+  fileStat.truncated_lines = ctx.truncatedLines;
+}
+
+// Per-file syslog year context: --year is the year of the file's first syslog line; without it the
+// modified time gives the year of the last line and the first line is placed before it.
+async function yearFor(file, explicit) {
+  if (explicit) return { year: explicit, prevMonth: null, rolled: false, mtimeMs: null };
+  try {
+    const mtimeMs = (await stat(file)).mtimeMs;
+    return { year: new Date(mtimeMs).getUTCFullYear(), prevMonth: null, rolled: false, mtimeMs };
+  } catch {
+    return { year: new Date().getUTCFullYear(), prevMonth: null, rolled: false, mtimeMs: null };
+  }
+}
+
+async function loadBaseline(file) {
+  let text;
+  try {
+    text = await readFile(file, 'utf8');
+  } catch {
+    throw new DigestError(`cannot read baseline digest: ${file}`);
+  }
+  let d;
+  try {
+    d = JSON.parse(text.replace(/^\uFEFF/, ''));
+  } catch {
+    throw new DigestError(`baseline is not valid JSON: ${file}`);
+  }
+  if (!d || typeof d.schema !== 'string' || !d.schema.startsWith('logtop-digest/') || !Array.isArray(d.signatures)) {
+    throw new DigestError(`baseline is not a logtop digest: ${file}`);
+  }
+  if (!d.signatures.every((s) => s && typeof s.key === 'string')) {
+    throw new DigestError(`baseline has no signature keys (made by an older logtop?): ${file}`);
+  }
+  const sigs = new Map(d.signatures.map((s) => [s.key, s]));
+  const lines = Number(d.totals?.lines) || 0;
+  return { file, schema: d.schema, lines, sigs, incomplete: (d.truncation?.dropped_occurrences ?? 0) > 0 };
+}
+
+// Raw scan result: signatures still carry internal fields (match_text, *_ms) and unmasked text.
+async function scanLogs(files, options = {}) {
+  const opts = {
+    maxSignatures: options.maxSignatures ?? DEFAULT_MAX_SIGNATURES,
+    maxSampleLines: options.maxSampleLines ?? DEFAULT_MAX_SAMPLE_LINES,
+    year: options.year ?? null,
+    mask: options.mask !== false,
+    timeBudgetMs: options.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS,
+    maxHosts: options.maxHosts ?? MAX_HOSTS_TRACKED,
+    maxIds: options.maxIds ?? MAX_IDS_TRACKED,
+  };
+  const state = newState(opts);
+  state.baseline = options.baseline ? await loadBaseline(options.baseline) : null;
+  state.deadline = Date.now() + opts.timeBudgetMs;
+  state.multiFile = files.length > 1;
+  for (const file of files) {
+    let st;
+    try {
+      st = await stat(file);
+    } catch {
+      throw new DigestError(`cannot read log file: ${file}`);
+    }
+    if (st.isDirectory()) throw new DigestError(`--log needs a file, not a directory: ${file}`);
+    await scanFile(state, file, await yearFor(file, opts.year), st.size);
+  }
+  const sigs = [...state.sigs.values()];
+  const { bursts } = analyzeSignatures(sigs, state);
+  return {
+    opts,
+    logs: state.logs,
+    bursts,
+    hosts: { known: state.hostStats.size, capped: state.hostsCapped, quiet: quietHosts(state) },
+    baseline: state.baseline,
+    knownIds: state.allIds.size,
+    idsCapped: state.idsCapped,
+    bucketCoarsened: state.buckets.coarsened,
+    bucketSeconds: state.buckets.ms / 1000,
+    clockOffsets: state.multiFile ? clockOffsets(state.logs) : [],
+    signatures: sigs,
+    totals: {
+      lines: state.logs.reduce((n, l) => n + l.lines, 0),
+      records: state.logs.reduce((n, l) => n + l.records, 0),
+      signatures: sigs.length,
+      occurrences_by_level: state.levelCounts,
+      dropped_by_level: state.droppedByLevel,
+    },
+    truncation: {
+      max_signatures: opts.maxSignatures,
+      max_sample_lines: opts.maxSampleLines,
+      dropped_signatures: state.dropped.size,
+      dropped_signatures_is_lower_bound: state.droppedCapped,
+      dropped_occurrences: state.droppedOccurrences,
+      sample_lines_omitted: state.sampleLinesTruncated,
+    },
+  };
+}
+
+// ---------- output ----------
+
+function isoOrNull(ms) {
+  return typeof ms === 'number' ? new Date(ms).toISOString() : null;
+}
+
+function baselineStatus(sig, raw) {
+  const prev = raw.baseline.sigs.get(sig.hash);
+  if (!prev) return { status: 'new', previous_count: 0 };
+  const share = raw.totals.lines ? sig.count / raw.totals.lines : 0;
+  const prevShare = raw.baseline.lines ? prev.count / raw.baseline.lines : 0;
+  let status = 'same';
+  if (prevShare > 0) {
+    if (share >= RISE_FACTOR * prevShare && sig.count >= TREND_MIN_COUNT) status = 'rising';
+    else if (share <= prevShare / RISE_FACTOR && prev.count >= TREND_MIN_COUNT) status = 'falling';
+  }
+  return { status, previous_count: prev.count };
+}
+
+function finalizeDigest(raw, correlation = null) {
+  const counts = newMaskCounts();
+  const on = raw.opts.mask;
+  const m = on ? (s) => maskText(s, counts) : (s) => s;
+  const code = on ? (s) => maskText(s, counts, { hosts: false }) : (s) => s;
+  const line = (s) => clip(on ? maskText(s, counts, { hosts: !isFrameLine(s) }) : s);
+  const logName = (file) => (on ? maskText(path.basename(file), counts) : file);
+  const idWarnings = [];
+  const signatures = raw.signatures.map((s) => {
+    const out = {
+      id: s.id,
+      key: s.hash,
+      rank: s.rank,
+      rank_reason: s.rank_reason,
+      level: s.level,
+      class: s.class,
+      reasons: s.reasons,
+      hosts_hit: s.hosts_hit,
+      affected_ids: s.affected_ids && s.affected_ids.ids ? { ...s.affected_ids, ids: s.affected_ids.ids.map(m) } : s.affected_ids,
+      hosts: [...s.hosts.entries()]
+        .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+        .slice(0, MAX_SIG_HOSTS_LISTED)
+        .map(([host, count]) => ({ host: m(host), count })),
+      message: m(s.message),
+      count: s.count,
+      first_seen: isoOrNull(s.first_seen_ms),
+      last_seen: isoOrNull(s.last_seen_ms),
+      no_timestamp_count: s.no_timestamp_count,
+      sample: s.sample.map(line),
+      sample_truncated_lines: s.sample_truncated_lines,
+      frames: s.frames.map((f) => ({ file: code(f.file), line: f.line, function: f.function === null ? null : code(f.function) })),
+      source_files: s.source_files.map(code),
+      functions: s.functions.map(code),
+      logs: s.logs.map(logName),
+    };
+    if (raw.baseline) out.vs_baseline = baselineStatus(s, raw);
+    if (correlation) {
+      out.candidates = (correlation.candidates[s.id] ?? []).map((c) => ({
+        ...c, subject: m(c.subject), matched_files: c.matched_files.map(code),
+      }));
+    }
+    if (s.affected_ids && s.affected_ids.implausible) idWarnings.push({ type: 'id-list-large', signature: s.id, total: s.affected_ids.total, known_ids: raw.knownIds });
+    return out;
+  });
+  const warnings = [...idWarnings];
+  const logs = raw.logs.map((l) => {
+    const file = logName(l.file);
+    if (l.truncated_lines) warnings.push({ type: 'line-truncated', file, count: l.truncated_lines, max_chars: MAX_RAW_LINE_CHARS });
+    if (l.unknown_zone_records) warnings.push({ type: 'unknown-zone', file, count: l.unknown_zone_records, zones: l.unknown_zones.map(m) });
+    const seen = l.parsed_lines + l.unparsed_lines;
+    const share = seen === 0 ? null : Math.round((l.parsed_lines / seen) * 10000) / 10000;
+    const shareOk = share === null || share >= PARSED_SHARE_MIN;
+    if (!shareOk) warnings.push({ type: 'low-parsed-share', file, parsed_share: share, unparsed_lines: l.unparsed_lines, min: PARSED_SHARE_MIN });
+    if (l.skipped) warnings.push({ type: 'file-skipped', file, reason: l.skipped });
+    if (l.budget_stop) warnings.push({ type: 'time-budget', file, ...l.budget_stop, unread_bytes: l.budget_stop.bytes_total - l.budget_stop.bytes_read });
+    if (l.read_error) warnings.push({ type: 'read-error', file, message: l.read_error });
+    return {
+      file, lines: l.lines, records: l.records, no_timestamp_records: l.no_timestamp_records,
+      truncated_lines: l.truncated_lines, unknown_zone_records: l.unknown_zone_records,
+      parsed_lines: l.parsed_lines, unparsed_lines: l.unparsed_lines, parsed_share: share, parsed_share_ok: shareOk,
+      unparsed_samples: l.unparsed_samples.map(line),
+    };
+  });
+  const digest = {
+    schema: SCHEMA,
+    options: {
+      max_signatures: raw.opts.maxSignatures,
+      max_sample_lines: raw.opts.maxSampleLines,
+      mask: raw.opts.mask,
+      time_budget_seconds: raw.opts.timeBudgetMs / 1000,
+    },
+    logs,
+    totals: raw.totals,
+    truncation: raw.truncation,
+    warnings,
+    masking: { enabled: raw.opts.mask, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) },
+    bursts: raw.bursts,
+    hosts: { ...raw.hosts, quiet: raw.hosts.quiet.map((h) => ({ ...h, host: m(h.host) })) },
+    clock_offsets: raw.clockOffsets.map((c) => ({ ...c, files: c.files.map(logName) })),
+    signatures,
+  };
+  const t = raw.truncation;
+  if (t.dropped_occurrences > 0) {
+    warnings.push({ type: 'signatures-capped', max_signatures: t.max_signatures, dropped_signatures: t.dropped_signatures, dropped_signatures_is_lower_bound: t.dropped_signatures_is_lower_bound, dropped_occurrences: t.dropped_occurrences });
+  }
+  if (raw.hosts.capped) warnings.push({ type: 'hosts-capped', max_hosts: raw.opts.maxHosts });
+  if (raw.idsCapped) warnings.push({ type: 'ids-capped', max_ids: raw.opts.maxIds });
+  if (raw.bucketCoarsened > 0) warnings.push({ type: 'bucket-coarsened', bucket_seconds: raw.bucketSeconds });
+  if (raw.baseline) {
+    const bl = raw.baseline;
+    const now = new Set(raw.signatures.map((x) => x.hash));
+    const reliable = raw.truncation.dropped_occurrences === 0;
+    const resolved = reliable ? [...bl.sigs.values()].filter((x) => !now.has(x.key)) : [];
+    const stat = (name) => signatures.filter((x) => x.vs_baseline.status === name).length;
+    if (bl.incomplete) warnings.push({ type: 'baseline-incomplete', file: logName(bl.file) });
+    digest.baseline = {
+      file: logName(bl.file), schema: bl.schema, new: stat('new'), rising: stat('rising'), falling: stat('falling'),
+      new_reliable: !bl.incomplete,
+      resolved_reliable: reliable,
+      resolved: resolved.slice(0, MAX_RESOLVED_LISTED).map((x) => ({ key: x.key, level: x.level, message: m(String(x.message)), count: x.count })),
+      resolved_total: resolved.length,
+    };
+  }
+  if (correlation) digest.correlation = correlation.info;
+  return digest;
+}
+
+async function buildDigest(files, options = {}) {
+  const raw = await scanLogs(files, options);
+  let correlation = null;
+  if (options.repo) {
+    correlation = correlate(
+      raw.signatures.map((s) => ({
+        id: s.id, source_files: s.source_files, match_text: s.match_text,
+        first_seen_ms: s.first_seen_ms, last_seen_ms: s.last_seen_ms,
+      })),
+      { repo: options.repo, since: options.since ?? null }
+    );
+  }
+  return finalizeDigest(raw, correlation);
+}
+
+function renderMarkdown(d) {
+  const out = [];
+  out.push('# Log digest', '');
+  out.push(`- Logs: ${d.logs.map((l) => `${path.basename(l.file)} (${l.lines} lines)`).join(', ')}`);
+  out.push(`- Signatures: ${d.totals.signatures} from ${d.totals.records} error/warning records`);
+  const t = d.truncation;
+  out.push(`- Truncated: ${t.dropped_signatures}${t.dropped_signatures_is_lower_bound ? '+' : ''} signatures dropped (${t.dropped_occurrences} occurrences, cap ${t.max_signatures}); ${t.sample_lines_omitted} sample lines omitted`);
+  for (const w of d.warnings) out.push(`- Warning: ${w.type} in ${w.file} (${w.count})${w.zones ? ` zones ${w.zones.join(', ')}` : ''}`);
+  out.push(`- Masking: ${d.masking.enabled ? `on, ${d.masking.total} items masked` : 'OFF'}`);
+  if (d.correlation) {
+    const c = d.correlation;
+    out.push(`- Git window: ${c.since ?? 'open'} to ${c.until ?? 'open'}, ${c.commits_considered} commits${c.note ? ` (${c.note})` : ''}`);
+  }
+  out.push('');
+  if (d.baseline) {
+    const b = d.baseline;
+    out.push(`- Baseline ${b.file}: ${b.new} new, ${b.rising} rising, ${b.falling} falling, ${b.resolved_reliable ? `${b.resolved_total} gone` : 'gone list not reliable (signatures were capped)'}`);
+    for (const r of b.resolved) out.push(`  - gone: [${r.level}] ${r.message} (was ${r.count})`);
+    out.push('');
+  }
+  if (d.hosts.quiet.length) out.push(`- Quiet hosts (stopped logging early): ${d.hosts.quiet.map((h) => `${h.host} (last ${h.last_seen})`).join(', ')}`, '');
+  for (const c of d.clock_offsets) out.push(`- Clock offset ${c.files.join(' vs ')}: ${c.offset_seconds} s over ${c.shared_ids} shared ids (${c.likely})`);
+  if (d.clock_offsets.length) out.push('');
+  if (d.bursts.length) {
+    out.push('## Bursts', '');
+    for (const b of d.bursts) {
+      const fmt = (list) => list.map((x) => `${x.id} ${x.before}->${x.during}`).join(', ') || 'none';
+      out.push(`- ${b.id} ${b.start} to ${b.end}: ${b.records} records; top ${b.top_signatures.map((x) => `${x.id} (${x.count})`).join(', ')}; rose ${fmt(b.rose)}; fell silent ${fmt(b.fell_silent)}`);
+    }
+    out.push('');
+  }
+  for (const s of d.signatures) {
+    out.push(`## ${s.id} [${s.level}] ${s.message}`, '');
+    out.push(`- Rank ${s.rank}: ${s.rank_reason}${s.vs_baseline ? `; vs baseline: ${s.vs_baseline.status} (was ${s.vs_baseline.previous_count})` : ''}`);
+    out.push(`- Count: ${s.count}; first seen ${s.first_seen ?? 'unknown'}; last seen ${s.last_seen ?? 'unknown'}${s.no_timestamp_count ? `; ${s.no_timestamp_count} without timestamp` : ''}`);
+    if (s.source_files.length) out.push(`- Source files: ${s.source_files.join(', ')}`);
+    if (s.functions.length) out.push(`- Functions: ${s.functions.join(', ')}`);
+    out.push(`- Logs: ${s.logs.map((l) => path.basename(l)).join(', ')}`, '', '```text', ...s.sample, '```', '');
+    if (s.candidates) {
+      if (s.candidates.length === 0) out.push('Candidate commits: none found in the window.', '');
+      else {
+        out.push('Candidate commits:', '');
+        for (const c of s.candidates) {
+          out.push(`- ${c.sha.slice(0, 10)} ${c.author_time} ${c.subject} [${c.reason}]${c.matched_files.length ? ` ${c.matched_files.join(', ')}` : ''}`);
+        }
+        out.push('');
+      }
+    }
+  }
+  return `${out.join('\n')}\n`;
+}
+
+async function writeOut(file, text) {
+  await mkdir(path.dirname(path.resolve(file)), { recursive: true });
+  await writeFile(file, text, 'utf8');
+}
+
+async function main() {
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`digest.mjs: ${err.message}\n`);
+    printUsageAndExit(2);
+  }
+  try {
+    const digest = await buildDigest(args.logs, {
+      maxSignatures: args.maxSignatures, maxSampleLines: args.maxSampleLines, year: args.year,
+      mask: args.mask, repo: args.repo, since: args.since, timeBudgetMs: args.timeBudgetMs, baseline: args.baseline,
+    });
+    await writeOut(args.out, `${JSON.stringify(digest, null, 2)}\n`);
+    if (args.md) await writeOut(args.md, renderMarkdown(digest));
+    process.stdout.write(`digest.mjs: ${digest.totals.signatures} signatures from ${digest.totals.records} records; wrote ${args.out}\n`);
+  } catch (err) {
+    process.stderr.write(`digest.mjs: ${err.message}\n`);
+    process.exit(err instanceof DigestError || err instanceof CorrelateError ? 1 : 3);
+  }
+}
+
+const isDirectRun =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isDirectRun) {
+  main().catch((err) => {
+    process.stderr.write(`digest.mjs: unexpected failure: ${err.stack || err}\n`);
+    process.exit(1);
+  });
+}
+
+export {
+  parseArgs, parseTimestamp, detectLevel, parseFrame, normalizeMessage, maskText, newMaskCounts,
+  scanLogs, finalizeDigest, buildDigest, renderMarkdown, DigestError, SCHEMA,
+};
