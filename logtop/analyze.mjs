@@ -74,6 +74,16 @@ function addToBuckets(b, sigMap, ts) {
   while (sigMap.size > MAX_BUCKETS || b.global.size > MAX_BUCKETS) coarsen(b);
 }
 
+// Takes a dropped signature's records back out of the shared series (min/max of a bucket stay as they were).
+function removeFromBuckets(b, sigMap) {
+  for (const [k, n] of sigMap) {
+    const g = b.global.get(k);
+    if (!g) continue;
+    g.n -= n;
+    if (g.n <= 0) b.global.delete(k);
+  }
+}
+
 function median(values) {
   if (values.length === 0) return 0;
   const s = [...values].sort((a, b) => a - b);
@@ -336,4 +346,4 @@ function clockOffsets(files) {
   return out;
 }
 
-export { noteLineBucket, quietHosts, clockOffsets, SEVERITY, newBuckets, addToBuckets, analyzeSignatures, median, MAX_BUCKETS };
+export { removeFromBuckets, noteLineBucket, quietHosts, clockOffsets, SEVERITY, newBuckets, addToBuckets, analyzeSignatures, median, MAX_BUCKETS };

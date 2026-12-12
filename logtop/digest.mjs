@@ -13,7 +13,7 @@ import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { correlate, CorrelateError } from './correlate.mjs';
 import { parseStructured, MAX_JSON_CHARS } from './formats.mjs';
-import { newBuckets, addToBuckets, noteLineBucket, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
+import { newBuckets, addToBuckets, removeFromBuckets, noteLineBucket, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
 import { extractIds, normalizeIdValues } from './ids.mjs';
 
 const SCHEMA = 'logtop-digest/1';
@@ -575,6 +575,7 @@ function evictionVictim(state, level) {
 function dropSignature(state, sig) {
   state.sigs.delete(sig.key);
   state.buckets.sigMaps.delete(sig.buckets);
+  removeFromBuckets(state.buckets, sig.buckets);
   noteDropped(state, sig.key, sig.level, sig.count);
 }
 
