@@ -58,3 +58,29 @@ test('year rolls over a gap of more than 6 months even without Jan/Feb lines', a
   const gap = d.signatures.find((s) => s.message.includes('gap'));
   assert.equal(gap.first_seen, '2026-03-02T10:00:00.000Z');
 });
+
+const LEAP_MID = 'Feb 28 10:00:00 h1 app: ERROR a\nFeb 29 10:00:00 h1 app: ERROR leap\nMar  1 10:00:00 h1 app: ERROR b\n';
+
+test('Feb 29 in the middle of a non-leap context year is invalid, not moved a year back', async () => {
+  for (const mtime of ['2025-03-05T00:00:00Z', '2026-12-12T00:00:00Z']) {
+    const d = await digestOfFiles({ 'd.log': LEAP_MID }, { year: null, mtime: new Date(mtime) });
+    const yr = new Date(mtime).getUTCFullYear();
+    const by = Object.fromEntries(d.signatures.map((s) => [s.message.replace('app: ', ''), s]));
+    assert.equal(by.a.first_seen, `${yr}-02-28T10:00:00.000Z`, mtime);
+    assert.equal(by.b.first_seen, `${yr}-03-01T10:00:00.000Z`, mtime);
+    assert.equal(by.leap.first_seen, null, mtime);
+    assert.equal(by.leap.no_timestamp_count, 1, mtime);
+    const w = d.warnings.find((x) => x.type === 'invalid-date');
+    assert.ok(w, JSON.stringify(d.warnings));
+    assert.equal(w.count, 1);
+    const inferred = d.warnings.find((x) => x.type === 'syslog-year-inferred');
+    assert.deepEqual(inferred.years, [yr], mtime);
+  }
+});
+
+test('Feb 29 as the first syslog line re-anchors the whole file to the leap year', async () => {
+  const d = await digestOfFiles({ 'l.log': 'Feb 29 10:00:00 h1 app: ERROR leap day\nMar  1 10:00:00 h1 app: ERROR next day\n' }, { year: null, mtime: new Date('2025-03-02T00:00:00Z') });
+  assert.equal(d.signatures.find((s) => s.message.includes('leap day')).first_seen, '2024-02-29T10:00:00.000Z');
+  assert.equal(d.signatures.find((s) => s.message.includes('next day')).first_seen, '2024-03-01T10:00:00.000Z');
+  assert.equal(d.warnings.some((x) => x.type === 'invalid-date'), false);
+});

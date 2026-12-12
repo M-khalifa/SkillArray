@@ -180,8 +180,9 @@ function isLeap(y) {
 }
 
 function acceptSyslog(c, ts) {
-  if (typeof c === 'number' || ts.kind !== 'syslog') return;
+  if (typeof c === 'number' || ts.kind !== 'syslog' || ts.invalid) return;
   c.years.add(ts.year);
+  c.lastYear = ts.year;
   if (ts.first || ts.rolled) c.year = ts.year;
   if (ts.rolled) c.rolled = true;
   if (!ts.late) c.prevMonth = ts.mon;
@@ -196,7 +197,12 @@ function parseSyslog(head, yearArg) {
   if (mon === 1 && +m[2] === 29 && !isLeap(y.year)) {
     let ly = y.year - 1;
     while (!isLeap(ly)) ly -= 1;
-    y = { year: ly };
+    const c = yearArg;
+    // Re-anchor to the leap year only when nothing earlier in the file contradicts it.
+    if (typeof c !== 'number' && c.prevMonth !== null && c.lastYear !== ly) {
+      return { ms: null, text: m[0].trimStart(), kind: 'syslog', unknownZone: null, invalid: true };
+    }
+    y = { year: ly, first: true };
   }
   if (!validParts(y.year, mon + 1, +m[2], +m[3], +m[4], +m[5])) return null;
   return { ms: Date.UTC(y.year, mon, +m[2], +m[3], +m[4], +m[5]), text: m[0].trimStart(), kind: 'syslog', unknownZone: null, mon, ...y };
@@ -792,7 +798,7 @@ async function scanFile(state, file, year, size) {
   const fileStat = {
     file, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0, unknown_zones: [],
     parsed_lines: 0, unparsed_lines: 0, unparsed_samples: [], read_error: null, ids: new Map(),
-    budget_stop: null, skipped: null, year_inferred: null,
+    budget_stop: null, skipped: null, year_inferred: null, invalid_dates: 0,
   };
   state.logs.push(fileStat);
   if (state.logs.length > 1 && Date.now() >= state.deadline) {
@@ -879,7 +885,9 @@ async function scanFile(state, file, year, size) {
       }
       const ts = parseTimestamp(line, year);
       if (ts) acceptSyslog(year, ts);
-      trackIds(state, fileStat, line, ts ? ts.ms : null);
+      if (ts && ts.invalid) fileStat.invalid_dates += 1;
+      const tsMs = ts && !ts.invalid ? ts.ms : null;
+      trackIds(state, fileStat, line, tsMs);
       const found = detectLevel(line);
       const lv = found && (ts || UNTIMED_LEVEL_RE.test(line)) ? found : null;
       const header = TRACE_HEADER_RE.test(line);
@@ -893,13 +901,13 @@ async function scanFile(state, file, year, size) {
         if (fileStat.unparsed_samples.length < MAX_UNPARSED_SAMPLES) fileStat.unparsed_samples.push(line.slice(0, MAX_UNPARSED_CHARS));
       }
       const host = ts ? hostOf(line, ts) : null;
-      if (ts) noteLine(state, ts.ms, host);
+      if (tsMs !== null) noteLine(state, tsMs, host);
       if (lv || header || bareExc || groupHead) {
         if (ts && ts.unknownZone) {
           fileStat.unknown_zone_records += 1;
           if (!fileStat.unknown_zones.includes(ts.unknownZone) && fileStat.unknown_zones.length < 5) fileStat.unknown_zones.push(ts.unknownZone);
         }
-        cur = newRecord(lv ? lv.level : 'ERROR', ts ? ts.ms : null, headlineOf(line, ts, lv), !lv, line, file, host);
+        cur = newRecord(lv ? lv.level : 'ERROR', tsMs, headlineOf(line, ts, lv), !lv, line, file, host);
         cur.afterNonError = afterNon;
         if (header) {
           cur.pyTrace = true;
@@ -907,7 +915,7 @@ async function scanFile(state, file, year, size) {
         } else if (groupHead) cur.inGroup = true;
         else if (bareExc) cur.exc = line.trim();
       } else if (ts) {
-        cur = newRecord(null, ts.ms, '', true, line, file, host);
+        cur = newRecord(null, tsMs, '', true, line, file, host);
         cur.ignore = true;
       }
     }
@@ -954,7 +962,7 @@ async function findAnchor(file) {
 }
 
 async function yearFor(file, explicit) {
-  const base = { prevMonth: null, rolled: false, mtimeMs: null, anchorMs: null, years: new Set(), source: 'option' };
+  const base = { prevMonth: null, rolled: false, mtimeMs: null, anchorMs: null, years: new Set(), lastYear: null, source: 'option' };
   if (explicit) return { ...base, year: explicit };
   const anchorMs = await findAnchor(file);
   if (anchorMs !== null) return { ...base, year: new Date(anchorMs).getUTCFullYear(), anchorMs, source: 'file-dates' };
@@ -1153,6 +1161,7 @@ function finalizeDigest(raw, correlation = null) {
     if (!shareOk) warnings.push({ type: 'low-parsed-share', file, parsed_share: share, unparsed_lines: l.unparsed_lines, min: PARSED_SHARE_MIN });
     if (l.skipped) warnings.push({ type: 'file-skipped', file, reason: l.skipped });
     if (l.budget_stop) warnings.push({ type: 'time-budget', file, ...l.budget_stop, unread_bytes: l.budget_stop.bytes_total - l.budget_stop.bytes_read });
+    if (l.invalid_dates) warnings.push({ type: 'invalid-date', file, count: l.invalid_dates });
     if (l.year_inferred) warnings.push({ type: 'syslog-year-inferred', file, year: l.year_inferred.years[0], years: l.year_inferred.years, source: l.year_inferred.source });
     if (l.read_error) warnings.push({ type: 'read-error', file, message: l.read_error });
     return {
@@ -1234,6 +1243,7 @@ function describeWarning(w) {
     case 'low-parsed-share': return `${w.file}: only ${pct(w.parsed_share)} of lines parsed (min ${pct(w.min)}), ${w.unparsed_lines} unparsed; the format is probably not supported`;
     case 'file-skipped': return `${w.file}: skipped (${w.reason})`;
     case 'time-budget': return `${w.file}: stopped after ${w.lines_read} lines; ${w.unread_bytes} of ${w.bytes_total} bytes unread`;
+    case 'invalid-date': return `${w.file}: ${w.count} lines have a date that does not exist in the inferred year (Feb 29); read without a timestamp`;
     case 'read-error': return `${w.file}: ${w.message}`;
     case 'syslog-year-inferred': return `${w.file}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;
     case 'range-sparse': return `time range is ${w.range_seconds} s but lines cover only ${w.covered_seconds} s`;

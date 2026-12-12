@@ -54,7 +54,7 @@ still works. Removing or retyping a field would make it `/2`.
   `unparsed_lines`, `parsed_share`, `parsed_share_ok`, `unparsed_samples`.
 - `warnings[]`: `line-truncated` (lines cut at 2000 chars; JSON lines at 32k), `unknown-zone` (e.g. CET),
   `low-parsed-share`, `read-error`, `time-budget`, `file-skipped`, `signatures-capped`,
-  `hosts-capped`, `ids-capped`, `bucket-coarsened`, `id-list-large`, `syslog-year-inferred` (file, `year`, all `years` used, `source`: `file-dates`, `mtime` or `clock`), `range-sparse` (the log range is over 4x the time actually covered by lines; `range_seconds`, `covered_seconds`).
+  `hosts-capped`, `ids-capped`, `bucket-coarsened`, `id-list-large`, `invalid-date` (file, `count`: Feb 29 lines in a non-leap year, read without a timestamp), `syslog-year-inferred` (file, `year`, all `years` used, `source`: `file-dates`, `mtime` or `clock`), `range-sparse` (the log range is over 4x the time actually covered by lines; `range_seconds`, `covered_seconds`).
 - `totals`, `options`, `masking` (`enabled`, per-kind counts, `total`).
 - `truncation`: `max_signatures`, `max_sample_lines`, `dropped_signatures`
   (lower bound when the tracker is full), `dropped_occurrences`, `sample_lines_omitted`.
@@ -214,7 +214,7 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
 - Timestamps must start the line. No zone means UTC; `CET` or a spaced `+0200` is
   read as UTC and reported as `unknown-zone`. Syslog lines have no year: `--year` is the year of the file's first syslog
   line; else a time with an explicit year in the first 5000 lines of the same file anchors it (the year closest to that time); else the file's modified time gives the year of the last line. A drop of more than 6 months in the month number (Nov to Mar, Dec to Jan)
-  rolls the year forward; Feb 29 in a non-leap year is read in the nearest earlier leap year; a December line after that stays in the old year. Logs longer than a year are not handled.
+  rolls the year forward; Feb 29 in a non-leap year moves the file to the nearest earlier leap year only when it is the first syslog line (or the line before it is already in that year); otherwise the line has no timestamp and the digest warns `invalid-date`; a December line after that stays in the old year. Logs longer than a year are not handled.
 - A bare exception line with no blank line before it joins the previous record.
 - A stack trace or exception line directly under a timed line that is not an error (INFO, DEBUG, no level) is still an
   error record (ERROR, no timestamp) and its signature has `after_non_error: true`: it may be a trace the app logged at
