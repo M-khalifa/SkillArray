@@ -3,11 +3,11 @@
 // credentials. Run: node --test bench/tests/run-comparison.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { run, parseArgs, validateArmResult, RunComparisonError, KNOWN_ARMS, aggregateArms } from '../run-comparison.mjs';
+import { run, runCases, loadCase, parseArgs, validateArmResult, RunComparisonError, KNOWN_ARMS, aggregateArms } from '../run-comparison.mjs';
 import { makeFakeAdapter } from '../adapters/fake.mjs';
 
 const CASE_DIR = fileURLToPath(new URL('../cases/fixture-trivial-defect', import.meta.url));
@@ -249,4 +249,103 @@ test('run(): the summary carries a per-arm aggregate and each arm run its wall t
   assert.ok(Number.isFinite(summary.trials[0].arms[0].duration_ms));
   assert.equal(summary.aggregate['claude-alone'].runs, 2);
   assert.equal(summary.aggregate['claude-alone'].completed, 2);
+});
+
+async function writeTestCase(root, id, caseJson, defects = []) {
+  const dir = path.join(root, id);
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, 'case.json'), JSON.stringify({ id, ...caseJson }));
+  await writeFile(path.join(dir, 'ground-truth.json'), JSON.stringify({ defects }));
+  return dir;
+}
+
+test('loadCase: a relative target resolves against the repository root, not the cwd; an absolute one is kept', async (t) => {
+  const root = await withTmpOut(t);
+  const rel = await writeTestCase(root, 'rel', { target: 'bench/targets/some-target' });
+  const abs = await writeTestCase(root, 'abs', { target: root });
+  const none = await writeTestCase(root, 'none', { target: null });
+  const repoRoot = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
+  const before = process.cwd();
+  process.chdir(root);
+  try {
+    assert.equal((await loadCase(rel)).caseJson.target, path.join(repoRoot, 'bench', 'targets', 'some-target'));
+    assert.equal((await loadCase(abs)).caseJson.target, root);
+    assert.equal((await loadCase(none)).caseJson.target, null);
+  } finally {
+    process.chdir(before);
+  }
+});
+
+test('parseArgs: --case repeats, --cases takes a directory, the two cannot be combined', () => {
+  const base = ['--out', 'y', '--adapter', 'fake'];
+  assert.deepEqual(parseArgs(['--case', 'a', '--case', 'b', ...base]).caseList, ['a', 'b']);
+  assert.equal(parseArgs(['--case', 'a', ...base]).case, 'a');
+  assert.equal(parseArgs(['--case', 'a', '--case', 'b', ...base]).case, null);
+  assert.equal(parseArgs(['--cases', 'dir', ...base]).casesDir, 'dir');
+  assert.throws(() => parseArgs(['--case', 'a', '--cases', 'dir', ...base]), /cannot be combined/);
+  assert.throws(() => parseArgs(base), /--case/);
+});
+
+test('runCases: --cases runs every case with a case.json, sorted by id, into <out>/<case-id>/trial-<n>/<arm>/', async (t) => {
+  const root = await withTmpOut(t);
+  const casesDir = path.join(root, 'cases');
+  await writeTestCase(casesDir, 'zeta', { kind: 'defect', split: 'eval' }, [{ id: 'D1', severity: 'HIGH', matches: ['marker'] }]);
+  await writeTestCase(casesDir, 'alpha', { kind: 'clean', split: 'dev' });
+  await mkdir(path.join(casesDir, 'not-a-case'), { recursive: true });
+  const seen = [];
+  const runArm = makeFakeAdapter({ 'claude-alone': (packet) => { seen.push(packet.case.id); return COMPLETED_EMPTY; } });
+  const out = path.join(root, 'out');
+  const summary = await runCases({ casesDir, caseList: [], out, adapter: 'fake', arms: ['claude-alone'], trials: 2 }, { runArm });
+  assert.deepEqual(seen, ['alpha', 'alpha', 'zeta', 'zeta']);
+  assert.deepEqual(summary.cases.map((c) => c.case), ['alpha', 'zeta']);
+  const result = JSON.parse(await readFile(path.join(out, 'zeta', 'trial-2', 'claude-alone', 'result.json'), 'utf8'));
+  assert.deepEqual([result.case_id, result.kind, result.split], ['zeta', 'defect', 'eval']);
+  const score = JSON.parse(await readFile(path.join(out, 'zeta', 'trial-1', 'claude-alone', 'score.json'), 'utf8'));
+  assert.equal(score.counts.total_defects, 1, 'each case scores against its own ground truth');
+  assert.equal(JSON.parse(await readFile(path.join(out, 'alpha', 'summary.json'), 'utf8')).case, 'alpha');
+  assert.equal(JSON.parse(await readFile(path.join(out, 'summary.json'), 'utf8')).cases.length, 2);
+});
+
+test('runCases: several --case folders run too; a duplicate id, an unsafe id, and an empty --cases root are rejected', async (t) => {
+  const root = await withTmpOut(t);
+  const a = await writeTestCase(path.join(root, 'x'), 'a', {});
+  const b = await writeTestCase(path.join(root, 'x'), 'b', {});
+  const dup = await writeTestCase(path.join(root, 'y'), 'a', {});
+  const bad = await writeTestCase(path.join(root, 'z'), 'q', { id: '../escape' });
+  const deps = { runArm: makeFakeAdapter({ 'claude-alone': COMPLETED_EMPTY }) };
+  const mk = (caseList, casesDir = null) => ({ caseList, casesDir, out: path.join(root, 'out'), adapter: 'fake', arms: ['claude-alone'], trials: 1 });
+  const summary = await runCases(mk([b, a]), deps);
+  assert.deepEqual(summary.cases.map((c) => c.case), ['a', 'b']);
+  await assert.rejects(() => runCases(mk([a, dup]), deps), /duplicate case id/);
+  await assert.rejects(() => runCases(mk([bad]), deps), /not a safe directory name/);
+  const emptyRoot = path.join(root, 'empty-root');
+  await mkdir(emptyRoot, { recursive: true });
+  await assert.rejects(() => runCases(mk([], emptyRoot), deps), /no case directories/);
+});
+
+test('runCases: ids that differ only by case collide, rejected before any run', async (t) => {
+  const root = await withTmpOut(t);
+  const upper = await writeTestCase(path.join(root, 'x'), 'Alpha', {});
+  const lower = await writeTestCase(path.join(root, 'y'), 'alpha', {});
+  let calls = 0;
+  const deps = { runArm: makeFakeAdapter({ 'claude-alone': () => { calls += 1; return COMPLETED_EMPTY; } }) };
+  await assert.rejects(() => runCases({ caseList: [upper, lower], casesDir: null, out: path.join(root, 'out'), adapter: 'fake', arms: ['claude-alone'], trials: 1 }, deps), /duplicate case id/);
+  assert.equal(calls, 0);
+});
+
+test('runCases: a folder name that differs from the case.json id is rejected, naming both, before any run', async (t) => {
+  const root = await withTmpOut(t);
+  const mismatched = await writeTestCase(path.join(root, 'z'), 'folder-name', { id: 'other-id' });
+  let calls = 0;
+  const deps = { runArm: makeFakeAdapter({ 'claude-alone': () => { calls += 1; return COMPLETED_EMPTY; } }) };
+  await assert.rejects(() => runCases({ caseList: [mismatched], casesDir: null, out: path.join(root, 'out'), adapter: 'fake', arms: ['claude-alone'], trials: 1 }, deps), /"folder-name".*"other-id"/);
+  assert.equal(calls, 0);
+});
+
+test('run(): a single case keeps the flat layout and also records case id, kind and split on the result and summary', async (t) => {
+  const out = await withTmpOut(t);
+  const summary = await run({ case: CASE_DIR, out, adapter: 'fake', arms: ['claude-alone'], trials: 1 }, { runArm: makeFakeAdapter({ 'claude-alone': COMPLETED_EMPTY }) });
+  const result = JSON.parse(await readFile(path.join(out, 'trial-1', 'claude-alone', 'result.json'), 'utf8'));
+  assert.deepEqual([result.case_id, result.kind, result.split], ['fixture-trivial-defect', null, null]);
+  assert.equal(summary.trials[0].arms[0].case_id, 'fixture-trivial-defect');
 });

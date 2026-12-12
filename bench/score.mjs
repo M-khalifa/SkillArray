@@ -7,7 +7,7 @@
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
-const SEVERITY_WEIGHT = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1 };
+export const SEVERITY_WEIGHT = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1 };
 const KNOWN_SEVERITIES = new Set(Object.keys(SEVERITY_WEIGHT));
 const KNOWN_FINAL_STATES = new Set([
   'settled-agree',

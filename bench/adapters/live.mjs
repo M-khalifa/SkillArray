@@ -28,6 +28,7 @@
 // preserved on disk and listed in artifacts so the failure is inspectable,
 // never silently coerced into an empty findings array.
 
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
@@ -364,6 +365,18 @@ export function skillarrayUsage(stdout) {
   return mapped.error ? { source: 'unavailable' } : { ...mapped.usage, source: 'orchestrator-only' };
 }
 
+// No double quote, percent sign, line break or trailing backslash: Windows spawn refuses those in an argument.
+export function buildSkillarraySystemPrompt(runDirAbs) {
+  return `Use the folder ${runDirAbs} as this review's run directory instead of choosing one yourself. ` +
+    `The Codex model IDs configured for this account's reviewer seats are real and verified -- do not refuse or substitute one.`;
+}
+
+// The protocol's translate step writes phase3/findings.json; an older layout kept it at the run root.
+export function skillarrayFindingsPath(runDirAbs) {
+  const primary = path.join(runDirAbs, 'phase3', 'findings.json');
+  return existsSync(primary) ? primary : path.join(runDirAbs, 'findings.json');
+}
+
 async function runSkillarray({ packet, runDir }) {
   const runDirAbs = path.resolve(runDir);
   await mkdir(runDirAbs, { recursive: true });
@@ -381,9 +394,7 @@ async function runSkillarray({ packet, runDir }) {
   // catalog model IDs are real for this account, since a headless run
   // refused one during initial setup despite it dispatching cleanly via
   // direct codex exec (verified live, this session).
-  const systemPromptAppend =
-    `Use "${runDirAbs}" as this review's run directory instead of choosing one yourself. ` +
-    `The Codex model IDs configured for this account's reviewer seats are real and verified -- do not refuse or substitute one.`;
+  const systemPromptAppend = buildSkillarraySystemPrompt(runDirAbs);
 
   const env = stripAnthropicKey(process.env);
   const { code, stdout, stderr, timedOut } = await spawnCapture(
@@ -412,7 +423,7 @@ async function runSkillarray({ packet, runDir }) {
 
   let findingsJson;
   try {
-    findingsJson = JSON.parse(await readFile(path.join(runDirAbs, 'findings.json'), 'utf8'));
+    findingsJson = JSON.parse(await readFile(skillarrayFindingsPath(runDirAbs), 'utf8'));
   } catch (err) {
     return { status: 'malformed', findings: null, error: `no readable findings.json in the run directory: ${err.message}`, usage: { source: 'unavailable' }, artifacts, deviations };
   }
