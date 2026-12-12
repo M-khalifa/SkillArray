@@ -299,15 +299,21 @@ const MAC_RE = /(?<![0-9A-Fa-f:-])[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}(?![0-9
 const MAC_DOT_RE = /(?<![0-9A-Fa-f.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![0-9A-Fa-f.])/g;
 const MAC_KEYED_RE = /(?<![A-Za-z0-9_])((?:mac(?:addr(?:ess)?)?|hwaddr|ether)(?:\s*[=:]\s*|\s+))[0-9A-Fa-f]{12}(?![0-9A-Fa-f])/gi;
 const IPV6_RE = /(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})(?:(?![\w:])|(?=:\d{1,5}(?![\w:])))/g;
+const IP_DASH_RE = /(?<![A-Za-z0-9])ip-\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}(?![0-9])/gi;
 const IPV4_RE = /(?<![0-9]|[0-9]\.)(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.[0-9])/g;
-const HOST_RE = /(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.)+(?:[a-z]{2,24}|[A-Z]{2,24})(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_])(?!\()/g;
+const HOST_RE = /(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,24}(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_])(?!\()/g;
+const HOST_FILE_RE = /(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.){2,}[A-Za-z]{2,24}(?=\.(?:log|gz|txt|out|err|json|jsn|bak|tmp|zip|tgz)(?![A-Za-z0-9_]))/g;
+const URL_HOST_RE = /(?<=\b[a-z][a-z0-9+.-]{1,15}:\/\/(?:[^\s\/@]*@)?)(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,24}(?=[:\/?#\s"')\]]|$)/g;
+const LOCALHOST_EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@localhost(?![A-Za-z0-9_.-])/g;
 
-const FILE_EXTENSIONS = new Set(('java json log txt cfg conf yaml yml md xml html htm bash mjs cjs js jsx ts tsx go rb php cpp hpp ' +
+const FILE_EXTENSIONS = new Set(('java json log txt cfg conf yaml yml xml html htm bash mjs cjs js jsx ts tsx go rb php cpp hpp ' +
   'class jar sql ini lock pid csv tsv toml gz tar png jpg jpeg svg css kt scala war ear dll exe bat ps1 tmp bak out err sock').split(' '));
 const AMBIGUOUS_EXTENSIONS = new Set(['py', 'sh', 'rs', 'md', 'pl', 'ps', 'cs', 'cc', 'so', 'zip', 'mov']);
 const METHOD_WORDS = new Set(('get set put exec call send read write open close start stop init main load save push pop add remove ' +
   'update create emit then catch finally map filter apply bind connect fetch parse join split keys values length size count text ' +
   'data body done next end log debug warn error trace fatal').split(' '));
+const KNOWN_TLDS = new Set(('com net org io co edu gov mil int info biz dev app ai cloud local internal corp lan home xyz online site tech me us uk de fr nl in cn jp ru br au ca md').split(' '));
+const STRONG_TLDS = new Set(['com', 'edu', 'gov', 'mil', 'biz', 'local', 'internal', 'corp', 'lan']);
 const PACKAGE_ROOTS = new Set(['com', 'org', 'net', 'io', 'java', 'javax', 'jakarta', 'sun', 'jdk', 'android', 'kotlin', 'scala']);
 
 // Decides whether a dotted match is a hostname rather than a file, member call, class or package name.
@@ -317,20 +323,21 @@ function hostLike(m) {
   const lower = last.toLowerCase();
   if (FILE_EXTENSIONS.has(lower) || METHOD_WORDS.has(lower)) return false;
   if (parts.length === 2 && AMBIGUOUS_EXTENSIONS.has(lower)) return false;
-  if (parts.length >= 3 && PACKAGE_ROOTS.has(parts[0])) return false;
-  if (parts.length === 2 && /^[A-Z][a-z]+(?:[A-Z][a-z]+)*$/.test(parts[0])) return false;
+  if (last !== lower && last !== last.toUpperCase() && !KNOWN_TLDS.has(lower)) return false;
+  if (parts.length >= 3 && PACKAGE_ROOTS.has(parts[0]) && !STRONG_TLDS.has(lower)) return false;
+  if (parts.length === 2 && /^[A-Z][a-z]+(?:[A-Z][a-z]+)*$/.test(parts[0]) && !STRONG_TLDS.has(lower)) return false;
   return true;
 }
 
-const VERSION_CUE_RE = /(?<![A-Za-z0-9])(?:v|ver|version|release|rel|build|rev|revision)\s*[:=]?\s*$|[=<>~!]=\s*$/i;
-const VERSION_SUFFIX_RE = /^(?:-[A-Za-z]|\+[A-Za-z0-9])/;
+const VERSION_CUE_RE = /(?<![A-Za-z0-9_])(?:v|ver|version|release|build|rev|revision)\s*[:=]?\s*$|[=<>~!]=\s*$/i;
+const VERSION_SUFFIX_RE = /^(?:-(?:rc|alpha|beta|snapshot|final|release|pre|ga|dev|m)(?![A-Za-z])|\+[A-Za-z0-9])/i;
 
 // A four-part dotted number is an IPv4 address unless an octet is above 255, a version word or
 // operator comes right before it (version, v, build, ==, >=), or a -tag / +build suffix follows it.
 function isIpv4(m, offset, whole) {
   if (m.split('.').some((o) => Number(o) > 255)) return false;
   if (VERSION_CUE_RE.test(whole.slice(Math.max(0, offset - 16), offset))) return false;
-  return !VERSION_SUFFIX_RE.test(whole.slice(offset + m.length, offset + m.length + 2));
+  return !VERSION_SUFFIX_RE.test(whole.slice(offset + m.length, offset + m.length + 12));
 }
 
 function isIpv6(s) {
@@ -365,7 +372,8 @@ const NORMALISERS = [
 ];
 
 function normalizeMessage(text) {
-  let s = normalizeIdValues(String(text).slice(0, MAX_MESSAGE_CHARS));
+  let s = redactSecrets(String(text).slice(0, MAX_MESSAGE_CHARS));
+  s = normalizeIdValues(s);
   for (const [re, rep] of NORMALISERS) s = s.replace(re, rep);
   s = s.replace(/\s+/g, ' ').trim();
   return s.length > 300 ? `${s.slice(0, 300)}...` : s;
@@ -374,8 +382,29 @@ function normalizeMessage(text) {
 // ---------- masking ----------
 
 function newMaskCounts() {
-  return { email: 0, mac: 0, ipv6: 0, ipv4: 0, hostname: 0 };
+  return { email: 0, mac: 0, ipv6: 0, ipv4: 0, hostname: 0, secret: 0, query: 0 };
 }
+
+const SECRET_RULES = [
+  [/\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+\/=-]{8,}/gi, '$1'],
+  [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, ''],
+  [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, ''],
+  [/(?<![A-Za-z0-9])(secret(?:[_ -]?(?:access[_ -]?)?key)?\s*[=: ]\s*["']?)[A-Za-z0-9\/+=]{40}(?![A-Za-z0-9\/+=])/gi, '$1'],
+  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, ''],
+  [/(?<![A-Za-z0-9])((?:password|passwd|pwd)\s*[=:]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi, '$1'],
+  [/(?<![A-Za-z0-9])((?:token|secret|api[_-]?key|apikey|client[_-]?secret|access[_-]?key)\s*=\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi, '$1'],
+  [/(\b[a-z][a-z0-9+.-]{1,15}:\/\/)[^\s\/@:]+:[^\s\/@]+@/g, '$1', '@'],
+  [/\b((?:Set-Cookie|Cookie|cookies?)\s*[=:]\s*)[^\s;]+(?:;[ \t]*[^\s;]+)*/gi, '$1'],
+  [/\b((?:sessionid|session_id|jsessionid|phpsessid|sid)\s*=\s*)[^\s;,&"']+/gi, '$1'],
+];
+// Signature text is built from digits-normalised text, so secrets must go before normalisation.
+function redactSecrets(text) {
+  let s = text;
+  for (const [re, keep, tail = ''] of SECRET_RULES) s = s.replace(re, (m, g1) => `${keep === '' ? '' : g1}<secret>${tail}`);
+  return s;
+}
+
+const QUERY_RE = /\b((?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+[^\s?"]*)\?[^\s"]*/g;
 
 // `hosts: false` is for code identifiers (frames, function names, file paths), where dotted names are not hosts.
 function maskText(text, counts, { hosts = true } = {}) {
@@ -384,6 +413,18 @@ function maskText(text, counts, { hosts = true } = {}) {
     return `<masked:${kind}>`;
   };
   let s = String(text);
+  for (const [re, keep, tail = ''] of SECRET_RULES) {
+    s = s.replace(re, (m, g1) => {
+      counts.secret += 1;
+      return `${keep === '' ? '' : g1}<masked:secret>${tail}`;
+    });
+  }
+  s = s.replace(QUERY_RE, (m, head) => {
+    counts.query += 1;
+    return `${head}?<masked:query>`;
+  });
+  s = s.replace(IP_DASH_RE, hit('ipv4'));
+  s = s.replace(LOCALHOST_EMAIL_RE, hit('email'));
   s = s.replace(EMAIL_BRACKET_RE, hit('email')).replace(EMAIL_RE, hit('email'));
   s = s.replace(MAC_KEYED_RE, (m, key) => {
     counts.mac += 1;
@@ -392,7 +433,11 @@ function maskText(text, counts, { hosts = true } = {}) {
   s = s.replace(MAC_RE, hit('mac')).replace(MAC_DOT_RE, hit('mac'));
   s = s.replace(IPV6_RE, (m) => (isIpv6(m) ? hit('ipv6')() : m));
   s = s.replace(IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? hit('ipv4')() : m));
-  if (hosts) s = s.replace(HOST_RE, (m) => (hostLike(m) ? hit('hostname')() : m));
+  s = s.replace(URL_HOST_RE, hit('hostname'));
+  if (hosts) {
+    s = s.replace(HOST_FILE_RE, (m) => (hostLike(m) && (KNOWN_TLDS.has(m.slice(m.lastIndexOf('.') + 1).toLowerCase()) || m.length - m.lastIndexOf('.') === 3) ? hit('hostname')() : m));
+    s = s.replace(HOST_RE, (m) => (hostLike(m) ? hit('hostname')() : m));
+  }
   return s;
 }
 
@@ -922,6 +967,7 @@ async function scanLogs(files, options = {}) {
     logs: state.logs,
     bursts,
     sparse,
+    hostOrder: [...state.hostStats.keys()],
     hosts: { known: state.hostStats.size, capped: state.hostsCapped, quiet: quietHosts(state) },
     baseline: state.baseline,
     knownIds: state.allIds.size,
@@ -982,6 +1028,13 @@ function finalizeDigest(raw, correlation = null) {
   const counts = newMaskCounts();
   const on = raw.opts.mask;
   const m = on ? (s) => maskText(s, counts) : (s) => s;
+  const pseudonyms = new Map();
+  const host = (h) => {
+    if (!on || h === null || h === undefined) return h;
+    if (!pseudonyms.has(h)) pseudonyms.set(h, `HOST-${String(pseudonyms.size + 1).padStart(2, '0')}`);
+    return pseudonyms.get(h);
+  };
+  for (const h of raw.hostOrder) host(h);
   const code = on ? (s) => maskText(s, counts, { hosts: false }) : (s) => s;
   const line = (s) => clip(on ? maskText(s, counts, { hosts: !isFrameLine(s) }) : s);
   const logName = (file) => (on ? maskText(path.basename(file), counts) : file);
@@ -1000,7 +1053,7 @@ function finalizeDigest(raw, correlation = null) {
       hosts: [...s.hosts.entries()]
         .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
         .slice(0, MAX_SIG_HOSTS_LISTED)
-        .map(([host, count]) => ({ host: m(host), count })),
+        .map(([name, count]) => ({ host: host(name), count })),
       message: m(s.message),
       count: s.count,
       first_seen: isoOrNull(s.first_seen_ms),
@@ -1056,7 +1109,7 @@ function finalizeDigest(raw, correlation = null) {
     warnings,
     masking: { enabled: raw.opts.mask, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) },
     bursts: raw.bursts,
-    hosts: { ...raw.hosts, quiet: raw.hosts.quiet.map((h) => ({ ...h, host: m(h.host) })) },
+    hosts: { ...raw.hosts, quiet: raw.hosts.quiet.map((h) => ({ ...h, host: host(h.host) })) },
     clock_offsets: raw.clockOffsets.map((c) => ({ ...c, files: c.files.map(logName) })),
     signatures,
   };

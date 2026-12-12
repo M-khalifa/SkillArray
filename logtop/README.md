@@ -16,13 +16,13 @@ digest to a SkillArray review.
 4. Ranks signatures: severity, hosts hit, rarity against the baseline, first seen (see Ranking).
 5. Finds bursts and compares them with the quiet time before; lists hosts hit, quiet hosts,
    clock offsets between files and the ids affected; compares with an earlier run.
-6. Masks IPs, MACs, emails and hostnames in the output by default.
+6. Masks IPs, MACs, emails, hostnames (as HOST-nn pseudonyms in host fields) and common secrets in the output by default.
 7. With `--repo`, lists up to 5 candidate commits per signature.
 
 ## What it does not do
 
 - It does not decide the cause. Candidate commits are a short list for a reviewer.
-- It does not call a model, send data anywhere or redact names, tokens or free-text secrets.
+- It does not call a model or send data anywhere. Masking is pattern based (see Privacy); free-text names and unusual secrets can remain.
 - It does not read Windows event logs, binary formats, or multi-line records other than the
   traces listed above. Lines with no timestamp cannot be placed in time.
 - It does not learn formats per file, merge near-identical messages, or write CSV id lists.
@@ -175,19 +175,30 @@ last, reason suffixed `-after-first-seen`. Windows-style paths match ignoring ca
 
 ## Privacy
 
-IPv4, IPv6, MAC, email and FQDN-looking hostnames are masked in every output
-text by default (`<masked:ipv4>` and so on) with counts. `--no-mask` turns it off.
-A four-part dotted number is an IPv4 address unless an octet is above 255, a version
-word or operator sits right before it (`version`, `ver`, `v`, `release`, `build`, `rev`, `==`, `>=`),
-or a `-tag` / `+build` suffix follows it (`1.2.3.4-rc1`). When in doubt it is masked: `myhost/10.0.0.5`
-and `node/1.2.3.4` are masked; `Chrome/120.0.6099.109` is not an address (octet above 255).
-Known limit: the rule fails open for real addresses written as `ping -v 10.0.0.1`,
-`ip == 10.0.0.1`, `10.0.0.5-eth0` or `version 10.0.0.1` (a version word right before an
-address): those stay unmasked. IPv6 forms without `::` and fewer than 8 groups (`1:2:3:4:5:6:7`)
-are not masked, because they look like times and ratios.
-Masking is pattern based, so names, tokens and ids in free text can remain:
-review the digest before sharing it. Fixtures are synthetic (`example.com`,
-`192.0.2.x`, `2001:db8::`). No real logs in git.
+Masked in every output text by default (`--no-mask` turns it all off), with per-kind counts in `masking.counts`:
+
+- IPv4 (`<masked:ipv4>`), IPv6, MAC, email (including `user@localhost`), host names (`<masked:hostname>`):
+  FQDN-looking names with any TLD, mixed-case TLDs (`api.Example.Com`), `Contoso.com`, `net.corp.example.com`,
+  `shop.example.md`, `ip-10-1-2-3` (as IPv4), host names inside log file names and paths
+  (`db01.corp.example.com.log`), and URL hosts everywhere, stack frames, `frames[].file` and `source_files[]` included.
+- Host fields (`signatures[].hosts[]`, `hosts.quiet[]`) become stable pseudonyms `HOST-01`, `HOST-02`, ... in
+  first-seen order, the same name for the same host across the whole digest, so host counts and spread are kept.
+  With `--no-mask` the real names stay. Host names written in free message text are masked by the hostname rule
+  only when they look like an FQDN; a bare `web1` in text is not.
+- Secrets (`<masked:secret>`): `Bearer`/`Basic` tokens, JWTs (`eyJ...`), AWS access key ids (`AKIA`/`ASIA`) and
+  secret keys after `secret`/`aws_secret_access_key`, `ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_` tokens,
+  `password=`/`passwd=`/`pwd=` values (`:` too), `token=`/`secret=`/`api_key=` values, `scheme://user:pass@` credentials,
+  cookie values (`Cookie:`, `Set-Cookie:`, `cookie=`, `sid=`, `sessionid=`) and query strings in request lines
+  (`GET /path?<masked:query>`, the path is kept). Signature messages redact the same secrets as `<secret>`.
+- A four-part dotted number is an IPv4 address unless an octet is above 255, a version word or operator sits right before
+  it (`version`, `ver`, `v`, `release`, `build`, `rev`, `==`, `>=`; `ip_v=` is not a version cue), or a release tag
+  (`-rc1`, `-beta`, `-alpha`, `-SNAPSHOT`, `-final`, `-pre`, `-ga`, `-dev`) or `+build` suffix follows it. `rel 10.5.5.5`,
+  `10.3.3.3-Prod` and `10.0.0.5-eth0` are masked. When in doubt it is masked: `myhost/10.0.0.5` and `node/1.2.3.4` are masked;
+  `Chrome/120.0.6099.109` is not an address (octet above 255).
+- Known limits: addresses written as `ping -v 10.0.0.1`, `ip == 10.0.0.1` or `version 10.0.0.1` stay unmasked. Hex and
+  integer addresses (`0x7f000001`, `167772161`) are not masked. IPv6 forms without `::` and fewer than 8 groups
+  (`1:2:3:4:5:6:7`) are not masked. Secrets of other shapes, names, ids and free text can remain:
+  review the digest before sharing it. Fixtures are synthetic (`example.com`, `192.0.2.x`, `2001:db8::`). No real logs in git.
 
 ## Limits
 

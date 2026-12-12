@@ -18,13 +18,13 @@ test('hosts hit per signature are listed with counts, masked', async () => {
   const d = await digestOfText(fleetLog());
   const s = d.signatures[0];
   assert.equal(s.hosts_hit, 2);
-  assert.deepEqual(s.hosts, [{ host: 'web1', count: 1 }, { host: '<masked:hostname>', count: 1 }]);
+  assert.deepEqual(s.hosts, [{ host: 'HOST-01', count: 1 }, { host: 'HOST-04', count: 1 }]);
 });
 
 test('hosts section: known hosts and hosts that stopped logging', async () => {
   const d = await digestOfText(fleetLog());
   assert.equal(d.hosts.known, 4);
-  assert.deepEqual(d.hosts.quiet.map((h) => h.host), ['web3']);
+  assert.deepEqual(d.hosts.quiet.map((h) => h.host), ['HOST-03']);
   assert.equal(d.hosts.quiet[0].last_seen, '2025-03-10T01:00:00.000Z');
   assert.equal(d.hosts.quiet[0].lines, 13);
 });
