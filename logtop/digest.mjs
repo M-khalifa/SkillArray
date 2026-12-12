@@ -917,6 +917,17 @@ function baselineStatus(sig, raw) {
   return { status, previous_count: prev.count };
 }
 
+const MAX_VIEW_IDS = 20;
+
+// Extra orderings of the same signatures; the main rank order (severity first) is unchanged.
+function buildViews(signatures, withBaseline) {
+  const byImpact = (a, b) => b.hosts_hit - a.hosts_hit || b.count - a.count || a.rank - b.rank;
+  const ids = (list) => list.sort(byImpact).slice(0, MAX_VIEW_IDS).map((s) => s.id);
+  const views = { widest_impact: ids([...signatures]) };
+  if (withBaseline) views.new_since_baseline = ids(signatures.filter((s) => s.vs_baseline && s.vs_baseline.status === 'new'));
+  return views;
+}
+
 function finalizeDigest(raw, correlation = null) {
   const counts = newMaskCounts();
   const on = raw.opts.mask;
@@ -998,6 +1009,7 @@ function finalizeDigest(raw, correlation = null) {
     clock_offsets: raw.clockOffsets.map((c) => ({ ...c, files: c.files.map(logName) })),
     signatures,
   };
+  digest.views = buildViews(signatures, Boolean(raw.baseline));
   const t = raw.truncation;
   if (t.dropped_occurrences > 0) {
     warnings.push({ type: 'signatures-capped', max_signatures: t.max_signatures, dropped_signatures: t.dropped_signatures, dropped_signatures_is_lower_bound: t.dropped_signatures_is_lower_bound, dropped_occurrences: t.dropped_occurrences });
@@ -1070,6 +1082,12 @@ function renderMarkdown(d) {
     }
     out.push('');
   }
+  const viewLine = (id) => {
+    const s = d.signatures.find((x) => x.id === id);
+    return `- ${s.id} [${s.level}] ${s.message} (${s.hosts_hit} hosts, ${s.count} records)`;
+  };
+  if (d.views && d.views.widest_impact.length) out.push('## Widest impact', '', ...d.views.widest_impact.slice(0, 5).map(viewLine), '');
+  if (d.views && d.views.new_since_baseline && d.views.new_since_baseline.length) out.push('## New since baseline', '', ...d.views.new_since_baseline.slice(0, 5).map(viewLine), '');
   for (const s of d.signatures) {
     out.push(`## ${s.id} [${s.level}] ${s.message}`, '');
     out.push(`- Rank ${s.rank}: ${s.rank_reason}${s.vs_baseline ? `; vs baseline: ${s.vs_baseline.status} (was ${s.vs_baseline.previous_count})` : ''}`);

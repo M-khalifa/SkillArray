@@ -67,6 +67,7 @@ still works. Removing or retyping a field would make it `/2`.
   offset_seconds, likely.
 - Per signature `affected_ids`: `windows`, `total`, `ids` (max 150), `capped`, `implausible`, or
   `{skipped}` for baseline/intermittent noise, or `null` when no ids were seen.
+- `views`: extra orderings of the same signature ids (the rank order is unchanged): `widest_impact` (hosts hit, then count; top 20) and, with `--baseline`, `new_since_baseline` (new signatures, same order). The Markdown shows the top 5 of each. A lone ERROR still ranks above many WARNs; read these lists to see the widest problems.
 - `signatures[]` (ranked, see Ranking): `id` (S001 = rank 1), `rank`, `rank_reason`, `class`, `reasons[]`, `hosts_hit`, `level`, `message`
   (normalised), `count`, `first_seen`, `last_seen`, `no_timestamp_count`, `sample`,
   `sample_truncated_lines`, `frames[]` (file, line, function), `source_files`,
