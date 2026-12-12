@@ -310,6 +310,7 @@ async function main() {
     "scripts/tests/snapshot-utils.test.mjs",
     "references/review-protocol.md",
     "references/task-packet-template.md",
+    "references/change-plan-template.md",
     "references/review-profiles.md",
     "references/configuration.md",
     "references/model-capabilities.md",
