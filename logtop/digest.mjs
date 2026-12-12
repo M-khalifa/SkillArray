@@ -369,6 +369,7 @@ const NORMALISERS = [
     return `${lead}${parts.slice(0, 2).join(sep)}${sep}<path>`;
   }],
   [/\d+(?:\.\d+)?/g, '<n>'],
+  [/\bsub-exceptions?\b/g, 'sub-exceptions'],
 ];
 
 function normalizeMessage(text) {
@@ -780,10 +781,11 @@ async function scanFile(state, file, year, size) {
         const isChain = CHAIN_NOTE_RE.test(line);
         const isFrame = isFrameLine(line);
         const isCausedBy = CAUSED_BY_RE.test(line);
+        const isGroupHeader = GROUP_HEADER_RE.test(line);
         let consumed = false;
-        if (cur.blank && !(isHeader || isChain || isFrame || isCausedBy)) {
+        if (cur.blank && !(isHeader || isChain || isFrame || isCausedBy || (isGroupHeader && cur.chainPending))) {
           consumed = false;
-        } else if (GROUP_HEADER_RE.test(line) || (cur.inGroup && GROUP_LINE_RE.test(line))) {
+        } else if (isGroupHeader || (cur.inGroup && GROUP_LINE_RE.test(line))) {
           consumed = true;
           cur.inGroup = true;
           absorbGroupLine(cur, line);
