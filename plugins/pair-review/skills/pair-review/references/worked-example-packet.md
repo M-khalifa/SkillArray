@@ -80,7 +80,7 @@ Review round: 2
    the manifest.
 
 ## Evidence both seats may cite
-- Pre-flight snapshot hash recorded. JVM unit tests (`testReleaseUnitTest`), exit 0:
+- Ready check snapshot hash recorded. JVM unit tests (`testReleaseUnitTest`), exit 0:
   - `addons/prayer-times: tests 40 failures+errors 0` (includes the 11 `HandoverTest` scenarios)
   - `launcher: tests 255 failures+errors 0`
   - `addons/weather: tests 8 failures+errors 0`

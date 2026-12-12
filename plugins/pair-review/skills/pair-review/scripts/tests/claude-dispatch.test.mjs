@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeRunDescriptor } from '../run-descriptor.mjs';
-import { computeSnapshotHash } from '../preflight.mjs';
+import { computeSnapshotHash } from '../ready.mjs';
 import { psBinary } from '../spawn-utils.mjs';
 import { pathSpellingsOf } from '../path-utils.mjs';
 

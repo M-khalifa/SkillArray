@@ -141,7 +141,7 @@ actually has:
 Environment variables (`CLAUDECODE=1` under Claude Code) and installed CLIs are
 hints only; both CLIs are often installed. The host is never inferred from seat
 A's model or from the existence of `~/.claude` or `~/.codex`. The orchestrator
-passes `--host` to `preflight.mjs`, which records it with the matched tool names
+passes `--host` to `ready.mjs`, which records it with the matched tool names
 in the run directory and refuses a host whose required dispatchers are missing.
 
 ## 7. Claude CLI adapter: `scripts/claude-dispatch.mjs`
@@ -308,13 +308,13 @@ phase files.
 
 ## 14. Codex sandbox
 
-Superseded in 1.1.0 by the milestone-0 result: no working route was found, `preflight.mjs --host codex` does not try a probe dispatch (it refuses a Codex host unless `--allow-unsupported-host` is passed), and the cells are named unsupported in the release notes. The per-transport replacement is in `native-codex-host.md`.
+Superseded in 1.1.0 by the milestone-0 result: no working route was found, `ready.mjs --host codex` does not try a probe dispatch (it refuses a Codex host unless `--allow-unsupported-host` is passed), and the cells are named unsupported in the release notes. The per-transport replacement is in `native-codex-host.md`.
 
 Dispatchers run as host shell commands and inherit the Codex sandbox. Starting
 `claude -p` or `codex exec` needs network access and writes to the user's
 session stores. The supported setup is a user-approved Codex prefix rule for
 `node <skill dir>/scripts/*-dispatch.mjs` and `review-run.mjs`, documented in
-the Codex host file. `preflight.mjs --host codex` tries one minimal dispatch and,
+the Codex host file. `ready.mjs --host codex` tries one minimal dispatch and,
 if it is blocked, prints the rule to add. The skill never requests escalation on
 its own. If milestone 0 finds no working route without a permission bypass, the
 affected matrix cells leave the release and are named in the release notes.
@@ -368,7 +368,7 @@ default in a later release.
 |---|---|---|
 | 0 | Spike from a default-sandbox Codex session: host tool names and rollout path; detached dispatch survival and required approvals; skill invocation syntax, plugin install and whether `agents/openai.yaml` is needed; lean flags with the largest selectable models and `--effort`; whether `--exclude-dynamic-system-prompt-sections` lets seats share cache | Evidence table added to section 3; any out-of-scope cell named |
 | 1 | `claude-dispatch`, `worktree-utils`, rollout module, output channels, identity terms, manifest fields | Deterministic tests green on both skills |
-| 2 | Host files, host-neutral SKILL.md and phase files, `review-run`, preflight host check | Claude Code regression run passes with the native path unchanged |
+| 2 | Host files, host-neutral SKILL.md and phase files, `review-run`, ready check host check | Claude Code regression run passes with the native path unchanged |
 | 3 | Packaging, README install guide, live matrix | Every matrix cell passes or is named; release 1.1.0 |
 
 ## 18. Deferred items
@@ -378,7 +378,7 @@ default in a later release.
 | Version 3 preference schema and migration | Transport is per run; saved settings are unchanged | A saved per-seat transport or a saved non-default auditor is needed |
 | Controller state machine, locks, session ownership registry, `delivery-unknown` handling | No observed failure needs them; `--replace-completed` guards finished answers | A Phase 2 brief is delivered twice, or two orchestrators drive one run |
 | Shared-source build generator | The byte-parity check already enforces identical copies | The shared list passes about 30 files, or a parity miss reaches a release |
-| `host-selection.md`, `recovery.md`, `schemas/`, `runtime-probe.mjs` | Covered by the SKILL.md host table, the host files and `preflight` | — |
+| `host-selection.md`, `recovery.md`, `schemas/`, `runtime-probe.mjs` | Covered by the SKILL.md host table, the host files and `ready.mjs` | — |
 | `agents/openai.yaml` | Need not shown yet | Milestone 0 shows Codex triggers the skill wrongly without it |
 | Native Codex seat B | The native agent interface is not stable | It passes clean context, continuation, per-spawn model choice and read-only tests |
 
@@ -386,7 +386,7 @@ default in a later release.
 
 | Risk | Response |
 |---|---|
-| Claude CLI flags change | `preflight` checks `claude -p --help` for each lean flag; a missing flag stops the run before dispatch |
+| Claude CLI flags change | `ready.mjs` checks `claude -p --help` for each lean flag; a missing flag stops the run before dispatch |
 | Shell writes to a non-git target | Recorded as `shell: prompt-only`; the before-and-after target check reports any change |
 | Lean seats behave differently from native seats | The bench comparison in section 16 before any default change |
 | Subscription limits shared by several seats | Concurrency is visible in the plan; a rate-limit error is a failed dispatch, not a silent retry on another model |

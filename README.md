@@ -247,12 +247,12 @@ test on most.
 <summary><b>Hosts and supported routes</b></summary>
 
 Support is decided per actor (host, runtime, transport), not per host (`scripts/host-support.mjs`): supported, trial (needs
-`preflight.mjs --allow-trial`, recorded in `run.json` and the manifest) or unsupported (refused, no override). Claude Code:
+`ready.mjs --allow-trial`, recorded in `run.json` and the manifest) or unsupported (refused, no override). Claude Code:
 everything is supported. Codex host: native OpenAI agents (pair-review, and cross-review's seat B) and a single-call Claude CLI auditor
-are trial routes; a Claude CLI seat is a trial only after `preflight --probe-claude-session --yes-paid` proves its session survives
+are trial routes; a Claude CLI seat is a trial only after `ready.mjs --probe-claude-session --yes-paid` proves its session survives
 (Claude saves its session in `~/.claude/projects`, which the Codex sandbox can write only when you add that folder as a
 writable root; see each skill's `references/hosts/codex.md`); a nested Codex CLI seat is unsupported. The skill picks
-the host from the tools it has, in this order, and `preflight.mjs --host` records the choice.
+the host from the tools it has, in this order, and `ready.mjs --host` records the choice.
 
 | Order | Condition | Host |
 |---|---|---|
@@ -273,7 +273,7 @@ Windows setup tested here, two things stopped a Claude CLI seat. The sandbox cou
 Claude lost its session and the Phase 2 resume failed. And inside the sandbox Claude Code refused every file write of
 the seat as "a sensitive file". With `~/.claude/projects` added as a writable root (`--add-dir`), and the Claude seat
 answering in its final message while the dispatcher writes the file, a full cross-review completed on 2026-11-01.
-preflight checks that folder before the paid session probe. Earlier attempts through `codex exec` were also killed with
+the ready check confirms that folder before the paid session probe. Earlier attempts through `codex exec` were also killed with
 the Codex turn or failed on `--detach` (WMI access denied); the dispatchers now fall back to a plain detached process.
 These routes stay a trial until more runs on real targets pass. The skill never requests escalation, never sets a wider
 sandbox itself, and never bypasses a permission check. Details: each skill's `references/hosts/codex.md`.
@@ -286,7 +286,7 @@ codex exec --sandbox read-only --json "Run git status --short and read the first
 ```
 
 Use an existing target file if the repository has no `README.md`. Check the JSON events for successful command execution and
-file contents. A green `codex doctor` row, a passing preflight, or a final "No findings" response does not prove the
+file contents. A green `codex doctor` row, a passing ready check, or a final "No findings" response does not prove the
 reviewer read any files.
 
 On a Codex host, cross-review's seat B runs as a native Codex agent, a trial route; its Codex CLI route is unsupported, and a

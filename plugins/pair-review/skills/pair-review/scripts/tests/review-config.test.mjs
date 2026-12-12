@@ -296,7 +296,7 @@ test('seats CLI: --host is required, an output file is never overwritten, and th
   const again = run('seats', '--host', 'claude-code', '--out', out);
   assert.notEqual(again.status, 0, 'an existing file is not overwritten');
   assert.match(again.stderr, /already exists: choose a new --out path, or add --replace to overwrite it/);
-  // Field feedback S9: --replace overwrites on purpose (switching a seat's transport before preflight).
+  // Field feedback S9: --replace overwrites on purpose (switching a seat's transport before ready check).
   const replaced = run('seats', '--host', 'claude-code', '--transport', 'cli', '--out', out, '--replace');
   assert.equal(replaced.status, 0, replaced.stderr);
   assert.equal(JSON.parse(await fs.readFile(out, 'utf8')).seatA.transport, 'cli', 'field feedback S9: the file was replaced');

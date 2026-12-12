@@ -7,9 +7,9 @@ Support is decided per actor (`scripts/host-support.mjs`), not per host. On a Co
 
 | Actor | Route | Status |
 |---|---|---|
-| Codex seat, auditor (an OpenAI pair) | native agents: `spawn_agent` + `followup_task` | **trial**, needs `preflight --allow-trial` |
-| Claude seat (a Claude pair) | CLI (`claude-dispatch`) | **trial only after a session probe** (`preflight --host codex --allow-trial --probe-claude-session --yes-paid`): whether a Claude CLI session survives a call depends on how Codex was launched; without the probe the seat is refused |
-| Claude auditor, verifiers | CLI, one call each (started as a plain detached process: WMI is refused in a Codex sandbox, so `--detach` falls back) | trial, needs `preflight --allow-trial` |
+| Codex seat, auditor (an OpenAI pair) | native agents: `spawn_agent` + `followup_task` | **trial**, needs `ready.mjs --allow-trial` |
+| Claude seat (a Claude pair) | CLI (`claude-dispatch`) | **trial only after a session probe** (`ready.mjs --host codex --allow-trial --probe-claude-session --yes-paid`): whether a Claude CLI session survives a call depends on how Codex was launched; without the probe the seat is refused |
+| Claude auditor, verifiers | CLI, one call each (started as a plain detached process: WMI is refused in a Codex sandbox, so `--detach` falls back) | trial, needs `ready.mjs --allow-trial` |
 | Codex CLI seat (nested) | CLI | unsupported: the Codex sandbox blocks a nested start; no override |
 | Claude native agent | none | cannot exist: the host spawner offers only OpenAI models |
 
@@ -34,7 +34,7 @@ from Codex, and Codex started from Claude Code, inherit each other's markers.
 ```
 
 ```text
-node "<skill-dir>/scripts/preflight.mjs" --host codex --allow-trial --cd "<target>" --run-dir "<run-dir>" --seats seats.json
+node "<skill-dir>/scripts/ready.mjs" --host codex --allow-trial --cd "<target>" --run-dir "<run-dir>" --seats seats.json
 ```
 
 `flags` also takes `timeoutS` (a bound in seconds for a smoke test; absent means 3600 s, 0 means no limit) and `repoOnly` (`true` when the packet says web verification is off); see the Claude Code host file for every key. For a smoke run set both. `timeoutS` bounds CLI seats only; a hung native agent is bounded by `--max-wait` on the orchestrator side, so give a native seat `--native-agent` and read its transcript.
@@ -44,8 +44,8 @@ later script reads it. Put the run folder inside the folder Codex was started in
 inherit the Codex sandbox, so their output paths must be inside it) and never inside the target (the
 source-fingerprint checks hash the target at every phase boundary). With a Claude CLI seat it must also be
 outside the target's git repository, or in a folder that repository git-ignores: that seat's worktree
-snapshots the whole repository, so preflight refuses a run folder in it that is not ignored. When
-`codex doctor` shows a failed sandbox row, add `--skip-codex-doctor` to the preflight: its `--yes-paid`
+snapshots the whole repository, so ready check refuses a run folder in it that is not ignored. When
+`codex doctor` shows a failed sandbox row, add `--skip-codex-doctor` to the ready check: its `--yes-paid`
 probe is a nested `codex exec`, which the Codex sandbox blocks.
 
 Keep the target inside the folder Codex was started in too: start Codex one level above the repository. The run
@@ -54,7 +54,7 @@ folder must be inside it, or the sandbox cannot write it (`EPERM` on `run.json`)
 Git ownership: on Windows the sandbox runs commands under its own account (`CodexSandboxOffline`), and git refuses any
 repository that account does not own, inside the start folder or not (`fatal: detected dubious ownership`). A
 repository you created or cloned yourself is refused. Trust it for the review's shell calls only, in the same call as
-preflight and review-run, never with `git config --global` (tested with git 2.52):
+ready check and review-run, never with `git config --global` (tested with git 2.52):
 
 ```powershell
 $env:GIT_CONFIG_COUNT = '1'; $env:GIT_CONFIG_KEY_0 = 'safe.directory'; $env:GIT_CONFIG_VALUE_0 = 'C:/path/to/target'
@@ -136,12 +136,12 @@ a native agent stays addressable by task name (shown once with a probe agent: on
   resume failed with `No conversation found with session ID`, because the sandbox could not write that folder (the run
   that kept its session had Codex started in the home folder). With `~/.claude/projects` as a writable root the session
   survives (2026-11-01; `codex -c "sandbox_workspace_write.writable_roots=['<that folder>']"`; allow only `projects`, so
-  Claude's settings and login stay out of reach). So a Claude seat is gated on a probe, preflight checks that the folder
+  Claude's settings and login stay out of reach). So a Claude seat is gated on a probe, the ready check confirms that the folder
   can be written before the paid probe, and a single-call actor (the auditor) needs none. Inside the sandbox (its own
   Windows account) Claude Code also refuses every file write of a Claude CLI actor as "a sensitive file" (2026-11-01;
   cause unconfirmed), so on a Codex host a Claude CLI seat or auditor answers in its final message and the dispatcher
   writes the file, as for a Codex CLI seat; the skill never bypasses that check. Such a seat gets no scratch
-  folder, so run checks that need temp files in preflight (`--exec`) and cite them in the packet.
+  folder, so run checks that need temp files in ready check (`--exec`) and cite them in the packet.
 - The skill never requests escalation, never sets a wider sandbox itself and never bypasses a permission check.
 
 ## Orchestrator cost

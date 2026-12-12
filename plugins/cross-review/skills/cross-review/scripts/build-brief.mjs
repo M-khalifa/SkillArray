@@ -221,7 +221,7 @@ function pathSpellings(p) {
   const spellings = new Set();
   for (const abs of pathSpellingsOf(p)) {
     const fwd = abs.replace(/\\/g, '/');
-    // JSON escapes each backslash, so a line pasted from preflight.json or result.json doubles them.
+    // JSON escapes each backslash, so a line pasted from ready.json or result.json doubles them.
     for (const s of [abs, fwd, fwd.replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`), abs.replace(/\\/g, '\\\\')]) spellings.add(fold(s.replace(/[\\/]+$/, '')));
   }
   const tmpForm = gitBashTmpForm(p);
@@ -425,7 +425,7 @@ function namedFrom(text, runDirArg, baseDir, percent) {
 function assertOutsideRunDir(raw, where, runDirArg, targetDir = null) {
   const named = runDirNamedIn(raw, runDirArg, targetDir);
   if (!named) return;
-  throw new RelayError(`${where} ${where.startsWith('the review rules') ? 'name' : 'names'} the run directory (${named.leaked}${named.resolved ? ', which resolves into it' : ''}); move pre-flight logs, captures and since.diff copies to a folder outside it and cite that path instead`);
+  throw new RelayError(`${where} ${where.startsWith('the review rules') ? 'name' : 'names'} the run directory (${named.leaked}${named.resolved ? ', which resolves into it' : ''}); move ready check logs, captures and since.diff copies to a folder outside it and cite that path instead`);
 }
 
 function assertPacketOutsideRunDir(packetRaw, packetFile, runDirArg, targetDir = null) {

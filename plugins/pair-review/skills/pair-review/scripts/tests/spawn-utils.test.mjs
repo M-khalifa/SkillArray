@@ -172,7 +172,7 @@ test('spawnCli win32: the child env keeps the caller env and sets NoDefaultCurre
   const child = spawnCli('git', [], { cwd: 'C:\\repo', env }, { spawnFn: (shell, a, o) => { jobOpts = o; return new EventEmitter(); }, platform: 'win32', job: true, existsFn: () => true });
   t.after(() => fs.rm(child.jobDir, { recursive: true, force: true }));
   assert.equal(jobOpts.env.NoDefaultCurrentDirectoryInExePath, '1');
-  assert.equal(jobOpts.env.PREFLIGHT_EXEC_COMMAND, '"C:\\tools\\git.COM"');
+  assert.equal(jobOpts.env.READY_EXEC_COMMAND, '"C:\\tools\\git.COM"');
 });
 
 test('spawnCli win32: a git.bat in the working directory does not run instead of the one on PATH [slow]', { skip: !IS_WIN32 && 'needs cmd.exe' }, async (t) => {
@@ -518,7 +518,7 @@ test('jobSpawn: the PowerShell wrapper starts with this process\'s PSModulePath,
     const shellEnv = spawned.at(-1);
     assert.deepEqual(Object.keys(shellEnv).filter((k) => k.toLowerCase() === 'psmodulepath'), ['PSModulePath'], 'one PSModulePath key');
     assert.equal(shellEnv.PSModulePath, 'own-modules', 'the wrapper starts with this process\'s value');
-    assert.equal(shellEnv.PREFLIGHT_EXEC_PSMODULEPATH, forCommand, 'the command gets the value of the env it was given');
+    assert.equal(shellEnv.READY_EXEC_PSMODULEPATH, forCommand, 'the command gets the value of the env it was given');
   }
 });
 
@@ -558,7 +558,7 @@ test('jobSpawn: the job helper DLL is built in the redirected cache folder, not 
   const run = await runInJob(cache, 'exit 3');
   assert.equal(run.code, 3);
   assert.ok(run.report.left, `the job was entered: ${JSON.stringify(run.report)}`);
-  const dlls = (await fs.readdir(cache)).filter((n) => /^review-preflight-job-.*\.dll$/.test(n));
+  const dlls = (await fs.readdir(cache)).filter((n) => /^review-ready-job-.*\.dll$/.test(n));
   assert.equal(dlls.length, 1, `one DLL and no leftover .tmp: ${dlls}`);
   assert.equal((await fs.readdir(os.tmpdir())).includes(dlls[0]), false, 'no copy in TEMP');
   const acl = spawnSync('icacls', [cache], { encoding: 'utf8' }).stdout;

@@ -1276,7 +1276,7 @@ test('self-review fixes: the verdict that ends the line wins over earlier verdic
     ['- AC-1: response was MET; expected NOT MET. NOT MET.', 'NOT MET'],
     ['| AC-1 | MET was printed for failing output | NOT MET |', 'NOT MET'],
     ['- AC-1: MET_COUNT is diagnostic only. NOT MET.', 'NOT MET'],
-    ['- AC-1: exit codes MET except preflight, which is NOT MET', 'NOT MET'],
+    ['- AC-1: exit codes MET except ready check, which is NOT MET', 'NOT MET'],
     ['- AC-1: criteria MET only partially; PARTIAL', 'PARTIAL'],
     ['- AC-1: the report prints "NOT MET, no finding tagged" for it; checks agree. MET', 'MET'],
     ['- AC-1: NOT  MET', 'NOT MET'], ['- AC-1: NOT_MET', 'NOT MET'], [`- AC-1: NOT${ch(0xa0)}MET`, 'NOT MET'], [`- AC-1: NOT${ch(0x2013)}MET`, 'NOT MET'],

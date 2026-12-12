@@ -132,7 +132,7 @@ export function sameFileEntry(a, b) {
 }
 
 // Where the file system ignores letter case (Windows, macOS by default), so two spellings that differ only in case are one path.
-// A run records what preflight found for its own folder (a Linux run folder on WSL /mnt/c, CIFS or exFAT folds case too);
+// A run records what ready check found for its own folder (a Linux run folder on WSL /mnt/c, CIFS or exFAT folds case too);
 // review-run sets it here for the run, and the platform default applies without it. Windows paths always fold.
 let runFoldsCase = null;
 export function setFoldsCase(value) {
@@ -316,7 +316,7 @@ export function gitRepoFromProbe({ code, stdout = '', stderr = '' }, dir) {
 export const GIT_PLAIN = ['-c', 'color.diff=false', '-c', 'core.quotepath=false', '-c', 'diff.context=3'];
 export const DIFF_PLAIN = ['--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/'];
 
-// A plugin version: a string of dotted numbers (1.2.1); shared by preflight's update check and the report's update line.
+// A plugin version: a string of dotted numbers (1.2.1); shared by ready check's update check and the report's update line.
 export const isVersion = (v) => typeof v === 'string' && /^\d+(\.\d+)*$/.test(v);
 
 // Dotted version compare: 1 when a is newer than b, -1 when older, 0 when equal or either is not a version.

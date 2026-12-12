@@ -130,7 +130,7 @@ test('a job the wrapper cannot create is named in result.json, and the orphan wa
   const h = await harness(t);
   const first = await h.seat({});
   assert.equal(h.launch(first.args).status, 0, 'a first run builds the job helper in the private cache folder');
-  const dll = (await fs.readdir(h.cache)).find((name) => /^review-preflight-job-.*\.dll$/.test(name));
+  const dll = (await fs.readdir(h.cache)).find((name) => /^review-ready-job-.*\.dll$/.test(name));
   assert.ok(dll, 'the job helper DLL was built');
   await fs.writeFile(path.join(h.cache, dll), 'not an assembly');
   const s = await h.seat({ orphanAfterResult: true });

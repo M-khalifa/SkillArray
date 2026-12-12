@@ -1,4 +1,4 @@
-// Shared win32-safe process spawning and tree-killing, used by both dispatchers and by preflight.mjs for its own
+// Shared win32-safe process spawning and tree-killing, used by both dispatchers and by ready.mjs for its own
 // --exec-spawned child.
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -269,10 +269,10 @@ export function winQuote(arg) {
 const JOB_WRAPPER = String.raw`
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
-$report = $env:PREFLIGHT_EXEC_REPORT
-$cmd = $env:PREFLIGHT_EXEC_COMMAND
-$modules = $env:PREFLIGHT_EXEC_PSMODULEPATH
-$dll = $env:PREFLIGHT_EXEC_JOBDLL
+$report = $env:READY_EXEC_REPORT
+$cmd = $env:READY_EXEC_COMMAND
+$modules = $env:READY_EXEC_PSMODULEPATH
+$dll = $env:READY_EXEC_JOBDLL
 $inJob = $false
 # The report only describes the run: a report folder deleted meanwhile (a temp cleanup) must not change the command's exit code.
 function Write-Report($text) { try { [IO.File]::WriteAllText($report, $text) } catch { } }
@@ -280,7 +280,7 @@ try {
 $src = @'
 using System;
 using System.Runtime.InteropServices;
-public static class PreflightJob {
+public static class ReadyJob {
   [StructLayout(LayoutKind.Sequential)] public struct Basic { public long A; public long B; public uint LimitFlags; public UIntPtr C; public UIntPtr D; public uint E; public UIntPtr F; public uint G; public uint H; }
   [StructLayout(LayoutKind.Sequential)] public struct Io { public ulong A, B, C, D, E, F; }
   [StructLayout(LayoutKind.Sequential)] public struct Ext { public Basic Basic; public Io Io; public UIntPtr P1, P2, P3, P4; }
@@ -355,10 +355,10 @@ if (-not $trusted) {
   # Loaded from bytes through .NET (the Add-Type cmdlet loads its module first, about 2 seconds); a file swap after the check cannot matter.
   try { $bytes = [IO.File]::ReadAllBytes($dll); [void][Reflection.Assembly]::Load($bytes) } catch { Remove-Item -LiteralPath $dll -Force -ErrorAction SilentlyContinue; throw }
 }
-[PreflightJob]::Enter()
+[ReadyJob]::Enter()
 $inJob = $true
 } catch { Write-Report ("nojob " + $_.Exception.Message) }
-foreach ($name in 'PREFLIGHT_EXEC_REPORT', 'PREFLIGHT_EXEC_COMMAND', 'PREFLIGHT_EXEC_PSMODULEPATH', 'PREFLIGHT_EXEC_JOBDLL') { [Environment]::SetEnvironmentVariable($name, $null) }
+foreach ($name in 'READY_EXEC_REPORT', 'READY_EXEC_COMMAND', 'READY_EXEC_PSMODULEPATH', 'READY_EXEC_JOBDLL') { [Environment]::SetEnvironmentVariable($name, $null) }
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $(if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' })
 $psi.Arguments = '/d /s /c "' + $cmd + '"'
@@ -372,9 +372,9 @@ $code = $p.ExitCode
 if ($inJob) {
   # The command has ended; a timer that fires while the leftovers are checked below waits for the final report (afterJobSettles).
   Write-Report ("exit " + $code)
-  $left = @([PreflightJob]::Pids() | Where-Object { $_ -ne $PID })
+  $left = @([ReadyJob]::Pids() | Where-Object { $_ -ne $PID })
   # A process still exiting on its own is not a leftover: look again for up to about 1 s.
-  for ($i = 0; $i -lt 20 -and $left.Count -gt 0; $i++) { Start-Sleep -Milliseconds 50; $left = @([PreflightJob]::Pids() | Where-Object { $_ -ne $PID }) }
+  for ($i = 0; $i -lt 20 -and $left.Count -gt 0; $i++) { Start-Sleep -Milliseconds 50; $left = @([ReadyJob]::Pids() | Where-Object { $_ -ne $PID }) }
   Write-Report ("left " + ($left -join ' '))
   foreach ($id in $left) { try { [System.Diagnostics.Process]::GetProcessById($id).Kill() } catch { } }
 }
@@ -383,16 +383,16 @@ exit $code
 
 // Starts a command line through the job wrapper; the report file (in a new temp folder) says what was left and stopped.
 export function jobSpawn(command, { cwd, env, spawnFn = spawn } = {}) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'preflight-exec-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'ready-exec-'));
   const report = path.join(dir, 'job.txt');
   const shell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   // The job helper is compiled once per version of JOB_WRAPPER and kept in a per-user folder a sandboxed process cannot write.
   const cacheDir = process.env.REVIEW_JOB_CACHE_DIR || path.join(process.env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local'), 'review-skills', 'job');
-  const jobDll = path.join(cacheDir, `review-preflight-job-${createHash('sha256').update(JOB_WRAPPER).digest('hex').slice(0, 16)}.dll`);
+  const jobDll = path.join(cacheDir, `review-ready-job-${createHash('sha256').update(JOB_WRAPPER).digest('hex').slice(0, 16)}.dll`);
   const modulePath = (source) => Object.entries(source).find(([k]) => k.toLowerCase() === 'psmodulepath')?.[1];
-  const vars = { PREFLIGHT_EXEC_JOBDLL: jobDll, PREFLIGHT_EXEC_COMMAND: command, PREFLIGHT_EXEC_REPORT: report, PREFLIGHT_EXEC_PSMODULEPATH: modulePath(env ?? process.env) ?? '<unset>' };
+  const vars = { READY_EXEC_JOBDLL: jobDll, READY_EXEC_COMMAND: command, READY_EXEC_REPORT: report, READY_EXEC_PSMODULEPATH: modulePath(env ?? process.env) ?? '<unset>' };
   // The wrapper itself starts with this process's PSModulePath: without it PowerShell took about 20 s to run the wrapper on a
-  // GitHub Windows runner. The command still gets the PSModulePath of `env` (PREFLIGHT_EXEC_PSMODULEPATH above).
+  // GitHub Windows runner. The command still gets the PSModulePath of `env` (READY_EXEC_PSMODULEPATH above).
   const own = modulePath(process.env);
   const shellEnv = { ...Object.fromEntries(Object.entries(env ?? process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath')), ...(own === undefined ? {} : { PSModulePath: own }), ...vars };
   const child = spawnFn(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(JOB_WRAPPER, 'utf16le').toString('base64')], { windowsHide: true, cwd, env: shellEnv });

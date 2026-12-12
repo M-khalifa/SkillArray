@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { readRunDescriptor, writeRunDescriptor, rewriteRunDescriptor } from '../run-descriptor.mjs';
 import { seatScratchName } from '../build-brief.mjs';
 import { parseArgs, run as runInProcess, clockLine, seatDepth, shallowSeatNote, execFailureCount, formatElapsed, quietFor, seatStatusLines, otherPendingSeats, warnExtraRepos, failureDetail, tail, print, endedBadlyNow, widerRunsRoot } from '../review-run.mjs';
-import { computeSnapshotHash, readReviewRules, runFolderInRepo } from '../preflight.mjs';
+import { computeSnapshotHash, readReviewRules, runFolderInRepo } from '../ready.mjs';
 import { runStep as relabelStep } from '../blind-relabel.mjs';
 import { evaluateSupport } from '../host-support.mjs';
 
@@ -165,7 +165,7 @@ async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = 
     auditor: actor(run, 'auditor', { outputDir: `${run}-audit-input`, ...auditor }),
     verifiers,
   };
-  // probed: preflight's session probe passed, which turns a Claude CLI seat's probe row into a trial.
+  // probed: ready check's session probe passed, which turns a Claude CLI seat's probe row into a trial.
   desc.support = evaluateSupport(desc).map(({ role, runtime, transport, status }) => ({ role, runtime, transport, ...(probed && status === 'probe' ? { status: 'trial', probe: { ok: true } } : { status }) }));
   await writeRunDescriptor(run, desc);
   const ctl = (values) => fs.writeFile(path.join(hook, 'control.json'), JSON.stringify(values));
@@ -1020,8 +1020,8 @@ test('a missing run.json fails the run.json step', async (t) => {
   const r = await s.rr('phase1', '--run-dir', s.run, '--start');
   assert.equal(r.code, 1);
   assert.match(r.lines.at(-2), /^FAILED run\.json: cannot read run descriptor/);
-  // Overnight queue: no run.json means the host preflight refused or never ran; the next line says to run it.
-  assert.match(r.lines.at(-1), /^next: run\.json is written by the host preflight: run preflight\.mjs --host <host> .*--run-dir .*, then rerun: review-run phase1/);
+  // Overnight queue: no run.json means the host ready check refused or never ran; the next line says to run it.
+  assert.match(r.lines.at(-1), /^next: run\.json is written by the host ready check: run ready\.mjs --host <host> .*--run-dir .*, then rerun: review-run phase1/);
   await fs.writeFile(path.join(s.run, 'run.json'), '{ not json');
   assert.match((await s.rr('phase1', '--run-dir', s.run, '--start')).lines.at(-1), /^next: fix "run\.json"/, 'a broken run.json is still "fix"');
 });
@@ -1273,15 +1273,15 @@ test('field feedback: target writes that are only Python cache items are a warni
   assert.match(bad.lines.at(-2), /^FAILED seat B touched files: /);
 });
 
-// A plain-folder run whose Phase 1 fingerprint was recorded, as preflight records it.
-async function recordedPlainRun(t, { cachesAtPreflight = false } = {}) {
-  const { computeSnapshotHash, fingerprintFiles } = await import('../preflight.mjs');
+// A plain-folder run whose Phase 1 fingerprint was recorded, as ready check records it.
+async function recordedPlainRun(t, { cachesAtReady = false } = {}) {
+  const { computeSnapshotHash, fingerprintFiles } = await import('../ready.mjs');
   const s = await setup(t);
   for (const role of ['A', 'B']) {
     await fs.mkdir(path.join(s.run, 'phase1', role), { recursive: true });
     await fs.writeFile(path.join(s.run, 'phase1', role, 'result.json'), JSON.stringify({ status: 'completed', sessionId: `sess-${role}` }));
   }
-  if (cachesAtPreflight) {
+  if (cachesAtReady) {
     await fs.mkdir(path.join(s.target, '__pycache__'), { recursive: true });
     await fs.writeFile(path.join(s.target, '__pycache__', 'file.cpython-311.pyc'), 'zz');
   }
@@ -1292,8 +1292,8 @@ async function recordedPlainRun(t, { cachesAtPreflight = false } = {}) {
   return s;
 }
 
-test('plain folder: cache items present at preflight, or written by a seat afterwards, are not drift', async (t) => {
-  const present = await recordedPlainRun(t, { cachesAtPreflight: true });
+test('plain folder: cache items present at ready check, or written by a seat afterwards, are not drift', async (t) => {
+  const present = await recordedPlainRun(t, { cachesAtReady: true });
   const a = await present.rr('phase2', '--run-dir', present.run, '--start');
   assert.equal(a.code, 0, a.out + a.err);
   const later = await recordedPlainRun(t);
@@ -1347,7 +1347,7 @@ test('F4: an auditor that wrote into the target fails the finish step before tra
 });
 
 test('zero-claim finish: an empty findings.json from an interrupted write is written again, and a changed target is refused', async (t) => {
-  const { computeSnapshotHash } = await import('../preflight.mjs');
+  const { computeSnapshotHash } = await import('../ready.mjs');
   const s = await setup(t);
   s.desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
   await fs.rm(path.join(s.run, 'run.json'));
@@ -1369,7 +1369,7 @@ test('zero-claim finish: an empty findings.json from an interrupted write is wri
 });
 
 test('F4: the target fingerprint is checked again before translate', async (t) => {
-  const { computeSnapshotHash } = await import('../preflight.mjs');
+  const { computeSnapshotHash } = await import('../ready.mjs');
   const s = await prepared(t, { auditor: { transport: 'native' } });
   s.desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
   await fs.rm(path.join(s.run, 'run.json'));
@@ -1384,7 +1384,7 @@ test('F4: the target fingerprint is checked again before translate', async (t) =
 });
 
 test('field northwind-1a: phase1 --wait stops on drift with a next: line naming --accept-drift; with it the run goes on and records step phase1; phase1 --start never accepts it', async (t) => {
-  const { computeSnapshotHash, fingerprintFiles } = await import('../preflight.mjs');
+  const { computeSnapshotHash, fingerprintFiles } = await import('../ready.mjs');
   const s = await setup(t);
   const file = path.join(s.run, 'run.json');
   const desc = JSON.parse(await fs.readFile(file, 'utf8'));
@@ -1411,7 +1411,7 @@ test('field northwind-1a: phase1 --wait stops on drift with a next: line naming 
 });
 
 test('audit --finish names the files that drifted after Phase 1, and --accept-drift goes on and records them for the manifest', async (t) => {
-  const { computeSnapshotHash, fingerprintFiles } = await import('../preflight.mjs');
+  const { computeSnapshotHash, fingerprintFiles } = await import('../ready.mjs');
   const { initBody } = await import('../build-manifest.mjs');
   const s = await prepared(t, { auditor: { transport: 'native' } });
   s.desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
@@ -1436,7 +1436,7 @@ test('audit --finish names the files that drifted after Phase 1, and --accept-dr
 });
 
 test('audit --finish --accept-drift with a CLI auditor prints the drift warning once, although the target is checked three times', async (t) => {
-  const { computeSnapshotHash, fingerprintFiles } = await import('../preflight.mjs');
+  const { computeSnapshotHash, fingerprintFiles } = await import('../ready.mjs');
   const s = await prepared(t);
   s.desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
   await fs.rm(path.join(s.run, 'run.json'));
@@ -2788,12 +2788,12 @@ test('Linux round linux-r1 O1: phase2 --start moves a seat\'s leftover Phase 1 s
   assert.ok((await fs.stat(other)).isDirectory(), 'only scratch-<hash> folders are moved');
 });
 
-test('field feedback S2: phase1 --start repeats the tools preflight found the Codex seat cannot start', async (t) => {
+test('field feedback S2: phase1 --start repeats the tools ready check found the Codex seat cannot start', async (t) => {
   const s = await setup(t);
   await fs.writeFile(path.join(s.run, 'seat-tools.json'), JSON.stringify({ python: { ok: false, why: 'x', host: null }, rg: { ok: false, why: 'y', host: null }, git: { ok: true } }));
   const r = await s.rr('phase1', '--run-dir', s.run, '--start');
   assert.equal(r.code, 0, r.out);
-  assert.ok(r.lines.some((l) => l === "warning: preflight found that the Codex seat's sandbox cannot run python, rg (seat-tools.json); it reviews those parts by reading only"), r.out);
+  assert.ok(r.lines.some((l) => l === "warning: ready check found that the Codex seat's sandbox cannot run python, rg (seat-tools.json); it reviews those parts by reading only"), r.out);
 });
 
 test('field feedback S7: cleanup lists the seats\' scratch folders, deletes them only with --yes, and never follows a link out', async (t) => {
@@ -3517,7 +3517,7 @@ test('warnExtraRepos: a changed extra repository is named on stderr once; an unc
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'extra-repo-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(path.join(dir, 'a.md'), 'one\n');
-  const { computeSnapshotHash } = await import('../preflight.mjs');
+  const { computeSnapshotHash } = await import('../ready.mjs');
   const desc = { extraRepos: [{ dir, snapshotHash: await computeSnapshotHash(dir) }] };
   const seen = [];
   const real = process.stderr.write.bind(process.stderr);
@@ -3532,7 +3532,7 @@ test('warnExtraRepos: a changed extra repository is named on stderr once; an unc
     process.stderr.write = real;
   }
   assert.equal(seen.length, 1);
-  assert.match(seen[0], new RegExp(`WARNING: .*changed since preflight`));
+  assert.match(seen[0], new RegExp(`WARNING: .*changed since ready check`));
 });
 
 test('failureDetail: the reason lines before the last one are kept, exchange progress lines are not', () => {
@@ -3549,8 +3549,8 @@ test('failureDetail: the reason lines before the last one are kept, exchange pro
 
 test('self-review fixes: a crash shows its error line, not stack frames; a long reason line is cut; the FAILED line survives the ten-line cap', () => {
   const nl = String.fromCharCode(10);
-  const crash = ['preflight.mjs: unexpected failure: TypeError: boom', '    at a (file:///x/f.mjs:1:1)', '    at b (file:///x/f.mjs:2:2)', '    at async Promise.all (index 0)', '    at new Promise (<anonymous>)', '    at Array.map (<anonymous>)', '    at node:internal/main/run_main_module:28:49'].join(nl);
-  assert.equal(tail(crash), 'preflight.mjs: unexpected failure: TypeError: boom');
+  const crash = ['ready.mjs: unexpected failure: TypeError: boom', '    at a (file:///x/f.mjs:1:1)', '    at b (file:///x/f.mjs:2:2)', '    at async Promise.all (index 0)', '    at new Promise (<anonymous>)', '    at Array.map (<anonymous>)', '    at node:internal/main/run_main_module:28:49'].join(nl);
+  assert.equal(tail(crash), 'ready.mjs: unexpected failure: TypeError: boom');
   assert.equal(failureDetail(crash), '');
   const long = failureDetail(['codex-dispatch: started', 'x'.repeat(900), 'codex-dispatch: exited 1'].join(nl));
   assert.ok(long.length < 200, long.length);
@@ -4184,12 +4184,12 @@ test('rules-write in a plain folder needs no approval and records none, also aft
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(file, '# Review instructions\n\n## Always check\n\n- written by someone else\n');
   const dry = (await cliIn('rules-write', '--repo', dir, '--line', 'x', '--dry-run')).out;
-  assert.match(dry, /^plain folder: no approval needed \(preflight reads it from disk\)$/m);
+  assert.match(dry, /^plain folder: no approval needed \(ready check reads it from disk\)$/m);
   assert.doesNotMatch(dry, /^not approved:|^would approve:/m);
   const r = await cliIn('rules-write', '--repo', dir, '--line', 'x');
   assert.equal(r.code, 0, r.out + r.err);
   assert.match(await fs.readFile(file, 'utf8'), /- x\n$/);
-  assert.match(r.out, /^plain folder: no approval needed \(preflight reads it from disk\)$/m);
+  assert.match(r.out, /^plain folder: no approval needed \(ready check reads it from disk\)$/m);
   assert.doesNotMatch(r.out, /^approved:|^not approved:/m);
   await noApprovals(config);
   const same = await cliIn('rules-write', '--repo', dir, '--line', 'x');
@@ -4476,7 +4476,7 @@ test('rules-suggest uses the auditor severity for the filter and the row, and sh
   assert.match(r.out, /^a F3 HIGH review-confirmed\n {2}summary: only a title$/m);
 });
 
-test('rules-write measures the size without BOM and CR the way preflight does', async (t) => {
+test('rules-write measures the size without BOM and CR the way ready check does', async (t) => {
   await configDir(t);
   const { dir, file } = await plainRepo();
   const rows = Array.from({ length: 2000 }, () => '- a');
@@ -4490,7 +4490,7 @@ test('rules-write measures the size without BOM and CR the way preflight does', 
   assert.ok(Number(/^final size: (\d+) bytes/m.exec(r.out)[1]) <= 8192);
 });
 
-test('rules-suggest reads the Profile line the way preflight does: bold and bullet forms, text after Target, an empty profile counts as code', async (t) => {
+test('rules-suggest reads the Profile line the way ready check does: bold and bullet forms, text after Target, an empty profile counts as code', async (t) => {
   await configDir(t);
   const s = await runsFixture({
     bold: { packet: '**Profile:** Document\nTarget: x\n' },
@@ -4577,7 +4577,7 @@ test('switch-seat B in Phase 1: B is replaced and moved aside, A is untouched, t
   assert.deepEqual([entry.role, entry.reason, entry.from.model, entry.to.model, entry.skillFrom, entry.skillTo, entry.movedTo], ['B', 'usage limit', 'gpt-5.5', 'gpt-6.2-sol', 'cross-review', 'cross-review', moved]);
   const checks = (await s.calls()).slice(before);
   assert.deepEqual(checks.map((c) => [s.flag(c, '--seat'), c.argv.includes('--no-record')]), [['A', true]], 'only the kept seat brief is rebuilt, and without a record');
-  assert.ok(r.lines.some((l) => /never probed the Codex CLI.*preflight --host claude-code/.test(l)), r.out);
+  assert.ok(r.lines.some((l) => /never probed the Codex CLI.*ready.mjs --host claude-code/.test(l)), r.out);
   const start = await s.rr('phase1', '--run-dir', s.run, '--start');
   assert.equal(start.code, 0, start.out + start.err);
   assert.match(start.out, /seat A: already started/);
@@ -4587,7 +4587,7 @@ test('switch-seat B in Phase 1: B is replaced and moved aside, A is untouched, t
   await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), LIMIT());
   const again = await switchB(s, '--model', 'gpt-6.2-astra');
   assert.equal(again.code, 0, again.out + again.err);
-  assert.ok(!again.lines.some((l) => /never probed/.test(l)), 'a run whose preflight probed Codex gets no warning');
+  assert.ok(!again.lines.some((l) => /never probed/.test(l)), 'a run whose ready check probed Codex gets no warning');
   assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'seat-switches.json'), 'utf8')).map((e) => path.basename(e.movedTo)).join(), '1-B,2-B');
 });
 

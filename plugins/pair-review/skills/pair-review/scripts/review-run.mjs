@@ -13,7 +13,7 @@ import {
   assertGrantsIsolated, DEFAULT_TIMEOUT_S,
 } from './run-descriptor.mjs';
 import { createHash } from 'node:crypto';
-import { actorWithDefaults, runFolderInRepo, computeSnapshotHash, snapshotMatches, driftedFiles, fingerprintFiles, isCodeProfile, isGitRepo, outsideReadWarning, packetProfile, packetReach, readReviewRules } from './preflight.mjs';
+import { actorWithDefaults, runFolderInRepo, computeSnapshotHash, snapshotMatches, driftedFiles, fingerprintFiles, isCodeProfile, isGitRepo, outsideReadWarning, packetProfile, packetReach, readReviewRules } from './ready.mjs';
 import { approvedRulesFile, defaultRuntimeOf, inferProvider, readApprovedRules, validateConfig } from './review-config.mjs';
 import { evaluateSupport } from './host-support.mjs';
 import { parseFenceLines, refutesByInference, runStep as relabelStep, seatClaimProblems } from './blind-relabel.mjs';
@@ -60,7 +60,7 @@ Usage:
   node review-run.mjs cleanup --run-dir <dir> [--yes]
   node review-run.mjs manifest --run-dir <dir> [--seat-transcript <role>=<agent id, .jsonl or auto@<start>/<end>>]... [--seat-usage <role>=<tokens>,<ms>[,clock|estimated]]... [--reviewer-result <role>=<result.json>]... [--extra-artifact <name>=<path>]... [--init]
   node review-run.mjs report   --run-dir <dir> [--format text|chat [--all]] [--notes <file>] [--color auto|always|never] [--out <report.md>] [--json <report.json>] [--html <report.html>] [--sarif <report.sarif>] [--change-diff <diff>]...
-  node review-run.mjs recheck  --from-run <old-run-dir> --out <new-run-dir>/task-packet.md [--since-diff <diff> | --since-dirs <old> <new>... | --since-commit <commit>] [--preflight <evidence preflight.json>] [--since-only <path>]... [--target <dir>] [--repo-target <old>=<new>]... [--title <text>] [--skip F7,F8] [--drop-tag <tag>]... [--notes <file>] [--round N]
+  node review-run.mjs recheck  --from-run <old-run-dir> --out <new-run-dir>/task-packet.md [--since-diff <diff> | --since-dirs <old> <new>... | --since-commit <commit>] [--ready <evidence ready.json>] [--since-only <path>]... [--target <dir>] [--repo-target <old>=<new>]... [--title <text>] [--skip F7,F8] [--drop-tag <tag>]... [--notes <file>] [--round N]
   node review-run.mjs splice   --file <seat file> (--match-heading "## A3" | --match-line <line> | --match-line-file <file>) (--with <reply file> | --with-result <result.json>)
   node review-run.mjs scan     --in <file> [--target-dir <dir>] [--phase1-dir <dir> --forbid-seats A|B|A,B] [--phase2-dir <dir>] [--tokens <a>,<b>] [--target-urls <file>] [--source-dir <dir>]... [--checklist <NAME>]...
   node review-run.mjs outcome  --run-dir <dir> <ID>=<fixed|wrong|intentional|not-worth-it|pre-existing|decided>[:<reason>]...
@@ -559,7 +559,7 @@ async function checkVerifiers(desc, report = null) {
 
 const warnedRepos = new Set();
 
-// A repository the review also reads (preflight --host --repo) is not the target: a change there is a warning, not a stop.
+// A repository the review also reads (ready.mjs --host --repo) is not the target: a change there is a warning, not a stop.
 export async function warnExtraRepos(desc) {
   for (const repo of desc.extraRepos ?? []) {
     if (warnedRepos.has(repo.dir)) continue;
@@ -574,12 +574,12 @@ export async function warnExtraRepos(desc) {
     }
     if (!same) {
       warnedRepos.add(repo.dir);
-      process.stderr.write(`review-run: WARNING: ${repo.dir} changed since preflight (recorded ${repo.snapshotHash.slice(0, 12)}, now ${current.slice(0, 12)}); the seats read it too, so treat findings that cite it as stale\n`);
+      process.stderr.write(`review-run: WARNING: ${repo.dir} changed since ready check (recorded ${repo.snapshotHash.slice(0, 12)}, now ${current.slice(0, 12)}); the seats read it too, so treat findings that cite it as stale\n`);
     }
   }
 }
 
-// The files that changed since preflight recorded fingerprint-files.json, or null for a run without that record.
+// The files that changed since ready check recorded fingerprint-files.json, or null for a run without that record.
 async function driftList(desc) {
   const before = await readResultAt(path.join(desc.runDir, 'fingerprint-files.json'));
   if (!before || typeof before.files !== 'object') return null;
@@ -670,7 +670,7 @@ function sourceFlags(desc) {
   return (desc.sourceDirs ?? []).flatMap((d) => ['--source-dir', d]);
 }
 
-// preflight wrote review-rules.md (the repositories' REVIEW.md text) when run.json has reviewRules.
+// ready check wrote review-rules.md (the repositories' REVIEW.md text) when run.json has reviewRules.
 function rulesFlags(desc) {
   return desc.reviewRules ? ['--rules', path.join(desc.runDir, 'review-rules.md')] : [];
 }
@@ -1024,7 +1024,7 @@ async function phase1Start(desc, args, report) {
   const codexSeat = SEATS.some((role) => desc[`seat${role}`].runtime === 'codex' && isCli(desc[`seat${role}`]));
   const tools = await readResultAt(path.join(desc.runDir, 'seat-tools.json'));
   const cannot = Object.entries(tools && typeof tools === 'object' ? tools : {}).filter(([, v]) => v?.ok === false).map(([k]) => k);
-  if (codexSeat && cannot.length > 0) report.lines.push(`warning: preflight found that the Codex seat's sandbox cannot run ${cannot.join(', ')} (seat-tools.json); it reviews those parts by reading only`);
+  if (codexSeat && cannot.length > 0) report.lines.push(`warning: ready check found that the Codex seat's sandbox cannot run ${cannot.join(', ')} (seat-tools.json); it reviews those parts by reading only`);
   // A reach probe of this run that read a path already answers for it: only the paths it did not read are named.
   const probe = await readResultAt(path.join(desc.runDir, 'reach-probe.json'));
   const read = new Set((probe?.ran === true && Array.isArray(probe.results) ? probe.results : []).filter((r) => r?.ok === true && typeof r.item === 'string' && r.item.startsWith('READ ')).map((r) => r.item.slice(5)));
@@ -1122,7 +1122,7 @@ async function assertSeatsRan(desc, report) {
     const { blocked, section } = parseSeatFile(findings, role);
     const incomplete = 'This is an incomplete seat, not a clean result: fix the cause, keep the run folder, and run the seat again in a new run; do not continue with one seat\'s verdict as a two-seat review';
     // The next: line says the same as the message: a new run, never a rerun of this --wait (it would stop the same way).
-    const newRun = (message) => Object.assign(new StepError(`seat ${role}`, message), { next: `fix what blocked seat ${role}, then start a new run with the same packet (preflight --host ... --run-dir <a new run folder>); keep ${desc.runDir} as it is` });
+    const newRun = (message) => Object.assign(new StepError(`seat ${role}`, message), { next: `fix what blocked seat ${role}, then start a new run with the same packet (ready.mjs --host ... --run-dir <a new run folder>); keep ${desc.runDir} as it is` });
     if (section === 'No findings') {
       if (blocked) throw newRun(`wrote "No findings" but says it was blocked ("Blocked: ${blocked.slice(0, 160)}"). ${incomplete}`);
       const failed = String(stderr).match(SEAT_EXEC_FAILED_RE);
@@ -2246,7 +2246,7 @@ const reviewMdFile = (repo) => path.join(gitTop(repo) ?? path.resolve(repo), 'RE
 
 const sha256Of = (buf) => createHash('sha256').update(buf).digest('hex');
 
-// What preflight counts against its limit for a file: the text without a BOM, with LF line ends.
+// What ready check counts against its limit for a file: the text without a BOM, with LF line ends.
 function ruleBytes(buf) {
   let text = buf.toString('utf8');
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
@@ -2407,7 +2407,7 @@ function addRuleLines(raw, section, add) {
 
 // True when the tracked REVIEW.md equals (git-normalised) the merge-base copy with origin/HEAD; with no merge-base it is false (approve with --approve-existing), because an approval outlives the missing origin.
 // The branch's own commits are not trusted, so a branch cannot approve the rules it wrote.
-function equalsPreflightBase(repo) {
+function equalsReadyBase(repo) {
   const top = gitTop(repo);
   if (top === null) return false;
   const git = (args) => spawnSync('git', args, { cwd: top, encoding: 'utf8', windowsHide: true });
@@ -2471,10 +2471,10 @@ async function writeRules(args) {
   const want = comparablePath(file);
   // The approval covers the whole file: the rest must be new, approved before or the committed copy, unless --approve-existing.
   const restTrusted = args.approveExisting || raw === null || approved.some((e) => comparablePath(e.path) === want && e.sha256 === sha256Of(raw))
-    || equalsPreflightBase(repo);
-  // A plain folder needs no approval (preflight reads it from disk), and none is recorded for bytes nobody vouched for.
+    || equalsReadyBase(repo);
+  // A plain folder needs no approval (ready check reads it from disk), and none is recorded for bytes nobody vouched for.
   const plain = !restTrusted && !(await isGitRepo(repo).catch(() => false));
-  const plainLine = 'plain folder: no approval needed (preflight reads it from disk)';
+  const plainLine = 'plain folder: no approval needed (ready check reads it from disk)';
   const notApproved = `not approved: the rest of ${file} was never approved or committed; show the user the whole file, then run rules-write --repo "${repo}" --approve-existing`;
   if (args.dryRun) {
     return { code: 0, lines: ['dry run: nothing was written', ...lines, `file: ${file}`, `final size: ${ruleBytes(next)} bytes (limit ${limit} bytes)`, restTrusted ? `would approve: ${sha.slice(0, 12)}` : plain ? plainLine : notApproved] };
@@ -2584,7 +2584,7 @@ async function assertKeptBrief(desc, role) {
   });
   if (stored === null) {
     const finished = await exists(canonicalPath(desc, 'phase1', role)) || (await readResultAt(resultFile(desc, 'phase1', role)))?.status === 'completed';
-    if (finished) throw refusal(`seat ${role} has finished work but no stored Phase 1 brief (${storedBrief(desc, role)}), so what it was asked cannot be checked`, 'start a new run (review-config seats, then preflight) with the models you want');
+    if (finished) throw refusal(`seat ${role} has finished work but no stored Phase 1 brief (${storedBrief(desc, role)}), so what it was asked cannot be checked`, 'start a new run (review-config seats, then ready check) with the models you want');
     return false;
   }
   const probe = path.join(desc.runDir, `brief-check-${role}.tmp`);
@@ -2598,7 +2598,7 @@ async function assertKeptBrief(desc, role) {
     // The format-check line names the running skill's own seat-file.mjs, so a switch through the other skill differs there only.
     const plain = (x) => x.replace(/node "[^"\r\n]*[\\/]seat-file\.mjs"/g, 'node "<SEAT-FILE>"');
     if (plain(now) !== plain(stored) && !(desc.flags.foldsCase && sameFolded(plain(now), plain(stored)))) {
-      throw refusal(`seat ${role}'s stored Phase 1 brief differs from the one this version builds (${firstDifference(stored, now)}): the kept pass was made under other rules`, 'start a new run (review-config seats, then preflight) with the models you want; a run started under an older release always fails this check');
+      throw refusal(`seat ${role}'s stored Phase 1 brief differs from the one this version builds (${firstDifference(stored, now)}): the kept pass was made under other rules`, 'start a new run (review-config seats, then ready check) with the models you want; a run started under an older release always fails this check');
     }
   } finally {
     await fs.rm(probe, { force: true });
@@ -2688,12 +2688,12 @@ function settledLines(desc, report, settled, movedTo) {
 
 function auditorStillOld(desc, role, oldModel, report) {
   const sameModel = role === 'A' ? [desc.auditor, ...desc.verifiers].filter((a) => a.model === oldModel) : [];
-  if (sameModel.length > 0) report.lines.push(`warning: the ${sameModel.map((a) => a.role).join(' and ')} still runs ${oldModel}, the model seat A ran before; no command changes it after preflight, so start a new run with review-config seats --auditor <model> if you want another`);
+  if (sameModel.length > 0) report.lines.push(`warning: the ${sameModel.map((a) => a.role).join(' and ')} still runs ${oldModel}, the model seat A ran before; no command changes it after ready check, so start a new run with review-config seats --auditor <model> if you want another`);
 }
 
 async function switchSeat(args, report, io) {
   const role = args.seat;
-  if (role === 'auditor') throw refusal('switching the auditor is not supported; rerun audit --finish after the limit resets, or start a new run', 'rerun review-run audit --finish after the limit resets, or start a new run (review-config seats, then preflight)');
+  if (role === 'auditor') throw refusal('switching the auditor is not supported; rerun audit --finish after the limit resets, or start a new run', 'rerun review-run audit --finish after the limit resets, or start a new run (review-config seats, then ready check)');
   const desc = await readRunDescriptor(args.runDir);
   setFoldsCase(desc.flags.foldsCase);
   const key = `seat${role}`;
@@ -2787,7 +2787,7 @@ async function switchSeat(args, report, io) {
   }
   if (follows(desc) && !follows(next)) {
     throw refusal(`after the switch the auditor or a verifier no longer runs on seat A's provider (${next.seatA.provider})`,
-      'one switch cannot move seat A to another provider together with the auditor and verifiers that follow it: start a new run (review-config seats, then preflight) with the pairing you want');
+      'one switch cannot move seat A to another provider together with the auditor and verifiers that follow it: start a new run (review-config seats, then ready check) with the pairing you want');
   }
   const inRepo = await runFolderInRepo(desc.targetDir, desc.runDir, next, (await readJson(path.join(desc.runDir, 'target-copy.json')).catch(() => null))?.copied === true);
   if (inRepo) throw refusal(`"${inRepo}" is inside the git repository that holds the target and is not git-ignored; a Claude CLI actor snapshots that whole repository, so the run's own files would be copied into its snapshot`, 'start a new run with the run folder (and the evidence and work folders) outside the repository, or in a folder the repository ignores');
@@ -2798,7 +2798,7 @@ async function switchSeat(args, report, io) {
     const row = rows.find((r) => r.role === role);
     const earlier = desc.support.find((r) => r?.role === role && r.status === 'trial' && r.runtime === row.runtime && r.transport === row.transport);
     if (row.status !== 'supported' && !(earlier && (row.status !== 'probe' || earlier.probe?.ok === true))) {
-      throw refusal(`${who} (${row.runtime}, ${row.transport}) is a ${row.status} route on host ${desc.host}: ${row.reason}`, 'start a new run with preflight --allow-trial (and --probe-claude-session --yes-paid where it asks)');
+      throw refusal(`${who} (${row.runtime}, ${row.transport}) is a ${row.status} route on host ${desc.host}: ${row.reason}`, 'start a new run with ready.mjs --allow-trial (and --probe-claude-session --yes-paid where it asks)');
     }
     const fresh = { role, runtime: row.runtime, transport: row.transport, status: row.status === 'supported' ? 'supported' : 'trial', ...(row.status !== 'supported' && earlier.probe ? { probe: earlier.probe } : {}) };
     next.support = desc.support.some((r) => r?.role === role) ? desc.support.map((r) => (r?.role === role ? fresh : r)) : [...desc.support, fresh];
@@ -2807,7 +2807,7 @@ async function switchSeat(args, report, io) {
   for (const kept of SEATS.filter((r) => r !== role)) checked.set(kept, await assertKeptBrief(desc, kept));
   const warnings = [];
   if (runtime === 'codex' && !(await exists(path.join(desc.runDir, 'seat-tools.json')))) {
-    warnings.push(`warning: this run's preflight never probed the Codex CLI (no seat-tools.json), so the Codex sandbox tools and codex doctor checks were skipped; run them with preflight --host ${desc.host} --cd ${cmdPath(desc.targetDir)} --run-dir <a new folder> --seats <seats file>`);
+    warnings.push(`warning: this run's ready check never probed the Codex CLI (no seat-tools.json), so the Codex sandbox tools and codex doctor checks were skipped; run them with ready.mjs --host ${desc.host} --cd ${cmdPath(desc.targetDir)} --run-dir <a new folder> --seats <seats file>`);
   }
   const earlierSwitches = await readResultAt(switchesFile(desc));
   // A switch that moved no file made no folder, so the numbers its record names count as taken too.
@@ -2930,7 +2930,7 @@ async function run(argv, io = {}) {
   try {
     const desc = await readRunDescriptor(args.runDir);
     loadedDesc = desc;
-    // The steps run in this process: they read the run folder's letter case as preflight found it.
+    // The steps run in this process: they read the run folder's letter case as ready check found it.
     setFoldsCase(desc.flags.foldsCase);
     const agentsFile = path.join(desc.runDir, 'native-agents.json');
     const known = await readResultAt(agentsFile);
@@ -2964,10 +2964,10 @@ async function run(argv, io = {}) {
     const step = err instanceof StepError ? err.step : err instanceof RunDescriptorError ? 'run.json' : null;
     if (step === null) throw err;
     report.lines.push(`FAILED ${step}: ${err.message}`);
-    // No run.json means the host preflight never wrote it (it refused, or was not run): rerunning that is the fix.
+    // No run.json means the host ready check never wrote it (it refused, or was not run): rerunning that is the fix.
     const noDescriptor = err instanceof RunDescriptorError && !(await exists(path.join(path.resolve(args.runDir), 'run.json')));
     report.next = err.next ?? (noDescriptor
-      ? `run.json is written by the host preflight: run preflight.mjs --host <host> --cd <target> --run-dir ${cmdPath(path.resolve(args.runDir))} --seats <seats.json> (if it refused, fix what it reported first), then rerun: ${rerun}`
+      ? `run.json is written by the host ready check: run ready.mjs --host <host> --cd <target> --run-dir ${cmdPath(path.resolve(args.runDir))} --seats <seats.json> (if it refused, fix what it reported first), then rerun: ${rerun}`
       : `fix "${step}" (every artifact is kept under ${path.resolve(args.runDir)}), then rerun: ${rerun}`);
     print(report, out);
     return 1;

@@ -1,4 +1,4 @@
-// Tests for ../preflight.mjs. Spawns real `git`/`node` child processes
+// Tests for ../ready.mjs. Spawns real `git`/`node` child processes
 // against disposable temp git repos -- no network, no provider CLI.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import {
   assertNodeVersion, parseArgs, runTier1, runTier2, computeSnapshotHash, checkStale, run, RelayError, repoFreshness, freshnessWarnings, findReviewArtifacts, summaryLine,
   jobLeftovers, stopLeftovers, runWithTimeout, codexToolProbe, codexPowerShellConstrained, POWERSHELL_CONSTRAINED_WARNING, toolProbeWarnings, outsideReadWarning, changeSizeWarning, copyTarget, hostToolPath, sandboxArgs, claudeProjectsWritable,
-} from '../preflight.mjs';
+} from '../ready.mjs';
 import { jobSpawn, readJobReport } from '../spawn-utils.mjs';
 
 function git(args, cwd) {
@@ -25,7 +25,7 @@ function git(args, cwd) {
 
 async function makeGitRepo(t) {
   // The real path: a child's process.cwd() is the real one, and macOS's default temp folder (/var) is a link into /private/var.
-  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'preflight-test-')));
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'ready-test-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   git(['init', '-q'], dir);
   git(['config', 'user.email', 'a@b.com'], dir);
@@ -55,7 +55,7 @@ test('parseArgs: --env-mode rejects anything but filtered/inherit', () => {
 });
 
 test('run(): a non-git directory gets a content-hash inventory snapshotHash, so its Tier 1/Tier 2 evidence is still bound to exact file contents [slow]', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'preflight-nogit-'));
+  const dir = await mkdtemp(path.join(tmpdir(), 'ready-nogit-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(path.join(dir, 'article.md'), 'draft\n', 'utf8');
   const result = await run({ cd: dir, exec: [], timeout: 10, envMode: 'filtered', envPassthrough: [] });
@@ -70,7 +70,7 @@ test('run(): a non-git directory gets a content-hash inventory snapshotHash, so 
 });
 
 test('checkStale: a non-git directory reports stale after any file content changes, and fresh when nothing changed', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'preflight-nogit-stale-'));
+  const dir = await mkdtemp(path.join(tmpdir(), 'ready-nogit-stale-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(path.join(dir, 'article.md'), 'draft\n', 'utf8');
   const hash = await computeSnapshotHash(dir);
@@ -100,7 +100,7 @@ test('computeSnapshotHash: in a monorepo, a commit or edit in a sibling folder d
 
 test('run(): a Tier 2 command that writes into the target is reported in touchedFiles and targetChanged, including a re-edit of an already-dirty file [slow]', async (t) => {
   const dir = await makeGitRepo(t);
-  await writeFile(path.join(dir, 'a.txt'), 'dirty before preflight\n', 'utf8');
+  await writeFile(path.join(dir, 'a.txt'), 'dirty before ready check\n', 'utf8');
   const cmd = `node -e "require('fs').writeFileSync('dump.bin','x'); require('fs').appendFileSync('a.txt','more\\n')"`;
   const result = await run({ cd: dir, exec: [cmd], timeout: 30, envMode: 'filtered', envPassthrough: [] });
   assert.deepEqual(result.tier2.results[0].touchedFiles, ['a.txt', 'dump.bin']);
@@ -161,7 +161,7 @@ test('run(): --compact keeps byte counts, sha256, tail and fail/error lines in t
 });
 
 test('run(): --source-snapshot records a plain export\'s stated repo and ref with its file count and content hash; a bad value or missing folder is refused [slow]', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'preflight-snapshot-'));
+  const dir = await mkdtemp(path.join(tmpdir(), 'ready-snapshot-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const target = path.join(dir, 'target');
   const snap = path.join(dir, 'svc-export');
@@ -191,23 +191,23 @@ test('run(): --source-snapshot records a plain export\'s stated repo and ref wit
   assert.equal(withCaches.fileCount, hashBefore.fileCount);
   assert.deepEqual(withCaches.skippedCaches, ['.pytest_cache/', 'pkg/__pycache__/', 'stray.pyc']);
   assert.equal(withCaches.skippedCacheCount, 3);
-  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('../preflight.mjs', import.meta.url)), '--cd', target, '--source-snapshot', `${snap}=org/svc@1a2b3c4`], { encoding: 'utf8' });
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('../ready.mjs', import.meta.url)), '--cd', target, '--source-snapshot', `${snap}=org/svc@1a2b3c4`], { encoding: 'utf8' });
   assert.equal(cli.status, 0, cli.stderr);
   assert.match(cli.stderr, /WARNING: .* holds 3 Python or Gradle cache item\(s\) \(\.pytest_cache\/, pkg\/__pycache__\/, stray\.pyc\); left out of its snapshotHash/);
   // With --out stdout is plain lines, so the note goes there (PowerShell 5.1 shows any stderr line as an error).
   // Field feedback: --out into a folder that does not exist yet creates it.
   const outFile = path.join(target, '..', 'evidence-missing', 'pf-out.json');
-  const withOut = spawnSync(process.execPath, [fileURLToPath(new URL('../preflight.mjs', import.meta.url)), '--cd', target, '--source-snapshot', `${snap}=org/svc@1a2b3c4`, '--out', outFile], { encoding: 'utf8' });
+  const withOut = spawnSync(process.execPath, [fileURLToPath(new URL('../ready.mjs', import.meta.url)), '--cd', target, '--source-snapshot', `${snap}=org/svc@1a2b3c4`, '--out', outFile], { encoding: 'utf8' });
   assert.equal(withOut.status, 0, withOut.stderr);
   assert.equal(JSON.parse(await readFile(outFile, 'utf8')).sourceSnapshots.length, 1);
-  assert.match(withOut.stdout, /^preflight: wrote .*\npreflight: WARNING: .* holds 3 Python or Gradle cache item\(s\)/);
+  assert.match(withOut.stdout, /^ready: wrote .*\nready: WARNING: .* holds 3 Python or Gradle cache item\(s\)/);
   assert.equal(withOut.stderr, '');
   assert.throws(() => parseArgs(['--cd', target, '--source-snapshot', `${snap}=org/svc`]), /must look like <folder>=<repo>@<commit or tag>/);
   await assert.rejects(run(parseArgs(['--cd', target, '--source-snapshot', `${path.join(dir, 'nope')}=org/svc@abc`])), /does not exist or is not accessible/);
 });
 
 test('run(): --cd pointing at a file (not a directory) is rejected with RelayError, not a raw git ENOTDIR crash', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'preflight-file-'));
+  const dir = await mkdtemp(path.join(tmpdir(), 'ready-file-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const filePath = path.join(dir, 'not-a-dir.txt');
   await writeFile(filePath, 'x', 'utf8');
@@ -240,16 +240,16 @@ test('Tier 2 is gated behind --exec: no commands given means tier2 is null [slow
 
 test('Tier 2 --exec runs the given command through a filtered environment: a secret-shaped env var does not leak into the child [slow]', async (t) => {
   const dir = await makeGitRepo(t);
-  const sourceEnv = { ...process.env, PREFLIGHT_TEST_SECRET: 'leak-me' };
-  const originalEnv = process.env.PREFLIGHT_TEST_SECRET;
-  process.env.PREFLIGHT_TEST_SECRET = 'leak-me';
+  const sourceEnv = { ...process.env, READY_TEST_SECRET: 'leak-me' };
+  const originalEnv = process.env.READY_TEST_SECRET;
+  process.env.READY_TEST_SECRET = 'leak-me';
   t.after(() => {
-    if (originalEnv === undefined) delete process.env.PREFLIGHT_TEST_SECRET;
-    else process.env.PREFLIGHT_TEST_SECRET = originalEnv;
+    if (originalEnv === undefined) delete process.env.READY_TEST_SECRET;
+    else process.env.READY_TEST_SECRET = originalEnv;
   });
   const result = await run({
     cd: dir,
-    exec: [`node -e "process.stdout.write(process.env.PREFLIGHT_TEST_SECRET || 'absent')"`],
+    exec: [`node -e "process.stdout.write(process.env.READY_TEST_SECRET || 'absent')"`],
     timeout: 30,
     envMode: 'filtered',
     envPassthrough: [],
@@ -275,15 +275,15 @@ test('Tier 2 --exec in the filtered environment keeps the proxy and CA variables
 
 test('Tier 2 --exec with --env-mode inherit passes the secret through (the escape hatch, opt-in only) [slow]', async (t) => {
   const dir = await makeGitRepo(t);
-  const originalEnv = process.env.PREFLIGHT_TEST_SECRET;
-  process.env.PREFLIGHT_TEST_SECRET = 'leak-me';
+  const originalEnv = process.env.READY_TEST_SECRET;
+  process.env.READY_TEST_SECRET = 'leak-me';
   t.after(() => {
-    if (originalEnv === undefined) delete process.env.PREFLIGHT_TEST_SECRET;
-    else process.env.PREFLIGHT_TEST_SECRET = originalEnv;
+    if (originalEnv === undefined) delete process.env.READY_TEST_SECRET;
+    else process.env.READY_TEST_SECRET = originalEnv;
   });
   const result = await run({
     cd: dir,
-    exec: [`node -e "process.stdout.write(process.env.PREFLIGHT_TEST_SECRET || 'absent')"`],
+    exec: [`node -e "process.stdout.write(process.env.READY_TEST_SECRET || 'absent')"`],
     timeout: 30,
     envMode: 'inherit',
     envPassthrough: [],
@@ -491,7 +491,7 @@ test('run(): --base lists committed work since that commit in Tier 1 and leaves 
 });
 
 test('runTier1 and fingerprintFiles: a renamed file lists its old path too, staged or committed since --base [slow]', async (t) => {
-  const { fingerprintFiles } = await import('../preflight.mjs');
+  const { fingerprintFiles } = await import('../ready.mjs');
   const dir = await makeGitRepo(t);
   const base = git(['rev-parse', 'HEAD'], dir).trim();
   git(['mv', 'a.txt', 'b.txt'], dir);
@@ -575,7 +575,7 @@ test('runTier1: cd as a SUBDIRECTORY produces cd-relative changedFiles/fileStats
 
 // A local bare "remote", a clone under review, and a second clone that pushes 2 newer commits.
 async function staleCloneSetup(t) {
-  const root = await mkdtemp(path.join(tmpdir(), 'preflight-fresh-'));
+  const root = await mkdtemp(path.join(tmpdir(), 'ready-fresh-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const seed = path.join(root, 'seed');
   const remote = path.join(root, 'remote.git');
@@ -621,7 +621,7 @@ test('repoFreshness: a clone 2 commits behind its remote reports behind 0 before
   assert.equal(after.behind, 2);
   assert.equal(after.behindDefault, 2);
   assert.ok(after.lastFetchedAt, 'a fetch leaves FETCH_HEAD, so lastFetchedAt is set');
-  assert.deepEqual(freshnessWarnings([after]), [`preflight: WARNING: ${after.path} is 2 commit(s) behind origin/main`],
+  assert.deepEqual(freshnessWarnings([after]), [`ready: WARNING: ${after.path} is 2 commit(s) behind origin/main`],
     'upstream and origin/HEAD are the same ref, so one warning, not two');
 });
 
@@ -647,7 +647,7 @@ test('run(): --watch-file names a packet file changed by upstream commits not in
     watchFiles: [path.join(clone, 'a.txt'), path.join(clone, 'b.txt'), path.join(root, 'elsewhere.txt')] });
   assert.deepEqual(result.repos[0].watchedChangedUpstream, [{ file: 'a.txt', ref: 'origin/main', commits: 2, contentDiffers: true }]);
   assert.deepEqual(result.watchFilesOutsideRepos, [path.join(root, 'elsewhere.txt')]);
-  assert.ok(freshnessWarnings(result.repos).includes(`preflight: WARNING: a.txt in ${result.repos[0].path} changed in 2 commit(s) on origin/main not in HEAD and differs from HEAD`));
+  assert.ok(freshnessWarnings(result.repos).includes(`ready: WARNING: a.txt in ${result.repos[0].path} changed in 2 commit(s) on origin/main not in HEAD and differs from HEAD`));
 });
 
 test('Mac round 5 F5: a --watch-file spelled through a link to --cd (macOS /tmp for /private/tmp) is inside it, not outside every repo [slow]', async (t) => {
@@ -707,7 +707,7 @@ test('run(): a past run\'s findings files inside the target are reported as revi
 });
 
 test('run(): the review-artifact scan stops reading after 50 hits in a plain folder and marks the count as a lower bound', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'preflight-artifact-cap-'));
+  const dir = await mkdtemp(path.join(tmpdir(), 'ready-artifact-cap-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (let i = 0; i < 120; i++) await writeFile(path.join(dir, `A-findings-${i}.md`), '# Seat A findings\n', 'utf8');
   const r = (await run({ cd: dir, exec: [], timeout: 10, envMode: 'filtered', envPassthrough: [] })).repos[0];
@@ -719,7 +719,7 @@ test('run(): the review-artifact scan stops reading after 50 hits in a plain fol
 });
 
 test('findReviewArtifacts: stops taking names from the lister once 50 hits are found (lazy listing), and reports a lower bound', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'preflight-lazy-'));
+  const dir = await mkdtemp(path.join(tmpdir(), 'ready-lazy-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (let i = 0; i < 60; i++) await writeFile(path.join(dir, `hit-${i}.md`), '# Seat A findings\n', 'utf8');
   let pulled = 0;
@@ -735,7 +735,7 @@ test('findReviewArtifacts: stops taking names from the lister once 50 hits are f
 
 test('run() --compact: a rerun into the same --log-dir deletes only this script\'s own earlier logs (a stale command-2 log from a longer run), lists them, and keeps other files [slow]', async (t) => {
   const cd = await makeGitRepo(t);
-  const logDir = await mkdtemp(path.join(tmpdir(), 'preflight-logs-'));
+  const logDir = await mkdtemp(path.join(tmpdir(), 'ready-logs-'));
   t.after(() => rm(logDir, { recursive: true, force: true }));
   const base = { cd, timeout: 10, envMode: 'filtered', envPassthrough: [], compact: true, logDir, tail: 5 };
   await run({ ...base, exec: ['echo one', 'echo two'] });
@@ -747,15 +747,15 @@ test('run() --compact: a rerun into the same --log-dir deletes only this script\
   assert.match(await readFile(path.join(logDir, 'command-1.stdout.log'), 'utf8'), /only/);
 });
 
-test('CLI: with no git on PATH preflight says git is required, not an ENOENT stack [slow]', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'preflight-nogit-'));
+test('CLI: with no git on PATH ready check says git is required, not an ENOENT stack [slow]', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ready-nogit-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const empty = path.join(dir, 'empty-bin');
   await mkdir(empty);
   await writeFile(path.join(dir, 'a.md'), 'x\n');
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'path'));
   env.PATH = empty;
-  const r = spawnSync(process.execPath, [fileURLToPath(new URL('../preflight.mjs', import.meta.url)), '--cd', dir], { encoding: 'utf8', env });
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('../ready.mjs', import.meta.url)), '--cd', dir], { encoding: 'utf8', env });
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /git is required and was not found on PATH/);
   assert.doesNotMatch(r.stderr, /unexpected failure|ENOENT/);
@@ -763,9 +763,9 @@ test('CLI: with no git on PATH preflight says git is required, not an ENOENT sta
 
 test('run() --compact: a rerun that clears earlier logs also removes the earlier --out file, which cites them, before any command runs [slow]', async (t) => {
   const cd = await makeGitRepo(t);
-  const dir = await mkdtemp(path.join(tmpdir(), 'preflight-out-'));
+  const dir = await mkdtemp(path.join(tmpdir(), 'ready-out-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const out = path.join(dir, 'preflight.json');
+  const out = path.join(dir, 'ready.json');
   const base = { cd, timeout: 10, envMode: 'filtered', envPassthrough: [], compact: true, logDir: `${out}.logs`, tail: 5, out };
   await run({ ...base, exec: ['echo first-run'] });
   await writeFile(out, '{"command":"echo first-run"}');
@@ -777,10 +777,10 @@ test('run() --compact: a rerun that clears earlier logs also removes the earlier
 test('CLI: --fetch against a repo behind its remote prints a WARNING on stderr and keeps the JSON raw [slow]', async (t) => {
   const { clone } = await staleCloneSetup(t);
   const { fileURLToPath } = await import('node:url');
-  const script = fileURLToPath(new URL('../preflight.mjs', import.meta.url));
+  const script = fileURLToPath(new URL('../ready.mjs', import.meta.url));
   const r = spawnSync(process.execPath, [script, '--cd', clone, '--fetch'], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stderr, /preflight: WARNING: .* is 2 commit\(s\) behind origin\/main/);
+  assert.match(r.stderr, /ready: WARNING: .* is 2 commit\(s\) behind origin\/main/);
   const out = JSON.parse(r.stdout);
   assert.equal(out.repos[0].behind, 2);
   assert.doesNotMatch(r.stdout, /WARNING/);
@@ -818,7 +818,7 @@ test('run(): --exec-in runs in the other repo and binds results to that repo\'s 
 test('run(): --exec-in with --compact continues command-N log numbering after --exec [slow]', async (t) => {
   const repoA = await makeGitRepo(t);
   const repoB = await makeGitRepo(t);
-  const logDir = await mkdtemp(path.join(tmpdir(), 'preflight-execin-logs-'));
+  const logDir = await mkdtemp(path.join(tmpdir(), 'ready-execin-logs-'));
   t.after(() => rm(logDir, { recursive: true, force: true }));
   const result = await run({
     cd: repoA, exec: ['echo one'], execIn: [{ dir: repoB, command: 'echo two' }],
@@ -844,8 +844,8 @@ test('summaryLine: names the hash and each command exit code, with --exec-in ent
     tier2Repos: [{ path: '/b', targetChanged: true, results: [r(null, true)] }],
   }, 'pf.json');
   // Field run: a timeout names its limit and the flag that raises it.
-  assert.equal(line, 'preflight: wrote pf.json; snapshotHash abc; tier2: 2 command(s), exit 0, 1, targetChanged false; tier2Repos /b: 1 command(s), exit timeout after 1800 s (raise with --timeout <seconds>, 0 = unlimited), targetChanged true');
-  assert.equal(summaryLine({ snapshotHash: 'abc', tier2: null }, 'pf.json'), 'preflight: wrote pf.json; snapshotHash abc; no Tier 2 command');
+  assert.equal(line, 'ready: wrote pf.json; snapshotHash abc; tier2: 2 command(s), exit 0, 1, targetChanged false; tier2Repos /b: 1 command(s), exit timeout after 1800 s (raise with --timeout <seconds>, 0 = unlimited), targetChanged true');
+  assert.equal(summaryLine({ snapshotHash: 'abc', tier2: null }, 'pf.json'), 'ready: wrote pf.json; snapshotHash abc; no Tier 2 command');
 });
 
 test('run(): every --exec-in folder is checked before any command runs', async (t) => {
@@ -879,14 +879,14 @@ test('summaryLine: the last summary line each compact command printed sits next 
     snapshotHash: 'abc', tier2: { targetChanged: false, results: [r(0, ['collected 152 items', '152 passed in 4.2s']), r(1, []), r(0, undefined)] },
     tier2Repos: [{ path: '/b', targetChanged: false, results: [r(0, ['48 passed'])] }],
   }, 'pf.json');
-  assert.equal(line, 'preflight: wrote pf.json; snapshotHash abc; tier2: 3 command(s), exit 0 (152 passed in 4.2s), 1, 0, targetChanged false; tier2Repos /b: 1 command(s), exit 0 (48 passed), targetChanged false');
+  assert.equal(line, 'ready: wrote pf.json; snapshotHash abc; tier2: 3 command(s), exit 0 (152 passed in 4.2s), 1, 0, targetChanged false; tier2Repos /b: 1 command(s), exit 0 (48 passed), targetChanged false');
 });
 
 test('CLI: [slow] --fail-on-command-error exits 4 after writing the result when a --exec command fails; without it the exit stays 0', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'preflight-failflag-'));
+  const dir = await mkdtemp(path.join(tmpdir(), 'ready-failflag-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(path.join(dir, 'a.md'), 'x\n');
-  const script = fileURLToPath(new URL('../preflight.mjs', import.meta.url));
+  const script = fileURLToPath(new URL('../ready.mjs', import.meta.url));
   const base = [script, '--cd', dir, '--exec', 'node -e "process.exit(3)"'];
   const plain = spawnSync(process.execPath, base, { encoding: 'utf8' });
   assert.equal(plain.status, 0, plain.stderr);
@@ -899,13 +899,13 @@ test('CLI: [slow] --fail-on-command-error exits 4 after writing the result when 
 });
 
 test('CLI: [slow] --exec-file runs each line exactly as written: quotes and a path with spaces survive, # and blank lines are skipped', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'preflight exec file '));
+  const dir = await mkdtemp(path.join(tmpdir(), 'ready check exec file '));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(path.join(dir, 'a.md'), 'x\n');
   const out = path.join(dir, 'sub dir', 'seen - out.txt');
   const file = path.join(dir, 'commands.txt');
   await writeFile(file, `\uFEFF# checks\r\n\r\n"${process.execPath}" -e "require('fs').mkdirSync(require('path').dirname(process.argv[1]),{recursive:true});require('fs').writeFileSync(process.argv[1],'ok')" "${out}"\r\n"${process.execPath}" -e "process.exit(0)"   \r\n`);
-  const script = fileURLToPath(new URL('../preflight.mjs', import.meta.url));
+  const script = fileURLToPath(new URL('../ready.mjs', import.meta.url));
   const r = spawnSync(process.execPath, [script, '--cd', dir, '--exec-file', file, '--fail-on-command-error'], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   const results = JSON.parse(r.stdout).tier2.results;
@@ -932,10 +932,10 @@ test('CLI: [slow] --exec-file runs each line exactly as written: quotes and a pa
 });
 
 test('CLI: a reader that closes stdout early does not fail the script (EPIPE exits 0) [slow]', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'preflight-epipe-'));
+  const dir = await mkdtemp(path.join(tmpdir(), 'ready-epipe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(path.join(dir, 'a.md'), 'x\n');
-  const script = fileURLToPath(new URL('../preflight.mjs', import.meta.url));
+  const script = fileURLToPath(new URL('../ready.mjs', import.meta.url));
   for (let i = 0; i < 3; i += 1) {
     const child = spawn(process.execPath, [script, '--cd', dir], { stdio: ['ignore', 'pipe', 'pipe'] });
     child.stdout.destroy();
@@ -950,14 +950,14 @@ test('summaryLine: the changed-file count and the untracked file names are in th
   const line = summaryLine({ tier1, tier2: null, snapshotHash: 'abc' }, 'out.json');
   assert.match(line, /; 3 changed file\(s\) \(2 untracked: new1\.py, new2\.py\); no Tier 2 command$/);
   assert.equal(summaryLine({ tier1: { changedFiles: ['a.py'], status: ' M a.py' }, tier2: null, snapshotHash: 'abc' }, 'o').includes('untracked'), false);
-  assert.equal(summaryLine({ tier2: null, snapshotHash: 'abc' }, 'o'), 'preflight: wrote o; snapshotHash abc; no Tier 2 command');
+  assert.equal(summaryLine({ tier2: null, snapshotHash: 'abc' }, 'o'), 'ready: wrote o; snapshotHash abc; no Tier 2 command');
   const folder = { changedFiles: ['a.py', 'dir/x', 'dir/y', 'dir/z'], status: [' M a.py', '?? dir/', ''].join(nl) };
   assert.match(summaryLine({ tier1: folder, tier2: null, snapshotHash: 'abc' }, 'o'), /; 4 changed file\(s\) \(3 untracked: dir\/\);/, 'a new folder counts its files, as git ls-files does');
   const quoted = { changedFiles: ['sp ace.txt', 'plain.txt'], status: ['?? "sp ace.txt"', '?? plain.txt', ''].join(nl) };
   assert.match(summaryLine({ tier1: quoted, tier2: null, snapshotHash: 'abc' }, 'o'), / \(2 untracked: /, 'a name git quotes still counts');
 });
 
-test('assertNodeVersion: Node 22 and newer pass, older Node stops preflight with a message that names the version', () => {
+test('assertNodeVersion: Node 22 and newer pass, older Node stops ready check with a message that names the version', () => {
   assert.doesNotThrow(() => assertNodeVersion('22.0.0'));
   assert.doesNotThrow(() => assertNodeVersion('24.3.1'));
   assert.throws(() => assertNodeVersion('20.18.0'), (e) => e instanceof RelayError && /Node\.js 22 or newer.*20\.18\.0/.test(e.message));
@@ -1088,7 +1088,7 @@ test('round 5: the job report gives the leftover pids; without a usable job the 
 });
 
 test('closing round 4: a stop signal never kills the tree of a command that already exited (its pid may now be another process), and still kills one that has not', async (t) => {
-  const { stopOnSignal } = await import('../preflight.mjs');
+  const { stopOnSignal } = await import('../ready.mjs');
   const { EventEmitter } = await import('node:events');
   // An --exec command leads its own process group on POSIX (detached), which the stop signals.
   const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', detached: process.platform !== 'win32' });
@@ -1112,7 +1112,7 @@ test('closing round 4: a stop signal never kills the tree of a command that alre
 });
 
 test('field run: on a plain folder the drift check ignores Python and Gradle caches a build wrote, but not a source change', async (t) => {
-  const { fingerprintFiles, driftedFiles } = await import('../preflight.mjs');
+  const { fingerprintFiles, driftedFiles } = await import('../ready.mjs');
   const dir = await mkdtemp(path.join(tmpdir(), 'drift-plain-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(path.join(dir, 'main.py'), 'print(1)');
@@ -1127,14 +1127,14 @@ test('field run: on a plain folder the drift check ignores Python and Gradle cac
 });
 
 test('driftedFiles: cache files in an older fingerprint record are not drift, a source change still is', async () => {
-  const { driftedFiles } = await import('../preflight.mjs');
+  const { driftedFiles } = await import('../ready.mjs');
   const before = { head: null, files: { 'a.py': 'h1', '__pycache__/a.pyc': 'h2', 'm.pyc': 'h3' } };
   assert.deepEqual(driftedFiles(before, { head: null, files: { 'a.py': 'h1' } }), []);
   assert.deepEqual(driftedFiles(before, { head: null, files: { 'a.py': 'h9' } }), ['a.py']);
 });
 
 test('driftedFiles: a tracked cache file that changed is named, an untracked new cache file is not [slow]', async (t) => {
-  const { fingerprintFiles, driftedFiles } = await import('../preflight.mjs');
+  const { fingerprintFiles, driftedFiles } = await import('../ready.mjs');
   const dir = await makeGitRepo(t);
   await writeFile(path.join(dir, 'a.pyc'), 'v1', 'utf8');
   git(['add', 'a.pyc'], dir);
@@ -1148,7 +1148,7 @@ test('driftedFiles: a tracked cache file that changed is named, an untracked new
 });
 
 test('driftedFiles table: tracked and untracked cache files across record time and change [slow]', async (t) => {
-  const { fingerprintFiles, driftedFiles } = await import('../preflight.mjs');
+  const { fingerprintFiles, driftedFiles } = await import('../ready.mjs');
   const w = (dir, rel, text) => mkdir(path.dirname(path.join(dir, rel)), { recursive: true }).then(() => writeFile(path.join(dir, rel), text, 'utf8'));
   const oldStyle = (rec, extra = {}) => ({ ...rec, files: { ...rec.files, ...extra } });
   const rows = [
@@ -1174,7 +1174,7 @@ test('driftedFiles table: tracked and untracked cache files across record time a
 });
 
 test('snapshotMatches: a hash recorded without the cache filter still matches a git target and a plain folder, and a real change does not', async (t) => {
-  const { snapshotMatches } = await import('../preflight.mjs');
+  const { snapshotMatches } = await import('../ready.mjs');
   const dir = await makeGitRepo(t);
   await mkdir(path.join(dir, '__pycache__'), { recursive: true });
   await writeFile(path.join(dir, '__pycache__', 'm.cpython-311.pyc'), 'x');
@@ -1204,7 +1204,7 @@ test('changeSizeWarning: a change over 500 files or 8,000 lines suggests scoped 
 });
 
 test('restructure round 2 F3: an --exec command that times out with no job object still says a process it started may be running [slow]', { skip: process.platform !== 'win32' }, async (t) => {
-  const temp = await realpath(await mkdtemp(path.join(tmpdir(), 'preflight-nojob-')));
+  const temp = await realpath(await mkdtemp(path.join(tmpdir(), 'ready-nojob-')));
   const cache = path.join(temp, 'job-cache');
   const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP, REVIEW_JOB_CACHE_DIR: process.env.REVIEW_JOB_CACHE_DIR };
   process.env.TEMP = temp;
@@ -1217,7 +1217,7 @@ test('restructure round 2 F3: an --exec command that times out with no job objec
   const env = { ...process.env };
   assert.equal((await runWithTimeout('exit 0', { cd: temp, env, timeout: 60 })).code, 0, 'a first run builds the job helper in the private cache folder');
   const { readdir } = await import('node:fs/promises');
-  const dll = (await readdir(cache)).find((name) => /^review-preflight-job-.*\.dll$/.test(name));
+  const dll = (await readdir(cache)).find((name) => /^review-ready-job-.*\.dll$/.test(name));
   assert.ok(dll, 'the job helper DLL was built');
   await writeFile(path.join(cache, dll), 'not an assembly');
   const written = [];
@@ -1236,7 +1236,7 @@ test('restructure round 2 F3: an --exec command that times out with no job objec
 
 test('Linux round linux-r2 F2 and F11: an --exec command stopped by its timeout or by a signal still stops what left its group, by run id', { skip: process.platform !== 'linux' }, async (t) => {
   const { EventEmitter } = await import('node:events');
-  const temp = await mkdtemp(path.join(tmpdir(), 'preflight-escaped-'));
+  const temp = await mkdtemp(path.join(tmpdir(), 'ready-escaped-'));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   // A double fork: its parent exits at once, so the tree walk cannot reach it and only the run id finds it.
@@ -1283,7 +1283,7 @@ test('field feedback S2: the Codex seat tool probe names a tool the sandbox cann
   for (const host of ['C:\\Program Files\\ripgrep\\rg.exe', 'C:\\ProgramData\\chocolatey\\bin\\rg.exe']) {
     assert.doesNotMatch(toolProbeWarnings({ rg: { ...linked.rg, host } }, { home, platform: 'win32' })[0], /Copy-Item/, host);
   }
-  assert.match(rgLine, /put C:\\Program Files\\ripgrep first in the system Path .* open a new terminal; or run the tests in preflight --exec/);
+  assert.match(rgLine, /put C:\\Program Files\\ripgrep first in the system Path .* open a new terminal; or run the tests in ready.mjs --exec/);
   assert.doesNotMatch(rgLine, /SetEnvironmentVariable|setx/, 'the command never rewrites PATH');
   const quoted = toolProbeWarnings({ rg: { ...linked.rg, host: path.join(home, "O'Neil", 'rg.exe') } }, { home, platform: 'win32' })[0];
   assert.ok(quoted.includes(`Copy-Item -ErrorAction Stop '${path.join(home, "O''Neil", 'rg.exe')}'`), quoted);
@@ -1298,8 +1298,8 @@ test('field feedback S2: the Codex seat tool probe names a tool the sandbox cann
   assert.ok(outsideReadWarning(outside, { platform: 'linux' }));
   assert.equal(outsideReadWarning(outside, { platform: 'darwin' }), null, 'not seen on macOS');
   assert.equal(outsideReadWarning([], { platform: 'win32' }), null);
-  assert.match(warnings[0], /cannot run python .*under the user profile \(.*AppData.*python\.EXE\), which the Windows sandbox account cannot start: install it for all users, or put a copy under Program Files on PATH \(the per-user one can stay first\), or run the tests in preflight --exec/);
-  assert.match(warnings[1], /cannot run rg .*rg is not on this host's PATH either: install it, or run the tests in preflight --exec/);
+  assert.match(warnings[0], /cannot run python .*under the user profile \(.*AppData.*python\.EXE\), which the Windows sandbox account cannot start: install it for all users, or put a copy under Program Files on PATH \(the per-user one can stay first\), or run the tests in ready.mjs --exec/);
+  assert.match(warnings[1], /cannot run rg .*rg is not on this host's PATH either: install it, or run the tests in ready.mjs --exec/);
   // Windows probes through PowerShell, the seat's own shell: started directly the sandbox fails on a program PowerShell can start.
   assert.deepEqual(sandboxArgs('python', 'win32'), ['sandbox', '--', 'powershell', '-NoProfile', '-Command', 'python --version']);
   assert.deepEqual(sandboxArgs('python3', 'linux'), ['sandbox', '--', 'python3', '--version']);
@@ -1408,13 +1408,13 @@ test('toolProbeWarnings: the rg copy command is given only for an .exe host path
   const warn = (host) => toolProbeWarnings({ rg: { ok: false, why: 'x', host } }, { home, platform: 'win32' })[0];
   const shim = warn(path.join(home, 'AppData', 'Roaming', 'npm', 'rg.CMD'));
   assert.doesNotMatch(shim, /Copy-Item/);
-  assert.match(shim, /run the tests in preflight --exec/);
+  assert.match(shim, /run the tests in ready.mjs --exec/);
   assert.match(warn(path.join(home, 'AppData', 'Roaming', 'npm', 'rg.bat')), /^(?!.*Copy-Item)/);
   assert.match(warn(path.join(home, 'bin', 'rg.EXE')), /Copy-Item/);
 });
 
 test('claudeProjectsWritable: a writable projects folder passes and keeps no probe file; a refused write names the folder before any paid call', async (t) => {
-  const config = await mkdtemp(path.join(tmpdir(), 'preflight-claude-config-'));
+  const config = await mkdtemp(path.join(tmpdir(), 'ready-claude-config-'));
   t.after(() => rm(config, { recursive: true, force: true }));
   const env = { CLAUDE_CONFIG_DIR: config };
   const ok = await claudeProjectsWritable(env);
@@ -1429,8 +1429,8 @@ test('claudeProjectsWritable: a writable projects folder passes and keeps no pro
 
 test('computeSnapshotHash: a plain folder leaves Python caches out, and a tree with none hashes as before', async (t) => {
   const { hashInventory } = await import('../snapshot-utils.mjs');
-  const { fingerprintFiles } = await import('../preflight.mjs');
-  const dir = await mkdtemp(path.join(tmpdir(), 'preflight-plain-cache-'));
+  const { fingerprintFiles } = await import('../ready.mjs');
+  const dir = await mkdtemp(path.join(tmpdir(), 'ready-plain-cache-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(path.join(dir, 'main.py'), 'x = 1\n', 'utf8');
   const clean = await computeSnapshotHash(dir);
@@ -1445,7 +1445,7 @@ test('computeSnapshotHash: a plain folder leaves Python caches out, and a tree w
 });
 
 test('computeSnapshotHash and fingerprintFiles: an untracked, not ignored cache file in a git repo does not change the hash or the listed files [slow]', async (t) => {
-  const { fingerprintFiles, computeFingerprint } = await import('../preflight.mjs');
+  const { fingerprintFiles, computeFingerprint } = await import('../ready.mjs');
   const dir = await makeGitRepo(t);
   const before = [await computeSnapshotHash(dir), await fingerprintFiles(dir), await computeFingerprint(dir)];
   await mkdir(path.join(dir, 'pkg', '__pycache__'), { recursive: true });
@@ -1456,4 +1456,23 @@ test('computeSnapshotHash and fingerprintFiles: an untracked, not ignored cache 
   await writeFile(path.join(dir, 'new.py'), 'y = 1\n', 'utf8');
   assert.notEqual(await computeSnapshotHash(dir), before[0], 'an untracked source file still counts');
   assert.deepEqual(Object.keys((await fingerprintFiles(dir)).files), ['new.py']);
+});
+
+test('preflight.mjs forwards to ready.mjs: same stdout and exit code, one stderr line, old imports still resolve', async () => {
+  const scripts = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const via = (name, args) => spawnSync(process.execPath, [path.join(scripts, name), ...args], { encoding: 'utf8' });
+  for (const args of [['--help'], ['--bogus-flag']]) {
+    const direct = via('ready.mjs', args);
+    const old = via('preflight.mjs', args);
+    assert.equal(old.status, direct.status);
+    assert.equal(old.stdout, direct.stdout);
+    assert.equal(old.stderr, direct.stderr, 'no notice when stderr is not a terminal (PowerShell 5.1 reads any stderr line as an error)');
+  }
+  const oldModule = await import('../preflight.mjs');
+  const newModule = await import('../ready.mjs');
+  assert.deepEqual(Object.keys(oldModule).filter((k) => k !== 'hostPreflight').sort(), Object.keys(newModule).sort());
+  assert.equal(oldModule.packetProfile, newModule.packetProfile);
+  const names124 = ["POWERSHELL_CONSTRAINED_WARNING","RelayError","SEAT_TOOLS","actorWithDefaults","assertNodeVersion","changeSizeWarning","checkStale","claudeProjectsWritable","codexPowerShellConstrained","codexSandboxFailure","codexSandboxProbe","codexToolProbe","compactTier2","compareVersions","computeFingerprint","computeSnapshotHash","copyDriftWarning","copyTarget","driftedFiles","findReviewArtifacts","fingerprintFiles","freshnessWarnings","hostPreflight","hostToolPath","isCodeProfile","isGitRepo","jobLeftovers","leanFlagGaps","missingDispatchers","outsideReadWarning","packetPorts","packetProfile","packetReach","parseArgs","peerLabelLines","pluginCopyDrift","pluginUpdateCheck","readRegularFile","readReviewRules","repoFreshness","resolveHost","reviewRulesEarlyWarnings","run","runCapture","runFolderInRepo","runTier1","runTier2","runWithTimeout","sandboxArgs","snapshotMatches","stopLeftovers","stopOnSignal","summaryLine","toolProbeWarnings"];
+  for (const name of names124) assert.ok(name in oldModule, `1.2.4 export ${name} still resolves from preflight.mjs`);
+  assert.equal(oldModule.hostPreflight, newModule.hostReady);
 });

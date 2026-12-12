@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { compareVersions, copyDriftWarning, pluginCopyDrift, pluginUpdateCheck } from '../preflight.mjs';
+import { compareVersions, copyDriftWarning, pluginCopyDrift, pluginUpdateCheck } from '../ready.mjs';
 import { buildReport, renderChat, renderHtml, renderMarkdown, renderText, updateNote, loadRun } from '../build-report.mjs';
 
 async function layout(t, { installed = '1.2.1', published = '1.2.2', source = null } = {}) {
@@ -95,7 +95,7 @@ test('r4 F1: with a newer marketplace version and changed files, only the update
 
 test('r4 F1 neighbours: the same version with changed files, or no update check, still warns; no changed files, no warning', () => {
   const same = { plugin: 'pair-review', marketplace: 'skillarray', installed: '1.2.1', published: '1.2.1', newer: false };
-  const text = "this skill runs from Claude Code's plugin cache, and 1 file(s) differ from the marketplace copy (scripts/review-run.mjs): an older build under the same version may be running. Update it (/plugin manage, pair-review, Update now, or in a shell: claude plugin update pair-review@<marketplace>; or uninstall and install it), restart, and run preflight again";
+  const text = "this skill runs from Claude Code's plugin cache, and 1 file(s) differ from the marketplace copy (scripts/review-run.mjs): an older build under the same version may be running. Update it (/plugin manage, pair-review, Update now, or in a shell: claude plugin update pair-review@<marketplace>; or uninstall and install it), restart, and run ready check again";
   assert.equal(copyDriftWarning(['scripts/review-run.mjs'], same, 'pair-review'), text);
   assert.equal(copyDriftWarning(['scripts/review-run.mjs'], null, 'pair-review'), text);
   assert.equal(copyDriftWarning([], same, 'pair-review'), null);

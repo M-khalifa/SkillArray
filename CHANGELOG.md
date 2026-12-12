@@ -6,6 +6,7 @@
 - `phase1 --start` prints a token forecast from earlier runs of the same repository and models; new `--max-tokens` refuses to start above it.
 - Phase 2 writes `phase2/flip-log.json` (each CONCEDE and whether it cites new evidence); the manifest copies `exchange.flips` and the report notes a concession without new evidence.
 - `review-run report --sarif <file>` writes the audited findings as SARIF 2.1.0 for CI.
+- The setup check is now `ready.mjs` (messages say `ready:`); `preflight.mjs` still works for one release.
 
 ## 1.2.4 - 2026-12-11
 

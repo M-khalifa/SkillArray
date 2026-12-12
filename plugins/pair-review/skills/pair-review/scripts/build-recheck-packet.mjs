@@ -8,7 +8,7 @@ import process from 'node:process';
 
 import { firstSentence, stepBackNote, expandTagRange, splitTicketEntries, TICKETS_LINE_RE, notesSections, findingStatus, outcomeOf, evidenceLocations, diffPath } from './build-report.mjs';
 import { comparablePath, NAME_CONTINUES, pathSpellingsOf } from './path-utils.mjs';
-import { driftedFiles, fingerprintFiles, isCodeProfile, packetProfile } from './preflight.mjs';
+import { driftedFiles, fingerprintFiles, isCodeProfile, packetProfile } from './ready.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
 
 class PacketError extends Error {}
@@ -16,7 +16,7 @@ const io = makeIo();
 
 
 export function parseArgs(argv) {
-  const args = { fromRun: null, out: null, sinceDiff: null, sinceDirs: null, sinceOnly: [], target: null, repoTargets: [], title: null, skip: [], dropTags: [], notes: null, round: null, sinceCommit: null, preflight: null };
+  const args = { fromRun: null, out: null, sinceDiff: null, sinceDirs: null, sinceOnly: [], target: null, repoTargets: [], title: null, skip: [], dropTags: [], notes: null, round: null, sinceCommit: null, ready: null };
   for (let i = 0; i < argv.length; i += 1) {
     const tok = argv[i];
     const value = () => {
@@ -28,7 +28,7 @@ export function parseArgs(argv) {
     else if (tok === '--out') args.out = value();
     else if (tok === '--since-diff') args.sinceDiff = value();
     else if (tok === '--since-commit') args.sinceCommit = value();
-    else if (tok === '--preflight') args.preflight = value();
+    else if (tok === '--ready' || tok === '--preflight') args.ready = value();
     else if (tok === '--since-dirs') (args.sinceDirs ??= []).push([value(), value()]);
     else if (tok === '--since-only') args.sinceOnly.push(...value().split(',').map((x) => x.trim()).filter(Boolean));
     else if (tok === '--target') args.target = value();
@@ -126,7 +126,7 @@ const oneLine = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 // evidence entry also quotes test inputs such as "src/app/handler.py:40"), else the first one.
 const evidenceLocation = (entries, changed = []) => {
   const all = evidenceLocations(entries);
-  // Either side may be the longer one: "preflight.mjs" for a changed "plugins/.../preflight.mjs", or an absolute path.
+  // Either side may be the longer one: "ready.mjs" for a changed "plugins/.../ready.mjs", or an absolute path.
   const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p).replace(/\\/g, '/');
   const file = (loc) => norm(loc.replace(/:\d+$/, ''));
   return all.find((loc) => changed.map(norm).some((c) => c === file(loc) || c.endsWith(`/${file(loc)}`) || file(loc).endsWith(`/${c}`))) ?? all[0] ?? null;
@@ -185,9 +185,10 @@ export function notesOutcomes(notesText) {
 
 const SETTLED_OUTCOMES = ['wrong', 'intentional', 'not-worth-it', 'decided'];
 
-// The evidence section from this run's evidence preflight (--compact --out): snapshot, each repository's HEAD, each command's result.
-export function preflightEvidence(result, file) {
-  const lines = [`From ${file} (preflight.mjs; seats may cite these):`];
+export { readyEvidence as preflightEvidence };
+// The evidence section from this run's evidence ready check (--compact --out): snapshot, each repository's HEAD, each command's result.
+export function readyEvidence(result, file) {
+  const lines = [`From ${file} (ready.mjs; seats may cite these):`];
   const t1 = result?.tier1 ?? {};
   const changed = Array.isArray(t1.changedFiles) ? `; ${t1.changedFiles.length} changed file(s)${t1.base ? ` since ${t1.base.slice(0, 12)}` : ''}` : '';
   lines.push(`- snapshotHash ${result?.snapshotHash ?? 'unknown'}${changed}`);
@@ -200,11 +201,11 @@ export function preflightEvidence(result, file) {
     const where = repoTiers.includes(tier) && tier.path ? ` (in ${tier.path})` : '';
     for (const r of tier.results) {
       const exit = r.timedOut ? `timed out after ${r.timeoutS ?? '?'} s` : `exit ${r.exitCode}`;
-      // The last summary line, as preflight's own summary prints it (a test runner's fail count comes last).
+      // The last summary line, as ready check's own summary prints it (a test runner's fail count comes last).
       const last = [(r.stdout?.summary ?? []).at(-1), (r.stdout?.tail ?? []).at(-1)].find((l) => typeof l === 'string' && l.trim() !== '');
       const log = `${r.stdout?.log ? `; log ${r.stdout.log}` : ''}${r.stderr?.log && r.stderr.bytes !== 0 ? `; stderr log ${r.stderr.log}` : ''}`;
       lines.push(`- \`${r.command}\`${where}: ${exit}${last ? ` (${last.trim().slice(0, 120)})` : ''}${log}`);
-      if (r.leftoverGroupStopped || r.leftoversStopped?.length > 0) lines.push(`- WARNING: \`${r.command}\` left process(es) running; preflight stopped them`);
+      if (r.leftoverGroupStopped || r.leftoversStopped?.length > 0) lines.push(`- WARNING: \`${r.command}\` left process(es) running; ready check stopped them`);
       if (r.outputHeldOpen) lines.push(`- WARNING: \`${r.command}\` left a process holding its output open; it may still be running`);
     }
     if (tier.targetChanged) lines.push(`- WARNING: a command changed the target${tier.path ? ` ${tier.path}` : ''} during the run (snapshotHash ${tier.snapshotHash ?? 'unknown'} -> ${tier.snapshotHashAfter ?? 'unknown'}); these results are not of the reviewed snapshot`);
@@ -259,7 +260,7 @@ export function buildRecheckPacket({ oldPacket, findingsDoc, diffText = '', drif
       ? `- FILL: all ${findingsDoc.findings.length} previous finding(s) were settled (see Known deviations); list what to re-check, or delete this section.`
       : '- FILL: the previous review had no findings; list what to re-check, or delete this section.';
 
-  const evidence = evidenceText ?? "FILL: this run's pre-flight summary (HEAD, snapshotHash, test results and log paths). The previous run's hash and counts no longer apply.";
+  const evidence = evidenceText ?? "FILL: this run's ready check summary (HEAD, snapshotHash, test results and log paths). The previous run's hash and counts no longer apply.";
   // A finding left out with --skip or settled in the notes is a decision, so the seats are told not to spend a claim on it.
   const decided = findingsDoc.findings.filter(settled).map((f) => {
     const o = skip.includes(f.id) ? null : outcomes.get(f.id);
@@ -532,7 +533,7 @@ async function packet(argv) {
   const oldPrint = args.sinceDiff || args.sinceDirs || args.sinceCommit ? null : await readFile(path.join(run, 'fingerprint-files.json'), 'utf8').then(JSON.parse, () => null);
   const nowTarget = args.target ?? oldTarget;
   const drift = oldPrint && nowTarget && existsSync(nowTarget) ? driftedFiles(oldPrint, await fingerprintFiles(nowTarget)) : [];
-  const evidenceText = args.preflight ? preflightEvidence(await readJson(path.resolve(args.preflight), '--preflight'), path.resolve(args.preflight)) : null;
+  const evidenceText = args.ready ? readyEvidence(await readJson(path.resolve(args.ready), '--ready'), path.resolve(args.ready)) : null;
   const built = buildRecheckPacket({ oldPacket, findingsDoc, diffText, drift, previousRun: 'the previous review', title: args.title, skip: args.skip, dropTags: args.dropTags, outcomes: notesOutcomes(notesText), round, evidenceText });
   // Each old path in every spelling the packet may use (run.json and the packet's author can spell it differently).
   const spelled = (from, to) => pathSpellingsOf(from).map((s) => [s, path.resolve(to)]);

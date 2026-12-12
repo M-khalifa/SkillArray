@@ -4,13 +4,13 @@ This is cross-review's Codex host file. The two skills' host files differ where 
 differ, so host files are not parity files. Read it with SKILL.md and the current phase file.
 
 Support is decided per actor (`scripts/host-support.mjs`), not per host. A cross-review on a Codex host is a
-**trial that preflight must prove first**: Claude seat A and the auditor run as Claude CLI processes, Codex
+**trial that ready check must prove first**: Claude seat A and the auditor run as Claude CLI processes, Codex
 seat B runs as a native Codex agent, and the Claude seat is usable only if its session survives a call, which
 depends on how Codex was launched.
 
 | Actor | Route on a Codex host | Status |
 |---|---|---|
-| Claude seat A | CLI (`claude-dispatch`), started by the sequencer as a plain detached process | **trial only after a session probe**: `preflight --host codex --allow-trial --probe-claude-session --yes-paid` |
+| Claude seat A | CLI (`claude-dispatch`), started by the sequencer as a plain detached process | **trial only after a session probe**: `ready.mjs --host codex --allow-trial --probe-claude-session --yes-paid` |
 | Claude auditor, verifiers | CLI, one call each (no resume needed) | trial, needs `--allow-trial` |
 | Codex seat B | native agent: `spawn_agent` + `followup_task` | trial |
 | Codex seat B | CLI (nested `codex-dispatch`) | unsupported: the Codex sandbox blocks a nested start; no override |
@@ -27,7 +27,7 @@ codex -c "sandbox_workspace_write.writable_roots=['C:\Users\<you>\.claude\projec
 ```
 
 Allow only `projects`, not all of `~/.claude`: that folder also holds Claude's settings and login, and any command the
-sandbox runs could then change them. preflight checks that the folder can be written before any paid call and names it
+sandbox runs could then change them. the ready check confirms that the folder can be written before any paid call and names it
 when it cannot. Seen on Windows on 2026-11-01: with the writable root the probe resumed its session inside
 `codex sandbox`; without it the resume failed. The 2026-10-07 run that kept its session had Codex started in the home
 folder, which made `~/.claude/projects` writable.
@@ -37,7 +37,7 @@ Claude Code refuses every file write of a Claude CLI actor as "a sensitive file"
 2026-11-01; the cause inside Claude Code is unconfirmed, and `os.userInfo()` failing there is a likely one). So on a
 Codex host a Claude CLI seat and a Claude CLI auditor answer in their final message, and the dispatcher writes the
 file (`--final-message-out`), as for a Codex CLI seat. The skill never bypasses that permission check. Such a seat
-gets no scratch folder (its brief says to write no file), so a check that needs temp files is run in preflight
+gets no scratch folder (its brief says to write no file), so a check that needs temp files is run in ready check
 (`--exec`) and cited in the packet instead.
 
 The skill still proves it before a run: `--probe-claude-session` makes two small Claude
@@ -68,17 +68,17 @@ from Codex, and Codex started from Claude Code, inherit each other's markers.
 ```
 
 ```text
-node "<skill-dir>/scripts/preflight.mjs" --host codex --allow-trial --probe-claude-session --yes-paid --cd "<target>" --run-dir "<run-dir>" --seats seats.json
+node "<skill-dir>/scripts/ready.mjs" --host codex --allow-trial --probe-claude-session --yes-paid --cd "<target>" --run-dir "<run-dir>" --seats seats.json
 ```
 
 `flags` also takes `timeoutS` (a bound in seconds for a smoke test; absent means 3600 s, 0 means no limit) and `repoOnly` (`true` when the packet says web verification is off); see the Claude Code host file for every key. For a smoke run set both. `timeoutS` bounds CLI seats only; a hung native agent is bounded by `--max-wait` on the orchestrator side, so give a native seat `--native-agent` and read its transcript.
 
 Put the run folder inside the folder Codex was started in (the native agent inherits the Codex sandbox, so its
 output path must be inside it) but outside the target's git repository, or in a folder that repository
-git-ignores: the Claude CLI seat's worktree snapshots the whole repository, so preflight refuses a run folder
+git-ignores: the Claude CLI seat's worktree snapshots the whole repository, so ready check refuses a run folder
 in it that is not ignored. Start Codex one level above the repository, or ignore a folder yourself; the skill
 never edits the target's `.gitignore`. When `codex doctor` shows a failed sandbox row, add `--skip-codex-doctor`
-to the preflight: its `--yes-paid` probe is a nested `codex exec`, which the Codex sandbox blocks.
+to the ready check: its `--yes-paid` probe is a nested `codex exec`, which the Codex sandbox blocks.
 
 Keep the target inside the folder Codex was started in too. The run folder must be inside it, or the sandbox cannot
 write it (`EPERM` on `run.json`).
@@ -86,7 +86,7 @@ write it (`EPERM` on `run.json`).
 Git ownership: on Windows the sandbox runs commands under its own account (`CodexSandboxOffline`), and git refuses any
 repository that account does not own, inside the start folder or not (`fatal: detected dubious ownership`). A
 repository you created or cloned yourself is refused. Trust it for the review's shell calls only, in the same call as
-preflight and review-run, never with `git config --global` (tested with git 2.52):
+ready check and review-run, never with `git config --global` (tested with git 2.52):
 
 ```powershell
 $env:GIT_CONFIG_COUNT = '1'; $env:GIT_CONFIG_KEY_0 = 'safe.directory'; $env:GIT_CONFIG_VALUE_0 = 'C:/path/to/target'

@@ -73,7 +73,7 @@ c. **Falsification (only when explicitly requested).** Apply the protocol's Fals
    - When falsification was not requested, skip this entire step, but
      still report how many claims would have qualified.
 d. **Fresh auditor.** `audit --finish` builds the auditor's brief in the staged folder (the audit
-   depth from `run.json`, the repository's REVIEW.md rules when preflight wrote
+   depth from `run.json`, the repository's REVIEW.md rules when ready check wrote
    `<run-dir>/review-rules.md`, and the run's `sourceDirs`). The brief copies review-protocol.md's
    Auditor instructions; the brief step refuses a staged folder, brief or output path inside the run
    directory, or a task packet that names it (a sibling such as `<run-dir>-evidence` is fine). A CLI
@@ -287,7 +287,7 @@ name in several project folders) given with the same window, only the copy with 
 copies given with different windows are each counted. With several windows, `counted_from` and
 `counted_until` are the earliest start and the latest end (the gaps between windows are not counted);
 either is left out when a transcript was given without that bound.
-The scripts store every time in UTC (`startedAt`, `finishedAt`, pre-flight
+The scripts store every time in UTC (`startedAt`, `finishedAt`, ready check
 times), except Codex's `retryAfter`, which is this machine's local time. When
 you tell the user a time, in a progress note or the report, give this machine's
 local time first, for example "started 8:14 AM (13:14 UTC)"; plain `Get-Date` or
@@ -330,7 +330,7 @@ states are never retyped. A concession whose Evidence adds no new file:line, com
 A missing cost figure prints as unknown, never an estimate. `--format chat` prints plain markdown for a chat window (paste it
 verbatim as your reply); `--all`, only when the user asks for the full report, adds every finding, criterion and the cost to it. `--notes <file>` names the notes file when it
 is not `<run-dir>/phase3/report-notes.md`. `--change-diff <diff>` (repeat it for a second repository; default `<run-dir>/since.diff`,
-which `review-run recheck` writes; for a first round the preflight's `tier1.diff` log) adds a Where hint per finding (added lines, near the
+which `review-run recheck` writes; for a first round the ready check's `tier1.diff` log) adds a Where hint per finding (added lines, near the
 change (within 20 lines of a hunk), changed file, outside the change, unknown); it never moves a finding. `--out report.md` adds a plain
 copy for a ticket; `--json report.json` writes the facts the report is built from; `--html page.html` adds a standalone page (no scripts,
 light and dark theme), only when the user asks for it. The checklist below is what the report must cover; it says nothing the script already prints.
@@ -347,7 +347,7 @@ came, in the report.
 
 **Fixes made after the review are not reviewed.** The findings cover the
 snapshot the seats read. When the target changes after it (a fix for a finding,
-typically), `preflight --check-stale` reports `stale: true`; say in the report
+typically), `ready.mjs --check-stale` reports `stale: true`; say in the report
 which findings were fixed after the reviewed snapshot and that those fixes were
 not re-reviewed, so nobody reads the final diff as the reviewed one.
 Final output: pairing/manifest, key findings, unresolved disagreements, evidence
@@ -394,7 +394,7 @@ the fix. It is not a loop that runs until clean.
 1. The user picks the findings to fix, by ID. Never fix a finding the user did not pick.
 2. Write `review-run report --run-dir "<run-dir>" --json "<run-dir>/phase3/report.json"`. Each finding there carries
    `title`, `severity`, `fix`, `trigger` and `sameShape` (the other places with the same defect).
-3. Keep the state before the fix: the run's kept target copy (`preflight --keep-target-copy`), or copy the target to a
+3. Keep the state before the fix: the run's kept target copy (`ready.mjs --keep-target-copy`), or copy the target to a
    folder outside it now. The re-review diffs against it.
 4. Give one fresh agent the picked findings' entries from `report.json`. Its brief: fix only these findings, including
    every `sameShape` location; add or update a test that fails without each fix when the target has tests; change
@@ -462,7 +462,7 @@ Options:
   intentional, not-worth-it or decided puts the finding under Known deviations instead of the
   hypotheses; pre-existing marks its hypothesis; fixed, or no outcome word, keeps it a hypothesis.
   `--skip` wins over the notes.
-- `--preflight <file>`: this run's evidence preflight (`preflight.mjs --compact --out <file>`, run
+- `--ready <file>`: this run's evidence ready check (`ready.mjs --compact --out <file>`, run
   before the packet): the evidence section is written from it (snapshotHash, each repository's
   HEAD, each command's exit, summary line and log) instead of a FILL line.
 - `--round N`: the review round written under the title (default: the old packet's "Review round:"

@@ -11,7 +11,7 @@ import { parseFenceLines, splitLineSpans } from './blind-relabel.mjs';
 import { parseSeatFile, stripCtl } from './seat-file.mjs';
 import { compareVersions, isInsidePath } from './path-utils.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
-import { isCodeProfile, packetProfile } from './preflight.mjs';
+import { isCodeProfile, packetProfile } from './ready.mjs';
 
 // Which skill wrote a report or scorecard: its name and version from this copy's SKILL.md (the version that ran, from the
 // manifest, wins) and the project's home page. Printed as one line at the end of each output.
@@ -33,7 +33,7 @@ export function generatorLine(g = generatorInfo()) {
   return `Reviewed with ${g.skill}${g.version ? ` ${g.version}` : ''} (SkillArray, MIT license): ${g.url}`;
 }
 
-// The update line for a newer version in the local marketplace clone (preflight's update-check.json).
+// The update line for a newer version in the local marketplace clone (ready check's update-check.json).
 export function updateNote(u) {
   return `A newer SkillArray (${u.published}) is published; this run used ${u.installed}. Update: /plugin manage, ${u.plugin}, Update now, then /reload-plugins (or in a shell: claude plugin update ${u.plugin}@${u.marketplace}).`;
 }
@@ -190,7 +190,7 @@ export const costNote = (rows) => {
   for (const r of rows.filter((x) => x.callsWithoutUsage > 0)) notes.push(`${r.seat}: a lower bound; ${r.callsWithoutUsage} call(s) reported no usage and are not counted.`);
   return notes.length > 0 ? notes.join(' ') : null;
 };
-// The manifest records the calls passed to it; a preflight session probe and an attempt that was rerun are not among them.
+// The manifest records the calls passed to it; a ready check session probe and an attempt that was rerun are not among them.
 export const COST_SCOPE = 'New input is the input not read from the cache, for every seat (a Claude seat: its input plus the cache write; a Codex seat: its input minus the cached part). Calls are model calls, not tool calls. The cost covers the completed review calls in tokens; session probes and earlier failed attempts are not counted. No dollar figure is shown: no price table ships with the skill.';
 
 // The shell commands a seat tried and how many failed, as the manifest counted them; a row without a count is never guessed.
