@@ -178,7 +178,10 @@ const PLAIN = [
   ['cookie: abcdefghijk', 'abcdefghijk'], ['sid=abcdefgh', 'abcdefgh'], ['Token: abcdefgh', 'abcdefgh'],
   ['api_key: abcdefghijkl', 'abcdefghijkl'], ['Bearer abcdefghij', 'abcdefghij'], ['bearer abcdefghijklm', 'abcdefghijklm'],
   ['BEARER abcdefghij', 'abcdefghij'], ['Authorization: Basic abcdefghij', 'abcdefghij'], ['x-api-key: abcdefghij', 'abcdefghij'],
-  ['{"password":"opensesame"}', 'opensesame'], ['password => opensesame', 'opensesame'],
+  ['{"password":"opensesame"}', 'opensesame'],
+  ['password: opensesame for admin', 'opensesame'], ['Bearer abcdefghij for user', 'abcdefghij'],
+  ['secret: swordfish and more', 'swordfish'], ['passwd: letmein please retry', 'letmein'], ['Bearer abcdefghijklm was rejected', 'abcdefghijklm'],
+  ['Token: abcdefgh sent to server', 'abcdefgh'], ['password => opensesame', 'opensesame'],
 ];
 PLAIN.forEach(([t, v], i) => must(`plainword-${i + 1}`, t.startsWith('{') ? `{"level":"error","message":"x",${t.slice(1)}` : `${PFX}${t}`, [v]));
 
@@ -335,6 +338,17 @@ function hourly(hours, minutes, per) {
   return `${L.join('\n')}\n`;
 }
 
+// hourly 3-minute job (8 errors/min) all day, plus one 80-error minute at minute 700
+function hourlyPlusSpike() {
+  const L = [];
+  for (let m = 0; m < 1440; m++) {
+    L.push(`${stamp(T0 + m * 60000)} INFO heartbeat`);
+    const n = m === 700 ? 80 : m % 60 < 3 ? 8 : 0;
+    for (let k = 0; k < n; k++) L.push(`${stamp(T0 + m * 60000 + 1000 + k * 50)} ERROR hourly sync failed`);
+  }
+  return `${L.join('\n')}\n`;
+}
+
 function continuous24h() {
   const L = [];
   for (let m = 0; m < 1440; m++) {
@@ -382,6 +396,7 @@ export const BURST_CASES = [
   { id: 'short-log-flood', text: shortFlood, expect: 'none+warn' },
   { id: 'flood-after-stray-1d', text: floodAfterStray, expect: 'none+warn' },
   { id: 'spike-in-steady', text: spike, expect: 'burst' },
+  { id: 'hourly-job-plus-spike', text: hourlyPlusSpike, expect: 'burst+periodic' },
   { id: 'errors-only-B', text: errorsOnly, expect: 'burst' },
   { id: 'file-errors-only-B.log', text: () => fixture('errors-only-B.log'), expect: 'burst' },
   { id: 'file-errors-only-C.log', text: () => fixture('errors-only-C.log'), expect: 'burst' },
@@ -397,6 +412,11 @@ for (const [mins, per, nth, stray] of [[120, 6, 1, 1440], [180, 10, 1, 1440], [3
 export function checkBurst(c, { d }) {
   const warn = d.warnings.some((w) => w.type === 'insufficient-baseline');
   const got = `bursts=${d.bursts.length} warn=${warn}`;
+  const periodic = d.warnings.some((w) => w.type === 'periodic-activity');
+  if (c.expect === 'burst+periodic') {
+    if (d.bursts.length !== 1 || !periodic) return `want 1 burst and a periodic-activity warning, ${got} periodic=${periodic}`;
+    return d.bursts[0].start === stamp(T0 + 700 * 60000) ? null : `burst is not the spike: ${d.bursts[0].start}`;
+  }
   if (c.expect === 'burst') return d.bursts.length === 1 ? null : `want exactly 1 burst, ${got} ${JSON.stringify(d.bursts.map((b) => [b.start, b.end, b.records]))}`;
   if (d.bursts.length !== 0) return `want no burst, ${got} ${JSON.stringify(d.bursts.map((b) => [b.start, b.end, b.records]))}`;
   if (c.expect === 'none+warn' && !warn) return `want an insufficient-baseline warning, ${got}`;
