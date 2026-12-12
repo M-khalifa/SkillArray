@@ -91,3 +91,18 @@ test('no cap warning on an ordinary log', async () => {
   const d = await digestOfText(`${sys(0, 0, 'h', 'ERROR x')}\n`);
   assert.deepEqual(d.warnings, []);
 });
+
+test('time budget also stops a small, highly compressed .gz', async () => {
+  const { gzipSync } = await import('node:zlib');
+  await withDir(async (dir) => {
+    const a = path.join(dir, 'a.log.gz');
+    const text = `${'2025-03-10 10:00:00 INFO heartbeat ok ok ok ok\n'.repeat(200000)}2025-03-10 10:01:00 ERROR late failure\n`;
+    const gz = gzipSync(Buffer.from(text));
+    assert.ok(gz.length < 65536, String(gz.length));
+    await fs.writeFile(a, gz);
+    const d = finalizeDigest(await scanLogs([a], { year: 2025, timeBudgetMs: 0 }));
+    const w = d.warnings.find((x) => x.type === 'time-budget');
+    assert.ok(w, JSON.stringify(d.warnings));
+    assert.ok(w.lines_read < 200001, String(w.lines_read));
+  });
+});

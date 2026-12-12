@@ -671,6 +671,7 @@ async function* openContent(file, ctx) {
     const magic = Buffer.alloc(2);
     const { bytesRead } = await fh.read(magic, 0, 2, 0);
     gz = bytesRead === 2 && magic[0] === 0x1f && magic[1] === 0x8b;
+    ctx.gz = gz;
   } finally {
     await fh.close();
   }
@@ -859,7 +860,7 @@ async function scanFile(state, file, year, size) {
         else if (bareExc) cur.exc = line.trim();
       }
     }
-    if (Date.now() >= state.deadline && ctx.bytesRead < size) {
+    if (Date.now() >= state.deadline && (ctx.gz || ctx.bytesRead < size)) {
       fileStat.budget_stop = { lines_read: fileStat.lines, bytes_read: ctx.bytesRead, bytes_total: size };
       break;
     }
