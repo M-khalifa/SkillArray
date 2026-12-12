@@ -4,13 +4,13 @@
 // No model calls, no network. Design: logtop/README.md.
 
 import { createReadStream } from 'node:fs';
-import { stat, writeFile, mkdir } from 'node:fs/promises';
+import { stat, writeFile, mkdir, readFile, open } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { createGunzip } from 'node:zlib';
 import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { correlate, CorrelateError } from './correlate.mjs';
-import { createGunzip } from 'node:zlib';
-import { open } from 'node:fs/promises';
 import { parseStructured, MAX_JSON_CHARS } from './formats.mjs';
 import { newBuckets, addToBuckets, analyzeSignatures, quietHosts, clockOffsets } from './analyze.mjs';
 import { extractIds, normalizeIdValues } from './ids.mjs';
@@ -24,6 +24,9 @@ const MAX_FRAMES_PER_RECORD = 100;
 const MAX_LIST = 20;
 const MAX_DROPPED_TRACKED = 10000;
 const DEFAULT_TIME_BUDGET_MS = 540000;
+const RISE_FACTOR = 2;
+const TREND_MIN_COUNT = 5;
+const MAX_RESOLVED_LISTED = 50;
 const MAX_IDS_PER_FILE = 50000;
 const MAX_IDS_TRACKED = 200000;
 const MAX_ID_RECS_PER_SIG = 5000;
@@ -40,7 +43,8 @@ function printUsageAndExit(code) {
   process.stderr.write(
     `Usage: node logtop/digest.mjs --log <file> [--log <file>...] --out <digest.json>\n` +
       `  [--md <digest.md>] [--repo <git repo> [--since <ISO time or commit>]]\n` +
-      `  [--max-signatures N] [--max-sample-lines N] [--year YYYY] [--no-mask] [--time-budget SECONDS]\n\n` +
+      `  [--max-signatures N] [--max-sample-lines N] [--year YYYY] [--no-mask] [--time-budget SECONDS]\n` +
+      `  [--baseline <earlier digest.json>]\n\n` +
       `--log: a log file; repeat for several. Read line by line, never loaded whole.\n` +
       `--out: digest JSON path (parent folders are created).\n` +
       `--md: also write a Markdown version.\n` +
@@ -48,6 +52,7 @@ function printUsageAndExit(code) {
       `--max-signatures: default ${DEFAULT_MAX_SIGNATURES}. --max-sample-lines: default ${DEFAULT_MAX_SAMPLE_LINES}.\n` +
       `--year: year for syslog timestamps (no year in the line). Default: the log file's modified year.\n` +
       `--no-mask: keep IP/MAC/email/hostname values (masking is on by default).\n` +
+      `--baseline: an earlier digest of the same system; marks errors that are new since then.\n` +
       `--time-budget: stop reading after this many seconds (default ${DEFAULT_TIME_BUDGET_MS / 1000}); the unread rest is reported in warnings.\n` +
       `Timestamps without a zone are read as UTC.\n`
   );
@@ -58,7 +63,7 @@ function parseArgs(argv) {
   const args = {
     logs: [], out: null, md: null, repo: null, since: null, mask: true,
     maxSignatures: DEFAULT_MAX_SIGNATURES, maxSampleLines: DEFAULT_MAX_SAMPLE_LINES, year: null,
-    timeBudgetMs: DEFAULT_TIME_BUDGET_MS,
+    timeBudgetMs: DEFAULT_TIME_BUDGET_MS, baseline: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
@@ -81,6 +86,7 @@ function parseArgs(argv) {
     else if (tok === '--max-signatures') args.maxSignatures = takeInt(1);
     else if (tok === '--max-sample-lines') args.maxSampleLines = takeInt(1);
     else if (tok === '--year') args.year = takeInt(1970);
+    else if (tok === '--baseline') args.baseline = takeValue();
     else if (tok === '--time-budget') args.timeBudgetMs = takeInt(1) * 1000;
     else if (tok === '-h' || tok === '--help') printUsageAndExit(0);
     else throw new DigestError(`unrecognized argument: ${tok}`);
@@ -432,7 +438,7 @@ function commitRecord(state, rec, fileStat) {
     const frames = rec.frames.filter(usableFrame);
     state.sampleLinesTruncated += rec.omitted;
     sig = {
-      key, level: rec.level, message: sigText, count: 0, first_seen_ms: null, last_seen_ms: null,
+      key, hash: createHash('sha1').update(key).digest('hex').slice(0, 12), level: rec.level, message: sigText, count: 0, first_seen_ms: null, last_seen_ms: null,
       no_timestamp_count: 0, sample: recordSample(rec), sample_truncated_lines: rec.omitted,
       frames: frames.slice(0, MAX_LIST), source_files: [], functions: [], logs: [],
       buckets: new Map(), hosts: new Map(), idRecs: [], idRecsDropped: 0,
@@ -725,6 +731,30 @@ async function yearFor(file, explicit) {
   }
 }
 
+async function loadBaseline(file) {
+  let text;
+  try {
+    text = await readFile(file, 'utf8');
+  } catch {
+    throw new DigestError(`cannot read baseline digest: ${file}`);
+  }
+  let d;
+  try {
+    d = JSON.parse(text.replace(/^\uFEFF/, ''));
+  } catch {
+    throw new DigestError(`baseline is not valid JSON: ${file}`);
+  }
+  if (!d || typeof d.schema !== 'string' || !d.schema.startsWith('logtop-digest/') || !Array.isArray(d.signatures)) {
+    throw new DigestError(`baseline is not a logtop digest: ${file}`);
+  }
+  if (!d.signatures.every((s) => s && typeof s.key === 'string')) {
+    throw new DigestError(`baseline has no signature keys (made by an older logtop?): ${file}`);
+  }
+  const sigs = new Map(d.signatures.map((s) => [s.key, s]));
+  const lines = Number(d.totals?.lines) || 0;
+  return { file, schema: d.schema, lines, sigs, incomplete: (d.truncation?.dropped_occurrences ?? 0) > 0 };
+}
+
 // Raw scan result: signatures still carry internal fields (match_text, *_ms) and unmasked text.
 async function scanLogs(files, options = {}) {
   const opts = {
@@ -737,6 +767,7 @@ async function scanLogs(files, options = {}) {
     maxIds: options.maxIds ?? MAX_IDS_TRACKED,
   };
   const state = newState(opts);
+  state.baseline = options.baseline ? await loadBaseline(options.baseline) : null;
   state.deadline = Date.now() + opts.timeBudgetMs;
   state.multiFile = files.length > 1;
   for (const file of files) {
@@ -758,6 +789,7 @@ async function scanLogs(files, options = {}) {
     logs: state.logs,
     bursts,
     hosts: { known: state.hostStats.size, capped: state.hostsCapped, quiet: quietHosts(state) },
+    baseline: state.baseline,
     knownIds: state.allIds.size,
     idsCapped: state.idsCapped,
     bucketCoarsened: state.buckets.coarsened,
@@ -787,6 +819,19 @@ function isoOrNull(ms) {
   return typeof ms === 'number' ? new Date(ms).toISOString() : null;
 }
 
+function baselineStatus(sig, raw) {
+  const prev = raw.baseline.sigs.get(sig.hash);
+  if (!prev) return { status: 'new', previous_count: 0 };
+  const share = raw.totals.lines ? sig.count / raw.totals.lines : 0;
+  const prevShare = raw.baseline.lines ? prev.count / raw.baseline.lines : 0;
+  let status = 'same';
+  if (prevShare > 0) {
+    if (share >= RISE_FACTOR * prevShare && sig.count >= TREND_MIN_COUNT) status = 'rising';
+    else if (share <= prevShare / RISE_FACTOR && prev.count >= TREND_MIN_COUNT) status = 'falling';
+  }
+  return { status, previous_count: prev.count };
+}
+
 function finalizeDigest(raw, correlation = null) {
   const counts = newMaskCounts();
   const on = raw.opts.mask;
@@ -798,6 +843,7 @@ function finalizeDigest(raw, correlation = null) {
   const signatures = raw.signatures.map((s) => {
     const out = {
       id: s.id,
+      key: s.hash,
       rank: s.rank,
       rank_reason: s.rank_reason,
       level: s.level,
@@ -821,6 +867,7 @@ function finalizeDigest(raw, correlation = null) {
       functions: s.functions.map(code),
       logs: s.logs.map(logName),
     };
+    if (raw.baseline) out.vs_baseline = baselineStatus(s, raw);
     if (correlation) {
       out.candidates = (correlation.candidates[s.id] ?? []).map((c) => ({
         ...c, subject: m(c.subject), matched_files: c.matched_files.map(code),
@@ -873,6 +920,21 @@ function finalizeDigest(raw, correlation = null) {
   if (raw.hosts.capped) warnings.push({ type: 'hosts-capped', max_hosts: raw.opts.maxHosts });
   if (raw.idsCapped) warnings.push({ type: 'ids-capped', max_ids: raw.opts.maxIds });
   if (raw.bucketCoarsened > 0) warnings.push({ type: 'bucket-coarsened', bucket_seconds: raw.bucketSeconds });
+  if (raw.baseline) {
+    const bl = raw.baseline;
+    const now = new Set(raw.signatures.map((x) => x.hash));
+    const reliable = raw.truncation.dropped_occurrences === 0;
+    const resolved = reliable ? [...bl.sigs.values()].filter((x) => !now.has(x.key)) : [];
+    const stat = (name) => signatures.filter((x) => x.vs_baseline.status === name).length;
+    if (bl.incomplete) warnings.push({ type: 'baseline-incomplete', file: logName(bl.file) });
+    digest.baseline = {
+      file: logName(bl.file), schema: bl.schema, new: stat('new'), rising: stat('rising'), falling: stat('falling'),
+      new_reliable: !bl.incomplete,
+      resolved_reliable: reliable,
+      resolved: resolved.slice(0, MAX_RESOLVED_LISTED).map((x) => ({ key: x.key, level: x.level, message: m(String(x.message)), count: x.count })),
+      resolved_total: resolved.length,
+    };
+  }
   if (correlation) digest.correlation = correlation.info;
   return digest;
 }
@@ -906,6 +968,12 @@ function renderMarkdown(d) {
     out.push(`- Git window: ${c.since ?? 'open'} to ${c.until ?? 'open'}, ${c.commits_considered} commits${c.note ? ` (${c.note})` : ''}`);
   }
   out.push('');
+  if (d.baseline) {
+    const b = d.baseline;
+    out.push(`- Baseline ${b.file}: ${b.new} new, ${b.rising} rising, ${b.falling} falling, ${b.resolved_reliable ? `${b.resolved_total} gone` : 'gone list not reliable (signatures were capped)'}`);
+    for (const r of b.resolved) out.push(`  - gone: [${r.level}] ${r.message} (was ${r.count})`);
+    out.push('');
+  }
   if (d.hosts.quiet.length) out.push(`- Quiet hosts (stopped logging early): ${d.hosts.quiet.map((h) => `${h.host} (last ${h.last_seen})`).join(', ')}`, '');
   for (const c of d.clock_offsets) out.push(`- Clock offset ${c.files.join(' vs ')}: ${c.offset_seconds} s over ${c.shared_ids} shared ids (${c.likely})`);
   if (d.clock_offsets.length) out.push('');
@@ -919,7 +987,7 @@ function renderMarkdown(d) {
   }
   for (const s of d.signatures) {
     out.push(`## ${s.id} [${s.level}] ${s.message}`, '');
-    out.push(`- Rank ${s.rank}: ${s.rank_reason}`);
+    out.push(`- Rank ${s.rank}: ${s.rank_reason}${s.vs_baseline ? `; vs baseline: ${s.vs_baseline.status} (was ${s.vs_baseline.previous_count})` : ''}`);
     out.push(`- Count: ${s.count}; first seen ${s.first_seen ?? 'unknown'}; last seen ${s.last_seen ?? 'unknown'}${s.no_timestamp_count ? `; ${s.no_timestamp_count} without timestamp` : ''}`);
     if (s.source_files.length) out.push(`- Source files: ${s.source_files.join(', ')}`);
     if (s.functions.length) out.push(`- Functions: ${s.functions.join(', ')}`);
@@ -954,7 +1022,7 @@ async function main() {
   try {
     const digest = await buildDigest(args.logs, {
       maxSignatures: args.maxSignatures, maxSampleLines: args.maxSampleLines, year: args.year,
-      mask: args.mask, repo: args.repo, since: args.since, timeBudgetMs: args.timeBudgetMs,
+      mask: args.mask, repo: args.repo, since: args.since, timeBudgetMs: args.timeBudgetMs, baseline: args.baseline,
     });
     await writeOut(args.out, `${JSON.stringify(digest, null, 2)}\n`);
     if (args.md) await writeOut(args.md, renderMarkdown(digest));

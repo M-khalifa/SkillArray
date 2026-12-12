@@ -19,7 +19,7 @@ dependencies (Node 22+). A later step hands the digest to a SkillArray review.
 node logtop/digest.mjs --log app.log [--log other.log] --out digest.json \
   [--md digest.md] [--repo <git repo> [--since <ISO time or commit>]] \
   [--max-signatures 200] [--max-sample-lines 20] [--year 2025] [--no-mask] \
-  [--time-budget 540]
+  [--time-budget 540] [--baseline earlier-digest.json]
 ```
 
 Exit 0 ok, 1 runtime error (unreadable log, a directory as `--log`, not a git repo, bad
@@ -34,6 +34,9 @@ Exit 0 ok, 1 runtime error (unreadable log, a directory as `--log`, not a git re
 - `totals`, `options`, `masking` (`enabled`, per-kind counts, `total`).
 - `truncation`: `max_signatures`, `max_sample_lines`, `dropped_signatures`
   (lower bound when the tracker is full), `dropped_occurrences`, `sample_lines_omitted`.
+- With `--baseline`: `baseline` (`file`, `new`, `rising`, `falling`, `resolved[]`, `resolved_total`,
+  `new_reliable`, `resolved_reliable`) and per signature `vs_baseline` (`status`, `previous_count`).
+  Every signature has a `key` (12 hex characters, a hash of its level and normalised text).
 - `bursts[]`: `id`, `start`, `end` (first and last record), `records`, `bucket_seconds`,
   `top_signatures`, `rose`/`fell_silent` (signature counts before vs during), `prior_window`.
 - `hosts`: `known`, `capped`, `quiet[]` (host, last_seen, lines). `clock_offsets[]`: files, shared_ids,
@@ -107,6 +110,18 @@ log, `implausible` is set and an `id-list-large` warning is added: the error pro
 hit everything, so the list does not narrow anything. Id values are replaced by `<id>` in
 signature text so records that differ only by id group together. Ids pass through
 masking. There is no CSV export.
+
+## Comparing with an earlier run
+
+`--baseline <earlier digest.json>` marks what changed since that run, so "new" means new
+since last week and not only late in this log. Signatures match by `key` (independent of masking).
+Status per signature: `new` (not in the baseline), `rising` (share of all lines at least 2x
+and 5+ records), `falling` (half or less, 5+ records before), else `same`. A `new` signature
+ranks above every older one of the same severity and hosts hit. Signatures in the baseline but
+absent now are listed under `baseline.resolved` (up to 50). If the baseline run hit the
+signature cap, `new` may be wrong (`new_reliable: false`, warning `baseline-incomplete`); if this
+run hit the cap, the resolved list is empty and `resolved_reliable` is false. The baseline must
+be a `logtop-digest/` file with signature keys; anything else exits 1.
 
 ## Bursts
 

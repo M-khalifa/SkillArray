@@ -233,6 +233,7 @@ function analyzeSignatures(sigs, scan) {
     totalHosts: scan.hostStats.size,
     valid: start !== null && end - start >= MIN_RANGE_BUCKETS * scan.buckets.ms,
   };
+  if (scan.baseline) for (const s of sigs) s.new_since_baseline = !scan.baseline.sigs.has(s.hash);
   const windows = ctx.valid ? detectBursts(scan, sigs) : [];
   for (const s of sigs) classify(s, ctx);
   sigs.sort(compareRank);
