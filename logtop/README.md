@@ -1,19 +1,36 @@
-# SkillArray Logtop (prototype, step 1)
+# SkillArray Logtop (prototype)
 
-Reads log files, digests what went wrong, and lists git commits that may have
-caused each error. It is deterministic: no model calls, no network, no
-dependencies (Node 22+). A later step hands the digest to a SkillArray review.
+SkillArray Logtop reads log files and prints the errors that matter most, ranked, with
+the change that probably caused each one. It is deterministic: no model calls, no network,
+no dependencies (Node 22+). It is a script inside SkillArray, not a standalone tool: there is
+no `bin` entry, no npm or PyPI package and no separate repository. A later step hands the
+digest to a SkillArray review.
 
 ## What it does
 
-1. Streams each log line by line (a 1 GB file is never loaded whole).
-2. Finds error records: `ERROR/FATAL/CRITICAL/WARN` levels, Python `Traceback`,
-   Node `Error:` + `    at ` frames, Java exceptions + `Caused by:` frames.
-3. Groups repeats into signatures (numbers, ids, quoted text, IPs, emails, hosts
-   and deep paths become placeholders). A stack trace stays with its error.
-4. With `--repo`, ranks up to 5 candidate commits per signature.
+1. Streams each log line by line (a 1 GB file is never loaded whole), including `.gz`.
+2. Reads Python, Node and Java traces, plain level lines, JSON lines, key=value, syslog (3164, 5424),
+   Apache/Nginx access and error logs (see Formats).
+3. Groups repeats into signatures (numbers, ids, quoted text, IPs, emails, hosts and deep paths
+   become placeholders). A stack trace stays with its error.
+4. Ranks signatures: severity, hosts hit, rarity against the baseline, first seen (see Ranking).
+5. Finds bursts and compares them with the quiet time before; lists hosts hit, quiet hosts,
+   clock offsets between files and the ids affected; compares with an earlier run.
+6. Masks IPs, MACs, emails and hostnames in the output by default.
+7. With `--repo`, lists up to 5 candidate commits per signature.
 
-## CLI
+## What it does not do
+
+- It does not decide the cause. Candidate commits are a short list for a reviewer.
+- It does not call a model, send data anywhere or redact names, tokens or free-text secrets.
+- It does not read Windows event logs, binary formats, or multi-line records other than the
+  traces listed above. Lines with no timestamp cannot be placed in time.
+- It does not learn formats per file, merge near-identical messages, or write CSV id lists.
+- It is not a viewer or a live tail; it digests finished files.
+- No claim is made that it matches AMD's log engine on every feature; it was built from the
+  gaps listed in proposal 016 and tested on synthetic logs only.
+
+## Usage
 
 ```
 node logtop/digest.mjs --log app.log [--log other.log] --out digest.json \
@@ -22,12 +39,19 @@ node logtop/digest.mjs --log app.log [--log other.log] --out digest.json \
   [--time-budget 540] [--baseline earlier-digest.json]
 ```
 
+Example: `node logtop/digest.mjs --log web.log.gz --log app.log --repo . --out digest.json --md digest.md`.
 Exit 0 ok, 1 runtime error (unreadable log, a directory as `--log`, not a git repo, bad
-`--since`), 2 bad arguments. `--since`: full ISO time (no zone = UTC), a date, or a git ref.
+`--since`, bad `--baseline`), 2 bad arguments. `--since`: full ISO time (no zone = UTC), a date, or a git ref.
+Tests: `node --test logtop/tests/*.test.mjs` (run the files one at a time if the machine is slow).
 
 ## Output (`logtop-digest/1`)
 
-- `logs[]`: file (masked basename), lines, records, no-timestamp and truncated lines.
+The schema id stays `logtop-digest/1`: every change since the prototype adds fields or reorders
+`signatures[]` (now by rank, ids follow the rank) and removes none. A reader of the old shape
+still works. Removing or retyping a field would make it `/2`.
+
+- `logs[]`: file (masked basename), lines, records, no-timestamp and truncated lines, `parsed_lines`,
+  `unparsed_lines`, `parsed_share`, `parsed_share_ok`, `unparsed_samples`.
 - `warnings[]`: `line-truncated` (lines cut at 2000 chars; JSON lines at 32k), `unknown-zone` (e.g. CET),
   `low-parsed-share`, `read-error`, `time-budget`, `file-skipped`, `signatures-capped`,
   `hosts-capped`, `ids-capped`, `bucket-coarsened`, `id-list-large`.
@@ -183,4 +207,3 @@ The digest plus the diffs of the top candidates (`git show <sha>`) become the
 review target. Two reviewers judge each signature independently: which candidate
 is the cause (or none), and whether the proposed fix is right. This tool only
 narrows the search; it does not decide cause.
-Tests: `node --test logtop/tests/*.test.mjs`

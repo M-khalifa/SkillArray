@@ -90,3 +90,13 @@ test('digest shape: schema stays logtop-digest/1', async () => {
   const d = await digestOfText('ERROR x\n');
   assert.equal(d.schema, 'logtop-digest/1');
 });
+
+test('hosts hit outranks rarity: a baseline error on 3 hosts sits above a rare anomaly on 1 host', async () => {
+  const lines = [];
+  for (let m = 0; m < 120; m += 5) {
+    for (const h of ['n1', 'n2', 'n3']) lines.push(sys(Math.floor(m / 60), m % 60, h, 'ERROR everywhere noise'));
+  }
+  for (const m of [100, 101, 102]) lines.push(sys(1, m - 60, 'n1', 'ERROR rare local failure'));
+  const d = await digestOfText(`${lines.join('\n')}\n`);
+  assert.deepEqual(d.signatures.map((s) => [s.message, s.class, s.hosts_hit]), [['everywhere noise', 'baseline', 3], ['rare local failure', 'anomaly', 1]]);
+});
