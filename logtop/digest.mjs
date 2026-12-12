@@ -9,6 +9,9 @@ import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { correlate, CorrelateError } from './correlate.mjs';
+import { createGunzip } from 'node:zlib';
+import { open } from 'node:fs/promises';
+import { parseStructured, MAX_JSON_CHARS } from './formats.mjs';
 import { newBuckets, addToBuckets, analyzeSignatures } from './analyze.mjs';
 
 const SCHEMA = 'logtop-digest/1';
@@ -19,6 +22,9 @@ const MAX_RAW_LINE_CHARS = 2000;
 const MAX_FRAMES_PER_RECORD = 100;
 const MAX_LIST = 20;
 const MAX_DROPPED_TRACKED = 10000;
+const MAX_UNPARSED_SAMPLES = 3;
+const MAX_UNPARSED_CHARS = 200;
+const PARSED_SHARE_MIN = 0.95;
 const MAX_HOSTS_TRACKED = 20000;
 const MAX_HOSTS_PER_SIG = 1000;
 
@@ -80,8 +86,9 @@ function parseArgs(argv) {
 
 const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
 const LEVEL_WORDS = new Set(['FATAL', 'CRITICAL', 'CRIT', 'SEVERE', 'ERROR', 'WARN', 'WARNING', 'INFO', 'DEBUG', 'TRACE', 'NOTICE']);
-const ISO_RE = /^\s*[[(<]?\s*(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(Z|[+-]\d{2}(?::?\d{2})?)?(?!\d)/;
+const ISO_RE = /^\s*[[(<]?\s*(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(Z|[+-]\d{2}(?::?\d{2})?)?(?!\d)/;
 const SYSLOG_RE = /^\s*(?:<\d+>)?([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})(?!\d)/;
+const APACHE_TS_RE = /^\[[A-Z][a-z]{2} ([A-Z][a-z]{2}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))? (\d{4})\]/;
 const SYSLOG_START_RE = /^\s*(?:<\d+>)?[A-Z][a-z]{2}\s/;
 
 function zoneOffsetMs(z) {
@@ -137,6 +144,16 @@ function parseSyslog(head, year) {
   return { ms: Date.UTC(year, mon, +m[2], +m[3], +m[4], +m[5]), text: m[0].trimStart(), kind: 'syslog', unknownZone: null };
 }
 
+function parseApacheTs(head) {
+  const m = APACHE_TS_RE.exec(head);
+  if (!m) return null;
+  const mon = MONTHS[m[1].toLowerCase()];
+  const [d, h, mi, s, y] = [m[2], m[3], m[4], m[5], m[7]].map(Number);
+  if (mon === undefined || !validParts(y, mon + 1, d, h, mi, s)) return null;
+  const frac = m[6] ? Math.round(Number(`0.${m[6]}`) * 1000) : 0;
+  return { ms: Date.UTC(y, mon, d, h, mi, s, frac), text: m[0], kind: 'apache', unknownZone: null };
+}
+
 // Returns { ms, text, kind, unknownZone } or null. Anchored at the line start; `year` is only for syslog lines.
 function parseTimestamp(line, year = new Date().getUTCFullYear()) {
   const head = line.slice(0, 120);
@@ -144,13 +161,17 @@ function parseTimestamp(line, year = new Date().getUTCFullYear()) {
     const s = parseSyslog(head, year);
     if (s) return s;
   }
+  if (head.charCodeAt(0) === 91) {
+    const a = parseApacheTs(head);
+    if (a) return a;
+  }
   return parseIso(head);
 }
 
 // ---------- levels and record shapes ----------
 
 const WORD_LEVEL_RE = /(?<![A-Za-z0-9_])(FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)(?![A-Za-z0-9_])/;
-const BRACKET_LEVEL_RE = /\[(fatal|crit|critical|error|warn|warning|info|debug|notice)\]/i;
+const BRACKET_LEVEL_RE = /\[(?:\w+:)?(fatal|crit|critical|error|warn|warning|info|debug|notice|emerg|alert)\]/i;
 const LEVEL_START_RE = /^\s*\[?(?:FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)\]?[:\s]/;
 const EXC_START_RE = /^(?:Exception in thread "[^"]*" )?(?:[\w$]+\.)*(?:[A-Z][\w$]*)?(?:Error|Exception)(?:: |:$|$)/;
 const TRACE_HEADER_RE = /^Traceback \(most recent call last\):/;
@@ -172,7 +193,7 @@ function detectLevel(line) {
   if (!hit) return null;
   const w = hit.word.toUpperCase();
   let level = null;
-  if (w === 'FATAL') level = 'FATAL';
+  if (w === 'FATAL' || w === 'EMERG' || w === 'ALERT') level = 'FATAL';
   else if (w === 'CRITICAL' || w === 'CRIT') level = 'CRITICAL';
   else if (w === 'ERROR' || w === 'SEVERE') level = 'ERROR';
   else if (w === 'WARN' || w === 'WARNING') level = 'WARN';
@@ -424,6 +445,20 @@ function commitRecord(state, rec, fileStat) {
   pushUnique(sig.logs, rec.logFile);
 }
 
+function commitStructured(state, st, line, file, fileStat, cap) {
+  const frames = [];
+  let exc = null;
+  for (const l of st.stack ?? []) {
+    const fr = parseFrame(l);
+    if (fr && frames.length < MAX_FRAMES_PER_RECORD) frames.push(fr);
+    else if (exc === null && !fr && EXC_START_RE.test(l.trim())) exc = l.trim();
+  }
+  const rec = newRecord(st.level, st.ts, st.message, false, line.slice(0, MAX_RAW_LINE_CHARS), file, st.host);
+  rec.exc = exc;
+  rec.frames = frames;
+  commitRecord(state, rec, fileStat);
+}
+
 // Host name from a syslog line (the token after the timestamp), else null.
 function hostOf(line, ts) {
   if (ts.kind !== 'syslog') return null;
@@ -452,6 +487,31 @@ function detectEncoding(head) {
   return 'utf-8';
 }
 
+// Raw byte chunks of the file; gzip is detected by its magic bytes and unpacked on the fly.
+async function* openContent(file, ctx) {
+  const fh = await open(file, 'r');
+  let gz = false;
+  try {
+    const magic = Buffer.alloc(2);
+    const { bytesRead } = await fh.read(magic, 0, 2, 0);
+    gz = bytesRead === 2 && magic[0] === 0x1f && magic[1] === 0x8b;
+  } finally {
+    await fh.close();
+  }
+  const raw = createReadStream(file, { highWaterMark: 1 << 16 });
+  let src = raw;
+  if (gz) {
+    src = createGunzip();
+    raw.on('error', (e) => src.destroy(e));
+    raw.pipe(src);
+  }
+  for await (const chunk of src) {
+    ctx.bytesRead = raw.bytesRead;
+    yield chunk;
+  }
+  ctx.bytesRead = raw.bytesRead;
+}
+
 // Yields arrays of lines. A line longer than MAX_RAW_LINE_CHARS is cut while streaming
 // (only the first MAX_RAW_LINE_CHARS characters are kept) and counted in ctx.truncatedLines.
 async function* readLineBatches(file, ctx) {
@@ -460,8 +520,9 @@ async function* readLineBatches(file, ctx) {
   let partial = '';
   let cut = false;
   const append = (piece) => {
-    if (partial.length < MAX_RAW_LINE_CHARS) {
-      const room = MAX_RAW_LINE_CHARS - partial.length;
+    const limit = (partial.length ? partial.charCodeAt(0) : piece.charCodeAt(0)) === 123 ? MAX_JSON_CHARS : MAX_RAW_LINE_CHARS;
+    if (partial.length < limit) {
+      const room = limit - partial.length;
       partial += piece.length > room ? piece.slice(0, room) : piece;
       if (piece.length > room) cut = true;
     } else if (piece.length > 0) {
@@ -490,7 +551,7 @@ async function* readLineBatches(file, ctx) {
       start = nl + 1;
     }
   };
-  for await (const chunk of createReadStream(file, { highWaterMark: 1 << 16 })) {
+  for await (const chunk of openContent(file, ctx)) {
     let buf = chunk;
     if (!decoder) {
       head = Buffer.concat([head, chunk]);
@@ -510,7 +571,10 @@ async function* readLineBatches(file, ctx) {
 
 async function scanFile(state, file, year) {
   const cap = state.opts.maxSampleLines;
-  const fileStat = { file, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0, unknown_zones: [] };
+  const fileStat = {
+    file, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0, unknown_zones: [],
+    parsed_lines: 0, unparsed_lines: 0, unparsed_samples: [], read_error: null,
+  };
   state.logs.push(fileStat);
   const ctx = { truncatedLines: 0 };
   let cur = null;
@@ -518,6 +582,8 @@ async function scanFile(state, file, year) {
     if (cur) commitRecord(state, cur, fileStat);
     cur = null;
   };
+  const deps = { parseIso, detectLevel };
+  try {
   for await (const batch of readLineBatches(file, ctx)) {
     for (const line of batch) {
       fileStat.lines += 1;
@@ -562,12 +628,25 @@ async function scanFile(state, file, year) {
         }
         if (consumed) {
           cur.blank = false;
+          fileStat.parsed_lines += 1;
           addLine(cur, line, cap);
           continue;
         }
         flush();
       }
+      const st = parseStructured(line, deps);
+      if (st) {
+        fileStat.parsed_lines += 1;
+        if (st.ts !== null) noteLine(state, st.ts, st.host);
+        if (st.level) commitStructured(state, st, line, file, fileStat, cap);
+        continue;
+      }
       const ts = parseTimestamp(line, year);
+      if (ts) fileStat.parsed_lines += 1;
+      else {
+        fileStat.unparsed_lines += 1;
+        if (fileStat.unparsed_samples.length < MAX_UNPARSED_SAMPLES) fileStat.unparsed_samples.push(line.slice(0, MAX_UNPARSED_CHARS));
+      }
       const host = ts ? hostOf(line, ts) : null;
       if (ts) noteLine(state, ts.ms, host);
       const lv = detectLevel(line);
@@ -585,6 +664,10 @@ async function scanFile(state, file, year) {
         } else if (bareExc) cur.exc = line.trim();
       }
     }
+  }
+  } catch (err) {
+    if (!/^Z_|ERR_/.test(String(err.code ?? '')) && !/zlib|gzip|unexpected end/i.test(String(err.message))) throw err;
+    fileStat.read_error = String(err.message).slice(0, 200);
   }
   flush();
   fileStat.truncated_lines = ctx.truncatedLines;
@@ -690,9 +773,16 @@ function finalizeDigest(raw, correlation = null) {
     const file = logName(l.file);
     if (l.truncated_lines) warnings.push({ type: 'line-truncated', file, count: l.truncated_lines, max_chars: MAX_RAW_LINE_CHARS });
     if (l.unknown_zone_records) warnings.push({ type: 'unknown-zone', file, count: l.unknown_zone_records, zones: l.unknown_zones.map(m) });
+    const seen = l.parsed_lines + l.unparsed_lines;
+    const share = seen === 0 ? null : Math.round((l.parsed_lines / seen) * 10000) / 10000;
+    const shareOk = share === null || share >= PARSED_SHARE_MIN;
+    if (!shareOk) warnings.push({ type: 'low-parsed-share', file, parsed_share: share, unparsed_lines: l.unparsed_lines, min: PARSED_SHARE_MIN });
+    if (l.read_error) warnings.push({ type: 'read-error', file, message: l.read_error });
     return {
       file, lines: l.lines, records: l.records, no_timestamp_records: l.no_timestamp_records,
       truncated_lines: l.truncated_lines, unknown_zone_records: l.unknown_zone_records,
+      parsed_lines: l.parsed_lines, unparsed_lines: l.unparsed_lines, parsed_share: share, parsed_share_ok: shareOk,
+      unparsed_samples: l.unparsed_samples.map(line),
     };
   });
   const digest = {

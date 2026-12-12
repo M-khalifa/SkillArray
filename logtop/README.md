@@ -61,6 +61,22 @@ third), `blast-radius` (at least 3 hosts and 30% of known hosts, short span),
 `severe-short` (ERROR or worse within 25% of the range). Any reason makes it an
 `anomaly`. A log shorter than 4 minutes, or without timestamps, is `unclassified`.
 
+## Formats
+
+Detected per line (no per-file setup): Python, Node and Java traces; ISO, `YYYY/MM/DD`
+(Nginx error), syslog 3164 and Apache error timestamps; RFC 5424 syslog (level from the
+PRI value or a level word, host from the header); JSON lines (time, level, message, host
+and stack under the usual key names; numeric pino/bunyan levels; epoch seconds or ms;
+lines up to 32k characters); `key=value` lines with a `level=` word and `msg=`;
+Apache/Nginx access lines (5xx = ERROR, message `HTTP 500 GET /path`, query dropped, 4xx ignored).
+`.gz` is unpacked by its magic bytes; UTF-8 BOM and UTF-16 with BOM are read.
+A damaged `.gz` keeps what was read and adds a `read-error` warning.
+
+Parsed share: per log, `parsed_share` = lines with a time, a structured format or a
+record continuation, over all non-blank lines. Below 95% (`parsed_share_ok: false`) the
+digest adds a `low-parsed-share` warning with up to 3 unparsed sample lines: treat the
+result as incomplete, the log probably has a format not listed here.
+
 ## Bursts
 
 Error records are counted per minute (buckets double in size if more than 2000 are
