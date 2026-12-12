@@ -181,6 +181,10 @@ also updates setup. These commands configure only; they do not launch a review.
 
 The skill starts only when named: `/pair-review` on Claude Code, `$pair-review` on Codex. It is not chosen from
 a plain request, and the switch is not a spending boundary.
+With this setting Claude Code does not preload the skill into subagents, and a session-scoped scheduled task whose
+prompt is the skill will not start it; automation must type the explicit command (`/pair-review ...`). On Codex,
+`allow_implicit_invocation: false` in `agents/openai.yaml` is not yet tested on a live Codex host: if `$pair-review`
+stops working, remove that file (it holds only this setting), and type the skill name in lower case.
 The delimiter separates optional model selectors from task text. Task text may be plain prose; do not infer a model selection from a model name mentioned
 inside the review target. Existing positional invocations remain supported when
 unambiguous; otherwise ask which part is the task.

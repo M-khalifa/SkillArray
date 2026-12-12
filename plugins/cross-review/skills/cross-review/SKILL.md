@@ -176,6 +176,10 @@ model-capabilities.md read only the section for each runtime you selected.
 The skill starts only when named: `/cross-review` on Claude Code, `$cross-review` on Codex. It is not chosen from
 a plain request, and a request to change either seat enters setup only inside a named start. This switch
 is not a spending boundary. Setup, config, and reset do not dispatch reviewers.
+With this setting Claude Code does not preload the skill into subagents, and a session-scoped scheduled task whose
+prompt is the skill will not start it; automation must type the explicit command (`/cross-review ...`). On Codex,
+`allow_implicit_invocation: false` in `agents/openai.yaml` is not yet tested on a live Codex host: if `$cross-review`
+stops working, remove that file (it holds only this setting), and type the skill name in lower case.
 
 ## Invocation
 
