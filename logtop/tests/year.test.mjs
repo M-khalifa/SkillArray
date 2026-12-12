@@ -27,7 +27,7 @@ test('--year given: no inference warning', async () => {
 
 function steady(extra = '') {
   const out = [];
-  for (let i = 0; i < 1800; i++) {
+  for (let i = 0; i < 600; i++) {
     const t = new Date(Date.UTC(2025, 2, 1, 8, 0, 0) + i * 6000).toISOString();
     out.push(`${t} ERROR db timeout after ${i} ms`);
   }
@@ -42,7 +42,7 @@ test('one far-away INFO line does not turn steady errors into bursts', async () 
   assert.ok(!stray.signatures[0].reasons.includes('spike'), JSON.stringify(stray.signatures[0].reasons));
   const w = stray.warnings.find((x) => x.type === 'range-sparse');
   assert.ok(w, JSON.stringify(stray.warnings));
-  assert.ok(w.range_seconds > 80000 && w.covered_seconds < 20000, JSON.stringify(w));
+  assert.ok(w.range_seconds > 80000 && w.covered_seconds < 5000, JSON.stringify(w));
   assert.equal(plain.warnings.some((x) => x.type === 'range-sparse'), false);
 });
 

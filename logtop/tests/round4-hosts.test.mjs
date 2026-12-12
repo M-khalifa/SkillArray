@@ -21,7 +21,7 @@ test('F4: host names that are ordinary words stay in paths, frames, messages and
 test('F4: the host field itself and a distinctive host name in the text are pseudonymised, the same way in message and sample', async () => {
   const { d } = await digestWith(mod, { 'h.log': HOST_WORD_LOG });
   const dump = JSON.stringify(d);
-  assert.equal(dump.includes('prod-db-07'), false, dump);
+  for (const bad of ['prod-db-07', 'zeta', 'alpha']) assert.equal(dump.includes(bad), false, bad);
   const s = d.signatures.find((x) => x.sample[0].includes('failed for'));
   const pseudo = s.hosts[0].host;
   assert.match(pseudo, /^HOST-\d\d$/);

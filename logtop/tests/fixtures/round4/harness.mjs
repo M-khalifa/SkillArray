@@ -1,6 +1,6 @@
 // Frozen acceptance set for round 4. `mod` is a digest module (the repo's, or an archived older one),
 // so the same cases run unchanged against R2, R3 and the current code.
-import { promises as fs } from 'node:fs';
+import { promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -136,6 +136,60 @@ must('url-at-in-password', `${PFX}connect failed mysql://root:pa@${S(n)}@db.exam
 n += 1;
 must('url-pct-password', `${PFX}connect failed https://user:p%40ss-${S(n)}@host.example.com/x`, [S(n), 'host.example.com']);
 
+// reviewer probe list m1 (round 3): each value must not survive
+const M1 = [
+  ['Authorization: Bearer abcdefghijklmnop', 'abcdefghijklmnop'],
+  ['Authorization: Bearer abcdefghij', 'abcdefghij'],
+  ['Authorization: Bearer AbCdEfGhIj', 'AbCdEfGhIj'],
+  ['Authorization: bearer eyJhbGciOiJIUzI1NiJ9', 'eyJhbGciOiJIUzI1NiJ9'],
+  ['Authorization: Basic dXNlcjpwYXNz', 'dXNlcjpwYXNz'],
+  ['Authorization: Basic YWRtaW46YWRtaW4=', 'YWRtaW46YWRtaW4='],
+  ['Authorization: BeArEr Zx9kLmQpRtYw', 'Zx9kLmQpRtYw'],
+  ['Authorization: Bearer sk_live_abcdefgh', 'sk_live_abcdefgh'],
+  ['Authorization: Bearer abcdefgh_ijklmnopq', 'abcdefgh_ijklmnopq'],
+  ['Authorization: Bearer ABCDEFGHIJKLMNOP', 'ABCDEFGHIJKLMNOP'],
+  ['password: hunter2', 'hunter2'],
+  ['password:hunter2', 'hunter2'],
+  ['password = hunter2', 'hunter2'],
+  ['Password: "hunter 2"', 'hunter 2'],
+  ['pwd=s3cret', 's3cret'],
+  ['pwd: s3cret', 's3cret'],
+  ['Cookie: session=abc123; theme=dark', 'abc123'],
+  ['cookie: abc123', 'abc123'],
+  ['Set-Cookie: JSESSIONID=ABCD1234; Path=/', 'ABCD1234'],
+  ['sid=S-1-5-21-12345', 'S-1-5-21-12345'],
+  ['sid=abcdef0123456789', 'abcdef0123456789'],
+  ['session_id=a8f9c0d1', 'a8f9c0d1'],
+  ['passwd=Tr0ub4dor&3', 'Tr0ub4dor'],
+  ['db_password=hunter2', 'hunter2'],
+  ['DB_PASSWORD=hunter2', 'hunter2'],
+  ['PGPASSWORD=hunter2', 'hunter2'],
+  ['password\t=\thunter2', 'hunter2'],
+  ['"password":"hunter2"', 'hunter2'],
+  ["{'password': 'hunter2'}", 'hunter2'],
+  ['password => hunter2', 'hunter2'],
+  ['X-Api-Key: abcdef0123456789abcdef', 'abcdef0123456789abcdef'],
+];
+M1.forEach(([t, v], i) => must(`m1-${i + 1}`, `${PFX}${t}`, [v]));
+
+// plain-word values: a rule keyed on the value's shape (digits, case, length) would leak these
+const PLAIN = [
+  ['password: opensesame', 'opensesame'], ['passwd: letmein', 'letmein'], ['secret=swordfish', 'swordfish'],
+  ['cookie: abcdefghijk', 'abcdefghijk'], ['sid=abcdefgh', 'abcdefgh'], ['Token: abcdefgh', 'abcdefgh'],
+  ['api_key: abcdefghijkl', 'abcdefghijkl'], ['Bearer abcdefghij', 'abcdefghij'], ['bearer abcdefghijklm', 'abcdefghijklm'],
+  ['BEARER abcdefghij', 'abcdefghij'], ['Authorization: Basic abcdefghij', 'abcdefghij'], ['x-api-key: abcdefghij', 'abcdefghij'],
+  ['{"password":"opensesame"}', 'opensesame'], ['password => opensesame', 'opensesame'],
+];
+PLAIN.forEach(([t, v], i) => must(`plainword-${i + 1}`, t.startsWith('{') ? `{"level":"error","message":"x",${t.slice(1)}` : `${PFX}${t}`, [v]));
+
+// host-named files: the host part must go (reviewer probe list m4)
+const HOSTFILES = [
+  ['loading db01.corp.example.com.conf', 'db01.corp.example.com'], ['read web-02.prod.example.io.yaml failed', 'web-02'],
+  ['cfg node7.dc1.example.net.cfg', 'node7'], ['x mail.example.co.uk.ini', 'example.co.uk'],
+  ['open server.example.com.pem', 'server.example.com'], ['open db01.corp.example.com.key', 'db01.corp.example.com'],
+];
+HOSTFILES.forEach(([t, v], i) => must(`hostfile-${i + 1}`, `${PFX}${t}`, [v]));
+
 // ---------- (b) must-not-mask ----------
 
 export const MUST_KEEP = [
@@ -149,13 +203,34 @@ export const MUST_KEEP = [
   'password must be at least 8 characters',
   'password is required',
   'token expired',
-  'token: expired',
   'cookies: 3 rejected',
   'Cookie: consent banner failed',
   'PWD=/srv/app',
   'PWD=C:\\work\\app',
   'SID=ORCL',
   'Oracle SID=ORCL listener down',
+  'auth=basic authentication required for resource',
+  'Basic authentication failed for user',
+  'using Bearer authentication scheme',
+  'password reset email sent',
+  'password: is required',
+  'invalid password: too short',
+  'password changed; pwd=/home/app',
+  'PWD=/var/lib/app',
+  'pwd:C:\\Users\\x',
+  'cookies: disabled in browser',
+  'oracle sid=ORCL',
+  'load foo.min.js.gz',
+  'read app.module.ts.bak',
+  'read messages.pt.br.json',
+  'open jquery.ui.min.css',
+  'cannot load settings.local.yaml',
+  'read logback.spring.xml',
+  'open docker-compose.override.yml',
+  'read app.config.local.ini',
+  'read com.example.app.properties',
+  'load vendor.bundle.js.map',
+  'read data.backup.2025.tar.gz',
 ];
 
 // ---------- (c) timestamp shapes ----------
@@ -285,6 +360,8 @@ function errorsOnly() {
   return `${L.map(([ts, m]) => `${stamp(ts)} ${m}`).join('\n')}\n`;
 }
 
+const fixture = (name) => readFileSync(new URL(name, import.meta.url), 'utf8');
+
 // expect: 'none' (no burst), 'burst' (exactly one), 'none+warn' (no burst and an insufficient-baseline warning)
 export const BURST_CASES = [
   { id: '5min-job', text: () => genBurst({ mins: 5, per: 10 }), expect: 'none' },
@@ -306,7 +383,16 @@ export const BURST_CASES = [
   { id: 'flood-after-stray-1d', text: floodAfterStray, expect: 'none+warn' },
   { id: 'spike-in-steady', text: spike, expect: 'burst' },
   { id: 'errors-only-B', text: errorsOnly, expect: 'burst' },
+  { id: 'file-errors-only-B.log', text: () => fixture('errors-only-B.log'), expect: 'burst' },
+  { id: 'file-errors-only-C.log', text: () => fixture('errors-only-C.log'), expect: 'burst' },
+  { id: 'file-errors-hourly-A.log', text: () => fixture('errors-hourly-A.log'), expect: 'burst' },
+  { id: 'file-nightly.log', text: () => fixture('nightly.log'), expect: 'none' },
+  { id: 'file-outage.log', text: () => fixture('outage.log'), expect: 'none' },
 ];
+// the reviewer's genburst.mjs parameter sets (mins_per_nth_stray)
+for (const [mins, per, nth, stray] of [[120, 6, 1, 1440], [180, 10, 1, 1440], [300, 6, 2, 0], [300, 6, 2, 1440], [30, 6, 1, 1440], [60, 10, 1, 0], [60, 10, 1, 1440], [60, 2, 1, 1440], [60, 6, 1, 125], [60, 6, 1, 1440], [60, 6, 1, 180]]) {
+  BURST_CASES.push({ id: `genburst-${mins}_${per}_${nth}_${stray}`, text: () => genBurst({ mins, per, nth, stray }), expect: 'none' });
+}
 
 export function checkBurst(c, { d }) {
   const warn = d.warnings.some((w) => w.type === 'insufficient-baseline');
@@ -324,7 +410,9 @@ export const HOST_WORD_LOG = [
   'Mar  1 10:00:01 app app[13]: ERROR app crashed: java.lang.Error at com.app.Main',
   'Mar  1 10:00:02 localhost kernel: ERROR localhost disk error on db',
   'Mar  1 10:00:03 db postgres[1]: ERROR db error: connection to db lost',
-  'Mar  1 10:00:04 prod-db-07 sshd[2]: ERROR failed for prod-db-07',
+  'Mar  1 10:00:04 zeta sshd[2]: ERROR failed for zeta',
+  'Mar  1 10:00:05 alpha sshd[2]: ERROR failed for alpha',
+  'Mar  1 10:00:06 prod-db-07 sshd[2]: ERROR failed for prod-db-07',
   'Traceback (most recent call last):',
   '  File "/srv/web/app.py", line 3, in <module>',
   'ValueError: web',
@@ -346,7 +434,7 @@ export async function runMustKeep(mod, text) {
   const sample = r.d.signatures[0]?.sample.join('\n') ?? '';
   if (!sample.includes(text)) return `changed in sample: ${sample}`;
   if (!r.d.signatures[0].message.replace(/<n>/g, '').length) return 'empty message';
-  if (r.d.masking.counts.secret !== 0) return `secret mask count ${r.d.masking.counts.secret}: ${sample}`;
+  if (r.d.masking.total !== 0) return `masked ${r.d.masking.total} item(s) ${JSON.stringify(r.d.masking.counts)}: ${sample}`;
   return null;
 }
 
