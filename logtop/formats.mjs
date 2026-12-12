@@ -78,13 +78,36 @@ function fromMap(map, line, deps, kind) {
   };
 }
 
+const CUT_LEVEL_RE = /"(?:level|lvl|severity|levelname|loglevel|@l)"\s*:\s*(?:"([A-Za-z]+)"|(\d+))/i;
+const CUT_TS_RE = /"(?:@timestamp|timestamp|time|ts|datetime|date|t|@t)"\s*:\s*(?:"([^"]{1,64})"|(\d{9,16}(?:\.\d+)?))/i;
+const CUT_MSG_RE = /"(?:message|msg|@m|@mt|error|err|log|text|event)"\s*:\s*"((?:[^"\\]|\\.){0,500})/i;
+
+// A JSON line cut at MAX_JSON_CHARS (or otherwise broken) still gives its level, time and message when they come first.
+function parseCutJson(line, deps) {
+  const head = line.slice(0, 4096);
+  const lv = CUT_LEVEL_RE.exec(head);
+  if (!lv) return null;
+  const level = levelFromValue(lv[1] ?? lv[2]);
+  const t = CUT_TS_RE.exec(head);
+  const ts = t ? tsFromValue(t[1] ?? t[2], deps.parseIso) : null;
+  const msg = CUT_MSG_RE.exec(head);
+  if (!msg && ts === null) return null;
+  let message = msg ? msg[1] : '';
+  try {
+    message = JSON.parse(`"${message.replace(/\\$/, '')}"`);
+  } catch {
+    // keep the raw escaped text
+  }
+  return { ts, level, message: message.replace(/\s+/g, ' ').trim(), host: null, stack: null, kind: 'json-cut' };
+}
+
 function parseJson(line, deps) {
   if (line.length > MAX_JSON_CHARS) return null;
   let obj;
   try {
     obj = JSON.parse(line);
   } catch {
-    return null;
+    return parseCutJson(line, deps);
   }
   if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return null;
   const map = new Map();

@@ -123,11 +123,21 @@ function validParts(y, mo, d, h, mi, s) {
   return day.getUTCMonth() === mo - 1 && day.getUTCDate() === d;
 }
 
+// A date of a known shape that does not exist (2026-02-30, month 13): no time, and counted as an invalid date.
+function invalidTs(text, kind) {
+  return { ms: null, text, kind, unknownZone: null, invalid: true };
+}
+
 function parseIso(head) {
+  const t = readIso(head);
+  return t && t.invalid ? null : t;
+}
+
+function readIso(head) {
   const m = ISO_RE.exec(head);
   if (!m) return null;
   const [y, mo, d, h, mi, s] = [m[1], m[2], m[3], m[4], m[5], m[6]].map(Number);
-  if (!validParts(y, mo, d, h, mi, s)) return null;
+  if (!validParts(y, mo, d, h, mi, s)) return invalidTs(m[0], 'iso');
   const frac = m[7] ? Math.round(Number(`0.${m[7]}`) * 1000) : 0;
   let end = m[0].length;
   let zone = m[8] ?? null;
@@ -224,8 +234,62 @@ function parseApacheTs(head) {
   return { ms: Date.UTC(y, mon, d, h, mi, s, frac), text: m[0], kind: 'apache', unknownZone: null };
 }
 
-// Returns { ms, text, kind, unknownZone } or null. Anchored at the line start; `year` is only for syslog lines.
+// 01-Mar-2026 (Tomcat), 01-03-2026 and 01.03.2026 (day first), 3/1/2026 10:00:12 AM (US, month first).
+const DMY_RE = /^\s*[[(]?(\d{1,2})([-./])(\d{1,2}|[A-Za-z]{3})\2(\d{4})[ T](\d{1,2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(?: ?([AaPp][Mm])(?![A-Za-z]))?[\])]?(?![\d:])/;
+const COMPACT_RE = /^\s*(\d{4})(\d{2})(\d{2})[ T](\d{2}):?(\d{2}):?(\d{2})(?:[.,](\d{1,9}))?Z?(?![\d:])/;
+const RFC1123_RE = /^\s*(?:[A-Z][a-z]{2},?\s+)?(\d{1,2})\s+([A-Z][a-z]{2})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})(?:\s+(GMT|UTC|Z|[+-]\d{4}))?(?![\w:])/;
+// klog: E0301 10:00:15.123456 (level letter, month, day; no year: the file's syslog year is used)
+const KLOG_RE = /^([IWEF])(\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d{6})(?=\s)/;
+const KLOG_LEVELS = { W: 'WARN', E: 'ERROR', F: 'FATAL' };
+
+function fracMs(f) {
+  return f ? Math.round(Number(`0.${f}`) * 1000) : 0;
+}
+
+function partsTs(text, kind, y, mo, d, h, mi, s, frac, offsetMs = 0) {
+  if (!validParts(y, mo, d, h, mi, s)) return invalidTs(text, kind);
+  return { ms: Date.UTC(y, mo - 1, d, h, mi, s, fracMs(frac)) - offsetMs, text, kind, unknownZone: null };
+}
+
+// Less common date shapes, tried only when no ISO, syslog or Apache time starts the line.
+function parseOtherDate(head, year) {
+  let m = KLOG_RE.exec(head);
+  if (m) {
+    const y = typeof year === 'number' ? year : year.year;
+    const t = partsTs(m[0], 'klog', y, +m[2], +m[3], +m[4], +m[5], +m[6], m[7]);
+    return { ...t, level: KLOG_LEVELS[m[1]] ?? null };
+  }
+  if ((m = DMY_RE.exec(head))) {
+    const named = /[A-Za-z]/.test(m[3]);
+    const mon = named ? (MONTHS[m[3].toLowerCase()] ?? -1) + 1 : null;
+    const [mo, d] = named ? [mon, +m[1]] : m[2] === '/' ? [+m[1], +m[3]] : [+m[3], +m[1]];
+    let h = +m[5];
+    if (m[9]) {
+      const pm = /p/i.test(m[9]);
+      if (h > 12 || h === 0) return invalidTs(m[0], 'dmy');
+      h = (h % 12) + (pm ? 12 : 0);
+    }
+    return partsTs(m[0], 'dmy', +m[4], mo, d, h, +m[6], +m[7], m[8]);
+  }
+  if ((m = COMPACT_RE.exec(head))) return partsTs(m[0], 'compact', +m[1], +m[2], +m[3], +m[4], +m[5], +m[6], m[7]);
+  if ((m = RFC1123_RE.exec(head))) {
+    const mon = MONTHS[m[2].toLowerCase()];
+    if (mon === undefined) return null;
+    const off = m[7] && /^[+-]/.test(m[7]) ? zoneOffsetMs(m[7]) : 0;
+    return partsTs(m[0], 'rfc1123', +m[3], mon + 1, +m[1], +m[4], +m[5], +m[6], null, off);
+  }
+  return null;
+}
+
+// Returns { ms, text, kind, unknownZone } or null. Anchored at the line start; `year` is only for syslog and klog lines.
+// A syslog date that does not exist in the year gives invalid: true; any other date that does not exist gives null.
 function parseTimestamp(line, year = new Date().getUTCFullYear()) {
+  const t = readTimestamp(line, year);
+  return t && t.invalid && t.kind !== 'syslog' ? null : t;
+}
+
+// Like parseTimestamp, but a date of a known shape that does not exist gives { ms: null, invalid: true }.
+function readTimestamp(line, year) {
   const head = line.slice(0, 120);
   if (SYSLOG_START_RE.test(head)) {
     const s = parseSyslog(head, year);
@@ -235,16 +299,34 @@ function parseTimestamp(line, year = new Date().getUTCFullYear()) {
     const a = parseApacheTs(head);
     if (a) return a;
   }
-  return parseIso(head);
+  return readIso(head) ?? parseOtherDate(head, year);
 }
 
 // ---------- levels and record shapes ----------
 
 const WORD_LEVEL_RE = /(?<![A-Za-z0-9_])(FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)(?![A-Za-z0-9_])/;
-const BRACKET_LEVEL_RE = /\[(?:\w+:)?(fatal|crit|critical|error|warn|warning|info|debug|notice|emerg|alert)\]/i;
+const BRACKET_LEVEL_RE = /\[(?:\w+:)?(fatal|crit|critical|error|warn|warning|info|debug|notice|emerg|alert|err|eror|wrn|ftl|crt)\]/i;
+// A level word in any letter case right where the level column starts: after the timestamp (`<ts>\terror\t`, `<ts> warn`), or at
+// the start of an untimed line when a colon follows (.NET `fail:`, `error:`, `warn:`).
+const LEAD_LEVEL_RE = /^[\s|,\]-]*[[(<]?(fatal|panic|critical|crit|severe|error|err|warn|warning|emerg|alert|fail)[\])>]?(?=([\s:|,]|$))/i;
+const KV_LEVEL_RE = /(?:^|[\s,;])(?:level|severity|lvl|loglevel)[ \t]*[=:][ \t]*"?(fatal|panic|critical|crit|severe|error|err|warn|warning|emerg|alert)(?![A-Za-z])/i;
+const LEVEL_OF_WORD = { FATAL: 'FATAL', PANIC: 'FATAL', EMERG: 'FATAL', ALERT: 'FATAL', FTL: 'FATAL', CRITICAL: 'CRITICAL', CRIT: 'CRITICAL', CRT: 'CRITICAL',
+  ERROR: 'ERROR', SEVERE: 'ERROR', ERR: 'ERROR', EROR: 'ERROR', FAIL: 'ERROR', WARN: 'WARN', WARNING: 'WARN', WRN: 'WARN' };
+
+// `text` is the part of the line after its timestamp (`timed`) or the whole untimed line. Returns { level, index, length } or null.
+function leadLevel(text, timed) {
+  const m = LEAD_LEVEL_RE.exec(text);
+  if (m) {
+    const w = m[1].toUpperCase();
+    if ((timed || m[2] === ':') && (w !== 'FAIL' || m[2] === ':')) return { level: LEVEL_OF_WORD[w], index: m.index + m[0].length - m[1].length, length: m[1].length, lead: true };
+  }
+  if (!timed) return null;
+  const kv = KV_LEVEL_RE.exec(text.slice(0, 100));
+  return kv ? { level: LEVEL_OF_WORD[kv[1].toUpperCase()], index: -1, length: 0, lead: true } : null;
+}
 const LEVEL_START_RE = /^\s*\[?(?:FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)\]?[:\s]/;
 // An untimed line is a record start only when a level word opens it (after optional brackets).
-const UNTIMED_LEVEL_RE = /^\s*[[(<]?\s*(?:FATAL|CRITICAL|CRIT|SEVERE|ERROR|WARN(?:ING)?|EMERG|ALERT)\s*[\])>]?(?::|\s|$)|^\s*\[(?:fatal|crit|critical|error|warn|warning|emerg|alert)\]/i;
+const UNTIMED_LEVEL_RE = /^\s*[[(<]?\s*(?:FATAL|CRITICAL|CRIT|SEVERE|ERROR|WARN(?:ING)?|EMERG|ALERT)\s*[\])>]?(?::|\s|$)|^\s*\[(?:fatal|crit|critical|error|warn|warning|emerg|alert|err|eror|wrn|ftl|crt)\]/i;
 const EXC_START_RE = /^(?:Exception in thread "[^"]*" )?(?:[\w$]+\.)*(?:[A-Z][\w$]*)?(?:Error|Exception|ExceptionGroup)(?:: |:$|$)/;
 const TRACE_HEADER_RE = /^Traceback \(most recent call last\):/;
 const GROUP_HEADER_RE = /^\s*\+\s+Exception Group Traceback \(most recent call last\):/;
@@ -265,12 +347,7 @@ function detectLevel(line) {
   if (a && (!b || a.index <= b.index)) hit = { word: a[1], index: a.index, length: a[1].length };
   else if (b) hit = { word: b[1], index: b.index, length: b[0].length };
   if (!hit) return null;
-  const w = hit.word.toUpperCase();
-  let level = null;
-  if (w === 'FATAL' || w === 'EMERG' || w === 'ALERT') level = 'FATAL';
-  else if (w === 'CRITICAL' || w === 'CRIT') level = 'CRITICAL';
-  else if (w === 'ERROR' || w === 'SEVERE') level = 'ERROR';
-  else if (w === 'WARN' || w === 'WARNING') level = 'WARN';
+  const level = LEVEL_OF_WORD[hit.word.toUpperCase()] ?? null;
   return level ? { level, index: hit.index, length: hit.length } : null;
 }
 
@@ -694,8 +771,8 @@ function headlineOf(line, ts, lv) {
     if (ts.kind === 'syslog') s = s.replace(/^\s*(?:<\d+>)?\s*\S+\s+/, '');
   }
   if (lv) {
-    const idx = detectLevel(s);
-    if (idx) s = `${s.slice(0, idx.index)} ${s.slice(idx.index + idx.length)}`;
+    const idx = detectLevel(s) ?? (lv.lead ? leadLevel(s, Boolean(ts)) : null);
+    if (idx && idx.index >= 0) s = `${s.slice(0, idx.index)} ${s.slice(idx.index + idx.length)}`;
   }
   return s.replace(/^[\s\-:|,]+/, '').trim();
 }
@@ -1013,12 +1090,39 @@ const LEVEL_FIRST_RE = /^\s*\[?(FATAL|CRITICAL|CRIT|SEVERE|ERROR|WARN(?:ING)?|EM
 const TIME_ONLY_RE = /^\s*\d{1,2}:\d{2}:\d{2}(?:[.,]\d{1,9})?\s+/;
 const TIME_ONLY_LEVEL_WINDOW = 60;
 
+// Ruby Logger `E, [2026-03-01T10:00:19.123456 #123] ERROR -- prog: msg` is read as `<time> ERROR msg`.
+const RUBY_RE = /^[DIWEFAU], \[(\d{4}-\d{2}-\d{2}T[\d:.]+) #\d+\]\s+([A-Z]+) -- [^:\n]{0,80}: ?/;
+// Windows Event Viewer CSV `Error,3/1/2026 10:00:12 AM,Source,...` is read as `<time> ERROR Source,...`.
+const WINCSV_RE = /^(Error|Warning|Critical|Information|Verbose),(\d{1,2}\/\d{1,2}\/\d{4} \d{1,2}:\d{2}:\d{2}(?: [AP]M)?),/;
+const WINCSV_LEVELS = { Error: 'ERROR', Warning: 'WARN', Critical: 'CRITICAL', Information: 'INFO', Verbose: 'DEBUG' };
+
 function canonicalLevelFirst(line) {
+  const c = line.charCodeAt(1);
+  if (c === 44) {
+    const r = RUBY_RE.exec(line);
+    if (r) return `${r[1]} ${r[2]} ${line.slice(r[0].length)}`;
+  }
+  if (c > 96 && c < 123) {
+    const w = WINCSV_RE.exec(line);
+    if (w) return `${w[2]} ${WINCSV_LEVELS[w[1]]} ${line.slice(w[0].length)}`;
+  }
   const m = LEVEL_FIRST_RE.exec(line);
   if (!m) return line;
   const body = line.slice(m[0].length);
   const t = parseIso(body);
   return t ? `${t.text.trim()} ${m[1]} ${body.slice(t.text.length)}` : line;
+}
+
+const DATEISH_RE = /\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|\d{1,2}[:.]\d{2}[:.]\d{2}|\d{8}/;
+const DATE_NAMES = new Set(('january february march april june july august september october november december sept ' +
+  'monday tuesday wednesday thursday friday saturday sunday').split(' '));
+const UNREADABLE_PREFIX_MAX = 48;
+
+// The text before the level word holds a date or time and no word of 4+ letters other than a month or day name.
+function unreadableDatePrefix(line, index) {
+  if (index <= 0 || index > UNREADABLE_PREFIX_MAX) return false;
+  const p = line.slice(0, index);
+  return DATEISH_RE.test(p) && (p.match(/[A-Za-z]{4,}/g) ?? []).every((w) => DATE_NAMES.has(w.toLowerCase()));
 }
 
 function timeOnlyLevel(line, found) {
@@ -1080,7 +1184,7 @@ async function scanFile(state, file, year, size) {
             consumed = true;
             const fr = parseFrame(line);
             if (fr && cur.frames.length < MAX_FRAMES_PER_RECORD) cur.frames.push(fr);
-          } else if (!isHeader && !LEVEL_START_RE.test(line) && parseTimestamp(line, year) === null) {
+          } else if (!isHeader && !LEVEL_START_RE.test(line) && readTimestamp(line, year) === null) {
             cur.exc = line.trim();
             cur.pyTrace = false;
             consumed = true;
@@ -1120,19 +1224,27 @@ async function scanFile(state, file, year, size) {
         if (st.level) commitStructured(state, st, rawLine, file, fileStat, cap);
         continue;
       }
-      const ts = parseTimestamp(line, year);
+      const ts = readTimestamp(line, year);
       if (ts) acceptSyslog(year, ts);
       if (ts && ts.invalid) fileStat.invalid_dates += 1;
       const tsMs = ts && !ts.invalid ? ts.ms : null;
       trackIds(state, fileStat, line, tsMs);
-      const found = detectLevel(line);
-      const lv = found && (ts || UNTIMED_LEVEL_RE.test(line) || timeOnlyLevel(line, found)) ? found : null;
+      let found = detectLevel(line);
+      if (!found && ts) found = ts.level ? { level: ts.level, index: -1, length: 0, lead: true } : ts.kind === 'syslog' ? null : leadLevel(line.slice(ts.text.length), true);
+      else if (!found && !EXC_START_RE.test(line)) found = leadLevel(line, false);
+      let lv = found && (ts || found.lead || UNTIMED_LEVEL_RE.test(line) || timeOnlyLevel(line, found)) ? found : null;
+      // A level word right after a date-like prefix that could not be read: kept without a time and counted as an invalid date.
+      const unreadable = !lv && found !== null && !ts && unreadableDatePrefix(line, found.index);
+      if (unreadable) {
+        lv = found;
+        fileStat.invalid_dates += 1;
+      }
       const header = TRACE_HEADER_RE.test(line);
       const bareExc = !lv && EXC_START_RE.test(line);
       const groupHead = !lv && GROUP_HEADER_RE.test(line);
       const afterNon = afterNonError && !ts && !lv && (header || bareExc || groupHead);
       afterNonError = false;
-      if (ts || afterNon) fileStat.parsed_lines += 1;
+      if (ts || lv || header || bareExc || groupHead) fileStat.parsed_lines += 1;
       else {
         fileStat.unparsed_lines += 1;
         // kept whole and cut only after masking, so a cut never opens a quoted secret
@@ -1145,7 +1257,8 @@ async function scanFile(state, file, year, size) {
           fileStat.unknown_zone_records += 1;
           if (!fileStat.unknown_zones.includes(ts.unknownZone) && fileStat.unknown_zones.length < 5) fileStat.unknown_zones.push(ts.unknownZone);
         }
-        cur = newRecord(lv ? lv.level : 'ERROR', tsMs, headlineOf(line, ts, lv), !lv, rawLine, file, host);
+        const headline = unreadable ? headlineOf(line.slice(lv.index), null, lv) : headlineOf(line, ts, lv);
+        cur = newRecord(lv ? lv.level : 'ERROR', tsMs, headline, !lv, rawLine, file, host);
         cur.afterNonError = afterNon;
         if (header) {
           cur.pyTrace = true;
@@ -1190,7 +1303,7 @@ async function findAnchor(file, deadline) {
         seen += 1;
         const line = stripContainerPrefix(raw);
         const t = parseTimestamp(line, 2000);
-        if (t && t.kind !== 'syslog') found.push({ ms: t.ms, line: seen });
+        if (t && t.ms !== null && t.kind !== 'syslog' && t.kind !== 'klog') found.push({ ms: t.ms, line: seen });
         else if (!t) {
           const st = parseStructured(line, deps);
           if (st && st.ts !== null) found.push({ ms: st.ts, line: seen });
@@ -1571,7 +1684,7 @@ function describeWarning(w) {
     case 'low-parsed-share': return `${w.file}: only ${pct(w.parsed_share)} of lines parsed (min ${pct(w.min)}), ${w.unparsed_lines} unparsed; the format is probably not supported`;
     case 'file-skipped': return `${w.file}: skipped (${w.reason})`;
     case 'time-budget': return w.unread_bytes === null ? `${w.file}: stopped after ${w.lines_read} lines; unread size unknown (gzip, ${w.bytes_total} compressed bytes)` : `${w.file}: stopped after ${w.lines_read} lines; ${w.unread_bytes} of ${w.bytes_total} bytes unread`;
-    case 'invalid-date': return `${w.file}: ${w.count} lines have a date that does not exist in the inferred year (Feb 29); read without a timestamp`;
+    case 'invalid-date': return `${w.file}: ${w.count} lines have a date that does not exist (Feb 30, month 13, Feb 29 in a non-leap year) or cannot be read; kept without a timestamp`;
     case 'read-error': return `${w.file}: ${w.message}`;
     case 'syslog-year-inferred': return `${w.file}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;
     case 'insufficient-baseline': return `${w.candidate_windows} burst candidate(s) not reported: ${w.baseline_seconds} s of observed quiet time, ${w.min_baseline_seconds} s needed (observed ${w.observed_seconds} s of a ${w.range_seconds} s range)`;

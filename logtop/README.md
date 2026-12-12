@@ -54,7 +54,7 @@ still works. Removing or retyping a field would make it `/2`.
   `unparsed_lines`, `parsed_share`, `parsed_share_ok`, `unparsed_samples`.
 - `warnings[]`: `line-truncated` (lines cut at 2000 chars; JSON lines at 32k), `unknown-zone` (e.g. CET),
   `low-parsed-share`, `read-error`, `time-budget`, `file-skipped`, `signatures-capped`,
-  `hosts-capped`, `ids-capped`, `bucket-coarsened`, `id-list-large`, `invalid-date` (file, `count`: Feb 29 lines in a non-leap year, read without a timestamp), `syslog-year-inferred` (file, `year`, all `years` used, `source`: `file-dates`, `mtime` or `clock`), `insufficient-baseline` (candidates, `range_seconds`, `observed_seconds`, `baseline_seconds`, `min_baseline_seconds`), `periodic-activity` (`windows`, `period_seconds`), `range-sparse` (the log range is over 4x the time actually covered by lines; `range_seconds`, `covered_seconds`).
+  `hosts-capped`, `ids-capped`, `bucket-coarsened`, `id-list-large`, `invalid-date` (file, `count`: lines whose date does not exist or cannot be read, kept without a timestamp), `syslog-year-inferred` (file, `year`, all `years` used, `source`: `file-dates`, `mtime` or `clock`), `insufficient-baseline` (candidates, `range_seconds`, `observed_seconds`, `baseline_seconds`, `min_baseline_seconds`), `periodic-activity` (`windows`, `period_seconds`), `range-sparse` (the log range is over 4x the time actually covered by lines; `range_seconds`, `covered_seconds`).
 - `totals`, `options`, `masking` (`enabled`, per-kind counts, `total`).
 - `truncation`: `max_signatures`, `max_sample_lines`, `dropped_signatures`
   (lower bound when the tracker is full), `dropped_occurrences`, `sample_lines_omitted`.
@@ -99,10 +99,15 @@ third), `blast-radius` (at least 3 hosts and 30% of known hosts, short span),
 ## Formats
 
 Detected per line (no per-file setup): Python, Node and Java traces; ISO, `YYYY/MM/DD`
-(Nginx error), syslog 3164 and Apache error timestamps; RFC 5424 syslog (level from the
+(Nginx error), syslog 3164 and Apache error timestamps; also `01-Mar-2026 10:00:27.123` (Tomcat), `01-03-2026` and
+`01.03.2026` (always day first), `3/1/2026 10:00:12 AM` (with a slash: always month first, US), `20260301 10:00:28`,
+RFC 1123 (`Sun, 01 Mar 2026 10:00:23 GMT`), klog (`E0301 10:00:15.123456`, year as for syslog lines), Ruby Logger
+(`E, [2026-03-01T10:00:19.123456 #1] ERROR -- app: msg`) and Windows Event Viewer CSV (`Error,3/1/2026 10:00:12 AM,Source,...`);
+level words in any letter case right after the timestamp (zap `\terror\t`), Serilog `[ERR]`/`[WRN]`/`[FTL]`, `level=`/`severity=` after a timestamp,
+and .NET console `fail:`/`crit:` at the start of a line (no time); RFC 5424 syslog (level from the
 PRI value or a level word, host from the header); JSON lines (time, level, message, host
 and stack under the usual key names; numeric pino/bunyan levels; epoch seconds or ms;
-lines up to 32k characters); `key=value` lines with a `level=` word and `msg=`;
+lines up to 32k characters; a longer or broken JSON line still gives its level, time and message when they appear in its first 4k characters); `key=value` lines with a `level=` word and `msg=`;
 Apache/Nginx access lines (5xx = ERROR, message `HTTP 500 GET /path`, query dropped, 4xx ignored).
 Lines end with LF, CRLF (also CR CR LF, one line end) or a lone CR. `.gz` is unpacked by its magic bytes; UTF-8 BOM and UTF-16 with BOM are read.
 A damaged `.gz` keeps what was read and adds a `read-error` warning.
@@ -256,7 +261,8 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
 - Timestamps must start the line. No zone means UTC; `CET` or a spaced `+0200` is
   read as UTC and reported as `unknown-zone`. Syslog lines have no year: `--year` is the year of the file's first syslog
   line; else a time with an explicit year in the first 5000 lines of the same file anchors it (the first such line of the most common year, so one stray date does not win; syslog lines before it take the closest year, lines after it the anchor year or the next); else the file's modified time gives the year of the last line (read from the file's last 64 KB; the last line is not placed after the modified time). Explicit dates after line 5000 are not looked at: a file whose first dated line is later has its syslog lines placed by the modified time. A drop of more than 6 months in the month number (Nov to Mar, Dec to Jan)
-  rolls the year forward; Feb 29 in a non-leap year moves the file to the nearest earlier leap year only when it is the first syslog line (or the line before it is already in that year); otherwise the line has no timestamp and the digest warns `invalid-date`; a December line after that stays in the old year. Logs longer than a year are not handled.
+  rolls the year forward; Feb 29 in a non-leap year moves the file to the nearest earlier leap year only when it is the first syslog line (or the line before it is already in that year); otherwise the line has no timestamp and the digest warns `invalid-date`;
+  a date of a known shape that does not exist (`2026-02-30`, month 13), and a level word within 48 characters of the line start after a date or time that cannot be read (only digits, separators and month or day names before it), are kept the same way: no timestamp, counted in `invalid-date`; a December line after that stays in the old year. Logs longer than a year are not handled.
 - A bare exception line with no blank line before it joins the previous record.
 - A stack trace or exception line directly under a timed line that is not an error (INFO, DEBUG, no level) is still an
   error record (ERROR, no timestamp) and its signature has `after_non_error: true`: it may be a trace the app logged at
@@ -264,7 +270,7 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
   before them, belong to that line and are not counted as unparsed.
 - A container prefix (`web_1    | `, `app[123]: `) is removed for parsing when the rest is a timestamp, a level, a trace line or JSON, unless its first column is itself a date, a time or a level word (`<ts> | ERROR | msg`, `ERROR | <ts> | msg`). Samples keep the line as written, prefix included. `ERROR | <ts> | msg` is read with its time; `10:00:04.123 [main] ERROR ...` (time of day only) is kept without a timestamp.
 - A line without a timestamp starts an error record only when a level word opens the line (`ERROR ...`, `[WARN] ...`,
-  `FATAL: ...`, optionally in brackets). A level word later in the line (markdown such as `## S9 [FATAL]`) does not, except after a time of day.
+  `FATAL: ...`, `fail: ...`, `panic: ...`, optionally in brackets), or after an unreadable date as above. Such lines count as parsed, not as unparsed. A level word later in the line (markdown such as `## S9 [FATAL]`) does not, except after a time of day.
 - A valid error or warning record is never dropped for a time it cannot read: it is kept with no timestamp and counted in `no_timestamp_records`.
 
 ## Feeding a SkillArray review (later step)
