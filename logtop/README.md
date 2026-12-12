@@ -35,6 +35,8 @@ Exit 0 ok, 1 runtime error (unreadable log, a directory as `--log`, not a git re
   `top_signatures`, `rose`/`fell_silent` (signature counts before vs during), `prior_window`.
 - `hosts`: `known`, `capped`, `quiet[]` (host, last_seen, lines). `clock_offsets[]`: files, shared_ids,
   offset_seconds, likely.
+- Per signature `affected_ids`: `windows`, `total`, `ids` (max 150), `capped`, `implausible`, or
+  `{skipped}` for baseline/intermittent noise, or `null` when no ids were seen.
 - `signatures[]` (ranked, see Ranking): `id` (S001 = rank 1), `rank`, `rank_reason`, `class`, `reasons[]`, `hosts_hit`, `level`, `message`
   (normalised), `count`, `first_seen`, `last_seen`, `no_timestamp_count`, `sample`,
   `sample_truncated_lines`, `frames[]` (file, line, function), `source_files`,
@@ -89,6 +91,19 @@ the log ended. With 2+ log files, ids such as `request_id=...`, `trace_id`, `ses
 `job_id`, `user_id` found in both are compared by first-seen time: 3+ shared ids and a median
 difference of 1 s or more is reported as `clock_offsets` (a difference within 2 s of a whole
 number of hours is labelled a likely time zone shift). No shared ids, no check.
+
+## Affected ids
+
+Ids (`request_id`, `trace_id`, `session_id`, `job_id`, `user_id`, `order_id` and similar keys,
+as `key=value`, `key: value` or JSON) are taken from a signature's records only inside the
+window where it is unusual: the burst windows if it has the `burst` reason, else its own
+first-to-last span if it is an `anomaly`. Baseline and intermittent noise get no list.
+The list keeps the first 150 ids in time order; `total` is exact (up to 5000 id-bearing
+records per signature, then `capped`). If the list holds more than a third of all ids seen in the
+log, `implausible` is set and an `id-list-large` warning is added: the error probably
+hit everything, so the list does not narrow anything. Id values are replaced by `<id>` in
+signature text so records that differ only by id group together. Ids pass through
+masking. There is no CSV export.
 
 ## Bursts
 

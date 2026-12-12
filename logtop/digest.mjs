@@ -13,7 +13,7 @@ import { createGunzip } from 'node:zlib';
 import { open } from 'node:fs/promises';
 import { parseStructured, MAX_JSON_CHARS } from './formats.mjs';
 import { newBuckets, addToBuckets, analyzeSignatures, quietHosts, clockOffsets } from './analyze.mjs';
-import { extractIds } from './ids.mjs';
+import { extractIds, normalizeIdValues } from './ids.mjs';
 
 const SCHEMA = 'logtop-digest/1';
 const DEFAULT_MAX_SIGNATURES = 200;
@@ -24,6 +24,8 @@ const MAX_FRAMES_PER_RECORD = 100;
 const MAX_LIST = 20;
 const MAX_DROPPED_TRACKED = 10000;
 const MAX_IDS_PER_FILE = 50000;
+const MAX_IDS_TRACKED = 200000;
+const MAX_ID_RECS_PER_SIG = 5000;
 const MAX_SIG_HOSTS_LISTED = 10;
 const MAX_UNPARSED_SAMPLES = 3;
 const MAX_UNPARSED_CHARS = 200;
@@ -298,7 +300,7 @@ const NORMALISERS = [
 ];
 
 function normalizeMessage(text) {
-  let s = String(text).slice(0, MAX_MESSAGE_CHARS);
+  let s = normalizeIdValues(String(text).slice(0, MAX_MESSAGE_CHARS));
   for (const [re, rep] of NORMALISERS) s = s.replace(re, rep);
   s = s.replace(/\s+/g, ' ').trim();
   return s.length > 300 ? `${s.slice(0, 300)}...` : s;
@@ -403,6 +405,8 @@ function newState(opts) {
     hostStats: new Map(),
     hostsCapped: false,
     multiFile: false,
+    allIds: new Set(),
+    idsCapped: false,
   };
 }
 
@@ -427,13 +431,20 @@ function commitRecord(state, rec, fileStat) {
       key, level: rec.level, message: sigText, count: 0, first_seen_ms: null, last_seen_ms: null,
       no_timestamp_count: 0, sample: recordSample(rec), sample_truncated_lines: rec.omitted,
       frames: frames.slice(0, MAX_LIST), source_files: [], functions: [], logs: [],
-      buckets: new Map(), hosts: new Map(),
+      buckets: new Map(), hosts: new Map(), idRecs: [], idRecsDropped: 0,
       match_text: [rec.headline, rec.exc, rec.rootCause].filter(Boolean).join('\n'),
     };
     state.sigs.set(key, sig);
     state.buckets.sigMaps.add(sig.buckets);
   }
   sig.count += 1;
+  if (rec.ts !== null) {
+    const ids = extractIds(rec.head.join('\n'));
+    if (ids.length) {
+      if (sig.idRecs.length < MAX_ID_RECS_PER_SIG) sig.idRecs.push([rec.ts, ids]);
+      else sig.idRecsDropped += 1;
+    }
+  }
   if (rec.host && (sig.hosts.has(rec.host) || sig.hosts.size < MAX_HOSTS_PER_SIG)) sig.hosts.set(rec.host, (sig.hosts.get(rec.host) ?? 0) + 1);
   if (rec.ts === null) sig.no_timestamp_count += 1;
   else {
@@ -449,9 +460,12 @@ function commitRecord(state, rec, fileStat) {
   pushUnique(sig.logs, rec.logFile);
 }
 
-function noteIds(fileStat, line, ms) {
+// Remembers every id seen (for the share check) and, with several logs, its first-seen time per file.
+function trackIds(state, fileStat, line, ms) {
   for (const id of extractIds(line)) {
-    if (!fileStat.ids.has(id) && fileStat.ids.size < MAX_IDS_PER_FILE) fileStat.ids.set(id, ms);
+    if (state.allIds.size < MAX_IDS_TRACKED) state.allIds.add(id);
+    else state.idsCapped = true;
+    if (state.multiFile && ms !== null && !fileStat.ids.has(id) && fileStat.ids.size < MAX_IDS_PER_FILE) fileStat.ids.set(id, ms);
   }
 }
 
@@ -647,18 +661,15 @@ async function scanFile(state, file, year) {
       const st = parseStructured(line, deps);
       if (st) {
         fileStat.parsed_lines += 1;
-        if (st.ts !== null) {
-          noteLine(state, st.ts, st.host);
-          if (state.multiFile) noteIds(fileStat, line, st.ts);
-        }
+        if (st.ts !== null) noteLine(state, st.ts, st.host);
+        trackIds(state, fileStat, line, st.ts);
         if (st.level) commitStructured(state, st, line, file, fileStat, cap);
         continue;
       }
       const ts = parseTimestamp(line, year);
-      if (ts) {
-        fileStat.parsed_lines += 1;
-        if (state.multiFile) noteIds(fileStat, line, ts.ms);
-      } else {
+      trackIds(state, fileStat, line, ts ? ts.ms : null);
+      if (ts) fileStat.parsed_lines += 1;
+      else {
         fileStat.unparsed_lines += 1;
         if (fileStat.unparsed_samples.length < MAX_UNPARSED_SAMPLES) fileStat.unparsed_samples.push(line.slice(0, MAX_UNPARSED_CHARS));
       }
@@ -726,6 +737,7 @@ async function scanLogs(files, options = {}) {
     logs: state.logs,
     bursts,
     hosts: { known: state.hostStats.size, capped: state.hostsCapped, quiet: quietHosts(state) },
+    knownIds: state.allIds.size,
     clockOffsets: state.multiFile ? clockOffsets(state.logs) : [],
     signatures: sigs,
     totals: {
@@ -758,6 +770,7 @@ function finalizeDigest(raw, correlation = null) {
   const code = on ? (s) => maskText(s, counts, { hosts: false }) : (s) => s;
   const line = (s) => clip(on ? maskText(s, counts, { hosts: !isFrameLine(s) }) : s);
   const logName = (file) => (on ? maskText(path.basename(file), counts) : file);
+  const idWarnings = [];
   const signatures = raw.signatures.map((s) => {
     const out = {
       id: s.id,
@@ -767,6 +780,7 @@ function finalizeDigest(raw, correlation = null) {
       class: s.class,
       reasons: s.reasons,
       hosts_hit: s.hosts_hit,
+      affected_ids: s.affected_ids && s.affected_ids.ids ? { ...s.affected_ids, ids: s.affected_ids.ids.map(m) } : s.affected_ids,
       hosts: [...s.hosts.entries()]
         .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
         .slice(0, MAX_SIG_HOSTS_LISTED)
@@ -788,9 +802,10 @@ function finalizeDigest(raw, correlation = null) {
         ...c, subject: m(c.subject), matched_files: c.matched_files.map(code),
       }));
     }
+    if (s.affected_ids && s.affected_ids.implausible) idWarnings.push({ type: 'id-list-large', signature: s.id, total: s.affected_ids.total, known_ids: raw.knownIds });
     return out;
   });
-  const warnings = [];
+  const warnings = [...idWarnings];
   const logs = raw.logs.map((l) => {
     const file = logName(l.file);
     if (l.truncated_lines) warnings.push({ type: 'line-truncated', file, count: l.truncated_lines, max_chars: MAX_RAW_LINE_CHARS });

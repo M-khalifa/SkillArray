@@ -26,6 +26,8 @@ const MAX_QUIET_HOSTS = 20;
 const CLOCK_MIN_SHARED = 3;
 const CLOCK_MIN_MS = 1000;
 const WHOLE_HOUR_TOLERANCE_MS = 2000;
+const MAX_IDS_LISTED = 150;
+const IDS_IMPLAUSIBLE_SHARE = 1 / 3;
 const RARITY = { 'new-since-baseline': 0, anomaly: 1, intermittent: 2, unclassified: 2, baseline: 3 };
 
 function newBuckets() {
@@ -192,6 +194,34 @@ function rankReason(sig, totalHosts) {
   return [`severity ${sig.level}`, hosts, classLabel(sig), `count ${sig.count}`, first].join('; ');
 }
 
+// Ids from the windows where the signature is unusual: the bursts it sits in, else its own first-to-last span.
+function affectedIds(sig, bursts, knownIds) {
+  if (sig.idRecs.length === 0) return null;
+  const unusual = sig.class === 'anomaly' || sig.new_since_baseline;
+  if (!unusual) return { skipped: sig.class === 'unclassified' ? 'no time range' : sig.class };
+  const windows = sig.in_burst ? bursts.map((w) => [w.start, w.end]) : [[sig.first_seen_ms, sig.last_seen_ms]];
+  const seen = new Set();
+  const ordered = [];
+  for (const [ts, ids] of sig.idRecs) {
+    if (!windows.some(([a, b]) => ts >= a && ts <= b)) continue;
+    for (const id of ids) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    }
+  }
+  const iso = (ms) => new Date(ms).toISOString();
+  const total = ordered.length;
+  return {
+    windows: windows.map(([a, b]) => ({ start: iso(a), end: iso(b) })),
+    total,
+    ids: ordered.slice(0, MAX_IDS_LISTED),
+    capped: total > MAX_IDS_LISTED || sig.idRecsDropped > 0,
+    implausible: knownIds > 0 && total / knownIds > IDS_IMPLAUSIBLE_SHARE,
+  };
+}
+
 // Classifies, ranks and numbers the signatures (S001 = rank 1). Returns them sorted.
 function analyzeSignatures(sigs, scan) {
   const { start, end } = scan.lineRange;
@@ -211,6 +241,7 @@ function analyzeSignatures(sigs, scan) {
     s.id = `S${String(i + 1).padStart(3, '0')}`;
     s.rank_reason = rankReason(s, ctx.totalHosts);
   });
+  for (const s of sigs) s.affected_ids = affectedIds(s, windows, scan.allIds.size);
   const iso = (ms) => new Date(ms).toISOString();
   const bursts = windows.map((w) => {
     const list = (pick) => w.perSig.filter(pick).sort((x, y) => y.during - x.during || y.before - x.before || x.sig.rank - y.sig.rank).slice(0, MAX_BURST_LIST);
