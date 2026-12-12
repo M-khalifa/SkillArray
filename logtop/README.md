@@ -134,7 +134,8 @@ records per signature, then `capped`). If the list holds more than a third of al
 log, `implausible` is set and an `id-list-large` warning is added: the error probably
 hit everything, so the list does not narrow anything. Id values are replaced by `<id>` in
 signature text so records that differ only by id group together. Ids pass through
-masking. There is no CSV export.
+masking. Session ids (`session_id`, `sessionId`) are secrets: they are masked in all text, never listed and
+not counted in the id share; they are used only to compare clocks between files. There is no CSV export.
 
 ## Comparing with an earlier run
 
@@ -192,19 +193,41 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
   In sample lines the host field is replaced, and so is a known host name in the text unless it is an ordinary word
   (`web`, `app`, `db`, `localhost`, ... stay as written) or part of a path or a stack frame line. In `message` such a name is `<host>`.
   With `--no-mask` the real names stay. Other host names in free text are masked by the hostname rule only when they look like an FQDN.
-- Secrets (`<masked:secret>`), by key name and separator, not by value shape. A key is one of `password`, `passwd`,
-  `passphrase`, `secret`, `token`, `api_key`/`apikey`/`api-key`, `access_key`, `private_key`, `credentials`, with any prefix or suffix
-  (`DB_PASSWORD`, `PGPASSWORD`, `client_secret`, `refresh_token`, `X-Api-Key`, `AWS_SECRET_ACCESS_KEY`), also `pwd` (not a path),
-  `sid` (value of 8+ characters), `sessionid`/`session_id`/`jsessionid`/`phpsessid`, `Cookie`/`Set-Cookie`/`cookie`, `Authorization`.
-  Separators `=`, `:` and `=>`; values bare, in single or double quotes, or JSON text escaped inside a JSON string; JSON and
-  JSON-lines at any depth. After `=` or `=>` the value is always masked. After `:` the value is masked unless its first word is a status or
-  filler word from a fixed list (`password: must contain 8`, `password: is required`, `token: expired`, `cookies: 3 rejected`); any other word is the value, even when more words follow (`password: opensesame for admin`).
-  Also `Bearer`/`Basic` tokens in any letter case (the next token is masked unless it is a known non-credential word: `Basic authentication failed`
-  stays; after `Authorization:` it is always masked), JWTs (`eyJ...`), AWS key ids (`AKIA`/`ASIA`), `ghp_`-style GitHub tokens,
+- Secrets (`<masked:secret>`), by key name and separator, not by value shape. Secret rules run before the host rules.
+  A key is split into words at `_`, `-`, `.` and camelCase. It is a secret key when its last word is a secret noun (`password`,
+  `passwd`, `passphrase`, `passcode`, `pass`, `pwd`, `pw`, `secret`, `token`, `creds`, `credential(s)`, `session`, `sess`, `sid`,
+  `signature`, `cookie`, `apikey`, a word ending in `password`/`secret`/`token`/`sessionid`/`sessid` such as `PGPASSWORD`, `csrftoken`,
+  `JSESSIONID`, or `key` after `api`/`access`/`private`/`secret`/`client`), or when up to two qualifier words follow such a noun (`hash`,
+  `confirm(ation)`, `value`, `base`, `id`, `key`, `digest`, `salt`, ...). So `DB_PASS`, `password_hash`, `passwordConfirm`, `secret_key_base`,
+  `api_key_id`, `secretValue`, `connect.sid`, `rack.session`, `laravel_session`, `ASP.NET_SessionId` and `X-Api-Key` are secret keys;
+  `password_min_length`, `token_count`, `max_tokens` and `tokenizer` are not (their last word is not a secret noun).
+  `pwd` is not masked when its value is a path, `sid` when its value is under 8 characters or follows `oracle` (`oracle sid: ORCLPROD1`).
+  Separators `=`, `:`, `=>`, URL-encoded `%3D` (`password%3D...`, also after `%26`), and, for an upper-case key ending in `PASSWORD`,
+  `PASSWD`, `PASSPHRASE`, `SECRET` or `TOKEN`, spaces (`ENV REDIS_PASSWORD value`). XML elements (`<password>...</password>`).
+  The same keys in French, German, Spanish, Portuguese, Dutch, Swedish, Polish, Italian, Turkish, Russian, Japanese, Chinese and
+  Korean (`mot de passe=`, `Passwort:`, `пароль=`, `パスワード=`) when followed by a separator.
+  Values bare, in single or double quotes (a quote that is never closed, as in a cut line, runs to the end of the line), or JSON text
+  escaped inside a JSON string; JSON and JSON-lines at any depth. After `=` or `=>` the value is masked unless it is `true`, `false`,
+  `null`, `nil` or `undefined` (`require_password=false`). After `:` (or spaces) a bare value is masked unless it is a status or filler
+  word from a fixed list (`password: must contain 8`, `token: expired`, `token: refreshed`, `password: OK`, `session: started`,
+  `cookies: 3 rejected`), or CamelCase made only of such words (`secret: NotFound`, `token: QueueFull`); any other word is the value, even
+  when more words follow (`password: opensesame for admin`).
+  `Authorization:` with a scheme (`Bearer`, `Basic`, `Digest`, `AWS4-HMAC-SHA256`, ...) is always masked, including all `name=value`
+  parameters (`Digest ... response="..."`, `AWS4 ... Signature=...`); without a scheme it follows the `:` rule (`Authorization: denied for role admin` stays).
+  A standalone `Bearer` token in any letter case is masked unless it is a stop-list word (`Bearer tokens expired`) or an auth
+  parameter name (`Bearer realm="api"`); a standalone `Basic` value only when it looks encoded (a digit, `+`, `/`, `=` or an inner
+  capital), so `Basic settings loaded` and `Running basic sanity checks` stay. Also JWTs (`eyJ...`), AWS key ids (`AKIA`/`ASIA`), `ghp_`-style GitHub tokens,
   `scheme://user:pass@` credentials (also an empty user, or an `@` inside the password), and query strings in request lines
   (`GET /path?<masked:query>`). URL hosts are masked for every host of `scheme://u:p@h1,h2:port/`, and single-label hosts when the URL
   has credentials or a network scheme (not `localhost`). Signature messages redact the same secrets as `<secret>`.
-- Known secret limits: a password that is itself a stop-list word (`password: required`) stays; an `&` ends an unquoted value (`passwd=a&b` masks `a`); a secret with no key
+- A line that ends with a secret key and its separator (`password=`, `token:`) or with `Authorization: Bearer` has its value on the next
+  line: when that next line is an unparsed line, its first token is masked. Unparsed sample lines are masked first and cut to 200 characters after.
+- Known secret limits: a password that is itself a stop-list word (`password: required`, `token: refreshed`) stays, and a single
+  capitalised word after a secret key is masked even when it is prose (`secret: Kubernetes secret mounted`), and `pass` is a secret key, so a
+  test counter written `pass=3` is masked; an `&` ends an unquoted value
+  (`passwd=a&b` masks `a`); a key in lower case followed only by a space (`passwd value`, `auth password value`), command-line flags
+  (`mysql -pvalue`), a user and password with no secret key (`auth=bob:value`, `login failed for bob/value`) and secrets inside URL paths
+  (webhook URLs) are not masked; a continuation value is masked only on an unparsed line (not inside a stack trace); a secret with no key
   (a bare token on its own, an id such as `request_id=...`, `user_id=...`) is not masked: ids are listed on purpose. Basic-auth user names in
   `user@host` form without a password are not masked.
 - A four-part dotted number is an IPv4 address unless an octet is above 255, a version word or operator sits right before

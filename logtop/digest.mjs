@@ -432,67 +432,165 @@ function newMaskCounts() {
   return { email: 0, mac: 0, ipv6: 0, ipv4: 0, hostname: 0, secret: 0, query: 0 };
 }
 
-// A lone word after "key:" or after Bearer/Basic is prose only when it is a status or filler word; any other word is the value.
+// A lone word after "key:" or after Bearer/Basic is prose only when it is a status or filler word (or CamelCase made of them,
+// such as NotFound); any other word is the value. The list is closed on purpose: an unknown word is treated as a secret.
 const PROSE_WORDS = new Set(('a an the is are was were be been not no cannot can could should must may might will would shall needs need needed ' +
   'required requires invalid missing empty expired expiring disabled enabled incorrect wrong mismatch rejected failed failure unknown unset none null ' +
   'undefined true false consent policy reset changed updated update hash hashed length check validation authentication authorization scheme auth ' +
   'credentials header type realm manager rotation rotated too short long weak strong same old accepted denied provided supplied specified found set ' +
-  'used ignored redacted hidden masked encrypted configuration token realm for in of to on at and or but if when while with without').split(' '));
+  'used ignored redacted hidden masked encrypted configuration token realm for in of to on at and or but if when while with without ' +
+  'ok okay present absent loaded loading refresh refreshed refreshing revoked revoking issued issuing valid validated validating verified verifying ' +
+  'changing rotate rotating generated generating mounted skipped started starting stopped expire expires closed closing succeeded success successful ' +
+  'successfully sent sending prompt prompted pending blocked granted allowed approved created deleted removed added saved stored cached cleared renewed ' +
+  'requested received retrieved fetched applied enforced restored synced initialized ready done complete completed timeout unavailable available ' +
+  'forbidden unauthorized unauthenticated authenticated locked unlocked active inactive queue full connection refused error errors tokens secrets ' +
+  'passwords cookies sessions keys only via from by as using').split(' '));
 const SCHEME_WORDS = /^(?:Bearer|Basic|Digest|Token|ApiKey|NTLM|Negotiate)$/i;
 
 function isProse(token) {
-  return /^[A-Za-z]+$/.test(token) && PROSE_WORDS.has(token.toLowerCase());
+  if (!/^[A-Za-z]+$/.test(token)) return false;
+  if (PROSE_WORDS.has(token.toLowerCase())) return true;
+  const humps = token.match(/[A-Z][a-z]+/g);
+  return humps !== null && humps.length >= 2 && humps.join('') === token && humps.every((w) => PROSE_WORDS.has(w.toLowerCase()));
 }
 
-const KEY_WORDS = String.raw`(?:password|passwd|passphrase|secret(?:[_-]?(?:access[_-]?)?key)?|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credentials?)`;
-const VALUE_ALT = String.raw`\\"(?:[^"\\]|\\(?!"))*\\"|"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s,;&"'}\])]+`;
-const KEY_TAIL = String.raw`(?:\\?["'])?[ \t]*(=>|=|:)[ \t]*)(${VALUE_ALT})`;
-const SECRET_KEY_RE = new RegExp(String.raw`(?<![A-Za-z0-9_.-])([\w.-]*?${KEY_WORDS}${KEY_TAIL}`, 'gi');
-const PWD_KEY_RE = new RegExp(String.raw`(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9]+[_-])?pwd${KEY_TAIL}`, 'gi');
-const SID_KEY_RE = new RegExp(String.raw`(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9]+[_-])?sid${KEY_TAIL}`, 'gi');
-const SESSION_KEY_RE = new RegExp(String.raw`(?<![A-Za-z0-9_.-])((?:sessionid|session_id|jsessionid|phpsessid|sess_id)${KEY_TAIL}`, 'gi');
+// A key is secret by its words (split at _ - . and camelCase): the last word is a secret noun, or a qualifier
+// (hash, confirm, value, base, id, ...) after one. password_hash, passwordConfirm, secret_key_base, api_key_id and
+// ASP.NET_SessionId are secret; password_min_length, token_count and max_tokens are not.
+const KEY_HINT_RE = /pass|pw|secret|token|cred|sess|sid|signature|key|cookie/i;
+const KEY_NOUNS = new Set('password passwd passphrase passcode pass pwd pw secret token creds credential credentials session sess sid signature apikey cookie'.split(' '));
+const KEY_NOUN_END_RE = /(?:password|passwd|secret|token|sessionid|sessid|apikey)$/;
+const KEY_PAIR_FIRST = new Set('api access private secret client signing encryption master'.split(' '));
+const KEY_QUALIFIERS = new Set('hash confirmation confirm value base id key digest salt enc encrypted b64 base64 raw plain plaintext old new current str string text val data'.split(' '));
+const COOKIE_KEY_RE = /^(?:set-)?cookies?$/i;
+
+// Returns 'pwd', 'sid', 'secret' or null.
+function secretKeyKind(key) {
+  if (!KEY_HINT_RE.test(key) || COOKIE_KEY_RE.test(key)) return null;
+  const segs = key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[\s_.-]+/).filter(Boolean).map((x) => x.toLowerCase());
+  const noun = (i) => i >= 0 && (KEY_NOUNS.has(segs[i]) || KEY_NOUN_END_RE.test(segs[i]) || (segs[i] === 'key' && i > 0 && KEY_PAIR_FIRST.has(segs[i - 1])));
+  let i = segs.length - 1;
+  for (let q = 0; q < 2 && i > 0 && !noun(i) && KEY_QUALIFIERS.has(segs[i]); q++) i -= 1;
+  if (!noun(i)) return null;
+  return segs[i] === 'pwd' || segs[i] === 'sid' ? segs[i] : 'secret';
+}
+
+// A quoted value with no closing quote (cut line, broken log) runs to the end of the line.
+const VALUE_ALT = String.raw`\\"(?:[^"\\]|\\(?!"))*(?:\\"|$)|"(?:[^"\\\n]|\\.)*(?:"|(?=\n)|$)|'[^'\n]*(?:'|(?=\n)|$)|[^\s,;&"'}\])]+`;
+const KEY_HEAD_RE = /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+)(?:\\?["'])?[ \t]*(=>|=|:)[ \t]*/g;
+const VALUE_AT_RE = new RegExp(VALUE_ALT, 'y');
+// ENV REDIS_PASSWORD value, PASSWORD value: an upper-case password, secret or token key, then spaces, then the value.
+const CAPS_KEY_RE = /(?<![A-Za-z0-9_.-])((?:[A-Z][A-Z0-9_]*)?(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN))([ \t]+)([^\s,;&"'}\])]+)/g;
+const NATIVE_KEY_RE = new RegExp(String.raw`(?<![\p{L}\p{N}_])((?:mot[ _]de[ _]passe|passwort|kennwort|contrase[ñn]a|senha|wachtwoord|lösenord|hasło|parola|şifre|пароль|パスワード|密码|密碼|비밀번호)(?:\\?["'])?[ \t]*(=>|=|:)[ \t]*)(${VALUE_ALT})`, 'giu');
+// <password>value</password>, or cut before the closing tag (a bare <secret> placeholder is followed by other text)
+const XML_KEY_RE = /<([A-Za-z_][\w.-]*)((?:\s[^<>]*)?>)([^<\n]+)(?=<\/\1>|\n|$)/g;
+const URLENC_KEY_RE = /((?:^|[^A-Za-z0-9_.%-]|%26|%3[Ff]|%2[Cc])([A-Za-z0-9_.-]+)%3[Dd])((?:[^\s&%"]|%(?!26)[0-9A-Fa-f]{2})+)/g;
 const COOKIE_RE = /(?<![A-Za-z0-9_-])((?:Set-Cookie|Cookie|cookies?)(?:\\?["'])?[ \t]*(=>|=|:)[ \t]*)((?:"[^"\n]*"|'[^'\n]*'|[^\s;]+)(?:;[ \t]*[^\s;]+)*)/gi;
 const PATHISH_RE = /^(?:["']?\/|["']?[A-Za-z]:[\\/])/;
 const OPEN_QUOTE_RE = /^\\?["']/;
+const PLACEHOLDER_RE = /^<(?:masked:\w+|secret|n|str|id|uuid|hex)>$/;
+const LITERAL_RE = /^(?:true|false|null|nil|undefined)$/i;
+const AUTH_SCHEMES = 'Bearer|Basic|Digest|Token|ApiKey|NTLM|Negotiate|AWS4-HMAC-SHA256|OAuth|HOBA|Mutual|Signature|SCRAM-SHA-256|SCRAM-SHA-1';
+// Digest/AWS4 style: name=value pairs after the scheme, masked as one value.
+const AUTH_PARAMS = String.raw`[\w-]+=(?:"[^"\n]*(?:"|$)|[^\s,"]*)(?:[ \t]*,[ \t]*[\w-]+=(?:"[^"\n]*(?:"|$)|[^\s,"]*))*`;
+const AUTHZ_RE = new RegExp(String.raw`(?<![A-Za-z0-9_-])((?:Proxy-)?Authorization(?:\\?["'])?[ \t]*([:=])[ \t]*)((?:${AUTH_SCHEMES})[ \t]+)?(${AUTH_PARAMS}|"[^"\n]*(?:"|$)|'[^'\n]*(?:'|$)|[^\s,;&"']+)`, 'gi');
 
-// Replacer for a "key separator value" hit; null keeps the text. A bare value after ":" is tested for prose.
-function keyed(opts = {}) {
-  return (mark, m, head, sep, value) => {
-    const q = OPEN_QUOTE_RE.exec(value)?.[0] ?? '';
-    const inner = q ? value.replace(OPEN_QUOTE_RE, '').replace(/\\?["']$/, '') : value;
-    if (q === '' && sep === ':') {
-      if (isProse(inner)) return null;
-      if (opts.numberOk && /^\d+$/.test(inner)) return null;
-    }
-    if (opts.notPath && PATHISH_RE.test(value)) return null;
-    if (opts.minLen && inner.length < opts.minLen) return null;
-    if (q === '' && /^<(?:masked:secret|secret|n|str|id|uuid|hex)>$/.test(inner)) return null;
-    return `${head}${mark}`;
-  };
+// Keeps a value that is a placeholder, a literal (true, false, null) or, after ":" or spaces, a prose word.
+function keepValue(kind, sep, value, before) {
+  const q = OPEN_QUOTE_RE.exec(value)?.[0] ?? '';
+  const inner = q ? value.replace(OPEN_QUOTE_RE, '').replace(/\\?["']$/, '') : value;
+  if (q === '' && (PLACEHOLDER_RE.test(inner) || LITERAL_RE.test(inner))) return true;
+  if (q === '' && sep !== '=' && sep !== '=>' && isProse(inner)) return true;
+  if (kind === 'pwd' && PATHISH_RE.test(value)) return true;
+  // Oracle SIDs (ORCL, oracle sid: ORCLPROD1) are database names; a session sid is 8+ characters.
+  if (kind === 'sid' && (inner.length < 8 || /oracle[ \t_]*$/i.test(before))) return true;
+  return false;
+}
+
+// key=value / key: value / key => value with a secret key. Scanning resumes right after the separator of any other
+// key, so a value such as `dump:  password: x` or `https://h/cb?token=x` is still looked into.
+function maskKeyedValues(text, mark, onHit) {
+  let out = '';
+  let last = 0;
+  KEY_HEAD_RE.lastIndex = 0;
+  let m;
+  while ((m = KEY_HEAD_RE.exec(text)) !== null) {
+    const kind = secretKeyKind(m[1]);
+    if (!kind) continue;
+    const end = m.index + m[0].length;
+    VALUE_AT_RE.lastIndex = end;
+    const v = VALUE_AT_RE.exec(text);
+    if (!v) continue;
+    const before = `${text.slice(Math.max(0, m.index - 12), m.index)}${m[1].slice(0, -3)}`;
+    if (keepValue(kind, m[2], v[0], before)) continue;
+    out += `${text.slice(last, end)}${mark}`;
+    last = end + v[0].length;
+    KEY_HEAD_RE.lastIndex = last;
+    onHit();
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
+
+function authorization(mark, m, head, sep, scheme, value) {
+  if (scheme) return `${head}${scheme}${mark}`;
+  if (SCHEME_WORDS.test(value) || PLACEHOLDER_RE.test(value)) return null;
+  return sep === ':' && isProse(value) ? null : `${head}${mark}`;
+}
+
+// A standalone Bearer token is masked unless it is a prose word or an auth parameter name (realm="api"); a standalone
+// Basic value only when it looks encoded (a digit, +, /, = or an inner capital), since "basic" is an ordinary word.
+function bearerBasic(mark, m, head, tok) {
+  if (isProse(tok) || PLACEHOLDER_RE.test(tok)) return null;
+  if (/^(?:realm|charset|scope|error|nonce|algorithm|qop|opaque|domain|stale|title)=$/i.test(tok)) return null;
+  if (/^basic/i.test(head) && !/[0-9+\/=]|.[A-Z]/.test(tok)) return null;
+  return `${head}${mark}`;
 }
 
 // [regex, replacer(mark, match, ...groups, offset, whole)]; the replacer returns the new text or null to leave the match.
 const SECRET_RULES = [
-  [/(?<![A-Za-z0-9_-])((?:Proxy-)?Authorization(?:\\?["'])?[ \t]*[:=][ \t]*(?:(?:Bearer|Basic|Digest|Token|ApiKey|NTLM|Negotiate)[ \t]+)?)("[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi,
-    (mark, m, head, value) => (SCHEME_WORDS.test(value) || /^<(?:masked:)?secret>$/.test(value) ? null : `${head}${mark}`)],
-  [/(?<![A-Za-z0-9_])((?:Bearer|Basic)[ \t]+)([A-Za-z0-9._~+\/=-]{6,})/gi,
-    (mark, m, head, tok) => (isProse(tok) ? null : `${head}${mark}`)],
+  [AUTHZ_RE, authorization],
+  [/(?<![A-Za-z0-9_-])((?:Bearer|Basic)[ \t]+)([A-Za-z0-9._~+\/-]+=*)/gi, bearerBasic],
   [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, (mark) => mark],
   [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, (mark) => mark],
   [/(?<![A-Za-z0-9])(secret(?:[_ -]?(?:access[_ -]?)?key)?\s*[=: ]\s*["']?)[A-Za-z0-9\/+=]{40}(?![A-Za-z0-9\/+=])/gi, (mark, m, head) => `${head}${mark}`],
   [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, (mark) => mark],
-  [SECRET_KEY_RE, keyed()],
-  [PWD_KEY_RE, keyed({ notPath: true })],
-  [SID_KEY_RE, keyed({ minLen: 8 })],
-  [SESSION_KEY_RE, keyed()],
-  [COOKIE_RE, keyed({ numberOk: true })],
+  [XML_KEY_RE, (mark, m, name, rest, value) => (secretKeyKind(name) && !PLACEHOLDER_RE.test(value) ? `<${name}${rest}${mark}` : null)],
+  [URLENC_KEY_RE, (mark, m, head, key) => (secretKeyKind(key) ? `${head}${mark}` : null)],
+  [NATIVE_KEY_RE, (mark, m, head, sep, value) => (keepValue('secret', sep, value, '') ? null : `${head}${mark}`)],
+  [COOKIE_RE, (mark, m, head, sep, value) => (keepValue('secret', sep, value, '') || (sep === ':' && /^\d+$/.test(value)) ? null : `${head}${mark}`)],
+  maskKeyedValues,
+  [CAPS_KEY_RE, (mark, m, key, gap, value) => (keepValue('secret', ' ', value, '') ? null : `${key}${gap}${mark}`)],
   [/(\b[a-z][a-z0-9+.-]{1,15}:\/\/)[^\s\/@:]*:[^\s\/]+@/g, (mark, m, head) => `${head}${mark}@`],
 ];
+
+// A line that ends with a secret key and its separator, or with a Bearer/Basic/Authorization head: its value is on the next line.
+const DANGLING_KEY_RE = /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+)(?:\\?["'])?[ \t]*(?:=>|=|:)$/;
+const DANGLING_SCHEME_RE = /(?:(?<![A-Za-z0-9_-])(?:Bearer|Basic|Digest)|Authorization(?:\\?["'])?[ \t]*[:=])$/i;
+
+function endsWithSecretKey(line) {
+  const tail = line.trimEnd().slice(-120);
+  const c = tail[tail.length - 1];
+  if (c === '=' || c === ':' || c === '>') {
+    const m = DANGLING_KEY_RE.exec(tail);
+    return m !== null && secretKeyKind(m[1]) !== null;
+  }
+  return DANGLING_SCHEME_RE.test(tail);
+}
+
+// The value that continues a dangling key: the first token (or quoted text) of the line.
+function maskContinuation(line, mark) {
+  return line.replace(/^(\s*)(?:"[^"\n]*(?:"|$)|'[^'\n]*(?:'|$)|\S+)/, (m, ws) => `${ws}${mark}`);
+}
 
 // Applies every rule once, in order; `mark` replaces a secret and `onHit` is called per replacement.
 function applySecretRules(text, mark, onHit) {
   let s = text;
-  for (const [re, fn] of SECRET_RULES) {
+  for (const rule of SECRET_RULES) {
+    if (typeof rule === 'function') {
+      s = rule(s, mark, onHit);
+      continue;
+    }
+    const [re, fn] = rule;
     s = s.replace(re, (...a) => {
       const r = fn(mark, ...a);
       if (r === null) return a[0];
@@ -537,7 +635,8 @@ function maskText(text, counts, { hosts = true } = {}) {
   s = s.replace(URL_AUTH_RE, (m, pre, scheme, hosts) => pre + replaceUrlHosts(pre, scheme, hosts, hit('hostname')));
   if (hosts) {
     s = s.replace(HOST_FILE_RE, (m) => (hostFileLike(m) ? hit('hostname')() : m));
-    s = s.replace(HOST_RE, (m) => (hostLike(m) ? hit('hostname')() : m));
+    // connect.sid=<masked:secret> is a key, not a host
+    s = s.replace(HOST_RE, (m, offset, whole) => (hostLike(m) && !/^[ \t]*[:=][ \t]*<masked:secret>/.test(whole.slice(offset + m.length, offset + m.length + 20)) ? hit('hostname')() : m));
   }
   return s;
 }
@@ -719,7 +818,10 @@ function trackIds(state, fileStat, line, ms) {
   for (const id of extractIds(line)) {
     if (state.allIds.size < state.opts.maxIds) state.allIds.add(id);
     else state.idsCapped = true;
-    if (state.multiFile && ms !== null && !fileStat.ids.has(id) && fileStat.ids.size < MAX_IDS_PER_FILE) fileStat.ids.set(id, ms);
+  }
+  if (!state.multiFile || ms === null) return;
+  for (const id of extractIds(line, { sessions: true })) {
+    if (!fileStat.ids.has(id) && fileStat.ids.size < MAX_IDS_PER_FILE) fileStat.ids.set(id, ms);
   }
 }
 
@@ -939,6 +1041,7 @@ async function scanFile(state, file, year, size) {
   const ctx = { truncatedLines: 0 };
   let cur = null;
   let afterNonError = false;
+  let danglingKey = false;
   const flush = () => {
     if (cur && !cur.ignore) commitRecord(state, cur, fileStat);
     cur = null;
@@ -954,6 +1057,8 @@ async function scanFile(state, file, year, size) {
         if (cur) cur.blank = true;
         continue;
       }
+      const afterSecretKey = danglingKey;
+      danglingKey = endsWithSecretKey(line);
       if (cur) {
         const isHeader = TRACE_HEADER_RE.test(line);
         const isChain = CHAIN_NOTE_RE.test(line);
@@ -1030,7 +1135,8 @@ async function scanFile(state, file, year, size) {
       if (ts || afterNon) fileStat.parsed_lines += 1;
       else {
         fileStat.unparsed_lines += 1;
-        if (fileStat.unparsed_samples.length < MAX_UNPARSED_SAMPLES) fileStat.unparsed_samples.push(line.slice(0, MAX_UNPARSED_CHARS));
+        // kept whole and cut only after masking, so a cut never opens a quoted secret
+        if (fileStat.unparsed_samples.length < MAX_UNPARSED_SAMPLES) fileStat.unparsed_samples.push({ text: line, afterKey: afterSecretKey });
       }
       const host = ts ? hostOf(line, ts) : null;
       if (tsMs !== null) noteLine(state, tsMs, host);
@@ -1322,6 +1428,17 @@ function finalizeDigest(raw, correlation = null) {
   const code = on ? (s) => maskText(s, counts, { hosts: false }) : (s) => s;
   const line = (s) => clip(on ? maskText(sampleHosts(s), counts, { hosts: !isFrameLine(stripContainerPrefix(s)) }) : s);
   const logName = (file) => (on ? maskText(path.basename(file), counts) : file);
+  // An unparsed line right after a dangling secret key (password=, Authorization: Bearer) starts with its value.
+  const unparsed = ({ text, afterKey }) => {
+    let s = text;
+    if (on && afterKey) {
+      const c = maskContinuation(s, '<masked:secret>');
+      if (c !== s) counts.secret += 1;
+      s = c;
+    }
+    if (on) s = maskText(sampleHosts(s), counts, { hosts: !isFrameLine(stripContainerPrefix(s)) });
+    return s.length > MAX_UNPARSED_CHARS ? s.slice(0, MAX_UNPARSED_CHARS) : s;
+  };
   const idWarnings = [];
   const signatures = raw.signatures.map((s) => {
     const out = {
@@ -1378,7 +1495,7 @@ function finalizeDigest(raw, correlation = null) {
       file, lines: l.lines, records: l.records, no_timestamp_records: l.no_timestamp_records,
       truncated_lines: l.truncated_lines, unknown_zone_records: l.unknown_zone_records,
       parsed_lines: l.parsed_lines, unparsed_lines: l.unparsed_lines, parsed_share: share, parsed_share_ok: shareOk,
-      unparsed_samples: l.unparsed_samples.map(line),
+      unparsed_samples: l.unparsed_samples.map(unparsed),
     };
   });
   const digest = {
