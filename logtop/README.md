@@ -152,6 +152,10 @@ last, reason suffixed `-after-first-seen`. Windows-style paths match ignoring ca
 
 IPv4, IPv6, MAC, email and FQDN-looking hostnames are masked in every output
 text by default (`<masked:ipv4>` and so on) with counts. `--no-mask` turns it off.
+A four-part dotted number is an IPv4 address unless an octet is above 255, a version
+word or operator sits right before it (`version`, `ver`, `v`, `release`, `build`, `rev`, `==`, `>=`),
+or a `-tag` / `+build` suffix follows it (`1.2.3.4-rc1`). When in doubt it is masked: `myhost/10.0.0.5`
+and `node/1.2.3.4` are masked; `Chrome/120.0.6099.109` is not an address (octet above 255).
 Masking is pattern based, so names, tokens and ids in free text can remain:
 review the digest before sharing it. Fixtures are synthetic (`example.com`,
 `192.0.2.x`, `2001:db8::`). No real logs in git.

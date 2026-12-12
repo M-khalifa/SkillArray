@@ -303,6 +303,17 @@ function hostLike(m) {
   return true;
 }
 
+const VERSION_CUE_RE = /(?<![A-Za-z0-9])(?:v|ver|version|release|rel|build|rev|revision)\s*[:=]?\s*$|[=<>~!]=\s*$/i;
+const VERSION_SUFFIX_RE = /^(?:-[A-Za-z]|\+[A-Za-z0-9])/;
+
+// A four-part dotted number is an IPv4 address unless an octet is above 255, a version word or
+// operator comes right before it (version, v, build, ==, >=), or a -tag / +build suffix follows it.
+function isIpv4(m, offset, whole) {
+  if (m.split('.').some((o) => Number(o) > 255)) return false;
+  if (VERSION_CUE_RE.test(whole.slice(Math.max(0, offset - 16), offset))) return false;
+  return !VERSION_SUFFIX_RE.test(whole.slice(offset + m.length, offset + m.length + 2));
+}
+
 function isIpv6(s) {
   if (!/[0-9A-Fa-f]/.test(s)) return false;
   const colons = (s.match(/:/g) || []).length;
@@ -322,7 +333,7 @@ const NORMALISERS = [
   [MAC_RE, '<mac>'],
   [MAC_DOT_RE, '<mac>'],
   [IPV6_RE, (m) => (isIpv6(m) ? '<ip>' : m)],
-  [IPV4_RE, '<ip>'],
+  [IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? '<ip>' : m)],
   [HOST_RE, (m) => (hostLike(m) ? '<host>' : m)],
   [/(?<![0-9A-Za-z])0x[0-9a-fA-F]+(?![0-9A-Za-z])|(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{8,}(?![0-9A-Za-z])/gi, '<hex>'],
   [/(?:[A-Za-z]:)?(?:[\\/][\w.@+~-]+){3,}/g, (m) => {
@@ -361,7 +372,7 @@ function maskText(text, counts, { hosts = true } = {}) {
   });
   s = s.replace(MAC_RE, hit('mac')).replace(MAC_DOT_RE, hit('mac'));
   s = s.replace(IPV6_RE, (m) => (isIpv6(m) ? hit('ipv6')() : m));
-  s = s.replace(IPV4_RE, hit('ipv4'));
+  s = s.replace(IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? hit('ipv4')() : m));
   if (hosts) s = s.replace(HOST_RE, (m) => (hostLike(m) ? hit('hostname')() : m));
   return s;
 }
