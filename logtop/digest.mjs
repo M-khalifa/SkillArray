@@ -9,6 +9,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { correlate, CorrelateError } from './correlate.mjs';
+import { newBuckets, addToBuckets, analyzeSignatures } from './analyze.mjs';
 
 const SCHEMA = 'logtop-digest/1';
 const DEFAULT_MAX_SIGNATURES = 200;
@@ -18,7 +19,8 @@ const MAX_RAW_LINE_CHARS = 2000;
 const MAX_FRAMES_PER_RECORD = 100;
 const MAX_LIST = 20;
 const MAX_DROPPED_TRACKED = 10000;
-const LEVEL_RANK = { FATAL: 0, CRITICAL: 1, ERROR: 2, WARN: 3 };
+const MAX_HOSTS_TRACKED = 20000;
+const MAX_HOSTS_PER_SIG = 1000;
 
 class DigestError extends Error {}
 
@@ -309,9 +311,9 @@ function clip(line) {
   return line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}...` : line;
 }
 
-function newRecord(level, ts, headline, bare, line, logFile) {
+function newRecord(level, ts, headline, bare, line, logFile, host = null) {
   return {
-    level, ts, headline, bare, exc: null, rootCause: null, pyTrace: false, hadTrace: false, chainPending: false, blank: false,
+    level, ts, host, headline, bare, exc: null, rootCause: null, pyTrace: false, hadTrace: false, chainPending: false, blank: false,
     head: [line], tail: [], omitted: 0, frames: [], logFile,
   };
 }
@@ -372,6 +374,10 @@ function newState(opts) {
     droppedOccurrences: 0,
     sampleLinesTruncated: 0,
     logs: [],
+    buckets: newBuckets(),
+    lineRange: { start: null, end: null },
+    hostStats: new Map(),
+    hostsCapped: false,
   };
 }
 
@@ -396,15 +402,19 @@ function commitRecord(state, rec, fileStat) {
       key, level: rec.level, message: sigText, count: 0, first_seen_ms: null, last_seen_ms: null,
       no_timestamp_count: 0, sample: recordSample(rec), sample_truncated_lines: rec.omitted,
       frames: frames.slice(0, MAX_LIST), source_files: [], functions: [], logs: [],
+      buckets: new Map(), hosts: new Map(),
       match_text: [rec.headline, rec.exc, rec.rootCause].filter(Boolean).join('\n'),
     };
     state.sigs.set(key, sig);
+    state.buckets.sigMaps.add(sig.buckets);
   }
   sig.count += 1;
+  if (rec.host && (sig.hosts.has(rec.host) || sig.hosts.size < MAX_HOSTS_PER_SIG)) sig.hosts.set(rec.host, (sig.hosts.get(rec.host) ?? 0) + 1);
   if (rec.ts === null) sig.no_timestamp_count += 1;
   else {
     if (sig.first_seen_ms === null || rec.ts < sig.first_seen_ms) sig.first_seen_ms = rec.ts;
     if (sig.last_seen_ms === null || rec.ts > sig.last_seen_ms) sig.last_seen_ms = rec.ts;
+    addToBuckets(state.buckets, sig.buckets, rec.ts);
   }
   for (const f of rec.frames) {
     if (!usableFrame(f) || isJdkFrame(f)) continue;
@@ -412,6 +422,28 @@ function commitRecord(state, rec, fileStat) {
     pushUnique(sig.functions, f.function);
   }
   pushUnique(sig.logs, rec.logFile);
+}
+
+// Host name from a syslog line (the token after the timestamp), else null.
+function hostOf(line, ts) {
+  if (ts.kind !== 'syslog') return null;
+  const at = line.indexOf(ts.text);
+  const m = /^\s+([A-Za-z0-9][\w.-]*)(?=\s)/.exec(line.slice(at + ts.text.length, at + ts.text.length + 80));
+  return m && !LEVEL_WORDS.has(m[1]) ? m[1] : null;
+}
+
+function noteLine(state, ms, host) {
+  const r = state.lineRange;
+  if (r.start === null || ms < r.start) r.start = ms;
+  if (r.end === null || ms > r.end) r.end = ms;
+  if (!host) return;
+  const h = state.hostStats.get(host);
+  if (h) {
+    h.lines += 1;
+    if (ms > h.last) h.last = ms;
+    if (ms < h.first) h.first = ms;
+  } else if (state.hostStats.size < MAX_HOSTS_TRACKED) state.hostStats.set(host, { first: ms, last: ms, lines: 1 });
+  else state.hostsCapped = true;
 }
 
 function detectEncoding(head) {
@@ -535,16 +567,18 @@ async function scanFile(state, file, year) {
         }
         flush();
       }
+      const ts = parseTimestamp(line, year);
+      const host = ts ? hostOf(line, ts) : null;
+      if (ts) noteLine(state, ts.ms, host);
       const lv = detectLevel(line);
       const header = TRACE_HEADER_RE.test(line);
       const bareExc = !lv && EXC_START_RE.test(line);
       if (lv || header || bareExc) {
-        const ts = parseTimestamp(line, year);
         if (ts && ts.unknownZone) {
           fileStat.unknown_zone_records += 1;
           if (!fileStat.unknown_zones.includes(ts.unknownZone) && fileStat.unknown_zones.length < 5) fileStat.unknown_zones.push(ts.unknownZone);
         }
-        cur = newRecord(lv ? lv.level : 'ERROR', ts ? ts.ms : null, headlineOf(line, ts, lv), !lv, line, file);
+        cur = newRecord(lv ? lv.level : 'ERROR', ts ? ts.ms : null, headlineOf(line, ts, lv), !lv, line, file, host);
         if (header) {
           cur.pyTrace = true;
           cur.hadTrace = true;
@@ -584,12 +618,8 @@ async function scanLogs(files, options = {}) {
     if (st.isDirectory()) throw new DigestError(`--log needs a file, not a directory: ${file}`);
     await scanFile(state, file, await yearFor(file, opts.year));
   }
-  const sigs = [...state.sigs.values()].sort(
-    (a, b) => LEVEL_RANK[a.level] - LEVEL_RANK[b.level] || b.count - a.count || (a.key < b.key ? -1 : 1)
-  );
-  sigs.forEach((s, i) => {
-    s.id = `S${String(i + 1).padStart(3, '0')}`;
-  });
+  const sigs = [...state.sigs.values()];
+  analyzeSignatures(sigs, state);
   const byLevel = {};
   for (const s of sigs) byLevel[s.level] = (byLevel[s.level] ?? 0) + s.count;
   return {
@@ -629,7 +659,12 @@ function finalizeDigest(raw, correlation = null) {
   const signatures = raw.signatures.map((s) => {
     const out = {
       id: s.id,
+      rank: s.rank,
+      rank_reason: s.rank_reason,
       level: s.level,
+      class: s.class,
+      reasons: s.reasons,
+      hosts_hit: s.hosts_hit,
       message: m(s.message),
       count: s.count,
       first_seen: isoOrNull(s.first_seen_ms),
@@ -708,6 +743,7 @@ function renderMarkdown(d) {
   out.push('');
   for (const s of d.signatures) {
     out.push(`## ${s.id} [${s.level}] ${s.message}`, '');
+    out.push(`- Rank ${s.rank}: ${s.rank_reason}`);
     out.push(`- Count: ${s.count}; first seen ${s.first_seen ?? 'unknown'}; last seen ${s.last_seen ?? 'unknown'}${s.no_timestamp_count ? `; ${s.no_timestamp_count} without timestamp` : ''}`);
     if (s.source_files.length) out.push(`- Source files: ${s.source_files.join(', ')}`);
     if (s.functions.length) out.push(`- Functions: ${s.functions.join(', ')}`);

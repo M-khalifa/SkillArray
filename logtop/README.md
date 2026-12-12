@@ -31,12 +31,33 @@ Exit 0 ok, 1 runtime error (unreadable log, a directory as `--log`, not a git re
 - `totals`, `options`, `masking` (`enabled`, per-kind counts, `total`).
 - `truncation`: `max_signatures`, `max_sample_lines`, `dropped_signatures`
   (lower bound when the tracker is full), `dropped_occurrences`, `sample_lines_omitted`.
-- `signatures[]` (FATAL first, then by count): `id`, `level`, `message`
+- `signatures[]` (ranked, see Ranking): `id` (S001 = rank 1), `rank`, `rank_reason`, `class`, `reasons[]`, `hosts_hit`, `level`, `message`
   (normalised), `count`, `first_seen`, `last_seen`, `no_timestamp_count`, `sample`,
   `sample_truncated_lines`, `frames[]` (file, line, function), `source_files`,
   `functions`, `logs`, and with `--repo` `candidates[]`.
 - `candidate`: `sha`, `author_time`, `subject`, `matched_files`, `reason`.
 - `correlation` (with `--repo`): window `since`/`until`, `commits_considered`, `note`.
+
+## Ranking
+
+Signatures are ordered by these keys, in this order:
+
+1. severity: FATAL, CRITICAL, ERROR, WARN;
+2. hosts hit, more first (hosts come from syslog lines);
+3. rarity against the baseline of the same log: new since the `--baseline` run,
+   then `anomaly`, then `intermittent` / `unclassified`, then `baseline` noise;
+4. count, fewer first (rarer first inside a class);
+5. first seen, earlier first (no time last), then the signature text.
+
+`rank_reason` prints the key values, for example
+`severity ERROR; 3 hosts hit; anomaly (new, blast-radius); count 6; first seen ...`.
+Class rules use per-minute buckets over the whole log range (all timestamped lines):
+`baseline` = seen across at least 60% of the range, in 3 of 4 quarters, 4+ times.
+Otherwise reasons are `new` (first seen after the first quarter), `spike` (peak bucket
+at least max(10, 6x the median bucket)), `escalating` (last third at least 4x the first
+third), `blast-radius` (at least 3 hosts and 30% of known hosts, short span),
+`severe-short` (ERROR or worse within 25% of the range). Any reason makes it an
+`anomaly`. A log shorter than 4 minutes, or without timestamps, is `unclassified`.
 
 ## Correlation rules
 
