@@ -6,6 +6,7 @@ description: >-
   with first-run model setup, saved preferences, and changing models anytime.
   Use for cross-vendor review, Claude plus Codex review, or /cross-review.
 argument-hint: "[setup | config | reset] -- <what to review>"
+disable-model-invocation: true
 license: MIT
 compatibility: >-
   Requires Node.js 22+, a selected reviewer runtime, and a harness that can run
@@ -172,8 +173,9 @@ names (its section index gives their lines), not the whole file. In
 model-capabilities.md read only the section for each runtime you selected.
 
 `/cross-review setup` changes choices anytime; `/cross-review config` shows them.
-Natural-language requests to change either seat also enter setup. Setup, config,
-and reset do not dispatch reviewers.
+The skill starts only when named: `/cross-review` on Claude Code, `$cross-review` on Codex. It is not chosen from
+a plain request, and a request to change either seat enters setup only inside a named start. This switch
+is not a spending boundary. Setup, config, and reset do not dispatch reviewers.
 
 ## Invocation
 

@@ -72,6 +72,8 @@ also needs the [Codex CLI](https://github.com/openai/codex), installed and signe
    /pair-review adversarial -- check this design doc against the ticket
    ```
 
+   Both skills start only when you name them (`/cross-review` here, `$cross-review` on Codex). A plain request such as "please review x.js" does not start them. This is not a spending boundary: a named start can still spend what the review costs.
+
 ### Updates
 
 To get new versions automatically, turn on auto-update once: `/plugin`, Marketplaces, skillarray, Enable auto-update

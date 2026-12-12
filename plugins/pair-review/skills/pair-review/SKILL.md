@@ -7,6 +7,7 @@ description: >-
   model setup, saved preferences, and changing models anytime.
   Use for pair review, two Claude or two OpenAI reviewers, or /pair-review.
 argument-hint: "[setup | config | reset | collaborate | adversarial | none] -- <what to review>"
+disable-model-invocation: true
 license: MIT
 compatibility: >-
   Requires Node.js 22+ and a harness that can run two isolated reviewers of
@@ -178,8 +179,9 @@ also updates setup. These commands configure only; they do not launch a review.
 /pair-review [collaborate|adversarial|none] [modelA[:effort]] [modelB[:effort]] -- <task>
 ```
 
-The delimiter separates optional model selectors from task text. Natural-language
-requests work too; do not infer a model selection from a model name mentioned
+The skill starts only when named: `/pair-review` on Claude Code, `$pair-review` on Codex. It is not chosen from
+a plain request, and the switch is not a spending boundary.
+The delimiter separates optional model selectors from task text. Task text may be plain prose; do not infer a model selection from a model name mentioned
 inside the review target. Existing positional invocations remain supported when
 unambiguous; otherwise ask which part is the task.
 
