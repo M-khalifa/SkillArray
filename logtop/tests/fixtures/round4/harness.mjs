@@ -316,12 +316,12 @@ function shortFlood() {
   return `${L.join('\n')}\n`;
 }
 
-// one tick, then a day later a 5-minute flood: the day in between was not observed
+// one tick, then a day later 5 observed minutes with a flood in the last one: the day in between was not observed
 function floodAfterStray() {
   const L = [`${stamp(T0)} INFO tick`];
   for (let m = 0; m < 5; m++) {
     L.push(`${stamp(T0 + 86400000 + m * 60000)} INFO heartbeat`);
-    for (let k = 0; k < 40; k++) L.push(`${stamp(T0 + 86400000 + m * 60000 + 1000 + k * 100)} ERROR flood failure`);
+    if (m === 4) for (let k = 0; k < 40; k++) L.push(`${stamp(T0 + 86400000 + m * 60000 + 1000 + k * 100)} ERROR flood failure`);
   }
   return `${L.join('\n')}\n`;
 }

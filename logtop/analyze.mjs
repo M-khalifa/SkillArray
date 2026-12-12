@@ -28,6 +28,12 @@ const CLOCK_MIN_MS = 1000;
 const WHOLE_HOUR_TOLERANCE_MS = 2000;
 const MAX_LINE_BUCKETS = 2000000;
 const COVER_GAP_BUCKETS = 60;
+const COVER_GAP_FACTOR = 3;
+const BURST_MAX_SHARE = 0.2;
+const BURST_MIN_BASELINE_MS = 1800000;
+const PERIODIC_MIN_WINDOWS = 3;
+const PERIODIC_SPACING_RATIO = 1.5;
+const PERIODIC_DURATION_RATIO = 2;
 const SPARSE_RANGE_FACTOR = 4;
 const SPARSE_MIN_EXTRA_BUCKETS = 60;
 const MAX_IDS_LISTED = 150;
@@ -101,15 +107,16 @@ function medianWithZeros(vals, total) {
   return total % 2 ? at(mid) : (at(mid - 1) + at(mid)) / 2;
 }
 
-// Buckets that count as observed time: occupied ones plus empty ones in gaps of at most
-// COVER_GAP_BUCKETS; a longer hole between occupied buckets is not counted as quiet time.
+// Buckets that count as observed time: occupied ones plus empty ones in gaps no longer than the
+// log's own typical gap (x3, at least COVER_GAP_BUCKETS). A longer hole is not observed time: a lone
+// line a day after the rest does not make that day quiet.
 function coveredBuckets(keys) {
   if (keys.length === 0) return 0;
+  const gaps = [];
+  for (let i = 1; i < keys.length; i++) gaps.push(keys[i] - keys[i - 1]);
+  const limit = Math.max(COVER_GAP_BUCKETS + 1, COVER_GAP_FACTOR * median(gaps));
   let total = 1;
-  for (let i = 1; i < keys.length; i++) {
-    const gap = keys[i] - keys[i - 1];
-    total += Math.min(gap, COVER_GAP_BUCKETS + 1);
-  }
+  for (const gap of gaps) total += gap <= limit ? gap : 1;
   return total;
 }
 
@@ -136,6 +143,39 @@ function sumKeys(map, from, to) {
   return n;
 }
 
+// Three or more windows of similar length at regular spacing are a schedule (a nightly batch, an hourly job).
+function isPeriodic(windows) {
+  if (windows.length < PERIODIC_MIN_WINDOWS) return false;
+  const gaps = windows.slice(1).map((w, i) => w.from - windows[i].from);
+  const lens = windows.map((w) => w.to - w.from + 1);
+  const ratio = (xs) => Math.max(...xs) / Math.max(1, Math.min(...xs));
+  return ratio(gaps) <= PERIODIC_SPACING_RATIO && ratio(lens) <= PERIODIC_DURATION_RATIO;
+}
+
+// A window is a burst only against enough observed quiet time: at least BURST_MIN_BASELINE_MS outside
+// the windows, the windows no more than BURST_MAX_SHARE of observed time, and not a repeating schedule.
+function vetWindows(scan, windows) {
+  if (windows.length === 0) return windows;
+  const b = scan.buckets;
+  const winBuckets = windows.reduce((n, w) => n + w.to - w.from + 1, 0);
+  const baseline = scan.covered - winBuckets;
+  const minBase = Math.max(2, Math.ceil(BURST_MIN_BASELINE_MS / b.ms));
+  const seconds = (n) => Math.round((n * b.ms) / 1000);
+  if (isPeriodic(windows)) {
+    const gaps = windows.slice(1).map((w, i) => w.from - windows[i].from);
+    scan.burstSuppressed = { type: 'periodic-activity', windows: windows.length, period_seconds: seconds(median(gaps)) };
+    return [];
+  }
+  if (baseline < minBase) {
+    scan.burstSuppressed = {
+      type: 'insufficient-baseline', candidate_windows: windows.length, range_seconds: Math.round((scan.lineRange.end - scan.lineRange.start) / 1000),
+      observed_seconds: seconds(scan.covered), baseline_seconds: seconds(Math.max(0, baseline)), min_baseline_seconds: seconds(minBase),
+    };
+    return [];
+  }
+  return winBuckets > BURST_MAX_SHARE * scan.covered ? [] : windows;
+}
+
 // Windows where the error-record rate stands out from the typical non-empty bucket.
 function detectBursts(scan, sigs) {
   const b = scan.buckets;
@@ -150,7 +190,7 @@ function detectBursts(scan, sigs) {
     if (last && k - last.to <= BURST_GAP_BUCKETS) last.to = k;
     else windows.push({ from: k, to: k });
   }
-  const kept = windows
+  const kept = vetWindows(scan, windows)
     .map((w) => {
       let records = 0;
       for (let k = w.from; k <= w.to; k++) records += b.global.get(k)?.n ?? 0;
@@ -304,7 +344,7 @@ function analyzeSignatures(sigs, scan) {
       prior_window: { start: iso(w.priorFrom * scan.buckets.ms), end: iso(Math.min(w.start, (w.priorTo + 1) * scan.buckets.ms)) },
     };
   });
-  return { ctx, bursts, sparse };
+  return { ctx, bursts, sparse, suppressed: scan.burstSuppressed ?? null };
 }
 
 // Hosts that logged a fair amount and then stopped well before the log ended.

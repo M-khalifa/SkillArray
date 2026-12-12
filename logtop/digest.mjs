@@ -1205,12 +1205,13 @@ async function scanLogs(files, options = {}) {
     await scanFile(state, file, await yearFor(file, opts.year, state.deadline), st.size);
   }
   const sigs = [...state.sigs.values()];
-  const { bursts, sparse } = analyzeSignatures(sigs, state);
+  const { bursts, sparse, suppressed } = analyzeSignatures(sigs, state);
   return {
     opts,
     logs: state.logs,
     bursts,
     sparse,
+    suppressed,
     hostOrder: [...state.hostStats.keys()],
     hosts: { known: state.hostStats.size, capped: state.hostsCapped, quiet: quietHosts(state) },
     baseline: state.baseline,
@@ -1381,6 +1382,7 @@ function finalizeDigest(raw, correlation = null) {
     warnings.push({ type: 'signatures-capped', max_signatures: t.max_signatures, dropped_signatures: t.dropped_signatures, dropped_signatures_is_lower_bound: t.dropped_signatures_is_lower_bound, dropped_occurrences: t.dropped_occurrences });
   }
   if (raw.sparse) warnings.push({ type: 'range-sparse', ...raw.sparse });
+  if (raw.suppressed) warnings.push(raw.suppressed);
   if (raw.hosts.capped) warnings.push({ type: 'hosts-capped', max_hosts: raw.opts.maxHosts });
   if (raw.idsCapped) warnings.push({ type: 'ids-capped', max_ids: raw.opts.maxIds });
   if (raw.bucketCoarsened > 0) warnings.push({ type: 'bucket-coarsened', bucket_seconds: raw.bucketSeconds });
@@ -1432,6 +1434,8 @@ function describeWarning(w) {
     case 'invalid-date': return `${w.file}: ${w.count} lines have a date that does not exist in the inferred year (Feb 29); read without a timestamp`;
     case 'read-error': return `${w.file}: ${w.message}`;
     case 'syslog-year-inferred': return `${w.file}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;
+    case 'insufficient-baseline': return `${w.candidate_windows} burst candidate(s) not reported: ${w.baseline_seconds} s of observed quiet time, ${w.min_baseline_seconds} s needed (observed ${w.observed_seconds} s of a ${w.range_seconds} s range)`;
+    case 'periodic-activity': return `${w.windows} equally spaced error windows (about every ${w.period_seconds} s) look like a schedule, not bursts`;
     case 'range-sparse': return `time range is ${w.range_seconds} s but lines cover only ${w.covered_seconds} s`;
     case 'signatures-capped': return `cap ${w.max_signatures}; ${w.dropped_signatures}${w.dropped_signatures_is_lower_bound ? '+' : ''} signatures dropped (${w.dropped_occurrences} occurrences)`;
     case 'hosts-capped': return `host tracking stopped at ${w.max_hosts}`;
