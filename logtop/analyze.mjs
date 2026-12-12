@@ -13,6 +13,12 @@ const ESCALATE_FACTOR = 4;
 const BLAST_SHARE = 0.3;
 const BLAST_MIN_HOSTS = 3;
 const SEVERE_SHORT_SPAN = 0.25;
+const BURST_MIN_COUNT = 5;
+const BURST_FACTOR = 3;
+const BURST_GAP_BUCKETS = 2;
+const MAX_BURSTS = 20;
+const MAX_BURST_LIST = 10;
+const BURST_SIG_MIN = 3;
 const RARITY = { 'new-since-baseline': 0, anomaly: 1, intermittent: 2, unclassified: 2, baseline: 3 };
 
 function newBuckets() {
@@ -83,6 +89,49 @@ function seriesStats(sig, ctx) {
   return { q, th, timed, peak, medianAll: medianWithZeros(vals, Math.floor(ctx.range / ctx.ms) + 1) };
 }
 
+function sumKeys(map, from, to) {
+  let n = 0;
+  for (const [k, v] of map) if (k >= from && k <= to) n += v;
+  return n;
+}
+
+// Windows where the error-record rate stands out from the typical non-empty bucket.
+function detectBursts(scan, sigs) {
+  const b = scan.buckets;
+  const keys = [...b.global.keys()].sort((x, y) => x - y);
+  const thr = Math.max(BURST_MIN_COUNT, BURST_FACTOR * median([...b.global.values()].map((g) => g.n)));
+  const windows = [];
+  for (const k of keys) {
+    if (b.global.get(k).n < thr) continue;
+    const last = windows[windows.length - 1];
+    if (last && k - last.to <= BURST_GAP_BUCKETS) last.to = k;
+    else windows.push({ from: k, to: k });
+  }
+  const kept = windows
+    .map((w) => {
+      let records = 0;
+      for (let k = w.from; k <= w.to; k++) records += b.global.get(k)?.n ?? 0;
+      return { ...w, records, start: b.global.get(w.from).min, end: b.global.get(w.to).max };
+    })
+    .sort((x, y) => y.records - x.records)
+    .slice(0, MAX_BURSTS)
+    .sort((x, y) => x.start - y.start);
+  const floorKey = Math.floor(scan.lineRange.start / b.ms);
+  kept.forEach((w, i) => {
+    w.id = `B${i + 1}`;
+    w.priorFrom = Math.max(floorKey, w.from - (w.to - w.from + 1));
+    w.priorTo = w.from - 1;
+    w.perSig = [];
+    for (const sig of sigs) {
+      const during = sumKeys(sig.buckets, w.from, w.to);
+      const before = w.priorTo >= w.priorFrom ? sumKeys(sig.buckets, w.priorFrom, w.priorTo) : 0;
+      if (during || before) w.perSig.push({ sig, during, before });
+      if (during >= BURST_SIG_MIN && during * 2 >= sig.count - sig.no_timestamp_count) sig.in_burst = true;
+    }
+  });
+  return kept;
+}
+
 function classify(sig, ctx) {
   const hostsHit = sig.hosts.size;
   sig.hosts_hit = hostsHit;
@@ -104,6 +153,7 @@ function classify(sig, ctx) {
   if (st.th[0] >= 1 && st.th[2] >= ESCALATE_FACTOR * st.th[0]) r.push('escalating');
   if (hostsHit >= Math.max(BLAST_MIN_HOSTS, Math.ceil(BLAST_SHARE * ctx.totalHosts)) && span < BASELINE_SPAN) r.push('blast-radius');
   if (SEVERITY[sig.level] <= SEVERITY.ERROR && span < SEVERE_SHORT_SPAN) r.push('severe-short');
+  if (sig.in_burst) r.push('burst');
   sig.class = r.length ? 'anomaly' : 'intermittent';
 }
 
@@ -146,6 +196,7 @@ function analyzeSignatures(sigs, scan) {
     totalHosts: scan.hostStats.size,
     valid: start !== null && end - start >= MIN_RANGE_BUCKETS * scan.buckets.ms,
   };
+  const windows = ctx.valid ? detectBursts(scan, sigs) : [];
   for (const s of sigs) classify(s, ctx);
   sigs.sort(compareRank);
   sigs.forEach((s, i) => {
@@ -153,7 +204,23 @@ function analyzeSignatures(sigs, scan) {
     s.id = `S${String(i + 1).padStart(3, '0')}`;
     s.rank_reason = rankReason(s, ctx.totalHosts);
   });
-  return { ctx };
+  const iso = (ms) => new Date(ms).toISOString();
+  const bursts = windows.map((w) => {
+    const list = (pick) => w.perSig.filter(pick).sort((x, y) => y.during - x.during || y.before - x.before || x.sig.rank - y.sig.rank).slice(0, MAX_BURST_LIST);
+    const ref = (x) => ({ id: x.sig.id, before: x.before, during: x.during });
+    return {
+      id: w.id,
+      start: iso(w.start),
+      end: iso(w.end),
+      records: w.records,
+      bucket_seconds: scan.buckets.ms / 1000,
+      top_signatures: list((x) => x.during > 0).slice(0, 5).map((x) => ({ id: x.sig.id, count: x.during })),
+      rose: list((x) => x.during >= BURST_SIG_MIN && x.during >= 3 * x.before).map(ref),
+      fell_silent: list((x) => x.before >= BURST_SIG_MIN && x.during === 0).map(ref),
+      prior_window: { start: iso(w.priorFrom * scan.buckets.ms), end: iso(Math.min(w.start, (w.priorTo + 1) * scan.buckets.ms)) },
+    };
+  });
+  return { ctx, bursts };
 }
 
 export { SEVERITY, newBuckets, addToBuckets, analyzeSignatures, median, MAX_BUCKETS };

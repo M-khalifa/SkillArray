@@ -31,6 +31,8 @@ Exit 0 ok, 1 runtime error (unreadable log, a directory as `--log`, not a git re
 - `totals`, `options`, `masking` (`enabled`, per-kind counts, `total`).
 - `truncation`: `max_signatures`, `max_sample_lines`, `dropped_signatures`
   (lower bound when the tracker is full), `dropped_occurrences`, `sample_lines_omitted`.
+- `bursts[]`: `id`, `start`, `end` (first and last record), `records`, `bucket_seconds`,
+  `top_signatures`, `rose`/`fell_silent` (signature counts before vs during), `prior_window`.
 - `signatures[]` (ranked, see Ranking): `id` (S001 = rank 1), `rank`, `rank_reason`, `class`, `reasons[]`, `hosts_hit`, `level`, `message`
   (normalised), `count`, `first_seen`, `last_seen`, `no_timestamp_count`, `sample`,
   `sample_truncated_lines`, `frames[]` (file, line, function), `source_files`,
@@ -58,6 +60,17 @@ at least max(10, 6x the median bucket)), `escalating` (last third at least 4x th
 third), `blast-radius` (at least 3 hosts and 30% of known hosts, short span),
 `severe-short` (ERROR or worse within 25% of the range). Any reason makes it an
 `anomaly`. A log shorter than 4 minutes, or without timestamps, is `unclassified`.
+
+## Bursts
+
+Error records are counted per minute (buckets double in size if more than 2000 are
+occupied; `bucket_seconds` says what was used). A bucket is a burst bucket when it holds
+at least max(5, 3x the median non-empty bucket); buckets up to one empty bucket apart merge
+into one window. Each window is compared with the window of equal length just before it
+(never before the log starts): `rose` = 3+ records and at least 3x the earlier count;
+`fell_silent` = 3+ records before and none during. A signature with 3+ records in a burst,
+and at least half of its records there, gets the `burst` reason. Up to 20 bursts, largest first
+kept, listed in time order.
 
 ## Correlation rules
 

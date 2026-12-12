@@ -619,12 +619,13 @@ async function scanLogs(files, options = {}) {
     await scanFile(state, file, await yearFor(file, opts.year));
   }
   const sigs = [...state.sigs.values()];
-  analyzeSignatures(sigs, state);
+  const { bursts } = analyzeSignatures(sigs, state);
   const byLevel = {};
   for (const s of sigs) byLevel[s.level] = (byLevel[s.level] ?? 0) + s.count;
   return {
     opts,
     logs: state.logs,
+    bursts,
     signatures: sigs,
     totals: {
       lines: state.logs.reduce((n, l) => n + l.lines, 0),
@@ -706,6 +707,7 @@ function finalizeDigest(raw, correlation = null) {
     truncation: raw.truncation,
     warnings,
     masking: { enabled: raw.opts.mask, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) },
+    bursts: raw.bursts,
     signatures,
   };
   if (correlation) digest.correlation = correlation.info;
@@ -741,6 +743,14 @@ function renderMarkdown(d) {
     out.push(`- Git window: ${c.since ?? 'open'} to ${c.until ?? 'open'}, ${c.commits_considered} commits${c.note ? ` (${c.note})` : ''}`);
   }
   out.push('');
+  if (d.bursts.length) {
+    out.push('## Bursts', '');
+    for (const b of d.bursts) {
+      const fmt = (list) => list.map((x) => `${x.id} ${x.before}->${x.during}`).join(', ') || 'none';
+      out.push(`- ${b.id} ${b.start} to ${b.end}: ${b.records} records; top ${b.top_signatures.map((x) => `${x.id} (${x.count})`).join(', ')}; rose ${fmt(b.rose)}; fell silent ${fmt(b.fell_silent)}`);
+    }
+    out.push('');
+  }
   for (const s of d.signatures) {
     out.push(`## ${s.id} [${s.level}] ${s.message}`, '');
     out.push(`- Rank ${s.rank}: ${s.rank_reason}`);
