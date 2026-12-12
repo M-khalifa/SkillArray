@@ -1708,6 +1708,38 @@ function ownFileActions(text, seat) {
   return { actions, sections: sections.length };
 }
 
+const REBUTTAL_FIELD_RE = /^(?:Severity|Basis|Evidence strength|Evidence|Suggested fix|Trigger|Pre-existing|Same shape elsewhere|Claim|Action):/;
+
+// Each seat's first CONCEDE/DISPUTE entry per claim in the owner's file, with its Evidence field text (fenced lines included).
+function rebuttalEvidence(text, owner) {
+  const out = [];
+  const { lines } = parseFenceLines(text ?? '');
+  for (const s of rebuttalSections(lines).filter((sec) => sec.of === owner)) {
+    const entries = parseRebuttalEntries(lines, owner, s.start, s.end);
+    const seen = new Set();
+    entries.forEach((e, n) => {
+      if (seen.has(e.id) || (e.action !== 'CONCEDE' && e.action !== 'DISPUTE')) return;
+      seen.add(e.id);
+      const last = Math.min(entries[n + 1]?.line ?? Infinity, s.end + 1, lines.length + 1);
+      const evidence = [];
+      let inEvidence = false;
+      let closed = false;
+      for (let i = e.line; i < last; i += 1) {
+        const { text: line, inFence, isOpen, isClose } = lines[i - 1];
+        if (closed && line.trim() !== '') {
+          closed = false;
+          if (!isOpen) inEvidence = false;
+        }
+        if (inEvidence && isClose) closed = true;
+        if (!inFence && REBUTTAL_FIELD_RE.test(line)) inEvidence = /^Evidence:/.test(line);
+        if (inEvidence) evidence.push(line);
+      }
+      out.push({ claim: e.id, rebutter: s.rebutter, action: e.action, evidence: evidence.join('\n') });
+    });
+  }
+  return out;
+}
+
 // The peer's Action line decides the response; a claim with no CONCEDE/DISPUTE entry is unaddressed. Ids are already A<n>/B<n>.
 function assertResponseMatchesAction(findingId, pr, actions) {
   const action = actions.get(pr.claim) ?? null;
@@ -3181,6 +3213,7 @@ export {
   validateProblems,
   falsificationBreakdown,
   parseRebuttalEntries,
+  rebuttalEvidence,
   parseFenceLines,
   splitLineSpans,
   spliceText,

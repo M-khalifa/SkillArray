@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   expandTagRange, parseArgs, isBlocker, shortTitle, compactTokens, seatCostRow, perCallNewInput, costTableLines, packetCriteria, criteriaGroup, buildCriteria, notesSections,
   parseOutcome, packetTicketMap, noteKinds, findingStatus, costNote, parseVerdict, buildTickets, groupFindings, renderChat, buildReport, renderText, renderMarkdown, renderHtml, loadRun, headingTags, outcomeOf, diffHunks, whereInChange,
-  notCheckedLine, unopenedWebConcedes, selectOpenFindings,
+  notCheckedLine, unopenedWebConcedes, selectOpenFindings, renderSarif, citations, newCitations,
 } from '../build-report.mjs';
 
 // The step in-process, as the script was run: env holds the variables set (or, undefined, removed) for the call.
@@ -1814,6 +1814,32 @@ test('a seat switch is one minor note naming the models, their effort and the re
   assert.ok(!buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST }).caveats.some((c) => /switched/.test(c)));
 });
 
+test('the flip caveat is minor, appears in chat Notes, absent when none', () => {
+  const flips = { concede: 3, without_new_evidence: ['B1', 'B3'] };
+  const report = buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, exchange: { ...MANIFEST.exchange, flips } } });
+  const text = 'Seat A conceded B1, B3 without citing new evidence: a concession with no new file:line, command or link may be agreement, not a checked fact. The auditor still re-checked them.';
+  assert.ok(report.caveats.includes(text), report.caveats.join('\n'));
+  assert.deepEqual(report.minorCaveats.filter((c) => c.label === 'concession without new evidence').map((c) => c.text), [text]);
+  assert.ok(!renderChat(report).includes(`> Caveat: ${text}`), 'a minor note is folded in the short chat');
+  assert.match(renderChat(report), /minor note/);
+  assert.ok(chatAll(report).includes(`> Caveat: ${text}`));
+  assert.ok(renderMarkdown(report).includes(text));
+  const none = buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, exchange: { ...MANIFEST.exchange, flips: { concede: 2, without_new_evidence: [] } } } });
+  assert.ok(!none.caveats.some((c) => /without citing new evidence/.test(c)));
+});
+
+test('a manifest with no flips key prints nothing new', () => {
+  const report = buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST });
+  assert.ok(!report.caveats.some((c) => /without citing new evidence/.test(c)));
+});
+
+test('citations: file:line, links and spaced or pathed backtick spans count; bare tags and a repeated claim citation do not', () => {
+  assert.deepEqual(citations('at src/a.py:3, see https://x.test/p. Ran `node b.mjs --x` and `HIGH` and `foo`'), {
+    locations: ['src/a.py:3'], links: ['https://x.test/p'], commands: ['node b.mjs --x'],
+  });
+  assert.deepEqual(newCitations('src/a.py:3 and `NODE b.mjs  --x` and src/z.py:1', 'src/a.py:3 ran `node b.mjs --x`'), { locations: ['src/z.py:1'], links: [], commands: [] });
+});
+
 test('a seat switch with a missing route names an unknown model, never undefined', () => {
   const caveats = (sw) => buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, seat_switches: [sw] } }).caveats.filter((c) => /switched/.test(c));
   const noFrom = caveats({ role: 'A', from: null, to: { model: 'm' } });
@@ -2868,4 +2894,141 @@ test('S2-7: the auditor priority (1-3) is kept and shown in the Markdown report;
   const md = renderMarkdown(report);
   assert.match(md, /^ {2}Priority: 1 \(fix before the next release; the auditor's\)$/m);
   assert.equal((md.match(/Priority:/g) ?? []).length, 1);
+});
+
+// ---- SARIF export ----
+
+const sarifOf = (findings, { manifest = MANIFEST, targetDir = null, generator } = {}) => {
+  const findingsDoc = { findings };
+  const report = buildReport({ findingsDoc, manifest, packetText: '', seatTexts: {} });
+  return renderSarif({ report, findingsDoc, targetDir, ...(generator ? { generator } : {}) });
+};
+
+test('sarif has version 2.1.0, one run, driver name and version', () => {
+  const log = sarifOf([finding({ id: 'F1', title: 'T one.', evidence: ['src/a.js:12 shows it'] })]);
+  assert.equal(log.version, '2.1.0');
+  assert.match(log.$schema, /^https:\/\/.*sarif-schema-2\.1\.0\.json$/);
+  assert.equal(log.runs.length, 1);
+  assert.match(log.runs[0].tool.driver.name, /review/);
+  assert.match(log.runs[0].tool.driver.version, /^\d+\.\d+\.\d+$/);
+  assert.match(log.runs[0].tool.driver.informationUri, /^https:\/\//);
+});
+
+test('sarif severity maps CRITICAL/HIGH to error, MEDIUM to warning, LOW to note', () => {
+  const log = sarifOf(['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].map((severity, i) => finding({ id: `F${i + 1}`, severity })));
+  assert.deepEqual(log.runs[0].results.map((r) => r.level), ['error', 'error', 'warning', 'note']);
+});
+
+test('sarif ruleId is <skill>/<basis> and every used rule is declared in driver.rules', () => {
+  const generator = { skill: 'pair-review', version: '1.0.0', url: 'https://example.test' };
+  const log = sarifOf([finding({ id: 'F1', basis: 'EXECUTED' }), finding({ id: 'F2', basis: 'INFERENCE' }), finding({ id: 'F3', basis: 'odd' })], { generator });
+  const ids = log.runs[0].results.map((r) => r.ruleId);
+  assert.deepEqual(ids, ['pair-review/EXECUTED', 'pair-review/INFERENCE', 'pair-review/UNKNOWN']);
+  const declared = log.runs[0].tool.driver.rules.map((r) => r.id);
+  for (const id of ids) assert.ok(declared.includes(id), id);
+  assert.ok(ids.every((id) => id.startsWith('pair-review/')));
+  assert.equal(log.runs[0].tool.driver.name, 'pair-review');
+});
+
+test('sarif file:line evidence becomes a relative location under %SRCROOT%; outside and snapshot paths stay in properties', () => {
+  const targetDir = path.join(os.tmpdir(), 'sarif-target');
+  const inside = path.join(targetDir, 'src', 'b.js');
+  const outside = path.join(os.tmpdir(), 'elsewhere', 'c.js');
+  const log = sarifOf([finding({ id: 'F1', evidence: [`./src/a.js:12 and ${inside}:7`, `${outside}:3 REVIEW/head/src/a.js:9 see http://host:8080/x.js:5`] })], { targetDir });
+  const [r] = log.runs[0].results;
+  assert.deepEqual(r.locations.map((l) => [l.physicalLocation.artifactLocation.uri, l.physicalLocation.artifactLocation.uriBaseId, l.physicalLocation.region.startLine]),
+    [['src/a.js', '%SRCROOT%', 12], ['src/b.js', '%SRCROOT%', 7]]);
+  assert.deepEqual(r.properties.evidenceLocations, [`${outside}:3`, 'REVIEW/head/src/a.js:9']);
+  assert.ok(!JSON.stringify(r).includes('host:8080'), 'a URL host:port is not a location');
+});
+
+test('sarif keeps at most 3 distinct locations', () => {
+  const log = sarifOf([finding({ id: 'F1', evidence: ['a.js:1 a.js:1 b.js:2 c.js:3 d.js:4'] })]);
+  assert.equal(log.runs[0].results[0].locations.length, 3);
+});
+
+test('sarif: a finding with no parseable location has no locations key', () => {
+  const [r] = sarifOf([finding({ id: 'F1', evidence: ['ran the test, it failed'] })]).runs[0].results;
+  assert.equal(Object.hasOwn(r, 'locations'), false);
+});
+
+test('sarif leaves out settled-refuted, dropped-speculative and author-withdrawn findings', () => {
+  const findingsDoc = { findings: [finding({ id: 'F1' }), finding({ id: 'F2', final_state: 'settled-refuted' }), finding({ id: 'F3', final_state: 'dropped-speculative' }), finding({ id: 'F4', severity: 'LOW' })] };
+  const report = buildReport({ findingsDoc, manifest: MANIFEST, packetText: '', seatTexts: {}, notesText: lines('## Finding status', 'F4: wrong - not a bug') });
+  const log = renderSarif({ report, findingsDoc });
+  assert.deepEqual(log.runs[0].results.map((r) => r.properties.findingId), ['F1']);
+});
+
+test('sarif: an INCOMPLETE report gives executionSuccessful false and the caveats as notifications; COMPLETE gives true', () => {
+  const bad = sarifOf([finding({ id: 'F1' })], { manifest: { ...MANIFEST, status: 'failed' } });
+  const inv = bad.runs[0].invocations[0];
+  assert.equal(inv.executionSuccessful, false);
+  assert.ok(inv.toolExecutionNotifications.length > 0);
+  assert.ok(inv.toolExecutionNotifications.every((n) => n.level === 'warning' && typeof n.message.text === 'string'));
+  assert.equal(sarifOf([finding({ id: 'F1' })]).runs[0].invocations[0].executionSuccessful, true);
+});
+
+test('sarif partialFingerprints are equal for the same input and differ when the path differs', () => {
+  const fp = (evidence) => sarifOf([finding({ id: 'F1', title: 'Same title.', evidence })]).runs[0].results[0].partialFingerprints['skillarrayFinding/v1'];
+  assert.equal(fp(['a.js:1']), fp(['a.js:1']));
+  assert.equal(fp(['a.js:1']), fp(['a.js:99']), 'the line number is not part of the print');
+  assert.notEqual(fp(['a.js:1']), fp(['b.js:1']));
+  assert.match(fp(['a.js:1']), /^[0-9a-f]{64}$/);
+});
+
+test('sarif strips control characters from titles, fixes and evidence', () => {
+  const log = sarifOf([finding({ id: 'F1', title: `Bad\u001b[31m title.`, recommended_fix: 'Fix\u0007 it', evidence: ['x\u001b.js:4'] })]);
+  assert.doesNotMatch(JSON.stringify(log), /\\u001b|\\u0007|\u001b|\u0007/);
+});
+
+test('sarif message holds the title and the fix, clipped to 1000 characters', () => {
+  const [r] = sarifOf([finding({ id: 'F1', title: 'Short title.', recommended_fix: 'x'.repeat(2000) })]).runs[0].results;
+  assert.match(r.message.text, /^Short title\. Fix: x+$/);
+  assert.equal(r.message.text.length, 1000);
+});
+
+test('CLI: --sarif writes the log from run.json targetDir; without findings.json it is refused; --json and --html bytes do not change', async (t) => {
+  const dir = await makeRun(t);
+  const target = await fs.mkdtemp(path.join(os.tmpdir(), 'sarif-cli-'));
+  t.after(() => fs.rm(target, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, 'phase3', 'findings.json'), JSON.stringify({ findings: [finding({ severity: 'HIGH', evidence: [`${path.join(target, 'src', 'a.js')}:5`] })] }));
+  await fs.writeFile(path.join(dir, 'run.json'), JSON.stringify({ targetDir: target }));
+  const json = path.join(dir, 'r.json');
+  const html = path.join(dir, 'r.html');
+  const sarif = path.join(dir, 'out', 'r.sarif');
+  assert.equal((await runCli(['--run-dir', dir, '--json', json, '--html', html])).status, 0);
+  const [jsonBefore, htmlBefore] = [await fs.readFile(json), await fs.readFile(html)];
+  const r = await runCli(['--run-dir', dir, '--json', json, '--html', html, '--sarif', sarif]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(await fs.readFile(json), jsonBefore);
+  assert.deepEqual(await fs.readFile(html), htmlBefore);
+  const log = JSON.parse(await fs.readFile(sarif, 'utf8'));
+  assert.equal(log.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, 'src/a.js');
+  await fs.rm(path.join(dir, 'phase3', 'findings.json'));
+  await fs.rm(sarif);
+  const refused = await runCli(['--run-dir', dir, '--sarif', sarif]);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /--sarif needs phase3\/findings\.json/);
+  assert.equal(existsSync(sarif), false);
+});
+
+test('sarif is written before stdout is produced', async (t) => {
+  const dir = await makeRun(t);
+  const sarif = path.join(dir, 'r.sarif');
+  const { runStep } = await import('../build-report.mjs');
+  const r = await runStep(['--run-dir', dir, '--sarif', sarif, '--color', 'never']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(r.stdout.length > 0);
+  assert.equal(JSON.parse(await fs.readFile(sarif, 'utf8')).version, '2.1.0');
+});
+
+test('parseArgs: --sarif takes a value', () => {
+  assert.equal(parseArgs(['--run-dir', 'x', '--sarif', 'r.sarif']).sarif, 'r.sarif');
+  assert.throws(() => parseArgs(['--run-dir', 'x', '--sarif']), /--sarif requires a value/);
+});
+
+test('sarif: a line 0 is not a location', () => {
+  const [r] = sarifOf([finding({ id: 'F1', evidence: ['a.js:0'] })]).runs[0].results;
+  assert.equal(Object.hasOwn(r, 'locations'), false);
+  assert.deepEqual(r.properties.evidenceLocations, ['a.js:0']);
 });

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 - Unreleased
+
+- `review-config seats --preset quick|standard|deep` sets seat effort and deep verify for one run; anything you set yourself is kept.
+- `phase1 --start` prints a token forecast from earlier runs of the same repository and models; new `--max-tokens` refuses to start above it.
+- Phase 2 writes `phase2/flip-log.json` (each CONCEDE and whether it cites new evidence); the manifest copies `exchange.flips` and the report notes a concession without new evidence.
+- `review-run report --sarif <file>` writes the audited findings as SARIF 2.1.0 for CI.
+
 ## 1.2.4 - 2026-12-11
 
 - New `review-run switch-seat` moves a seat to another model when its provider hits a limit; new `--limit-passed` tells a waiting run the limit is over.

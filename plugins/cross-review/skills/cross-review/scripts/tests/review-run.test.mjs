@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 
 import { readRunDescriptor, writeRunDescriptor, rewriteRunDescriptor } from '../run-descriptor.mjs';
 import { seatScratchName } from '../build-brief.mjs';
-import { parseArgs, run as runInProcess, clockLine, seatDepth, shallowSeatNote, execFailureCount, formatElapsed, quietFor, seatStatusLines, otherPendingSeats, warnExtraRepos, failureDetail, tail, print, endedBadlyNow } from '../review-run.mjs';
+import { parseArgs, run as runInProcess, clockLine, seatDepth, shallowSeatNote, execFailureCount, formatElapsed, quietFor, seatStatusLines, otherPendingSeats, warnExtraRepos, failureDetail, tail, print, endedBadlyNow, widerRunsRoot } from '../review-run.mjs';
 import { computeSnapshotHash, readReviewRules, runFolderInRepo } from '../preflight.mjs';
 import { runStep as relabelStep } from '../blind-relabel.mjs';
 import { evaluateSupport } from '../host-support.mjs';
@@ -5516,4 +5516,81 @@ test('hardening F5: finishing an interrupted seat A switch still names an audito
   assert.equal(r.code, 0, r.out + r.err);
   assert.ok(r.lines.some((l) => /^finished the switch of seat A to fable/.test(l)), r.out);
   assert.ok(r.lines.some((l) => /^warning: the auditor still runs model-A, the model seat A ran before; /.test(l)), r.out);
+});
+
+// An earlier finished run of the same target and models, 395 tokens in all, under the run's parent folder.
+async function addHistoryRun(s, name = 'earlier') {
+  const dir = path.join(s.base, name);
+  const usage = (input, output) => ({ input_tokens: input, cached_input_tokens: 0, output_tokens: output });
+  await fs.mkdir(dir);
+  await fs.writeFile(path.join(dir, 'run.json'), JSON.stringify({ targetDir: s.target }));
+  await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify({
+    reviewers: [{ role: 'A', provider: 'anthropic', model_resolved: 'model-A', usage: usage(100, 50) }, { role: 'B', provider: 'openai', model_resolved: 'gpt-5.5', usage: usage(200, 30) }],
+    actors: [{ role: 'auditor', provider: 'openai', usage: usage(10, 5) }],
+  }));
+}
+
+test('phase1 --start prints the forecast, writes estimate.json and keeps it out of manifest.json', async (t) => {
+  const s = await setup(t);
+  await addHistoryRun(s);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-tokens', '1000');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(r.lines.filter((l) => l.startsWith('forecast: about 395 new input + output tokens')).length, 1, r.out);
+  const estimate = JSON.parse(await fs.readFile(path.join(s.run, 'estimate.json'), 'utf8'));
+  assert.deepEqual({ forecast_tokens: estimate.forecast_tokens, runs: estimate.runs, cap: estimate.cap }, { forecast_tokens: 395, runs: 1, cap: 1000 });
+  assert.equal(await fs.access(path.join(s.run, 'manifest.json')).then(() => true, () => false), false);
+});
+
+test('phase1 --start over the cap refuses and starts no seat', async (t) => {
+  const s = await setup(t);
+  await addHistoryRun(s);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-tokens', '300');
+  assert.equal(r.code, 1);
+  assert.ok(r.lines.some((l) => /refused: forecast 395 tokens is above --max-tokens 300 \(nothing was started\)\./.test(l)), r.out);
+  assert.match(r.lines.at(-1), /^next: run: review-run phase1 --run-dir .* --start --max-tokens <higher>, or review a smaller target/);
+  assert.deepEqual(await s.calls(), []);
+  assert.equal(await fs.access(path.join(s.run, 'phase1', 'seat-A', 'result.json')).then(() => true, () => false), false);
+});
+
+test('phase1 --start with --max-tokens and no history refuses; without it the forecast is none', async (t) => {
+  const s = await setup(t);
+  const refused = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-tokens', '5000');
+  assert.equal(refused.code, 1);
+  assert.ok(refused.lines.some((l) => /refused: --max-tokens needs an earlier run to forecast from, and none was found under /.test(l)), refused.out);
+  assert.match(refused.lines.at(-1), /^next: run: review-run phase1 --run-dir .* --start --runs-root <folder with earlier runs>, or run without --max-tokens$/);
+  assert.deepEqual(await s.calls(), []);
+  const plain = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(plain.code, 0, plain.out + plain.err);
+  assert.ok(plain.lines.some((l) => l.startsWith('forecast: none.') && !l.includes('$')), plain.out);
+});
+
+test('phase1 --start again with every seat started prints no forecast and does not refuse', async (t) => {
+  const s = await setup(t);
+  await addHistoryRun(s);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const again = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-tokens', '1');
+  assert.equal(again.code, 0, again.out + again.err);
+  assert.equal(again.lines.some((l) => l.startsWith('forecast:')), false, again.out);
+  assert.equal(again.lines.filter((l) => /already started/.test(l)).length, 2);
+});
+
+test('--max-tokens and --runs-root are accepted by phase1 --start only', async (t) => {
+  assert.equal(parseArgs(['phase1', '--run-dir', 'r', '--start', '--max-tokens', '12', '--runs-root', 'x']).maxTokens, 12);
+  assert.throws(() => parseArgs(['phase1', '--run-dir', 'r', '--start', '--max-tokens', '0']), /whole number of tokens/);
+  assert.throws(() => parseArgs(['phase1', '--run-dir', 'r', '--start', '--max-tokens', '1.5']), /whole number of tokens/);
+  assert.throws(() => parseArgs(['phase1', '--run-dir', 'r', '--wait', '--max-tokens', '5']), /only accepted by phase1 --start/);
+  assert.throws(() => parseArgs(['phase2', '--run-dir', 'r', '--start', '--max-tokens', '5']), /only accepted by phase1 --start/);
+  assert.throws(() => parseArgs(['audit', '--run-dir', 'r', '--prepare', '--runs-root', 'x']), /only accepted by phase1 --start/);
+  const s = await setup(t);
+  const r = await s.rr('phase2', '--run-dir', s.run, '--start', '--max-tokens', '5');
+  assert.equal(r.code, 2);
+  assert.match(r.err, /--max-tokens is only accepted by phase1 --start/);
+});
+
+test('the default forecast root also looks one folder up, never at a drive root, the home folder or the temp folder', () => {
+  const runs = path.join(os.tmpdir(), 'x', 'runs');
+  assert.equal(widerRunsRoot(path.join(runs, '2026-12-11_topic'), { home: path.join(os.tmpdir(), 'home'), tmp: path.join(os.tmpdir(), 'tmp') }), runs);
+  assert.equal(widerRunsRoot(path.join(os.tmpdir(), 'a'), { home: path.join(os.tmpdir(), 'home'), tmp: os.tmpdir() }), null);
+  assert.equal(widerRunsRoot(path.join(os.homedir(), 'topic'), { home: os.homedir(), tmp: os.tmpdir() }), null);
+  assert.equal(widerRunsRoot(path.join(path.parse(process.cwd()).root, 'topic')), null);
 });

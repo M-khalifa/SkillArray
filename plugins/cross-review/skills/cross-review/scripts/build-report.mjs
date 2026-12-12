@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import { parseFenceLines, splitLineSpans } from './blind-relabel.mjs';
 import { parseSeatFile, stripCtl } from './seat-file.mjs';
-import { compareVersions } from './path-utils.mjs';
+import { compareVersions, isInsidePath } from './path-utils.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
 import { isCodeProfile, packetProfile } from './preflight.mjs';
 
@@ -47,7 +47,7 @@ const overlapText = (o) => `seat A only ${o.aOnly}, seat B only ${o.bOnly}, both
 const SEV_KEY = { CRITICAL: 'critical', HIGH: 'high', MEDIUM: 'medium', LOW: 'low' };
 
 export function parseArgs(argv) {
-  const args = { runDir: null, notes: null, color: 'auto', format: 'text', all: false, out: null, json: null, html: null, changeDiffs: [] };
+  const args = { runDir: null, notes: null, color: 'auto', format: 'text', all: false, out: null, json: null, html: null, sarif: null, changeDiffs: [] };
   for (let i = 0; i < argv.length; i += 1) {
     const tok = argv[i];
     const value = () => {
@@ -67,6 +67,7 @@ export function parseArgs(argv) {
     else if (tok === '--out') args.out = value();
     else if (tok === '--json') args.json = value();
     else if (tok === '--html') args.html = value();
+    else if (tok === '--sarif') args.sarif = value();
     else if (tok === '--change-diff') args.changeDiffs.push(value());
     else throw new ReportError(`unrecognized argument: ${tok}`);
   }
@@ -633,6 +634,29 @@ export function evidenceLocations(entries) {
   return out;
 }
 
+// What an Evidence text points at: file:line locations, links, and backticked spans with a space or path separator (a bare tag is not one).
+export function citations(text) {
+  const t = String(text ?? '');
+  return {
+    locations: evidenceLocations([t]),
+    links: [...t.matchAll(/https?:\/\/\S+/g)].map((m) => m[0].replace(/[.,;:)\]>]+$/, '')),
+    commands: [...t.matchAll(/`([^`\n]+)`/g)].map((m) => m[1]).filter((s) => /[\s\\/]/.test(s)),
+  };
+}
+
+const citationKey = (s) => s.replace(/`/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+// The citations in a rebuttal's Evidence that the claim's own Evidence does not already contain.
+export function newCitations(rebuttalEvidence, claimEvidence) {
+  const own = citations(claimEvidence);
+  const out = {};
+  for (const [kind, list] of Object.entries(citations(rebuttalEvidence))) {
+    const known = new Set(own[kind].map(citationKey));
+    out[kind] = [...new Set(list.map(citationKey))].filter((k) => !known.has(k));
+  }
+  return out;
+}
+
 // A path from a diff header: git quotes names with unusual characters as "a/dir/caf\303\251.md"; plain diff -u adds a tab
 // and a time stamp.
 export function diffPath(raw) {
@@ -834,7 +858,7 @@ const evidenceText = (f) => (Array.isArray(f.evidence) ? f.evidence.join('\n') :
 
 // Caveats on how far the report's results were checked: web citations, skipped checks, pass lines with no evidence,
 // executed findings the auditor only read, and web-backed claims conceded unopened.
-function certaintyCaveats({ findingsDoc, withdrawnIds, seatTexts, checksBySeat, criteria, rebuttalTexts, lightAudit = false }) {
+function certaintyCaveats({ findingsDoc, withdrawnIds, seatTexts, checksBySeat, criteria, rebuttalTexts, flips = null, lightAudit = false }) {
   const out = [];
   const minors = [];
   const minor = (text, label, extra = {}) => {
@@ -883,12 +907,42 @@ function certaintyCaveats({ findingsDoc, withdrawnIds, seatTexts, checksBySeat, 
   for (const [seat, n] of Object.entries(unopenedWebConcedes(rebuttalTexts)).sort()) {
     out.push(`Seat ${seat} accepted ${n} web-backed finding${n === 1 ? '' : 's'} without opening the source`);
   }
+  // A claim ID's letter is its owner; the other seat made the concession.
+  const flipped = {};
+  for (const id of Array.isArray(flips?.without_new_evidence) ? flips.without_new_evidence : []) {
+    const seat = String(id).startsWith('A') ? 'B' : 'A';
+    (flipped[seat] ??= []).push(id);
+  }
+  for (const [seat, ids] of Object.entries(flipped).sort()) {
+    minor(`Seat ${seat} conceded ${ids.join(', ')} without citing new evidence: a concession with no new file:line, command or link may be agreement, not a checked fact. The auditor still re-checked ${ids.length === 1 ? 'it' : 'them'}.`, 'concession without new evidence');
+  }
   return { caveats: out, minors };
 }
 
 // Model and target text reaches the terminal in every renderer: drop control characters from every string in the report.
 const cleanText = (v) => (typeof v === 'string' ? stripCtl(v) : Array.isArray(v) ? v.map(cleanText)
   : v !== null && typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, cleanText(x)])) : v);
+
+// One cost row per seat, auditor and orchestrator, from the manifest.
+export function costRowsOf(m) {
+  // A CLI seat whose usage sits in seat_usage keeps its count on its reviewers[] or actors[] entry.
+  const entryCommands = (role) => [...(m.reviewers ?? []), ...(m.actors ?? [])].find((x) => x?.role === role)?.commands;
+  const cost = Object.entries(m.seat_usage ?? {}).map(([name, u]) => withCommands(seatCostRow(name === 'auditor' || name === 'orchestrator' ? name : `seat ${name}`, u), u?.commands ?? entryCommands(name)));
+  for (const a of m.actors ?? []) {
+    if (a?.usage && a.role && !(m.seat_usage && a.role in m.seat_usage)) cost.push(withCommands(seatCostRow(a.role, a.usage, { anthropic: separateCache(a.usage, a.provider, a.model_resolved ?? a.model_requested) }), a.commands));
+  }
+  for (const r of m.reviewers ?? []) {
+    if (r.usage && !(m.seat_usage && r.role in m.seat_usage)) {
+      const separate = separateCache(r.usage, r.provider, r.model_resolved ?? r.model_requested);
+      const row = withCommands(seatCostRow(`seat ${r.role}`, r.usage, { anthropic: separate }), r.commands);
+      if (Array.isArray(r.usage_per_call) && r.usage_per_call.length > 1) row.perCall = perCallNewInput(r.usage_per_call, separate);
+      cost.push(row);
+    }
+  }
+  const costRank = (seat) => (seat.startsWith('seat ') ? 0 : seat === 'auditor' ? 1 : seat === 'orchestrator' ? 3 : 2);
+  cost.sort((a, b) => costRank(a.seat) - costRank(b.seat) || a.seat.localeCompare(b.seat));
+  return cost;
+}
 
 export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts = {}, notesText = '', files = {}, timing = null, changeDiffs = [], briefText = null, staleManifest = false, rebuttalTexts = null, update = null }) {
   if (!findingsDoc || !Array.isArray(findingsDoc.findings)) throw new ReportError('findings.json has no "findings" array');
@@ -1072,25 +1126,10 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
   const fixWorded = (criteria?.rows ?? []).filter((r) => r.fixWorded && r.status !== 'not-verified').map((r) => r.tag);
   if (fixWorded.length > 0) minor(`${fixWorded.join(', ')} ${fixWorded.length > 1 ? 'were' : 'was'} worded "Confirm it is fixed" in a run whose seats were not told what CONFIRMED means (a 1.1.0 run), so a seat's CONFIRMED there meant fixed: the report shows ${fixWorded.length > 1 ? 'their' : 'its'} outcomes flipped, and REFUTED means the defect is gone.`, '1.1.0 wording');
   if (criteria?.silentSeats.length > 0) minor(`${criteria.silentSeats.map((x) => `Seat ${x}`).join(', ')} wrote checks but named no criterion or hypothesis tag, so the criteria and hypotheses counts reflect only the seat(s) that did.`, 'untagged seat checks');
-  const certainty = certaintyCaveats({ findingsDoc, withdrawnIds, seatTexts, checksBySeat, criteria, rebuttalTexts: rebuttalTexts ?? seatTexts, lightAudit: depth === 'light' });
+  const certainty = certaintyCaveats({ findingsDoc, withdrawnIds, seatTexts, checksBySeat, criteria, rebuttalTexts: rebuttalTexts ?? seatTexts, flips: m.exchange?.flips, lightAudit: depth === 'light' });
   caveats.push(...certainty.caveats);
   minorCaveats.push(...certainty.minors);
-  // A CLI seat whose usage sits in seat_usage keeps its count on its reviewers[] or actors[] entry.
-  const entryCommands = (role) => [...(m.reviewers ?? []), ...(m.actors ?? [])].find((x) => x?.role === role)?.commands;
-  const cost = Object.entries(m.seat_usage ?? {}).map(([name, u]) => withCommands(seatCostRow(name === 'auditor' || name === 'orchestrator' ? name : `seat ${name}`, u), u?.commands ?? entryCommands(name)));
-  for (const a of m.actors ?? []) {
-    if (a?.usage && a.role && !(m.seat_usage && a.role in m.seat_usage)) cost.push(withCommands(seatCostRow(a.role, a.usage, { anthropic: separateCache(a.usage, a.provider, a.model_resolved ?? a.model_requested) }), a.commands));
-  }
-  for (const r of m.reviewers ?? []) {
-    if (r.usage && !(m.seat_usage && r.role in m.seat_usage)) {
-      const separate = separateCache(r.usage, r.provider, r.model_resolved ?? r.model_requested);
-      const row = withCommands(seatCostRow(`seat ${r.role}`, r.usage, { anthropic: separate }), r.commands);
-      if (Array.isArray(r.usage_per_call) && r.usage_per_call.length > 1) row.perCall = perCallNewInput(r.usage_per_call, separate);
-      cost.push(row);
-    }
-  }
-  const costRank = (seat) => (seat.startsWith('seat ') ? 0 : seat === 'auditor' ? 1 : seat === 'orchestrator' ? 3 : 2);
-  cost.sort((a, b) => costRank(a.seat) - costRank(b.seat) || a.seat.localeCompare(b.seat));
+  const cost = costRowsOf(m);
   // "F3: wontfix: ..." looks like an outcome word but is not one; say so instead of reading it as free text silently.
   for (const [id, status] of statusById) {
     // A line that starts with a link ("https://dev.azure.com/...") is not a mistyped outcome word.
@@ -1848,11 +1887,84 @@ export async function loadRun(runDir, notesPath = null, changeDiffPaths = []) {
   return report;
 }
 
+const SARIF_SCHEMA = 'https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json';
+const SARIF_BASES = ['EXECUTED', 'STATIC_TRACE', 'SOURCE_CITATION', 'INFERENCE'];
+const SARIF_LEVEL = { CRITICAL: 'error', HIGH: 'error', MEDIUM: 'warning', LOW: 'note' };
+
+// A file:line from evidence as a path under targetDir, or null for a path outside it, a snapshot copy or a line 0.
+function sarifLocation(loc, targetDir) {
+  const m = /^(.*):(\d+)$/.exec(loc);
+  const line = Number(m[2]);
+  if (line < 1) return null;
+  let rel = m[1];
+  if (path.isAbsolute(rel) || /^[A-Za-z]:[\\/]/.test(rel)) {
+    if (!targetDir || !isInsidePath(rel, targetDir)) return null;
+    rel = path.relative(targetDir, rel);
+  }
+  rel = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (rel === '' || rel.startsWith('../') || rel.startsWith('REVIEW/')) return null;
+  return { uri: rel, line };
+}
+
+// The audited findings that still stand, as a SARIF 2.1.0 log (a plain object).
+export function renderSarif({ report, findingsDoc, targetDir = null, generator = generatorInfo() }) {
+  const prefix = String(generator.skill).replace(/\s+/g, '-');
+  const rawById = new Map(findingsDoc.findings.map((f) => [f.id, f]));
+  const used = new Set(SARIF_BASES);
+  const results = [];
+  for (const f of report.findings) {
+    if (WITHDRAWN_STATES.includes(f.state) || f.authorWithdrawn) continue;
+    const raw = rawById.get(f.id) ?? {};
+    const basis = SARIF_BASES.includes(f.basis) ? f.basis : 'UNKNOWN';
+    used.add(basis);
+    const ruleId = `${prefix}/${basis}`;
+    const evidence = (Array.isArray(raw.evidence) ? raw.evidence : []).map((e) => stripCtl(String(e)));
+    const locations = [];
+    const outside = [];
+    for (const loc of [...new Set(evidenceLocations(evidence))]) {
+      const at = sarifLocation(loc, targetDir);
+      if (!at) outside.push(loc);
+      else if (locations.length < 3) locations.push(at);
+    }
+    const text = stripCtl(`${f.title}${f.fix ? ` Fix: ${f.fix}` : ''}`).slice(0, 1000);
+    const print = createHash('sha256').update(`${ruleId}\n${locations[0]?.uri ?? ''}\n${f.title.toLowerCase().replace(/\s+/g, ' ')}`).digest('hex');
+    const properties = Object.fromEntries(Object.entries({
+      findingId: f.id, finalState: f.state, evidenceStrength: f.evidenceStrength, origins: f.origins, blocker: f.blocker, priority: f.priority,
+      claimedSeverity: f.claimedSeverity, where: f.where, evidenceLocations: outside,
+    }).filter(([, v]) => v !== null && v !== undefined && v !== '' && !(Array.isArray(v) && v.length === 0)));
+    results.push({
+      ruleId,
+      level: SARIF_LEVEL[f.severity] ?? 'none',
+      message: { text },
+      ...(locations.length > 0 ? { locations: locations.map((l) => ({ physicalLocation: { artifactLocation: { uri: l.uri, uriBaseId: '%SRCROOT%' }, region: { startLine: l.line } } })) } : {}),
+      partialFingerprints: { 'skillarrayFinding/v1': print },
+      properties,
+    });
+  }
+  return {
+    $schema: SARIF_SCHEMA,
+    version: '2.1.0',
+    runs: [{
+      tool: { driver: { name: generator.skill, ...(generator.version ? { version: generator.version } : {}), informationUri: generator.url, rules: [...used].map((b) => ({ id: `${prefix}/${b}`, name: b })) } },
+      invocations: [{ executionSuccessful: report.status === 'COMPLETE', toolExecutionNotifications: report.caveats.map((c) => ({ level: 'warning', message: { text: stripCtl(String(c)) } })) }],
+      results,
+    }],
+  };
+}
+
 // tty: whether the output goes to a terminal (colour in auto mode).
 async function main(argv, tty = false) {
   try {
     const args = parseArgs(argv);
     const report = await loadRun(args.runDir, args.notes, args.changeDiffs);
+    let sarif = null;
+    if (args.sarif) {
+      const findingsFile = path.join(path.resolve(args.runDir), 'phase3', 'findings.json');
+      if (!existsSync(findingsFile)) throw new ReportError("--sarif needs phase3/findings.json (the audited findings); this run has none, and the seats' unaudited claims are not written as SARIF");
+      const runFile = path.join(path.resolve(args.runDir), 'run.json');
+      const targetDir = existsSync(runFile) ? (await readJson(runFile, 'run.json')).targetDir ?? null : null;
+      sarif = renderSarif({ report, findingsDoc: await readJson(findingsFile, 'findings'), targetDir });
+    }
     const forced = process.env.FORCE_COLOR !== undefined && process.env.FORCE_COLOR !== '' && process.env.FORCE_COLOR !== '0';
     const color = args.color === 'always' || (args.color === 'auto' && !process.env.NO_COLOR && (forced || tty));
     // The files first: a reader that closes stdout early must not cost a requested file.
@@ -1863,6 +1975,7 @@ async function main(argv, tty = false) {
     if (args.out) await writeOut(args.out, renderMarkdown(report));
     if (args.json) await writeOut(args.json, `${JSON.stringify(report, null, 2)}\n`);
     if (args.html) await writeOut(args.html, renderHtml(report));
+    if (sarif) await writeOut(args.sarif, `${JSON.stringify(sarif, null, 2)}\n`);
     io.out(args.format === 'chat' ? renderChat(report, { all: args.all }) : renderText(report, { color }));
     return 0;
   } catch (err) {

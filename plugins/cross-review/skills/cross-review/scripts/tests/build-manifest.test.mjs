@@ -1558,6 +1558,22 @@ test('--run-dir after --init drops exchange keys the run no longer reports (a se
   assert.equal(manifest.exchange.operator_note, 'kept');
 });
 
+test('exchange.flips is copied from phase2/flip-log.json; absent without it', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  assert.equal(await run(parseArgs(['--init', '--run-dir', runDir])), null);
+  await fs.mkdir(path.join(runDir, 'phase2'), { recursive: true });
+  await fs.writeFile(path.join(runDir, 'phase2', 'exchange-result.json'), JSON.stringify({ appended: ['A', 'B'], incomplete: [], no_peer_claims: [] }));
+  await fs.writeFile(path.join(runDir, 'phase3', 'findings.json'), '{"findings":[]}');
+  await fs.mkdir(path.join(runDir, 'phase1'), { recursive: true });
+  for (const role of ['A', 'B']) await fs.writeFile(path.join(runDir, 'phase1', `${role}-findings.md`), `## ${role}1\nSame shape elsewhere: none found\n\n## Checks performed\n- AC-1: ok. MET\nBlocked: none\n`);
+  const without = await run(parseArgs(['--run-dir', runDir]));
+  assert.ok(!('flips' in without.exchange));
+  const log = { concede: 2, without_new_evidence: ['B1'], concessions: [{ claim: 'B1', by: 'A', new_evidence: false }] };
+  await fs.writeFile(path.join(runDir, 'phase2', 'flip-log.json'), JSON.stringify(log));
+  const withLog = await run(parseArgs(['--run-dir', runDir]));
+  assert.deepEqual(withLog.exchange.flips, { concede: 2, without_new_evidence: ['B1'] });
+});
+
 test('--run-dir alone collects the packet, both phases, findings and every completed result.json; an explicit flag wins', async (t) => {
   const { dir, runDir } = await fixtureRun(t);
   const write = (file, text) => fs.mkdir(path.dirname(file), { recursive: true }).then(() => fs.writeFile(file, text));

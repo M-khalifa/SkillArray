@@ -27,6 +27,8 @@ import {
   validateProblems,
   falsificationBreakdown,
   parseFenceLines,
+  parseRebuttalEntries,
+  rebuttalEvidence,
   spliceText,
   scorecardMarkdown,
   readTargetText,
@@ -4397,6 +4399,23 @@ test('audit-prep without --phase2-dir also refuses a lower-case or unspaced rebu
     assert.equal(res.status, 1, heading);
     assert.match(res.stderr, /holds a rebuttal section/, heading);
   }
+});
+
+test('rebuttalEvidence returns the same claim ids and actions as the rebuttal entries the exchange accepted, with fenced Evidence', () => {
+  const text = `# Seat A findings\n\n${claimBlock('A1', 'HIGH')}\n${claimBlock('A2', 'LOW')}\n## Rebuttals (from B) of A claims\n\n`
+    + '### A1\nClaim: A1\nAction: CONCEDE\nEvidence:\n```text\nsrc/x.py:9 raises\n```\nSuggested fix: none\n\n'
+    + '### A2\nClaim: A2\nAction: DISPUTE\nEvidence: ran `node a.js` and it passes\n\n'
+    + '### A1\nClaim: A1\nAction: DISPUTE\nEvidence: a second entry for A1\n';
+  const got = rebuttalEvidence(text, 'A');
+  const entries = parseRebuttalEntries(parseFenceLines(text).lines, 'A');
+  const expected = new Map();
+  for (const e of entries) if (!expected.has(e.id) && (e.action === 'CONCEDE' || e.action === 'DISPUTE')) expected.set(e.id, e.action);
+  assert.deepEqual(got.map((e) => [e.claim, e.action]), [...expected]);
+  assert.deepEqual(got.map((e) => e.rebutter), ['B', 'B']);
+  assert.match(got[0].evidence, /src\/x\.py:9 raises/);
+  assert.doesNotMatch(got[0].evidence, /Suggested fix/);
+  assert.match(got[1].evidence, /node a\.js/);
+  assert.deepEqual(rebuttalEvidence(text, 'B'), []);
 });
 
 test('S2-6: scorecard title column falls through to summary when the title is blank', () => {

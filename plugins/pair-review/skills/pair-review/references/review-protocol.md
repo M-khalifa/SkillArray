@@ -18,14 +18,14 @@ This file is longer than one Read returns. Read it in two parts: up to the
 - line 116: Evidence and findings: reviewer-authored fields
 - line 213: Standard seat instructions
 - line 323: Web verification
-- line 391: Blind exchange
-- line 400: Interaction modes
-- line 430: Synthesis: adjudication-added fields
-- line 476: Falsification pass
-- line 593: Canonical findings
-- line 665: findings.json
-- line 857: Fresh-context auditor
-- line 1050: Manifest and final output
+- line 393: Blind exchange
+- line 402: Interaction modes
+- line 432: Synthesis: adjudication-added fields
+- line 478: Falsification pass
+- line 595: Canonical findings
+- line 667: findings.json
+- line 859: Fresh-context auditor
+- line 1052: Manifest and final output
 <!-- /section-index -->
 
 ## Scope and independence
@@ -350,6 +350,8 @@ market or vendor survey), size the cap from the packet: about one query per
 outside fact to check plus one fetch per source to quote, and state it in the
 packet. At about 13,000 tokens each, a cap of 50 can add some 650,000 tokens per
 seat per phase.
+
+**Forecast.** `review-run phase1 --start` prints a token forecast from earlier runs of the same repository and models (see `phase-1-independent-passes.md`). `--max-tokens` only gates the start; the cap above is the only limit while a seat runs.
 
 **Citation is mandatory, not optional, for any web-backed claim.** Use
 `Basis: SOURCE_CITATION` (already in the Evidence and findings schema above;

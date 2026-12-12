@@ -98,6 +98,16 @@ There is no built-in model default. Cross-review first setup needs both complete
 reviewer selections; pair-review needs two distinct model IDs from one vendor.
 Do not persist run overrides unless asked.
 
+`review-config seats --preset quick|standard|deep` (one run, never saved, refused on `setup` and `resolve`):
+
+| Preset | Seat A and B effort | Deep verify |
+|---|---|---|
+| quick | `low` | as given |
+| standard | no change | no change |
+| deep | `high` | on (verifiers are extra paid calls) |
+
+A preset fills only what is unset. An effort given with `--a-effort`, `--b-effort` or `--auditor-effort` (also `default`), or saved for the seat's current model, wins; a model changed in this run takes the preset effort. A saved effort of `default` cannot be told from none and is filled. `--falsification` stays on under every preset. With `--auditor <model>` and no `--auditor-effort` the auditor gets the preset effort; otherwise it follows seat A. A preset never changes models, mode, `--repo-only` or timeouts; a stderr note lists what it applied and kept. Valid effort levels depend on the installed CLI: a runtime that rejects `low` or `high` for a model stops the seat.
+
 ## During an active review
 
 Keep the run's resolved settings fixed across independent and exchange rounds.

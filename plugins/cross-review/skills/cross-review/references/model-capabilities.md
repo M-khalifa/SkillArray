@@ -122,4 +122,4 @@ particular default effort without runtime evidence.
 
 Choose effort deliberately. Do not raise effort, select a more expensive model,
 or rewrite global configuration automatically because the target seems difficult.
-The user's saved or explicit choice controls the run.
+The user's saved or explicit choice controls the run; a `--preset` is such a deliberate choice.

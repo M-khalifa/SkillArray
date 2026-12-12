@@ -7,7 +7,8 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { scrubDir } from './path-utils.mjs';
-import { extractClaimHeadings, parseFenceLines, parseRebuttalEntries, runStep as relabelStep } from './blind-relabel.mjs';
+import { extractClaimBlocks, extractClaimHeadings, parseFenceLines, parseRebuttalEntries, rebuttalEvidence, runStep as relabelStep } from './blind-relabel.mjs';
+import { newCitations } from './build-report.mjs';
 import { runDirNamedIn, runStep as briefStep } from './build-brief.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
 import {
@@ -229,6 +230,35 @@ function peerClaimCount(peerViewText) {
   return (unfenced(peerViewText).match(/^##[ \t]+P\d+\b/gm) ?? []).length;
 }
 
+// Each CONCEDE with the citations it adds to the claim's own Evidence; a concession adding none may be agreement, not a check.
+async function writeFlipLog(p) {
+  const concessions = [];
+  for (const owner of ['A', 'B']) {
+    const text = await fs.readFile(p.findings[owner], 'utf8');
+    const { blocks } = extractClaimBlocks(text);
+    for (const e of rebuttalEvidence(text, owner)) {
+      if (e.action !== 'CONCEDE') continue;
+      const added = newCitations(e.evidence, blocks.get(e.claim)?.evidence ?? '');
+      const cited = { locations: added.locations.length, links: added.links.length, commands: added.commands.length };
+      concessions.push({
+        claim: e.claim,
+        by: e.rebutter,
+        new_evidence: cited.locations + cited.links + cited.commands > 0,
+        cited,
+        web_not_rechecked: /web fact not re-checked/i.test(e.evidence),
+      });
+    }
+  }
+  const log = {
+    concede: concessions.length,
+    without_new_evidence: concessions.filter((c) => !c.new_evidence && !c.web_not_rechecked).map((c) => c.claim),
+    concessions,
+  };
+  const file = path.join(p.phase2, 'flip-log.json');
+  await fs.writeFile(`${file}.tmp-${process.pid}`, `${JSON.stringify(log, null, 2)}\n`);
+  await fs.rename(`${file}.tmp-${process.pid}`, file);
+}
+
 async function finish(args) {
   const p = paths(args.runDir);
   // A seat with no peer claims completed its exchange with nothing to rebut; that is not incomplete.
@@ -318,6 +348,11 @@ async function finish(args) {
     for (const entry of entries) {
       if (entry.action === 'CONCEDE' || entry.action === 'DISPUTE') actions[entry.action.toLowerCase()]++;
     }
+  }
+  try {
+    await writeFlipLog(p);
+  } catch (err) {
+    io.err(`exchange: flip-log.json not written: ${err.message}\n`);
   }
   const result = { appended: seats, incomplete: [...new Set(args.incompleteSeats)], no_peer_claims: noPeerClaims, ...actions };
   if (Object.keys(published).length > 0) result.published = published;

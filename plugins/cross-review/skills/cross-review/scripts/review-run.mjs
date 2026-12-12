@@ -4,6 +4,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +20,8 @@ import { parseFenceLines, refutesByInference, runStep as relabelStep, seatClaimP
 import { runStep as exchangeStep } from './exchange.mjs';
 import { runDirNamedIn, seatScratchName, timeLimitText, continueBrief, runStep as briefStep } from './build-brief.mjs';
 import { firstBriefTime, hashFile, runStep as manifestStep } from './build-manifest.mjs';
-import { OUTCOMES, finalSeverity, seatLines, runStep as reportStep } from './build-report.mjs';
+import { OUTCOMES, compactTokens, finalSeverity, seatLines, runStep as reportStep } from './build-report.mjs';
+import { collectHistory, forecastFromRows, formatForecast } from './cost-forecast.mjs';
 import { notesOutcomes, runStep as recheckStep } from './build-recheck-packet.mjs';
 import { parseSeatFile, hasPassContent, stripCtl } from './seat-file.mjs';
 import { processExists, recordedChildMayRun, recordedWorkerProven, workerIsLive, retryDeadline, stopRecordedChild, stopRecordedWorker } from './detach-utils.mjs';
@@ -52,12 +54,12 @@ const FORWARD = {
 const USAGE = `review-run.mjs -- run one documented step of a review from <run-dir>/run.json.
 
 Usage:
-  node review-run.mjs phase1 --run-dir <dir> --start | --wait [--max-wait <seconds>] [--native-done <A|B|A,B>] [--native-agent <A|B>=<agent id, Codex thread id or rollout path>] [--accept-drift] [--limit-passed [A|B|A,B]] [--redispatch] [--local]
+  node review-run.mjs phase1 --run-dir <dir> --start [--runs-root <dir>] [--max-tokens <n>] | --wait [--max-wait <seconds>] [--native-done <A|B|A,B>] [--native-agent <A|B>=<agent id, Codex thread id or rollout path>] [--accept-drift] [--limit-passed [A|B|A,B]] [--redispatch] [--local]
   node review-run.mjs phase2 --run-dir <dir> --start | --wait [--max-wait <seconds>] [--native-done <A|B|A,B>] [--native-agent <A|B>=<agent id, Codex thread id or rollout path>] [--accept-drift] [--limit-passed [A|B|A,B]] [--redispatch] [--incomplete-seat <A|B>] [--local]
   node review-run.mjs status --run-dir <dir> [--run-dir <dir>]...
   node review-run.mjs cleanup --run-dir <dir> [--yes]
   node review-run.mjs manifest --run-dir <dir> [--seat-transcript <role>=<agent id, .jsonl or auto@<start>/<end>>]... [--seat-usage <role>=<tokens>,<ms>[,clock|estimated]]... [--reviewer-result <role>=<result.json>]... [--extra-artifact <name>=<path>]... [--init]
-  node review-run.mjs report   --run-dir <dir> [--format text|chat [--all]] [--notes <file>] [--color auto|always|never] [--out <report.md>] [--json <report.json>] [--html <report.html>] [--change-diff <diff>]...
+  node review-run.mjs report   --run-dir <dir> [--format text|chat [--all]] [--notes <file>] [--color auto|always|never] [--out <report.md>] [--json <report.json>] [--html <report.html>] [--sarif <report.sarif>] [--change-diff <diff>]...
   node review-run.mjs recheck  --from-run <old-run-dir> --out <new-run-dir>/task-packet.md [--since-diff <diff> | --since-dirs <old> <new>... | --since-commit <commit>] [--preflight <evidence preflight.json>] [--since-only <path>]... [--target <dir>] [--repo-target <old>=<new>]... [--title <text>] [--skip F7,F8] [--drop-tag <tag>]... [--notes <file>] [--round N]
   node review-run.mjs splice   --file <seat file> (--match-heading "## A3" | --match-line <line> | --match-line-file <file>) (--with <reply file> | --with-result <result.json>)
   node review-run.mjs scan     --in <file> [--target-dir <dir>] [--phase1-dir <dir> --forbid-seats A|B|A,B] [--phase2-dir <dir>] [--tokens <a>,<b>] [--target-urls <file>] [--source-dir <dir>]... [--checklist <NAME>]...
@@ -69,7 +71,8 @@ Usage:
   node review-run.mjs switch-seat --run-dir <dir> --seat A|B --model <id> [--provider <p> --runtime <r>] [--effort <level>] [--transport cli] --reason "<text>"
 
 phase1 --start builds both Phase 1 briefs, starts every CLI seat detached and prints the brief of
-each native seat. --wait waits for every seat, publishes file-channel seat output, checks that a
+each native seat. It first prints a token forecast from earlier runs of this repository and models under --runs-root
+(default: the folder holding the run folder); --max-tokens <n> refuses to start when the forecast is above n or cannot be made. --wait waits for every seat, publishes file-channel seat output, checks that a
 pair-review's seats are distinct, and runs blind-relabel validate.
 phase2 --start runs exchange prepare and resumes every CLI seat on its Phase 1 session.
 --wait waits, then runs exchange finish. Mode none (pair-review) skips Phase 2.
@@ -84,7 +87,7 @@ Seat letters limit it to those seats: name only the seats whose provider limit t
 session's edit to files outside this review) is recorded in phase3/drift-accepted.json, which the manifest and the report
 show, instead of stopping the step; without it the refusal names the changed files. phase1 --start never accepts it.
 manifest writes <run-dir>/manifest.json from the run's files (hashes, run_id, every seat's recorded usage). report prints the
-report built from them (--format chat for a chat window; --out, --json, --html also write files). recheck writes a draft
+report built from them (--format chat for a chat window; --out, --json, --html, --sarif also write files; --sarif needs phase3/findings.json). recheck writes a draft
 packet for a re-review of an earlier run (the references/phase-3-scorecard.md "Re-review" notes list every option).
 splice puts a seat's corrected block back into its file during a redaction round; scan scans a file again (the
 phase-2 file's "Redaction scope"). verifier-brief builds one falsification verifier's brief (phase-3 file, falsification).
@@ -246,6 +249,13 @@ function parseArgs(argv) {
     } else if (a === '--redispatch') {
       if (command !== 'audit' && command !== 'phase1' && command !== 'phase2') throw new UsageError('--redispatch is only accepted by phase1, phase2 and audit');
       args.redispatch = true;
+    } else if (a === '--runs-root' || a === '--max-tokens') {
+      if (command !== 'phase1') throw new UsageError(`${a} is only accepted by phase1 --start`);
+      const v = rest[++i];
+      if (v === undefined || v.startsWith('--')) throw new UsageError(`${a} requires a value`);
+      if (a === '--runs-root') args.runsRoot = v;
+      else if (/^[0-9]+$/.test(v) && Number(v) > 0) args.maxTokens = Number(v);
+      else throw new UsageError('--max-tokens must be a whole number of tokens, at least 1');
     } else if (a === '--accept-drift') {
       if (command !== 'audit' && command !== 'phase1' && command !== 'phase2') throw new UsageError('--accept-drift is only accepted by phase1, phase2 and audit');
       args.acceptDrift = true;
@@ -260,6 +270,7 @@ function parseArgs(argv) {
   }
   if (!args.runDir) throw new UsageError('--run-dir is required');
   if (args.half === null) throw new UsageError(`${command} needs one of ${HALVES[command].join(' / ')}`);
+  if ((args.runsRoot !== undefined || args.maxTokens !== undefined) && args.half !== 'start') throw new UsageError('--runs-root and --max-tokens are only accepted by phase1 --start');
   if (args.incompleteSeat && args.half !== 'wait') throw new UsageError('--incomplete-seat is only accepted by phase2 --wait');
   if (args.limitPassed && args.half !== 'wait' && args.half !== 'finish') throw new UsageError('--limit-passed is only accepted by phase1 --wait, phase2 --wait and audit --finish');
   if (args.redispatch && args.half !== 'wait' && args.half !== 'finish') throw new UsageError('--redispatch is only accepted by phase1 --wait, phase2 --wait and audit --finish');
@@ -953,9 +964,50 @@ function timeLimitFlags(desc, actor) {
   return isCli(actor) ? ['--time-limit-s', String(desc.flags.timeoutS > 0 ? desc.flags.timeoutS : 0)] : [];
 }
 
+// The folder one up from the default runs root (runs/<topic>/run), or null for a drive root, the home folder or the temp folder.
+export function widerRunsRoot(root, { home = os.homedir(), tmp = os.tmpdir() } = {}) {
+  const up = path.dirname(path.resolve(root));
+  if (up === path.resolve(root) || path.dirname(up) === up) return null;
+  return [home, tmp].some((d) => comparablePath(d) === comparablePath(up)) ? null : up;
+}
+
+// Prints the token forecast and, with --max-tokens, refuses a start above it; a repeated --start with every CLI seat running prints nothing.
+async function forecastGate(desc, args, report) {
+  const cli = SEATS.filter((role) => isCli(desc[`seat${role}`]));
+  if (cli.length > 0 && (await Promise.all(cli.map((role) => alreadyStarted(desc, role, 'phase1')))).every(Boolean)) return;
+  let root = path.resolve(args.runsRoot ?? path.dirname(desc.runDir));
+  const wanted = { A: desc.seatA.model, B: desc.seatB.model };
+  let forecast = null;
+  try {
+    const repo = gitTop(desc.targetDir) ?? path.resolve(desc.targetDir);
+    let history = await collectHistory(root, repo, wanted);
+    const up = args.runsRoot === undefined && history.rows.length === 0 ? widerRunsRoot(root) : null;
+    if (up !== null) {
+      const wider = await collectHistory(up, repo, wanted);
+      if (wider.rows.length > 0) ({ root, history } = { root: up, history: wider });
+    }
+    forecast = forecastFromRows(history.rows);
+    report.lines.push(formatForecast(forecast, { root, wanted, falsification: desc.flags.falsification === true, history }));
+    const basis = forecast ? `${forecast.runs === 1 ? '1 earlier run' : `median of ${forecast.runs} earlier runs`}, same repository and models` : 'none';
+    const estimate = { forecast_tokens: forecast?.tokens ?? null, low: forecast?.low ?? null, high: forecast?.high ?? null, runs: forecast?.runs ?? 0, basis, cap: args.maxTokens ?? null, at: new Date().toISOString() };
+    await fs.writeFile(path.join(desc.runDir, 'estimate.json'), `${JSON.stringify(estimate, null, 2)}\n`, 'utf8');
+  } catch (err) {
+    report.lines.push(`warning: token forecast incomplete (${oneLine(err.message, 120)})`);
+  }
+  if (args.maxTokens === undefined) return;
+  const rerun = `run: review-run phase1 --run-dir ${cmdPath(desc.runDir)} --start`;
+  if (forecast === null) {
+    throw Object.assign(new StepError('--max-tokens', `refused: --max-tokens needs an earlier run to forecast from, and none was found under ${root}.`), { next: `${rerun} --runs-root <folder with earlier runs>, or run without --max-tokens` });
+  }
+  if (forecast.tokens > args.maxTokens) {
+    throw Object.assign(new StepError('--max-tokens', `refused: forecast ${compactTokens(forecast.tokens)} tokens is above --max-tokens ${args.maxTokens} (nothing was started).`), { next: `${rerun} --max-tokens <higher>, or review a smaller target, or leave out --max-tokens` });
+  }
+}
+
 async function phase1Start(desc, args, report) {
   await assertGrantsIsolated(desc);
   await assertFingerprint(desc);
+  await forecastGate(desc, args, report);
   const task = path.join(desc.runDir, 'task-packet.md');
   await requireFile('phase1 briefs', task, 'the task packet');
   if (desc.flags.repoOnly !== true && /web verification is off/i.test(await fs.readFile(task, 'utf8').catch(() => ''))) {

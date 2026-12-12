@@ -52,7 +52,7 @@ model it believes wrote a claim. The prepare step refuses once the exchange has 
 Each delta brief carries the scanned peer view verbatim plus review-protocol.md's Rebuttal
 instruction, and the seat writes its `### P<n>` entries to its rebuttal file. A seat whose peer
 wrote `## No findings` gets no brief and is listed under `no_peer_claims`, which the manifest
-records as `exchange.no_peer_claims`, not as an incomplete seat.
+records as `exchange.no_peer_claims`, not as an incomplete seat. It also writes `phase2/flip-log.json`: each CONCEDE, and whether its Evidence cites a file:line, backticked command or link that the claim's own Evidence does not already have. The manifest copies the counts as `exchange.flips` and the report adds a minor note for a concession without new evidence; this is a heuristic and never changes a finding.
 
 The append step checks that every peer claim has exactly one entry, translates `P` back to real
 IDs and appends the entries without overwriting the original claims, under a heading of the exact

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { configPath, readConfig, writeConfig, resolveConfig, parseOptions, buildSeats } from '../review-config.mjs';
+import { configPath, readConfig, writeConfig, resolveConfig, parseOptions, buildSeats, applyPreset } from '../review-config.mjs';
 import { isSupportedPair } from '../provider-catalog.mjs';
 
 test('first setup requires two distinct pair models', () => {
@@ -400,4 +400,81 @@ test('seats --auditor: a catalog model of the other provider is refused; one of 
   assert.throws(() => buildSeats(cross, 'claude-code', { auditorModel: 'gpt-6.2-sol' }), /Model gpt-6\.2-sol is listed under provider openai in the catalog, not anthropic/);
   assert.equal(buildSeats(cross, 'claude-code', { auditorModel: 'sonnet' }).auditor.model, 'sonnet');
   assert.equal(buildSeats(cross, 'claude-code', { auditorModel: 'my-own-model' }).auditor.model, 'my-own-model');
+});
+const presetBase = (extra = {}) => resolveConfig(null, 'pair-review', { a: 'opus', b: 'sonnet', ...extra });
+
+test('preset quick sets seat A and B effort low and leaves deep verify off', () => {
+  const r = applyPreset(presetBase(), 'quick');
+  assert.deepEqual([r.config.reviewers.A.effort, r.config.reviewers.B.effort, r.falsification], ['low', 'low', false]);
+});
+
+test('preset deep sets effort high on both seats and turns deep verify on', () => {
+  const r = applyPreset(presetBase(), 'deep');
+  assert.deepEqual([r.config.reviewers.A.effort, r.config.reviewers.B.effort, r.falsification], ['high', 'high', true]);
+});
+
+test('preset standard changes nothing', () => {
+  const config = presetBase();
+  const r = applyPreset(config, 'standard');
+  assert.deepEqual(r.config, config);
+  assert.deepEqual([r.falsification, r.auditorEffort, r.applied, r.kept], [false, null, [], []]);
+});
+
+test('an explicit --a-effort beats the preset, and so does --a-effort default', () => {
+  for (const value of ['xhigh', 'default']) {
+    const options = { 'a-effort': value };
+    const r = applyPreset(presetBase(options), 'deep', options);
+    assert.deepEqual([r.config.reviewers.A.effort, r.config.reviewers.B.effort], [value, 'high']);
+    assert.match(r.kept.join(), new RegExp(`seat A effort ${value} \\(given with --a-effort\\)`));
+  }
+});
+
+test('a saved non-default effort beats the preset; a saved default is filled', () => {
+  const r = applyPreset(presetBase({ 'b-effort': 'xhigh' }), 'quick');
+  assert.deepEqual([r.config.reviewers.A.effort, r.config.reviewers.B.effort], ['low', 'xhigh']);
+  assert.deepEqual(r.kept, ['seat B effort xhigh (saved)']);
+});
+
+test('a model changed in this run takes the preset effort', () => {
+  const saved = presetBase({ 'b-effort': 'xhigh' });
+  const options = { b: 'haiku' };
+  assert.equal(applyPreset(resolveConfig(saved, 'pair-review', options), 'deep', options).config.reviewers.B.effort, 'high');
+});
+
+test('explicit --falsification stays on under quick', () => {
+  assert.equal(applyPreset(presetBase(), 'quick', { falsification: true }).falsification, true);
+});
+
+test('preset sets auditor effort only with --auditor and without --auditor-effort', () => {
+  assert.equal(applyPreset(presetBase(), 'deep', {}).auditorEffort, null);
+  assert.equal(applyPreset(presetBase(), 'deep', { auditor: 'haiku' }).auditorEffort, 'high');
+  assert.equal(applyPreset(presetBase(), 'deep', { auditor: 'haiku', 'auditor-effort': 'xhigh' }).auditorEffort, 'xhigh');
+});
+
+test('an unknown preset is refused and names the three valid ones; --preset is refused on setup and resolve', () => {
+  assert.throws(() => parseOptions(['seats', '--host', 'codex', '--preset', 'fast']), /quick, standard or deep/);
+  assert.deepEqual(parseOptions(['seats', '--host', 'codex', '--preset', 'deep']).options.preset, 'deep');
+  for (const command of ['setup', 'resolve']) assert.throws(() => parseOptions([command, '--preset', 'deep']), /Unknown option: --preset/);
+});
+
+test('seats --preset prints a note naming applied and kept values; without it the output is unchanged [slow]', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'seats-preset '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('../review-config.mjs', import.meta.url));
+  const env = { ...process.env, REVIEW_SKILLS_CONFIG_DIR: dir };
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
+  const pair = path.basename(path.resolve(path.dirname(script), '..')) === 'pair-review';
+  const setup = pair
+    ? ['setup', '--a', 'opus', '--b', 'sonnet']
+    : ['setup', '--a', 'opus', '--b-provider', 'openai', '--b-runtime', 'codex', '--b', 'gpt-6-sol'];
+  assert.equal(run(...setup).status, 0);
+  const base = ['seats', '--host', 'claude-code', '--transport', 'cli'];
+  const plain = run(...base);
+  const standard = run(...base, '--preset', 'standard');
+  assert.equal(standard.stdout, plain.stdout);
+  const deep = run(...base, '--preset', 'deep', '--b-effort', 'xhigh');
+  assert.equal(deep.status, 0, deep.stderr);
+  assert.match(deep.stderr, /note: preset deep: seat A effort high, deep verify on; kept as set: seat B effort xhigh \(given with --b-effort\)\./);
+  const seats = JSON.parse(deep.stdout);
+  assert.deepEqual([seats.seatA.effort, seats.seatB.effort, seats.flags.falsification], ['high', 'xhigh', true]);
 });

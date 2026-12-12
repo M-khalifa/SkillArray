@@ -241,6 +241,7 @@ export async function initBody(descriptor, runDir) {
     }
   }
   const noPeerClaims = Array.isArray(exchangeResult?.no_peer_claims) ? exchangeResult.no_peer_claims : [];
+  const flipLog = await readJsonOrAbsent(path.join(runDir, 'phase2', 'flip-log.json'));
   // review-run audit --finish --accept-drift records a target that changed after Phase 1; the report shows it as a caveat.
   const drift = await readJsonOrAbsent(path.join(phase3, 'drift-accepted.json'));
   // review-run phase1 --wait records seats whose own lines say a read or command was blocked.
@@ -299,6 +300,7 @@ export async function initBody(descriptor, runDir) {
       audit_depth: descriptor.flags.auditDepth,
       ...(incompleteSeats.length > 0 ? { incomplete_seats: incompleteSeats, reason: `the exchange finished without seat ${incompleteSeats.join(', ')}` } : {}),
       ...(noPeerClaims.length > 0 ? { no_peer_claims: noPeerClaims } : {}),
+      ...(Number.isInteger(flipLog?.concede) && Array.isArray(flipLog.without_new_evidence) ? { flips: { concede: flipLog.concede, without_new_evidence: flipLog.without_new_evidence } } : {}),
     },
     ...(Array.isArray(drift?.accepted) && drift.accepted.length > 0 ? { drift_accepted: drift.accepted } : {}),
     ...(blind && typeof blind === 'object' && Object.keys(blind).length > 0 ? { seat_blind_lines: blind } : {}),
