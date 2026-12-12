@@ -951,7 +951,7 @@ async function scanFile(state, file, year, size) {
       }
     }
     if (Date.now() >= state.deadline && (ctx.gz || ctx.bytesRead < size)) {
-      fileStat.budget_stop = { lines_read: fileStat.lines, bytes_read: ctx.bytesRead, bytes_total: size };
+      fileStat.budget_stop = { lines_read: fileStat.lines, bytes_read: ctx.bytesRead, bytes_total: size, compressed: Boolean(ctx.gz) };
       break;
     }
   }
@@ -1239,7 +1239,7 @@ function finalizeDigest(raw, correlation = null) {
     const shareOk = share === null || share >= PARSED_SHARE_MIN;
     if (!shareOk) warnings.push({ type: 'low-parsed-share', file, parsed_share: share, unparsed_lines: l.unparsed_lines, min: PARSED_SHARE_MIN });
     if (l.skipped) warnings.push({ type: 'file-skipped', file, reason: l.skipped });
-    if (l.budget_stop) warnings.push({ type: 'time-budget', file, ...l.budget_stop, unread_bytes: l.budget_stop.bytes_total - l.budget_stop.bytes_read });
+    if (l.budget_stop) warnings.push({ type: 'time-budget', file, ...l.budget_stop, unread_bytes: l.budget_stop.compressed ? null : l.budget_stop.bytes_total - l.budget_stop.bytes_read });
     if (l.invalid_dates) warnings.push({ type: 'invalid-date', file, count: l.invalid_dates });
     if (l.year_inferred) warnings.push({ type: 'syslog-year-inferred', file, year: l.year_inferred.years[0], years: l.year_inferred.years, source: l.year_inferred.source });
     if (l.read_error) warnings.push({ type: 'read-error', file, message: l.read_error });
@@ -1321,7 +1321,7 @@ function describeWarning(w) {
     case 'unknown-zone': return `${w.file}: ${w.count} records with an unknown time zone (${w.zones.join(', ')}), read as UTC`;
     case 'low-parsed-share': return `${w.file}: only ${pct(w.parsed_share)} of lines parsed (min ${pct(w.min)}), ${w.unparsed_lines} unparsed; the format is probably not supported`;
     case 'file-skipped': return `${w.file}: skipped (${w.reason})`;
-    case 'time-budget': return `${w.file}: stopped after ${w.lines_read} lines; ${w.unread_bytes} of ${w.bytes_total} bytes unread`;
+    case 'time-budget': return w.unread_bytes === null ? `${w.file}: stopped after ${w.lines_read} lines; unread size unknown (gzip, ${w.bytes_total} compressed bytes)` : `${w.file}: stopped after ${w.lines_read} lines; ${w.unread_bytes} of ${w.bytes_total} bytes unread`;
     case 'invalid-date': return `${w.file}: ${w.count} lines have a date that does not exist in the inferred year (Feb 29); read without a timestamp`;
     case 'read-error': return `${w.file}: ${w.message}`;
     case 'syslog-year-inferred': return `${w.file}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;

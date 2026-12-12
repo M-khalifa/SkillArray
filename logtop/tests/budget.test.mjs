@@ -106,3 +106,30 @@ test('time budget also stops a small, highly compressed .gz', async () => {
     assert.ok(w.lines_read < 200001, String(w.lines_read));
   });
 });
+
+test('the year pre-scan stops at the time budget', async () => {
+  await withDir(async (dir) => {
+    const a = path.join(dir, 'a.log');
+    const lines = [];
+    for (let i = 0; i < 4500; i++) lines.push(`Mar  1 10:00:00 h1 app: INFO line ${i} padding padding`);
+    lines.push('2023-03-01T10:00:01Z INFO anchor late', 'Mar  1 10:00:02 h1 app: ERROR z');
+    await fs.writeFile(a, `${lines.join('\n')}\n`);
+    const full = finalizeDigest(await scanLogs([a], {}));
+    assert.equal(full.warnings.find((x) => x.type === 'syslog-year-inferred').source, 'file-dates');
+    const cut = finalizeDigest(await scanLogs([a], { timeBudgetMs: 0 }));
+    assert.equal(cut.warnings.find((x) => x.type === 'syslog-year-inferred')?.source ?? 'mtime', 'mtime');
+  });
+});
+
+test('time budget on a .gz reports the unread size as unknown, not 0', async () => {
+  const { gzipSync } = await import('node:zlib');
+  await withDir(async (dir) => {
+    const a = path.join(dir, 'a.log.gz');
+    const text = `${'2025-03-10 10:00:00 INFO heartbeat ok ok ok ok\n'.repeat(200000)}2025-03-10 10:01:00 ERROR late failure\n`;
+    await fs.writeFile(a, gzipSync(Buffer.from(text)));
+    const d = finalizeDigest(await scanLogs([a], { year: 2025, timeBudgetMs: 0 }));
+    const w = d.warnings.find((x) => x.type === 'time-budget');
+    assert.equal(w.unread_bytes, null, JSON.stringify(w));
+    assert.equal(w.compressed, true);
+  });
+});

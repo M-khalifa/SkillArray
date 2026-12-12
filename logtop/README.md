@@ -204,7 +204,7 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
 
 - Time budget: `--time-budget` (default 540 s). When it runs out the current file stops at the
   next 64 KB read, later files are skipped, and `time-budget` / `file-skipped` warnings give
-  lines read, `bytes_read`, `bytes_total` and `unread_bytes` (compressed bytes for `.gz`). A `.gz` stops at the deadline whatever its compressed size (a small file can unpack to a huge one).
+  lines read, `bytes_read`, `bytes_total` and `unread_bytes` (`null` = unknown for `.gz`, with `compressed: true`; `bytes_read` and `bytes_total` are then compressed bytes). The year pre-scan of a file stops at the deadline too. A `.gz` stops at the deadline whatever its compressed size (a small file can unpack to a huge one).
   The first file always gets its first read.
 - Caps, each reported as a warning when hit: 200 signatures, 20,000 hosts tracked, 200,000
   ids tracked, 2,000 occupied time buckets (the bucket width doubles).
