@@ -216,6 +216,11 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
   line; else a time with an explicit year in the first 5000 lines of the same file anchors it (the year closest to that time); else the file's modified time gives the year of the last line. A drop of more than 6 months in the month number (Nov to Mar, Dec to Jan)
   rolls the year forward; Feb 29 in a non-leap year is read in the nearest earlier leap year; a December line after that stays in the old year. Logs longer than a year are not handled.
 - A bare exception line with no blank line before it joins the previous record.
+- A stack trace or exception line directly under a timed line that is not an error (INFO, DEBUG, no level) with no blank line
+  between is read as part of that line, so it is not counted as an error: a crash trace printed raw right after an INFO line is
+  lost this way (a blank line before the trace keeps it as an error record).
+- A line without a timestamp starts an error record only when a level word opens the line (`ERROR ...`, `[WARN] ...`,
+  `FATAL: ...`, optionally in brackets). A level word later in the line (markdown such as `## S9 [FATAL]`) does not.
 
 ## Feeding a SkillArray review (later step)
 

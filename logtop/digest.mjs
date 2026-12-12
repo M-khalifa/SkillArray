@@ -230,6 +230,8 @@ function parseTimestamp(line, year = new Date().getUTCFullYear()) {
 const WORD_LEVEL_RE = /(?<![A-Za-z0-9_])(FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)(?![A-Za-z0-9_])/;
 const BRACKET_LEVEL_RE = /\[(?:\w+:)?(fatal|crit|critical|error|warn|warning|info|debug|notice|emerg|alert)\]/i;
 const LEVEL_START_RE = /^\s*\[?(?:FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)\]?[:\s]/;
+// An untimed line is a record start only when a level word opens it (after optional brackets).
+const UNTIMED_LEVEL_RE = /^\s*[[(<]?\s*(?:FATAL|CRITICAL|CRIT|SEVERE|ERROR|WARN(?:ING)?|EMERG|ALERT)\s*[\])>]?(?::|\s|$)|^\s*\[(?:fatal|crit|critical|error|warn|warning|emerg|alert)\]/i;
 const EXC_START_RE = /^(?:Exception in thread "[^"]*" )?(?:[\w$]+\.)*(?:[A-Z][\w$]*)?(?:Error|Exception|ExceptionGroup)(?:: |:$|$)/;
 const TRACE_HEADER_RE = /^Traceback \(most recent call last\):/;
 const GROUP_HEADER_RE = /^\s*\+\s+Exception Group Traceback \(most recent call last\):/;
@@ -765,7 +767,7 @@ async function scanFile(state, file, year, size) {
   const ctx = { truncatedLines: 0 };
   let cur = null;
   const flush = () => {
-    if (cur) commitRecord(state, cur, fileStat);
+    if (cur && !cur.ignore) commitRecord(state, cur, fileStat);
     cur = null;
   };
   const deps = { parseIso, detectLevel };
@@ -784,7 +786,9 @@ async function scanFile(state, file, year, size) {
         const isCausedBy = CAUSED_BY_RE.test(line);
         const isGroupHeader = GROUP_HEADER_RE.test(line);
         let consumed = false;
-        if (cur.blank && !(isHeader || isChain || isFrame || isCausedBy || (isGroupHeader && cur.chainPending))) {
+        if (cur.ignore && cur.blank) {
+          consumed = false;
+        } else if (cur.blank && !(isHeader || isChain || isFrame || isCausedBy || (isGroupHeader && cur.chainPending))) {
           consumed = false;
         } else if (isGroupHeader || (cur.inGroup && GROUP_LINE_RE.test(line))) {
           consumed = true;
@@ -843,7 +847,8 @@ async function scanFile(state, file, year, size) {
       }
       const host = ts ? hostOf(line, ts) : null;
       if (ts) noteLine(state, ts.ms, host);
-      const lv = detectLevel(line);
+      const found = detectLevel(line);
+      const lv = found && (ts || UNTIMED_LEVEL_RE.test(line)) ? found : null;
       const header = TRACE_HEADER_RE.test(line);
       const bareExc = !lv && EXC_START_RE.test(line);
       const groupHead = !lv && GROUP_HEADER_RE.test(line);
@@ -858,6 +863,9 @@ async function scanFile(state, file, year, size) {
           cur.hadTrace = true;
         } else if (groupHead) cur.inGroup = true;
         else if (bareExc) cur.exc = line.trim();
+      } else if (ts) {
+        cur = newRecord(null, ts.ms, '', true, line, file, host);
+        cur.ignore = true;
       }
     }
     if (Date.now() >= state.deadline && (ctx.gz || ctx.bytesRead < size)) {
