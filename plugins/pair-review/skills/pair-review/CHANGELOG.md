@@ -7,6 +7,7 @@
 - Phase 2 writes `phase2/flip-log.json` (each CONCEDE and whether it cites new evidence); the manifest copies `exchange.flips` and the report notes a concession without new evidence.
 - `review-run report --sarif <file>` writes the audited findings as SARIF 2.1.0 for CI.
 - The setup check is now `ready.mjs` (messages say `ready:`); `preflight.mjs` still works for one release.
+- change-plan template: recovery strategy per step, data written after cutover, RPO and RTO, partial failure, retry safety, timeouts, rollback failure, latest safe abort time, observation period.
 - `--exec` warning in SKILL.md and SECURITY.md: it runs the target's own code with no OS sandbox.
 - A profile counts as Code only when a profile name is "code" (names split on `+`, `,`, `/`, `&`, "and"); "Infrastructure-as-code" no longer switches on the code-only steps.
 
