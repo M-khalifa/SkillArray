@@ -590,7 +590,7 @@ function recordSample(rec) {
 }
 
 function headlineOf(line, ts, lv) {
-  let s = line;
+  let s = ts ? line : line.replace(TIME_ONLY_RE, ' ');
   if (ts) {
     s = s.replace(ts.text, ' ');
     if (ts.kind === 'syslog') s = s.replace(/^\s*(?:<\d+>)?\s*\S+\s+/, '');
@@ -887,16 +887,42 @@ async function* readLineBatches(file, ctx) {
 }
 
 // `web_1    | ...` (docker compose) or `app[123]: ...` is removed when what follows is a recognisable log line.
-const CONTAINER_PREFIX_RE = /^(?:\S+\s+\|(?:\s|$)|\S+\[\d+\]:\s)/;
+// A first column that is a timestamp, a time or a level word is a column of the line, not a service name.
+const CONTAINER_PREFIX_RE = /^(?:(\S+)\s+\|(?:\s|$)|\S+\[\d+\]:\s)/;
+const COLUMN_NOT_SERVICE_RE = /^[[(<]?(?:\d{4}[-/]\d{2}[-/]\d{2}|\d{1,2}:\d{2})/;
+
+function isLevelColumn(token) {
+  return LEVEL_WORDS.has(token.replace(/^[[(<]+|[\])>:]+$/g, '').toUpperCase());
+}
 
 function stripContainerPrefix(line) {
   if (line.indexOf('|') < 0 && line.indexOf('[') < 0) return line;
   const m = CONTAINER_PREFIX_RE.exec(line.length > 200 ? line.slice(0, 200) : line);
   if (!m) return line;
+  if (m[1] !== undefined && (COLUMN_NOT_SERVICE_RE.test(m[1]) || isLevelColumn(m[1]))) return line;
   const body = line.slice(m[0].length);
   const known = parseTimestamp(body, 2000) !== null || UNTIMED_LEVEL_RE.test(body) || TRACE_HEADER_RE.test(body) || EXC_START_RE.test(body) ||
     isFrameLine(body) || CAUSED_BY_RE.test(body) || CHAIN_NOTE_RE.test(body) || GROUP_HEADER_RE.test(body) || body.startsWith('{');
   return known ? body : line;
+}
+
+// `ERROR | 2026-03-01T10:00:03Z | msg` is read as `2026-03-01T10:00:03Z ERROR | msg`.
+const LEVEL_FIRST_RE = /^\s*\[?(FATAL|CRITICAL|CRIT|SEVERE|ERROR|WARN(?:ING)?|EMERG|ALERT)\]?\s*\|\s*(?=[[(<]?\d{4}[-/]\d{2}[-/]\d{2}[T ])/i;
+// `10:00:04.123 [main] ERROR ...`: a time of day without a date; the record is kept without a timestamp.
+const TIME_ONLY_RE = /^\s*\d{1,2}:\d{2}:\d{2}(?:[.,]\d{1,9})?\s+/;
+const TIME_ONLY_LEVEL_WINDOW = 60;
+
+function canonicalLevelFirst(line) {
+  const m = LEVEL_FIRST_RE.exec(line);
+  if (!m) return line;
+  const body = line.slice(m[0].length);
+  const t = parseIso(body);
+  return t ? `${t.text.trim()} ${m[1]} ${body.slice(t.text.length)}` : line;
+}
+
+function timeOnlyLevel(line, found) {
+  const m = TIME_ONLY_RE.exec(line);
+  return m !== null && found.index >= m[0].length && found.index - m[0].length <= TIME_ONLY_LEVEL_WINDOW;
 }
 
 async function scanFile(state, file, year, size) {
@@ -923,7 +949,7 @@ async function scanFile(state, file, year, size) {
   for await (const batch of readLineBatches(file, ctx)) {
     for (const rawLine of batch) {
       fileStat.lines += 1;
-      const line = stripContainerPrefix(rawLine);
+      const line = canonicalLevelFirst(stripContainerPrefix(rawLine));
       if (typeof year !== 'number') year.lineNo = fileStat.lines;
       if (line.trim() === '') {
         if (cur) cur.blank = true;
@@ -975,7 +1001,7 @@ async function scanFile(state, file, year, size) {
         if (consumed) {
           cur.blank = false;
           fileStat.parsed_lines += 1;
-          addLine(cur, line, cap);
+          addLine(cur, rawLine, cap);
           continue;
         }
         afterNonError = Boolean(cur.ignore);
@@ -987,7 +1013,7 @@ async function scanFile(state, file, year, size) {
         fileStat.parsed_lines += 1;
         if (st.ts !== null) noteLine(state, st.ts, st.host);
         trackIds(state, fileStat, line, st.ts);
-        if (st.level) commitStructured(state, st, line, file, fileStat, cap);
+        if (st.level) commitStructured(state, st, rawLine, file, fileStat, cap);
         continue;
       }
       const ts = parseTimestamp(line, year);
@@ -996,7 +1022,7 @@ async function scanFile(state, file, year, size) {
       const tsMs = ts && !ts.invalid ? ts.ms : null;
       trackIds(state, fileStat, line, tsMs);
       const found = detectLevel(line);
-      const lv = found && (ts || UNTIMED_LEVEL_RE.test(line)) ? found : null;
+      const lv = found && (ts || UNTIMED_LEVEL_RE.test(line) || timeOnlyLevel(line, found)) ? found : null;
       const header = TRACE_HEADER_RE.test(line);
       const bareExc = !lv && EXC_START_RE.test(line);
       const groupHead = !lv && GROUP_HEADER_RE.test(line);
@@ -1014,7 +1040,7 @@ async function scanFile(state, file, year, size) {
           fileStat.unknown_zone_records += 1;
           if (!fileStat.unknown_zones.includes(ts.unknownZone) && fileStat.unknown_zones.length < 5) fileStat.unknown_zones.push(ts.unknownZone);
         }
-        cur = newRecord(lv ? lv.level : 'ERROR', tsMs, headlineOf(line, ts, lv), !lv, line, file, host);
+        cur = newRecord(lv ? lv.level : 'ERROR', tsMs, headlineOf(line, ts, lv), !lv, rawLine, file, host);
         cur.afterNonError = afterNon;
         if (header) {
           cur.pyTrace = true;
@@ -1022,7 +1048,7 @@ async function scanFile(state, file, year, size) {
         } else if (groupHead) cur.inGroup = true;
         else if (bareExc) cur.exc = line.trim();
       } else if (ts) {
-        cur = newRecord(null, tsMs, '', true, line, file, host);
+        cur = newRecord(null, tsMs, '', true, rawLine, file, host);
         cur.ignore = true;
       }
     }
@@ -1270,7 +1296,7 @@ function finalizeDigest(raw, correlation = null) {
     return knownHosts.has(core) ? host(core) + tok.slice(core.length) : tok;
   }) : s);
   const code = on ? (s) => maskText(s, counts, { hosts: false }) : (s) => s;
-  const line = (s) => clip(on ? maskText(hostTokens(s), counts, { hosts: !isFrameLine(s) }) : s);
+  const line = (s) => clip(on ? maskText(hostTokens(s), counts, { hosts: !isFrameLine(stripContainerPrefix(s)) }) : s);
   const logName = (file) => (on ? maskText(path.basename(file), counts) : file);
   const idWarnings = [];
   const signatures = raw.signatures.map((s) => {
