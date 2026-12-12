@@ -1,0 +1,8 @@
+{
+  "id": "dev-playlist",
+  "description": "Playlist queue with shuffle and duration format.",
+  "target": "bench/targets/playlist",
+  "scope": null,
+  "kind": "defect",
+  "split": "dev"
+}

@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "Integer division truncates the scale factor: 4 to 6 servings gives 1 and 4 to 2 gives 0.",
+      "severity": "HIGH",
+      "matches": [
+        "servings // recipe",
+        "integer division",
+        "floor division",
+        "factor is truncated"
+      ],
+      "file": "recipe.py",
+      "line": 56
+    },
+    {
+      "id": "D2",
+      "description": "A pound is defined as 12 ounces; it must be 16.",
+      "severity": "MEDIUM",
+      "matches": [
+        "12 ounces",
+        "12 oz",
+        "lb is 12",
+        "pound is 12"
+      ],
+      "file": "recipe.py",
+      "line": 17
+    },
+    {
+      "id": "D3",
+      "description": "When the fraction rounds up to 8/8 the output is a malformed mixed number such as 1 1 instead of carrying into the whole part.",
+      "severity": "LOW",
+      "matches": [
+        "to 8/8",
+        "8/8 is not",
+        "carry into the whole",
+        "malformed mixed number"
+      ],
+      "file": "recipe.py",
+      "line": 67
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "id": "dev-temperature-log",
+  "description": "Temperature conversion, daily stats and outliers.",
+  "target": "bench/targets/temperature-log",
+  "scope": null,
+  "kind": "defect",
+  "split": "dev"
+}

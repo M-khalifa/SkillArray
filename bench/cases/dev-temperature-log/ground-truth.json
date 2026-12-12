@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "Operator precedence: only 32 is multiplied by 5/9, the subtraction is not grouped.",
+      "severity": "HIGH",
+      "matches": [
+        "32 * 5 / 9",
+        "operator precedence",
+        "not grouped",
+        "missing parentheses"
+      ],
+      "file": "templog.py",
+      "line": 14
+    },
+    {
+      "id": "D2",
+      "description": "The mean divides by all readings including missing ones instead of only the valid ones.",
+      "severity": "MEDIUM",
+      "matches": [
+        "sum(valid) / len",
+        "missing readings",
+        "divides by all",
+        "includes the none"
+      ],
+      "file": "templog.py",
+      "line": 29
+    },
+    {
+      "id": "D3",
+      "description": "Uses the sample variance (n-1) while the spec says population standard deviation (n).",
+      "severity": "LOW",
+      "matches": [
+        "sample variance",
+        "(len(values) - 1)",
+        "n - 1",
+        "n-1"
+      ],
+      "file": "templog.py",
+      "line": 38
+    }
+  ]
+}

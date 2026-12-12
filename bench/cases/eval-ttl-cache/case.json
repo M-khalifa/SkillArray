@@ -1,0 +1,8 @@
+{
+  "id": "eval-ttl-cache",
+  "description": "LRU cache with expiry and shared in-flight loads.",
+  "target": "bench/targets/ttl-cache",
+  "scope": null,
+  "kind": "defect",
+  "split": "eval"
+}

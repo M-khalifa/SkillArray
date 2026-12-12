@@ -1,0 +1,8 @@
+{
+  "id": "eval-job-runner",
+  "description": "Async job runner with concurrency, retries and timeouts.",
+  "target": "bench/targets/job-runner",
+  "scope": null,
+  "kind": "defect",
+  "split": "eval"
+}

@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "The containment check is a string prefix test, so a sibling such as dest-old passes for root dest and ../ paths can escape the destination.",
+      "severity": "CRITICAL",
+      "matches": [
+        "startswith(base)",
+        "plain startswith",
+        "sibling directory",
+        "path.relative"
+      ],
+      "file": "plan.mjs",
+      "line": 69
+    },
+    {
+      "id": "D2",
+      "description": "The comparison is inverted: a newer destination is overwritten as update and a newer source is reported as conflict.",
+      "severity": "HIGH",
+      "matches": [
+        "mtimems < s.mtimems",
+        "is inverted",
+        "newer destination",
+        "newer source"
+      ],
+      "file": "plan.mjs",
+      "line": 43
+    },
+    {
+      "id": "D3",
+      "description": "Only the first backslash is replaced, so nested Windows paths are not normalised and are treated as different files.",
+      "severity": "MEDIUM",
+      "matches": [
+        "first backslash",
+        "only replaces the first",
+        "nested windows paths",
+        "replace with a string"
+      ],
+      "file": "plan.mjs",
+      "line": 7
+    }
+  ]
+}

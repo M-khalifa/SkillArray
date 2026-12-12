@@ -1,0 +1,8 @@
+{
+  "id": "dev-slugify",
+  "description": "URL slug helpers.",
+  "target": "bench/targets/slugify",
+  "scope": null,
+  "kind": "clean",
+  "split": "dev"
+}

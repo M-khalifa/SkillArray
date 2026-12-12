@@ -1,0 +1,8 @@
+{
+  "id": "eval-sync-plan",
+  "description": "One-way folder sync planner with path safety.",
+  "target": "bench/targets/sync-plan",
+  "scope": null,
+  "kind": "defect",
+  "split": "eval"
+}
