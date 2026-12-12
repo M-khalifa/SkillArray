@@ -222,7 +222,7 @@ the host file names, with full tools so it keeps web access. `--wait` waits for 
 file-channel CLI seat's file to `phase1/<role>-findings.md`, compares the two resolved model IDs
 (Claude: `init`; Codex: the thread rollout; native seats: the requested IDs, recorded as
 `family-distinct`) and stops if they are equal, then runs the completion gate below. When a CLI
-seat ended badly (an error, or a detached worker that died), the next `--wait` resumes the failed
+seat ended badly (an error, or a detached worker that died), a call that never reached its CLI, or that the CLI refused before running (login, model, flag), is dispatched again by the next `--wait`; any other ending has an UNKNOWN OUTCOME (the call may have been charged), so `--wait` stops and `--redispatch` (a possible duplicate charge) resumes the failed
 session in the same worktree with a short continuation brief (`continue-brief.txt`), or dispatches the
 seat again as a new session when the failed call recorded no session id. A time-out stops the step, and a second failure of any kind stops it too;
 `--redispatch` starts the seat again. Both briefs carry review-protocol.md's "Web verification: reviewer
