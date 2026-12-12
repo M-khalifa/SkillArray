@@ -1,0 +1,38 @@
+2025-03-10 09:00:01,100 INFO orders.api request id=1001 ok
+2025-03-10 09:15:02,123 ERROR orders.billing charge failed for order 4711 customer jane.doe@example.com
+Traceback (most recent call last):
+  File "/srv/app/src/orders/billing.py", line 88, in charge
+    total = invoice["amount"] * rate
+  File "/srv/app/src/orders/pricing.py", line 21, in lookup_rate
+    return RATES[currency]
+KeyError: 'XYZ'
+2025-03-10 09:15:03,001 INFO orders.api request id=1002 ok
+2025-03-10 09:16:40,456 ERROR orders.billing charge failed for order 4802 customer sam@example.com
+Traceback (most recent call last):
+  File "/srv/app/src/orders/billing.py", line 88, in charge
+    total = invoice["amount"] * rate
+  File "/srv/app/src/orders/pricing.py", line 21, in lookup_rate
+    return RATES[currency]
+KeyError: 'ABC'
+2025-03-10 09:20:11,000 WARNING orders.cache cache miss ratio 0.91 on cache-7.example.net
+2025-03-10 09:21:11,000 WARNING orders.cache cache miss ratio 0.87 on cache-3.example.net
+2025-03-10 09:30:00,222 ERROR orders.db could not connect to server 192.0.2.15 port 5432
+Traceback (most recent call last):
+  File "/srv/app/src/orders/db.py", line 40, in connect
+    return psycopg2.connect(dsn)
+  File "/usr/lib/python3.11/site-packages/psycopg2/__init__.py", line 122, in connect
+    conn = _connect(dsn)
+psycopg2.OperationalError: connection to server at "db1.example.com" (192.0.2.15), port 5432 failed: timeout expired
+2025-03-10 09:31:00,222 ERROR orders.db could not connect to server 192.0.2.16 port 5432
+Traceback (most recent call last):
+  File "/srv/app/src/orders/db.py", line 40, in connect
+    return psycopg2.connect(dsn)
+  File "/usr/lib/python3.11/site-packages/psycopg2/__init__.py", line 122, in connect
+    conn = _connect(dsn)
+psycopg2.OperationalError: connection to server at "db2.example.com" (192.0.2.16), port 5432 failed: timeout expired
+CRITICAL:root:worker 3 lost heartbeat for 45 seconds
+Traceback (most recent call last):
+  File "/srv/app/src/orders/worker.py", line 12, in run
+    raise RuntimeError("heartbeat lost")
+RuntimeError: heartbeat lost
+2025-03-10 09:40:00,000 INFO orders.api shutdown requested from 198.51.100.7

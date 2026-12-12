@@ -1,0 +1,769 @@
+#!/usr/bin/env node
+// Deterministic log digest: streams logs, groups errors into signatures,
+// masks sensitive tokens, and (with --repo) lists candidate git commits.
+// No model calls, no network. Design: logtop/README.md.
+
+import { createReadStream } from 'node:fs';
+import { stat, writeFile, mkdir } from 'node:fs/promises';
+import path from 'node:path';
+import process from 'node:process';
+import { pathToFileURL } from 'node:url';
+import { correlate, CorrelateError } from './correlate.mjs';
+
+const SCHEMA = 'logtop-digest/1';
+const DEFAULT_MAX_SIGNATURES = 200;
+const DEFAULT_MAX_SAMPLE_LINES = 20;
+const MAX_LINE_CHARS = 500;
+const MAX_RAW_LINE_CHARS = 2000;
+const MAX_FRAMES_PER_RECORD = 100;
+const MAX_LIST = 20;
+const MAX_DROPPED_TRACKED = 10000;
+const LEVEL_RANK = { FATAL: 0, CRITICAL: 1, ERROR: 2, WARN: 3 };
+
+class DigestError extends Error {}
+
+function printUsageAndExit(code) {
+  process.stderr.write(
+    `Usage: node logtop/digest.mjs --log <file> [--log <file>...] --out <digest.json>\n` +
+      `  [--md <digest.md>] [--repo <git repo> [--since <ISO time or commit>]]\n` +
+      `  [--max-signatures N] [--max-sample-lines N] [--year YYYY] [--no-mask]\n\n` +
+      `--log: a log file; repeat for several. Read line by line, never loaded whole.\n` +
+      `--out: digest JSON path (parent folders are created).\n` +
+      `--md: also write a Markdown version.\n` +
+      `--repo/--since: list candidate commits per signature; --since needs --repo.\n` +
+      `--max-signatures: default ${DEFAULT_MAX_SIGNATURES}. --max-sample-lines: default ${DEFAULT_MAX_SAMPLE_LINES}.\n` +
+      `--year: year for syslog timestamps (no year in the line). Default: the log file's modified year.\n` +
+      `--no-mask: keep IP/MAC/email/hostname values (masking is on by default).\n` +
+      `Timestamps without a zone are read as UTC.\n`
+  );
+  process.exit(code);
+}
+
+function parseArgs(argv) {
+  const args = {
+    logs: [], out: null, md: null, repo: null, since: null, mask: true,
+    maxSignatures: DEFAULT_MAX_SIGNATURES, maxSampleLines: DEFAULT_MAX_SAMPLE_LINES, year: null,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    const takeValue = () => {
+      const v = argv[++i];
+      if (v === undefined || v.startsWith('--')) throw new DigestError(`${tok} requires a value`);
+      return v;
+    };
+    const takeInt = (min) => {
+      const v = takeValue();
+      if (!/^[0-9]+$/.test(v) || Number(v) < min) throw new DigestError(`${tok} must be an integer >= ${min}`);
+      return Number(v);
+    };
+    if (tok === '--log') args.logs.push(takeValue());
+    else if (tok === '--out') args.out = takeValue();
+    else if (tok === '--md') args.md = takeValue();
+    else if (tok === '--repo') args.repo = takeValue();
+    else if (tok === '--since') args.since = takeValue();
+    else if (tok === '--no-mask') args.mask = false;
+    else if (tok === '--max-signatures') args.maxSignatures = takeInt(1);
+    else if (tok === '--max-sample-lines') args.maxSampleLines = takeInt(1);
+    else if (tok === '--year') args.year = takeInt(1970);
+    else if (tok === '-h' || tok === '--help') printUsageAndExit(0);
+    else throw new DigestError(`unrecognized argument: ${tok}`);
+  }
+  if (args.logs.length === 0) throw new DigestError('at least one --log <file> is required');
+  if (!args.out) throw new DigestError('--out <digest.json> is required');
+  if (args.since && !args.repo) throw new DigestError('--since needs --repo');
+  return args;
+}
+
+// ---------- timestamps ----------
+
+const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+const LEVEL_WORDS = new Set(['FATAL', 'CRITICAL', 'CRIT', 'SEVERE', 'ERROR', 'WARN', 'WARNING', 'INFO', 'DEBUG', 'TRACE', 'NOTICE']);
+const ISO_RE = /^\s*[[(<]?\s*(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(Z|[+-]\d{2}(?::?\d{2})?)?(?!\d)/;
+const SYSLOG_RE = /^\s*(?:<\d+>)?([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})(?!\d)/;
+const SYSLOG_START_RE = /^\s*(?:<\d+>)?[A-Z][a-z]{2}\s/;
+
+function zoneOffsetMs(z) {
+  if (!z || z === 'Z') return 0;
+  const sign = z[0] === '-' ? -1 : 1;
+  const digits = z.slice(1).replace(':', '');
+  return sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2, 4) || '0')) * 60000;
+}
+
+function validParts(y, mo, d, h, mi, s) {
+  if (y < 1970 || mo < 1 || mo > 12 || h > 23 || mi > 59 || s > 59) return false;
+  const day = new Date(Date.UTC(y, mo - 1, d));
+  return day.getUTCMonth() === mo - 1 && day.getUTCDate() === d;
+}
+
+function parseIso(head) {
+  const m = ISO_RE.exec(head);
+  if (!m) return null;
+  const [y, mo, d, h, mi, s] = [m[1], m[2], m[3], m[4], m[5], m[6]].map(Number);
+  if (!validParts(y, mo, d, h, mi, s)) return null;
+  const frac = m[7] ? Math.round(Number(`0.${m[7]}`) * 1000) : 0;
+  let end = m[0].length;
+  let zone = m[8] ?? null;
+  let unknownZone = null;
+  if (zone === null) {
+    const rest = head.slice(end);
+    let z;
+    if ((z = /^ (Z|UTC|GMT)(?![A-Za-z])/.exec(rest))) {
+      zone = 'Z';
+      end += z[0].length;
+    } else if ((z = /^ ([+-]\d{2}:\d{2})(?!\d)/.exec(rest))) {
+      zone = z[1];
+      end += z[0].length;
+    } else if ((z = /^ ([+-]\d{4})(?!\d)/.exec(rest))) {
+      unknownZone = z[1];
+      end += z[0].length;
+    } else if ((z = /^ ([A-Z]{3,5})(?![A-Za-z])/.exec(rest)) && !LEVEL_WORDS.has(z[1])) {
+      unknownZone = z[1];
+      end += z[0].length;
+    }
+  }
+  const close = /^[\])>]/.exec(head.slice(end));
+  if (close) end += 1;
+  const ms = Date.UTC(y, mo - 1, d, h, mi, s, frac) - zoneOffsetMs(zone);
+  return { ms, text: head.slice(0, end), kind: 'iso', unknownZone };
+}
+
+function parseSyslog(head, year) {
+  const m = SYSLOG_RE.exec(head);
+  if (!m) return null;
+  const mon = MONTHS[m[1].toLowerCase()];
+  if (mon === undefined || !validParts(year, mon + 1, +m[2], +m[3], +m[4], +m[5])) return null;
+  return { ms: Date.UTC(year, mon, +m[2], +m[3], +m[4], +m[5]), text: m[0].trimStart(), kind: 'syslog', unknownZone: null };
+}
+
+// Returns { ms, text, kind, unknownZone } or null. Anchored at the line start; `year` is only for syslog lines.
+function parseTimestamp(line, year = new Date().getUTCFullYear()) {
+  const head = line.slice(0, 120);
+  if (SYSLOG_START_RE.test(head)) {
+    const s = parseSyslog(head, year);
+    if (s) return s;
+  }
+  return parseIso(head);
+}
+
+// ---------- levels and record shapes ----------
+
+const WORD_LEVEL_RE = /(?<![A-Za-z0-9_])(FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)(?![A-Za-z0-9_])/;
+const BRACKET_LEVEL_RE = /\[(fatal|crit|critical|error|warn|warning|info|debug|notice)\]/i;
+const LEVEL_START_RE = /^\s*\[?(?:FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)\]?[:\s]/;
+const EXC_START_RE = /^(?:Exception in thread "[^"]*" )?(?:[\w$]+\.)*(?:[A-Z][\w$]*)?(?:Error|Exception)(?:: |:$|$)/;
+const TRACE_HEADER_RE = /^Traceback \(most recent call last\):/;
+const CHAIN_NOTE_RE = /^(?:During handling of the above exception|The above exception was the direct cause)/;
+const CAUSED_BY_RE = /^Caused by:/;
+const PKG_SUFFIX = String.raw`\s*(?:~?\[[^\]]*\])?\s*$`;
+const JAVA_FRAME_RE = new RegExp(String.raw`^\s+at\s+([\w$.<>/]+)\(([^()]*)\)${PKG_SUFFIX}`);
+const SHAPED_FRAME_RE = new RegExp(String.raw`^\s+at\s+.*\((?:<anonymous>|native|Native Method|Unknown Source|node:[^()]+|[^()]*\.[A-Za-z0-9_]{1,10}(?::\d+)*)\)${PKG_SUFFIX}`);
+const JDK_FUNCTION_RE = /^(?:[\w.$-]+\/)?(?:java|javax|sun|jdk)\./;
+
+// Returns { level, index, length } for an error-class level, else null.
+function detectLevel(line) {
+  const prefix = line.slice(0, 120);
+  const a = WORD_LEVEL_RE.exec(prefix);
+  const b = BRACKET_LEVEL_RE.exec(prefix);
+  let hit = null;
+  if (a && (!b || a.index <= b.index)) hit = { word: a[1], index: a.index, length: a[1].length };
+  else if (b) hit = { word: b[1], index: b.index, length: b[0].length };
+  if (!hit) return null;
+  const w = hit.word.toUpperCase();
+  let level = null;
+  if (w === 'FATAL') level = 'FATAL';
+  else if (w === 'CRITICAL' || w === 'CRIT') level = 'CRITICAL';
+  else if (w === 'ERROR' || w === 'SEVERE') level = 'ERROR';
+  else if (w === 'WARN' || w === 'WARNING') level = 'WARN';
+  return level ? { level, index: hit.index, length: hit.length } : null;
+}
+
+function parseFrame(line) {
+  let m = /^\s*File "([^"]+)", line (\d+)(?:, in (.+))?$/.exec(line);
+  if (m) return { file: m[1], line: Number(m[2]), function: m[3] ?? null };
+  m = JAVA_FRAME_RE.exec(line);
+  if (m) {
+    const inner = /^([^:]+?)(?::(\d+))?$/.exec(m[2]);
+    if (inner && /\.\w+$/.test(inner[1])) {
+      return { file: inner[1], line: inner[2] ? Number(inner[2]) : null, function: m[1] };
+    }
+    return null;
+  }
+  m = /^\s+at\s+(?:async\s+)?(?:(.+?)\s+\()?([^\s()][^()]*?):(\d+)(?::(\d+))?\)?\s*$/.exec(line);
+  if (m && /\.[A-Za-z0-9_]{1,10}$/.test(m[2])) return { file: m[2], line: Number(m[3]), function: m[1] ?? null };
+  return null;
+}
+
+// A real stack-frame shape; "  at least 3 retries:5" is not one.
+function isFrameLine(line) {
+  if (/^\s*\.\.\. \d+ (?:more|common frames omitted)/.test(line)) return true;
+  if (/^\s+File "/.test(line)) return true;
+  if (!/^\s+at\s/.test(line)) return false;
+  return parseFrame(line) !== null || SHAPED_FRAME_RE.test(line);
+}
+
+function isJdkFrame(f) {
+  return f.function !== null && f.function !== undefined && JDK_FUNCTION_RE.test(f.function);
+}
+
+function usableFrame(f) {
+  return f && f.file && !f.file.startsWith('<') && !f.file.startsWith('node:');
+}
+
+// ---------- shared token patterns (linear: every start is anchored by a lookbehind) ----------
+
+const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+(?:@|%40)(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9_-])/g;
+const EMAIL_BRACKET_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+(?:@|%40)\[[0-9A-Fa-f:.]{2,45}\]/g;
+const MAC_RE = /(?<![0-9A-Fa-f:-])[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}(?![0-9A-Fa-f:-])/g;
+const MAC_DOT_RE = /(?<![0-9A-Fa-f.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![0-9A-Fa-f.])/g;
+const MAC_KEYED_RE = /(?<![A-Za-z0-9_])((?:mac(?:addr(?:ess)?)?|hwaddr|ether)(?:\s*[=:]\s*|\s+))[0-9A-Fa-f]{12}(?![0-9A-Fa-f])/gi;
+const IPV6_RE = /(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})(?![\w:])/g;
+const IPV4_RE = /(?<![0-9]|[0-9]\.)(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.[0-9])/g;
+const HOST_RE = /(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.)+(?:[a-z]{2,24}|[A-Z]{2,24})(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_])(?!\()/g;
+
+const FILE_EXTENSIONS = new Set(('java json log txt cfg conf yaml yml md xml html htm bash mjs cjs js jsx ts tsx go rb php cpp hpp ' +
+  'class jar sql ini lock pid csv tsv toml gz tar png jpg jpeg svg css kt scala war ear dll exe bat ps1 tmp bak out err sock').split(' '));
+const AMBIGUOUS_EXTENSIONS = new Set(['py', 'sh', 'rs', 'md', 'pl', 'ps', 'cs', 'cc', 'so', 'zip', 'mov']);
+const METHOD_WORDS = new Set(('get set put exec call send read write open close start stop init main load save push pop add remove ' +
+  'update create emit then catch finally map filter apply bind connect fetch parse join split keys values length size count text ' +
+  'data body done next end log debug warn error trace fatal').split(' '));
+const PACKAGE_ROOTS = new Set(['com', 'org', 'net', 'io', 'java', 'javax', 'jakarta', 'sun', 'jdk', 'android', 'kotlin', 'scala']);
+
+// Decides whether a dotted match is a hostname rather than a file, member call, class or package name.
+function hostLike(m) {
+  const parts = m.split('.');
+  const last = parts[parts.length - 1];
+  const lower = last.toLowerCase();
+  if (FILE_EXTENSIONS.has(lower) || METHOD_WORDS.has(lower)) return false;
+  if (parts.length === 2 && AMBIGUOUS_EXTENSIONS.has(lower)) return false;
+  if (parts.length >= 3 && PACKAGE_ROOTS.has(parts[0])) return false;
+  if (parts.length === 2 && /^[A-Z][a-z]+(?:[A-Z][a-z]+)*$/.test(parts[0])) return false;
+  return true;
+}
+
+function isIpv6(s) {
+  if (!/[0-9A-Fa-f]/.test(s)) return false;
+  const colons = (s.match(/:/g) || []).length;
+  if (s.includes('::')) return true;
+  return s.includes('.') ? colons >= 6 : colons >= 7;
+}
+
+// ---------- normalisation (signature keys) ----------
+
+const MAX_MESSAGE_CHARS = 2000;
+
+const NORMALISERS = [
+  [/"[^"\n]*"|(?<![\w])'[^'\n]*'(?!\w)|`[^`\n]*`/g, '<str>'],
+  [/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>'],
+  [EMAIL_BRACKET_RE, '<email>'],
+  [EMAIL_RE, '<email>'],
+  [MAC_RE, '<mac>'],
+  [MAC_DOT_RE, '<mac>'],
+  [IPV6_RE, (m) => (isIpv6(m) ? '<ip>' : m)],
+  [IPV4_RE, '<ip>'],
+  [HOST_RE, (m) => (hostLike(m) ? '<host>' : m)],
+  [/(?<![0-9A-Za-z])0x[0-9a-fA-F]+(?![0-9A-Za-z])|(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{8,}(?![0-9A-Za-z])/gi, '<hex>'],
+  [/(?:[A-Za-z]:)?(?:[\\/][\w.@+~-]+){3,}/g, (m) => {
+    const sep = m.includes('\\') ? '\\' : '/';
+    const parts = m.split(/[\\/]/).filter(Boolean);
+    const lead = /^[A-Za-z]:/.test(m) ? '' : sep;
+    return `${lead}${parts.slice(0, 2).join(sep)}${sep}<path>`;
+  }],
+  [/\d+(?:\.\d+)?/g, '<n>'],
+];
+
+function normalizeMessage(text) {
+  let s = String(text).slice(0, MAX_MESSAGE_CHARS);
+  for (const [re, rep] of NORMALISERS) s = s.replace(re, rep);
+  s = s.replace(/\s+/g, ' ').trim();
+  return s.length > 300 ? `${s.slice(0, 300)}...` : s;
+}
+
+// ---------- masking ----------
+
+function newMaskCounts() {
+  return { email: 0, mac: 0, ipv6: 0, ipv4: 0, hostname: 0 };
+}
+
+// `hosts: false` is for code identifiers (frames, function names, file paths), where dotted names are not hosts.
+function maskText(text, counts, { hosts = true } = {}) {
+  const hit = (kind) => () => {
+    counts[kind] += 1;
+    return `<masked:${kind}>`;
+  };
+  let s = String(text);
+  s = s.replace(EMAIL_BRACKET_RE, hit('email')).replace(EMAIL_RE, hit('email'));
+  s = s.replace(MAC_KEYED_RE, (m, key) => {
+    counts.mac += 1;
+    return `${key}<masked:mac>`;
+  });
+  s = s.replace(MAC_RE, hit('mac')).replace(MAC_DOT_RE, hit('mac'));
+  s = s.replace(IPV6_RE, (m) => (isIpv6(m) ? hit('ipv6')() : m));
+  s = s.replace(IPV4_RE, hit('ipv4'));
+  if (hosts) s = s.replace(HOST_RE, (m) => (hostLike(m) ? hit('hostname')() : m));
+  return s;
+}
+
+// ---------- scanning ----------
+
+function clip(line) {
+  return line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}...` : line;
+}
+
+function newRecord(level, ts, headline, bare, line, logFile) {
+  return {
+    level, ts, headline, bare, exc: null, rootCause: null, pyTrace: false, hadTrace: false, chainPending: false, blank: false,
+    head: [line], tail: [], omitted: 0, frames: [], logFile,
+  };
+}
+
+function addLine(rec, line, cap) {
+  const headCap = cap >= 8 ? cap - 6 : cap;
+  if (rec.head.length < headCap) {
+    rec.head.push(line);
+    return;
+  }
+  if (cap < 8) {
+    rec.omitted += 1;
+    return;
+  }
+  rec.tail.push(line);
+  if (rec.tail.length > 5) {
+    rec.tail.shift();
+    rec.omitted += 1;
+  }
+}
+
+function recordSample(rec) {
+  if (rec.omitted === 0) return [...rec.head, ...rec.tail];
+  return [...rec.head, `... ${rec.omitted} lines omitted ...`, ...rec.tail];
+}
+
+function headlineOf(line, ts, lv) {
+  let s = line;
+  if (ts) {
+    s = s.replace(ts.text, ' ');
+    if (ts.kind === 'syslog') s = s.replace(/^\s*(?:<\d+>)?\s*\S+\s+/, '');
+  }
+  if (lv) {
+    const idx = detectLevel(s);
+    if (idx) s = `${s.slice(0, idx.index)} ${s.slice(idx.index + idx.length)}`;
+  }
+  return s.replace(/^[\s\-:|,]+/, '').trim();
+}
+
+function signatureText(rec) {
+  if (rec.bare) return normalizeMessage(rec.exc ?? rec.headline);
+  let s = normalizeMessage(rec.headline);
+  if (rec.exc) s += ` :: ${normalizeMessage(rec.exc)}`;
+  if (rec.rootCause) s += ` <= ${normalizeMessage(rec.rootCause)}`;
+  return s;
+}
+
+function pushUnique(list, value) {
+  if (value && !list.includes(value) && list.length < MAX_LIST) list.push(value);
+}
+
+function newState(opts) {
+  return {
+    opts,
+    sigs: new Map(),
+    dropped: new Set(),
+    droppedCapped: false,
+    droppedOccurrences: 0,
+    sampleLinesTruncated: 0,
+    logs: [],
+  };
+}
+
+function commitRecord(state, rec, fileStat) {
+  fileStat.records += 1;
+  if (rec.ts === null) fileStat.no_timestamp_records += 1;
+  const sigText = signatureText(rec);
+  const key = `${rec.level}|${sigText}`;
+  let sig = state.sigs.get(key);
+  if (!sig) {
+    if (state.sigs.size >= state.opts.maxSignatures) {
+      state.droppedOccurrences += 1;
+      if (!state.dropped.has(key)) {
+        if (state.dropped.size < MAX_DROPPED_TRACKED) state.dropped.add(key);
+        else state.droppedCapped = true;
+      }
+      return;
+    }
+    const frames = rec.frames.filter(usableFrame);
+    state.sampleLinesTruncated += rec.omitted;
+    sig = {
+      key, level: rec.level, message: sigText, count: 0, first_seen_ms: null, last_seen_ms: null,
+      no_timestamp_count: 0, sample: recordSample(rec), sample_truncated_lines: rec.omitted,
+      frames: frames.slice(0, MAX_LIST), source_files: [], functions: [], logs: [],
+      match_text: [rec.headline, rec.exc, rec.rootCause].filter(Boolean).join('\n'),
+    };
+    state.sigs.set(key, sig);
+  }
+  sig.count += 1;
+  if (rec.ts === null) sig.no_timestamp_count += 1;
+  else {
+    if (sig.first_seen_ms === null || rec.ts < sig.first_seen_ms) sig.first_seen_ms = rec.ts;
+    if (sig.last_seen_ms === null || rec.ts > sig.last_seen_ms) sig.last_seen_ms = rec.ts;
+  }
+  for (const f of rec.frames) {
+    if (!usableFrame(f) || isJdkFrame(f)) continue;
+    pushUnique(sig.source_files, f.file);
+    pushUnique(sig.functions, f.function);
+  }
+  pushUnique(sig.logs, rec.logFile);
+}
+
+function detectEncoding(head) {
+  if (head[0] === 0xff && head[1] === 0xfe) return 'utf-16le';
+  if (head[0] === 0xfe && head[1] === 0xff) return 'utf-16be';
+  return 'utf-8';
+}
+
+// Yields arrays of lines. A line longer than MAX_RAW_LINE_CHARS is cut while streaming
+// (only the first MAX_RAW_LINE_CHARS characters are kept) and counted in ctx.truncatedLines.
+async function* readLineBatches(file, ctx) {
+  let decoder = null;
+  let head = Buffer.alloc(0);
+  let partial = '';
+  let cut = false;
+  const append = (piece) => {
+    if (partial.length < MAX_RAW_LINE_CHARS) {
+      const room = MAX_RAW_LINE_CHARS - partial.length;
+      partial += piece.length > room ? piece.slice(0, room) : piece;
+      if (piece.length > room) cut = true;
+    } else if (piece.length > 0) {
+      cut = true;
+    }
+  };
+  const finishLine = () => {
+    let line = partial;
+    if (!cut && line.endsWith('\r')) line = line.slice(0, -1);
+    if (cut) ctx.truncatedLines += 1;
+    partial = '';
+    cut = false;
+    return line;
+  };
+  const split = (text) => {
+    const out = [];
+    let start = 0;
+    for (;;) {
+      const nl = text.indexOf('\n', start);
+      if (nl === -1) {
+        append(text.slice(start));
+        return out;
+      }
+      append(text.slice(start, nl));
+      out.push(finishLine());
+      start = nl + 1;
+    }
+  };
+  for await (const chunk of createReadStream(file, { highWaterMark: 1 << 16 })) {
+    let buf = chunk;
+    if (!decoder) {
+      head = Buffer.concat([head, chunk]);
+      if (head.length < 3) continue;
+      decoder = new TextDecoder(detectEncoding(head));
+      buf = head;
+      head = null;
+    }
+    const lines = split(decoder.decode(buf, { stream: true }));
+    if (lines.length) yield lines;
+  }
+  if (!decoder) decoder = new TextDecoder(detectEncoding(head));
+  const rest = split(decoder.decode(head && head.length ? head : undefined));
+  if (rest.length) yield rest;
+  if (partial !== '' || cut) yield [finishLine()];
+}
+
+async function scanFile(state, file, year) {
+  const cap = state.opts.maxSampleLines;
+  const fileStat = { file, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0, unknown_zones: [] };
+  state.logs.push(fileStat);
+  const ctx = { truncatedLines: 0 };
+  let cur = null;
+  const flush = () => {
+    if (cur) commitRecord(state, cur, fileStat);
+    cur = null;
+  };
+  for await (const batch of readLineBatches(file, ctx)) {
+    for (const line of batch) {
+      fileStat.lines += 1;
+      if (line.trim() === '') {
+        if (cur) cur.blank = true;
+        continue;
+      }
+      if (cur) {
+        const isHeader = TRACE_HEADER_RE.test(line);
+        const isChain = CHAIN_NOTE_RE.test(line);
+        const isFrame = isFrameLine(line);
+        const isCausedBy = CAUSED_BY_RE.test(line);
+        let consumed = false;
+        if (cur.blank && !(isHeader || isChain || isFrame || isCausedBy)) {
+          consumed = false;
+        } else if (cur.pyTrace) {
+          if (/^\s/.test(line)) {
+            consumed = true;
+            const fr = parseFrame(line);
+            if (fr && cur.frames.length < MAX_FRAMES_PER_RECORD) cur.frames.push(fr);
+          } else if (!isHeader && !LEVEL_START_RE.test(line) && parseTimestamp(line, year) === null) {
+            cur.exc = line.trim();
+            cur.pyTrace = false;
+            consumed = true;
+          }
+        } else if (isHeader) {
+          if (!cur.hadTrace || cur.chainPending) {
+            cur.pyTrace = true;
+            cur.hadTrace = true;
+            cur.chainPending = false;
+            consumed = true;
+          }
+        } else if (isFrame || isCausedBy || isChain) {
+          consumed = true;
+          if (isChain) cur.chainPending = true;
+          if (isCausedBy) cur.rootCause = line.replace(CAUSED_BY_RE, '').trim();
+          const fr = isFrame ? parseFrame(line) : null;
+          if (fr && cur.frames.length < MAX_FRAMES_PER_RECORD) cur.frames.push(fr);
+        } else if (cur.frames.length === 0 && cur.exc === null && EXC_START_RE.test(line) && !detectLevel(line) && !line.startsWith('Exception in thread')) {
+          cur.exc = line.trim();
+          consumed = true;
+        }
+        if (consumed) {
+          cur.blank = false;
+          addLine(cur, line, cap);
+          continue;
+        }
+        flush();
+      }
+      const lv = detectLevel(line);
+      const header = TRACE_HEADER_RE.test(line);
+      const bareExc = !lv && EXC_START_RE.test(line);
+      if (lv || header || bareExc) {
+        const ts = parseTimestamp(line, year);
+        if (ts && ts.unknownZone) {
+          fileStat.unknown_zone_records += 1;
+          if (!fileStat.unknown_zones.includes(ts.unknownZone) && fileStat.unknown_zones.length < 5) fileStat.unknown_zones.push(ts.unknownZone);
+        }
+        cur = newRecord(lv ? lv.level : 'ERROR', ts ? ts.ms : null, headlineOf(line, ts, lv), !lv, line, file);
+        if (header) {
+          cur.pyTrace = true;
+          cur.hadTrace = true;
+        } else if (bareExc) cur.exc = line.trim();
+      }
+    }
+  }
+  flush();
+  fileStat.truncated_lines = ctx.truncatedLines;
+}
+
+async function yearFor(file, explicit) {
+  if (explicit) return explicit;
+  try {
+    return new Date((await stat(file)).mtimeMs).getUTCFullYear();
+  } catch {
+    return new Date().getUTCFullYear();
+  }
+}
+
+// Raw scan result: signatures still carry internal fields (match_text, *_ms) and unmasked text.
+async function scanLogs(files, options = {}) {
+  const opts = {
+    maxSignatures: options.maxSignatures ?? DEFAULT_MAX_SIGNATURES,
+    maxSampleLines: options.maxSampleLines ?? DEFAULT_MAX_SAMPLE_LINES,
+    year: options.year ?? null,
+    mask: options.mask !== false,
+  };
+  const state = newState(opts);
+  for (const file of files) {
+    let st;
+    try {
+      st = await stat(file);
+    } catch {
+      throw new DigestError(`cannot read log file: ${file}`);
+    }
+    if (st.isDirectory()) throw new DigestError(`--log needs a file, not a directory: ${file}`);
+    await scanFile(state, file, await yearFor(file, opts.year));
+  }
+  const sigs = [...state.sigs.values()].sort(
+    (a, b) => LEVEL_RANK[a.level] - LEVEL_RANK[b.level] || b.count - a.count || (a.key < b.key ? -1 : 1)
+  );
+  sigs.forEach((s, i) => {
+    s.id = `S${String(i + 1).padStart(3, '0')}`;
+  });
+  const byLevel = {};
+  for (const s of sigs) byLevel[s.level] = (byLevel[s.level] ?? 0) + s.count;
+  return {
+    opts,
+    logs: state.logs,
+    signatures: sigs,
+    totals: {
+      lines: state.logs.reduce((n, l) => n + l.lines, 0),
+      records: state.logs.reduce((n, l) => n + l.records, 0),
+      signatures: sigs.length,
+      occurrences_by_level: byLevel,
+    },
+    truncation: {
+      max_signatures: opts.maxSignatures,
+      max_sample_lines: opts.maxSampleLines,
+      dropped_signatures: state.dropped.size,
+      dropped_signatures_is_lower_bound: state.droppedCapped,
+      dropped_occurrences: state.droppedOccurrences,
+      sample_lines_omitted: state.sampleLinesTruncated,
+    },
+  };
+}
+
+// ---------- output ----------
+
+function isoOrNull(ms) {
+  return typeof ms === 'number' ? new Date(ms).toISOString() : null;
+}
+
+function finalizeDigest(raw, correlation = null) {
+  const counts = newMaskCounts();
+  const on = raw.opts.mask;
+  const m = on ? (s) => maskText(s, counts) : (s) => s;
+  const code = on ? (s) => maskText(s, counts, { hosts: false }) : (s) => s;
+  const line = (s) => clip(on ? maskText(s, counts, { hosts: !isFrameLine(s) }) : s);
+  const logName = (file) => (on ? maskText(path.basename(file), counts) : file);
+  const signatures = raw.signatures.map((s) => {
+    const out = {
+      id: s.id,
+      level: s.level,
+      message: m(s.message),
+      count: s.count,
+      first_seen: isoOrNull(s.first_seen_ms),
+      last_seen: isoOrNull(s.last_seen_ms),
+      no_timestamp_count: s.no_timestamp_count,
+      sample: s.sample.map(line),
+      sample_truncated_lines: s.sample_truncated_lines,
+      frames: s.frames.map((f) => ({ file: code(f.file), line: f.line, function: f.function === null ? null : code(f.function) })),
+      source_files: s.source_files.map(code),
+      functions: s.functions.map(code),
+      logs: s.logs.map(logName),
+    };
+    if (correlation) {
+      out.candidates = (correlation.candidates[s.id] ?? []).map((c) => ({
+        ...c, subject: m(c.subject), matched_files: c.matched_files.map(code),
+      }));
+    }
+    return out;
+  });
+  const warnings = [];
+  const logs = raw.logs.map((l) => {
+    const file = logName(l.file);
+    if (l.truncated_lines) warnings.push({ type: 'line-truncated', file, count: l.truncated_lines, max_chars: MAX_RAW_LINE_CHARS });
+    if (l.unknown_zone_records) warnings.push({ type: 'unknown-zone', file, count: l.unknown_zone_records, zones: l.unknown_zones.map(m) });
+    return {
+      file, lines: l.lines, records: l.records, no_timestamp_records: l.no_timestamp_records,
+      truncated_lines: l.truncated_lines, unknown_zone_records: l.unknown_zone_records,
+    };
+  });
+  const digest = {
+    schema: SCHEMA,
+    options: {
+      max_signatures: raw.opts.maxSignatures,
+      max_sample_lines: raw.opts.maxSampleLines,
+      mask: raw.opts.mask,
+    },
+    logs,
+    totals: raw.totals,
+    truncation: raw.truncation,
+    warnings,
+    masking: { enabled: raw.opts.mask, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) },
+    signatures,
+  };
+  if (correlation) digest.correlation = correlation.info;
+  return digest;
+}
+
+async function buildDigest(files, options = {}) {
+  const raw = await scanLogs(files, options);
+  let correlation = null;
+  if (options.repo) {
+    correlation = correlate(
+      raw.signatures.map((s) => ({
+        id: s.id, source_files: s.source_files, match_text: s.match_text,
+        first_seen_ms: s.first_seen_ms, last_seen_ms: s.last_seen_ms,
+      })),
+      { repo: options.repo, since: options.since ?? null }
+    );
+  }
+  return finalizeDigest(raw, correlation);
+}
+
+function renderMarkdown(d) {
+  const out = [];
+  out.push('# Log digest', '');
+  out.push(`- Logs: ${d.logs.map((l) => `${path.basename(l.file)} (${l.lines} lines)`).join(', ')}`);
+  out.push(`- Signatures: ${d.totals.signatures} from ${d.totals.records} error/warning records`);
+  const t = d.truncation;
+  out.push(`- Truncated: ${t.dropped_signatures}${t.dropped_signatures_is_lower_bound ? '+' : ''} signatures dropped (${t.dropped_occurrences} occurrences, cap ${t.max_signatures}); ${t.sample_lines_omitted} sample lines omitted`);
+  for (const w of d.warnings) out.push(`- Warning: ${w.type} in ${w.file} (${w.count})${w.zones ? ` zones ${w.zones.join(', ')}` : ''}`);
+  out.push(`- Masking: ${d.masking.enabled ? `on, ${d.masking.total} items masked` : 'OFF'}`);
+  if (d.correlation) {
+    const c = d.correlation;
+    out.push(`- Git window: ${c.since ?? 'open'} to ${c.until ?? 'open'}, ${c.commits_considered} commits${c.note ? ` (${c.note})` : ''}`);
+  }
+  out.push('');
+  for (const s of d.signatures) {
+    out.push(`## ${s.id} [${s.level}] ${s.message}`, '');
+    out.push(`- Count: ${s.count}; first seen ${s.first_seen ?? 'unknown'}; last seen ${s.last_seen ?? 'unknown'}${s.no_timestamp_count ? `; ${s.no_timestamp_count} without timestamp` : ''}`);
+    if (s.source_files.length) out.push(`- Source files: ${s.source_files.join(', ')}`);
+    if (s.functions.length) out.push(`- Functions: ${s.functions.join(', ')}`);
+    out.push(`- Logs: ${s.logs.map((l) => path.basename(l)).join(', ')}`, '', '```text', ...s.sample, '```', '');
+    if (s.candidates) {
+      if (s.candidates.length === 0) out.push('Candidate commits: none found in the window.', '');
+      else {
+        out.push('Candidate commits:', '');
+        for (const c of s.candidates) {
+          out.push(`- ${c.sha.slice(0, 10)} ${c.author_time} ${c.subject} [${c.reason}]${c.matched_files.length ? ` ${c.matched_files.join(', ')}` : ''}`);
+        }
+        out.push('');
+      }
+    }
+  }
+  return `${out.join('\n')}\n`;
+}
+
+async function writeOut(file, text) {
+  await mkdir(path.dirname(path.resolve(file)), { recursive: true });
+  await writeFile(file, text, 'utf8');
+}
+
+async function main() {
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`digest.mjs: ${err.message}\n`);
+    printUsageAndExit(2);
+  }
+  try {
+    const digest = await buildDigest(args.logs, {
+      maxSignatures: args.maxSignatures, maxSampleLines: args.maxSampleLines, year: args.year,
+      mask: args.mask, repo: args.repo, since: args.since,
+    });
+    await writeOut(args.out, `${JSON.stringify(digest, null, 2)}\n`);
+    if (args.md) await writeOut(args.md, renderMarkdown(digest));
+    process.stdout.write(`digest.mjs: ${digest.totals.signatures} signatures from ${digest.totals.records} records; wrote ${args.out}\n`);
+  } catch (err) {
+    process.stderr.write(`digest.mjs: ${err.message}\n`);
+    process.exit(err instanceof DigestError || err instanceof CorrelateError ? 1 : 3);
+  }
+}
+
+const isDirectRun =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isDirectRun) {
+  main().catch((err) => {
+    process.stderr.write(`digest.mjs: unexpected failure: ${err.stack || err}\n`);
+    process.exit(1);
+  });
+}
+
+export {
+  parseArgs, parseTimestamp, detectLevel, parseFrame, normalizeMessage, maskText, newMaskCounts,
+  scanLogs, finalizeDigest, buildDigest, renderMarkdown, DigestError, SCHEMA,
+};
