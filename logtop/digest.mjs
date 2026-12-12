@@ -720,18 +720,29 @@ async function* readLineBatches(file, ctx) {
     cut = false;
     return line;
   };
+  let crPending = false;
   const split = (text) => {
     const out = [];
-    let start = 0;
+    let start = crPending && text.charCodeAt(0) === 10 ? 1 : 0;
+    crPending = false;
+    const re = /[\r\n]/g;
+    re.lastIndex = start;
     for (;;) {
-      const nl = text.indexOf('\n', start);
-      if (nl === -1) {
+      const m = re.exec(text);
+      if (!m) {
         append(text.slice(start));
         return out;
       }
-      append(text.slice(start, nl));
+      append(text.slice(start, m.index));
       out.push(finishLine());
-      start = nl + 1;
+      if (text.charCodeAt(m.index) === 13) {
+        if (m.index + 1 === text.length) {
+          crPending = true;
+          return out;
+        }
+        start = text.charCodeAt(m.index + 1) === 10 ? m.index + 2 : m.index + 1;
+      } else start = m.index + 1;
+      re.lastIndex = start;
     }
   };
   for await (const chunk of openContent(file, ctx)) {
