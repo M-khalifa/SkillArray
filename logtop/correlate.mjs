@@ -46,6 +46,11 @@ function resolveSince(repo, since) {
   }
   const iso = FULL_ISO_RE.exec(since);
   if (iso || DATE_ONLY_RE.test(since)) {
+    const [y, mo, d, h = 0, mi = 0, sec = 0] = (/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(since) ?? []).slice(1).map(Number);
+    const day = new Date(Date.UTC(y, mo - 1, d));
+    if (mo < 1 || mo > 12 || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d || h > 23 || mi > 59 || sec > 59) {
+      throw new CorrelateError(`--since is not a valid time: ${since}`);
+    }
     let text = since.replace(' ', 'T');
     if (!iso) text += 'T00:00:00Z';
     else if (!iso[1]) text += 'Z';
