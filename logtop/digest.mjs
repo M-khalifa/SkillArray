@@ -1103,6 +1103,29 @@ async function buildDigest(files, options = {}) {
   return finalizeDigest(raw, correlation);
 }
 
+const pct = (x) => `${Math.round(x * 1000) / 10}%`;
+
+// One readable sentence per warning kind; an unknown kind prints its fields as key=value.
+function describeWarning(w) {
+  switch (w.type) {
+    case 'id-list-large': return `${w.signature} lists ${w.total} ids of ${w.known_ids} seen; it probably hit everything`;
+    case 'line-truncated': return `${w.file}: ${w.count} lines cut at ${w.max_chars} characters`;
+    case 'unknown-zone': return `${w.file}: ${w.count} records with an unknown time zone (${w.zones.join(', ')}), read as UTC`;
+    case 'low-parsed-share': return `${w.file}: only ${pct(w.parsed_share)} of lines parsed (min ${pct(w.min)}), ${w.unparsed_lines} unparsed; the format is probably not supported`;
+    case 'file-skipped': return `${w.file}: skipped (${w.reason})`;
+    case 'time-budget': return `${w.file}: stopped after ${w.lines_read} lines; ${w.unread_bytes} of ${w.bytes_total} bytes unread`;
+    case 'read-error': return `${w.file}: ${w.message}`;
+    case 'syslog-year-inferred': return `${w.file}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;
+    case 'range-sparse': return `time range is ${w.range_seconds} s but lines cover only ${w.covered_seconds} s`;
+    case 'signatures-capped': return `cap ${w.max_signatures}; ${w.dropped_signatures}${w.dropped_signatures_is_lower_bound ? '+' : ''} signatures dropped (${w.dropped_occurrences} occurrences)`;
+    case 'hosts-capped': return `host tracking stopped at ${w.max_hosts}`;
+    case 'ids-capped': return `id tracking stopped at ${w.max_ids}`;
+    case 'bucket-coarsened': return `time buckets widened to ${w.bucket_seconds} s`;
+    case 'baseline-incomplete': return `baseline ${w.file} hit the signature cap; new may be wrong`;
+    default: return Object.entries(w).filter(([k]) => k !== 'type').map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
+  }
+}
+
 function renderMarkdown(d) {
   const out = [];
   out.push('# Log digest', '');
@@ -1110,7 +1133,7 @@ function renderMarkdown(d) {
   out.push(`- Signatures: ${d.totals.signatures} from ${d.totals.records} error/warning records`);
   const t = d.truncation;
   out.push(`- Truncated: ${t.dropped_signatures}${t.dropped_signatures_is_lower_bound ? '+' : ''} signatures dropped (${t.dropped_occurrences} occurrences, cap ${t.max_signatures}); ${t.sample_lines_omitted} sample lines omitted`);
-  for (const w of d.warnings) out.push(`- Warning: ${w.type} in ${w.file} (${w.count})${w.zones ? ` zones ${w.zones.join(', ')}` : ''}`);
+  for (const w of d.warnings) out.push(`- Warning: ${w.type}: ${describeWarning(w)}`);
   out.push(`- Masking: ${d.masking.enabled ? `on, ${d.masking.total} items masked` : 'OFF'}`);
   if (d.correlation) {
     const c = d.correlation;
