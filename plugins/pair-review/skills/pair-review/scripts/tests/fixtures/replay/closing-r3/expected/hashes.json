@@ -6,8 +6,8 @@
   "step translate": "de3e0c3105710c17430174c1edac6994ab0b980a23463c7c29193efa411cf95f",
   "step scorecard": "3d19bb13056c504e83d5cb3f5d1974836a8acc9b346e6465fb5979e65fe856a0",
   "step manifest": "85aef72793000a34b5aefd97a0e592975e0e439175fc2a9f981a21f75edde833",
-  "step report chat": "f5794d374f7358f6b1c0871bcb30fc452dcb37ffacbeee171ad0e5042c07475b",
-  "step report chat all": "da3c6a927ed7cc10a1f6970f4810245d3e157e5b834aa1d2befe84b53b25ad1b",
+  "step report chat": "1501869c3c16463ad86a46f72ea6ae059f63eca6c3278eb3801130e832994734",
+  "step report chat all": "d3966061ecb570aba66a36781d1d98127f05a5d1631e3d08414aa31ce5693e69",
   "phase1/A-findings.md": "8c1b3161331c317f8e5753180e599171e768b10243aae94ba3f865323e219be5",
   "phase2/peer-view-for-A.md": "bc03af0cfc1c486d71f57514bcef71c8131bc02a5ae3950641bd3db2aff9baa3",
   "phase1/B-findings.md": "41a5d409e5dbe64c34195f0ecd67e711b5a2afbb948f3b056a57178b42dcb510",
@@ -18,6 +18,6 @@
   "phase3/falsification-breakdown.json": "bbd7fe472143df85cde6f27af01e4ce0ac633b7c7aebe07eb77a31e3147cf69c",
   "phase3/findings.json": "f3a8e803053f48990b25f28437740923d388f48a104d24922a74868ad825102b",
   "phase3/scorecard.md": "c17b55f244f2f3a9e38132fad7cba4dee078c880cdd4398b68e5393f143de19a",
-  "manifest.json": "d1924373c898cd09619294feea7ce45cba56596e28c70f54823008c11b8e35f4",
-  "report.md": "af915a7b9ead553fd05945b8eb5e5dc4e922317a8bdef234cbc40ef2ce357a7b"
+  "manifest.json": "a1a28f61aec3135f33c5b4d43e4905da5b9a24334bccdfe0cb278f5fb954d181",
+  "report.md": "02d65061ca213822e889dbeba4ecfd6fc638c079e1b2b528597f4274c37dcdb8"
 }

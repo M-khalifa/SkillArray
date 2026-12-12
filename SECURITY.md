@@ -29,7 +29,11 @@ guarantees.
   CLI-enforced sandbox (`workspace-write`/`danger-full-access` are opt-in).
 - **A Claude CLI seat**: runs against a disposable git worktree snapshot of the target, which stops writes
   through its file tools from reaching the real target but doesn't block its shell, network access or reads
-  outside the worktree; `touchedFiles` in its result.json is the check.
+  outside the worktree; `touchedFiles` in its result.json is the check for the target only. It does not
+  see shell writes into the run folder (review rules copy, Phase 1 originals, report notes).
+- **Codex host with a Claude CLI seat**: the setup adds `~/.claude/projects` as a writable root of the
+  Codex sandbox so the Claude seat can resume. Any command in that sandbox can then change saved Claude
+  sessions of every project; allow it only for trusted targets.
 - **`pair-review`**: both seats are Claude Code subagents, not spawned
   processes — whatever the harness enforces on a subagent applies; this
   skill adds nothing on top.
@@ -43,6 +47,10 @@ CLI's own credential-locator variables, and the variable names the seat's run.js
 and database passwords, is excluded. The reviewed repository's own code
 can end up executing inside that environment too, not just the CLI
 itself — for example, a test suite the CLI runs to check a claim.
+
+On Windows the CLI is started from its absolute path on PATH, never from the reviewed folder; the child gets
+`NoDefaultCurrentDirectoryInExePath=1` and only absolute PATH entries. A command the seat runs through cmd.exe must
+then name a script in the target folder with a path (`.\build`, not `build`).
 
 Use `--env-mode <role>=inherit` only when a provider's auth genuinely needs a
 variable outside the allowlist; prefer `--env <role>=NAME` instead,

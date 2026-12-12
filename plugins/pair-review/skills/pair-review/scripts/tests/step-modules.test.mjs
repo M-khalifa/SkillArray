@@ -7,9 +7,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPTS = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-// The command entries (validate-package is the maintainers' check); the seat dispatchers are the detached worker's entry.
-// detach-utils holds the dispatchers' own detach and wait code, which ends the dispatcher process by design.
-const ENTRIES = ['review-run.mjs', 'review-config.mjs', 'preflight.mjs', 'context-builder.mjs', 'claude-dispatch.mjs', 'codex-dispatch.mjs', 'validate-package.mjs'];
+// The command entries (validate-package is the maintainers' check; seat-file --check is the seats' format check); the seat
+// dispatchers are the detached worker's entry. detach-utils holds the dispatchers' own detach and wait code, which ends the dispatcher process by design.
+const ENTRIES = ['review-run.mjs', 'review-config.mjs', 'preflight.mjs', 'context-builder.mjs', 'claude-dispatch.mjs', 'codex-dispatch.mjs', 'validate-package.mjs', 'seat-file.mjs'];
 const DISPATCHER_ONLY = ['detach-utils.mjs'];
 const STEPS = ['blind-relabel.mjs', 'exchange.mjs', 'build-brief.mjs', 'build-manifest.mjs', 'build-report.mjs', 'build-recheck-packet.mjs'];
 const modules = fs.readdirSync(SCRIPTS).filter((f) => f.endsWith('.mjs'));

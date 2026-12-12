@@ -70,6 +70,43 @@ text:JSON.stringify({argv:process.argv.slice(2), input})}}));
   }
 });
 
+test('codex-dispatch gives the seat REVIEW_STARTED_AT and, with a timeout, REVIEW_DEADLINE [slow]', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dispatch times '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'bin');
+  await fs.mkdir(bin);
+  const fake = path.join(bin, 'fake.mjs');
+  await fs.writeFile(fake, MCP_LIST + `let input = '';
+for await (const chunk of process.stdin) input += chunk;
+console.log(JSON.stringify({type:'thread.started', thread_id:'time-thread'}));
+console.log(JSON.stringify({type:'item.completed', item:{type:'agent_message',
+text:JSON.stringify({started:process.env.REVIEW_STARTED_AT ?? null, deadline:process.env.REVIEW_DEADLINE ?? null})}}));
+`);
+  const shim = path.join(bin, process.platform === 'win32' ? 'codex.cmd' : 'codex');
+  await fs.writeFile(shim, process.platform === 'win32'
+    ? '@echo off\r\n"' + process.execPath + '" "' + fake + '" %*\r\n'
+    : '#!/bin/sh\nexec "' + process.execPath + '" "' + fake + '" "$@"\n', { mode: 0o755 });
+  const script = fileURLToPath(new URL('../codex-dispatch.mjs', import.meta.url));
+  const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+  for (const [name, timeout] of [['timed', '75'], ['untimed', '0']]) {
+    const folder = path.join(dir, name);
+    await fs.mkdir(folder);
+    const brief = path.join(folder, 'brief.txt');
+    await fs.writeFile(brief, 'brief');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'path'));
+    env.PATH = bin;
+    const result = spawnSync(process.execPath, [script, '--brief', brief, '--cd', dir, '--sandbox', 'read-only', '--model', 'gpt-fixture', '--timeout', timeout], { env, encoding: 'utf8', timeout: 60000 });
+    assert.equal(result.status, 0, result.stderr);
+    const seen = JSON.parse(JSON.parse(await fs.readFile(path.join(folder, 'result.json'), 'utf8')).finalMessage);
+    assert.match(seen.started, ISO);
+    if (timeout === '0') assert.equal(seen.deadline, null);
+    else {
+      assert.match(seen.deadline, ISO);
+      assert.equal(Date.parse(seen.deadline) - Date.parse(seen.started), 75000);
+    }
+  }
+});
+
 test('codex-dispatch turns every enabled MCP server off for the seat, and starts nothing when the server list cannot be read [slow]', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'codex mcp off '));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -490,7 +527,7 @@ test('codex-dispatch --wait-retry: exits 0 with the thread to resume once retryA
   await write({ retryAfter: 'Sep 29th, 2026' });
   r = run();
   assert.equal(r.status, 2);
-  assert.match(r.stderr, /retryAfter "Sep 29th, 2026" is not a plain clock time/);
+  assert.match(r.stderr, /retryAfter "Sep 29th, 2026" is not a time this script can read/, 'a date with no time stays unreadable');
   await fs.writeFile(resultPath, JSON.stringify({ status: 'completed', threadId: 't-limit' }));
   r = run();
   assert.equal(r.status, 2);
@@ -889,7 +926,7 @@ test('dispatcher stamps deterministic timing fields on result.json, never leaves
   assert.ok(Date.parse(output.finishedAt) <= afterMs, 'finishedAt must be at or before process exit observed by the test');
   assert.ok(Date.parse(output.finishedAt) >= Date.parse(output.startedAt), 'finishedAt must not precede startedAt');
   assert.ok(typeof output.durationMs === 'number' && output.durationMs >= 0, `durationMs must be a non-negative number, got ${output.durationMs}`);
-  assert.equal(output.timeoutS, 1800, 'no --timeout was passed, so timeoutS must reflect the provisional default actually applied, not null');
+  assert.equal(output.timeoutS, 3600, 'no --timeout was passed, so timeoutS must reflect the default actually applied, not null');
   assert.deepEqual(output.usage, { source: 'unavailable' }, 'no codex process ever ran, so no turn.completed event was observed -- usage must report unavailable, never a fabricated value');
 });
 

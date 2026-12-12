@@ -1,7 +1,9 @@
 // The one reader of a Phase 1 seat file, used by review-run, the manifest and the report. The format is fixed:
 // claim headings "## <seat letter><n> ...", then "## Checks performed"; or "## No findings" alone. That section holds
 // exactly one unfenced line "Blocked: none" or "Blocked: <what>: <the error>". Anything else is refused with its reason.
+import { readFileSync } from 'node:fs';
 import { parseFenceLines, splitLineSpans } from './blind-relabel.mjs';
+import { isMainModule } from './path-utils.mjs';
 
 const CLAIM_RE = /^##[ \t]+([AB])(\d+)\b/;
 const SECTION_RE = /^## (Checks performed|No findings)[ \t]*$/;
@@ -19,7 +21,9 @@ const sectionLike = (text) => {
   const name = m[1].replace(/[*_`~]/g, '').replace(/^[\d().\s]+/, '').replace(/\([^)]*\)\s*$/, '').replace(/[.:\s]+$/, '');
   return /^(?:checks performed|no findings)$/i.test(name);
 };
-const quote = (text) => `"${text.trim().slice(0, 70)}"`;
+// Control characters (ESC, CSI, NUL) are dropped from seat text that reaches reports; tab and newline stay.
+export const stripCtl = (text) => String(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+const quote = (text) => `"${stripCtl(text).trim().slice(0, 70)}"`;
 // A line's text outside its inline code spans, as CommonMark reads them (a run of N backticks closes at exactly N).
 const prose = (text) => splitLineSpans(text, false).filter((s) => !s.code).map((s) => s.text).join(' ');
 // As validate reads it: anywhere in an unfenced line of the claim, with text after it.
@@ -74,8 +78,9 @@ export function parseSeatFile(text, role, { sameShape = true } = {}) {
   const strict = sectionLines.filter((l) => STRICT_BLOCKED_RE.test(l.text));
   let blocked = null;
   if (section && strict.length === 1) {
-    const named = STRICT_BLOCKED_RE.exec(strict[0].text)[1];
+    const named = stripCtl(STRICT_BLOCKED_RE.exec(strict[0].text)[1]).trim();
     blocked = /^none\.?$/i.test(named) ? '' : named;
+    if (named === '') problems.push(`line ${strict[0].n}: the Blocked line names nothing readable; write exactly "Blocked: none", or name what was blocked and the error`);
     // "none" with a note after it, or another word for nothing, is neither a clean none nor a named block: the seat
     // says which, in its one rewrite.
     if (blocked && /^none(?=$|[\s,;:!(\u2013\u2014]|\.(?:\s|\.|$))/i.test(named)) problems.push(`line ${strict[0].n}: ${quote(strict[0].text)} adds text after "none"; write exactly "Blocked: none", or name what was blocked and the error`);
@@ -97,11 +102,35 @@ export function parseSeatFile(text, role, { sameShape = true } = {}) {
       problems.push(`line ${l.n}: ${quote(l.text)} says "blocked:" outside the Blocked: line; quote other Blocked text in inline code or a code fence`);
     }
   }
-  return { claims, section, blocked, sectionLines: sectionLines.map((l) => l.text), problems };
+  return { claims, section, blocked, sectionLines: sectionLines.map((l) => stripCtl(l.text)), problems };
 }
 
 // True when the file is far enough to be read as a finished pass: a claim of its own seat or the No findings heading.
 export function hasPassContent(text, role) {
   const { claims, section } = parseSeatFile(text, role);
   return claims.length > 0 || section === 'No findings';
+}
+
+// node seat-file.mjs --check <file> --role <A|B>: the Phase 1 format check, run by a seat on its own file; writes nothing.
+const CHECK_USAGE = 'usage: node seat-file.mjs --check <file> --role <A|B>';
+
+export function runCheck(argv) {
+  const file = argv[0] === '--check' ? argv[1] : undefined;
+  const role = argv[2] === '--role' ? argv[3] : undefined;
+  if (argv.length !== 4 || !file || !['A', 'B'].includes(role)) return { code: 2, out: '', err: `${CHECK_USAGE}\n` };
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    return { code: 2, out: '', err: `seat-file: cannot read ${file}: ${error.message}\n` };
+  }
+  const { problems } = parseSeatFile(text, role);
+  return problems.length === 0 ? { code: 0, out: 'OK\n', err: '' } : { code: 1, out: `${problems.join('\n')}\n`, err: '' };
+}
+
+if (isMainModule(import.meta.url)) {
+  const { code, out, err } = runCheck(process.argv.slice(2));
+  process.stdout.write(out);
+  process.stderr.write(err);
+  process.exitCode = code;
 }

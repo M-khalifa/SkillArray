@@ -47,7 +47,8 @@ c. **Falsification (only when explicitly requested).** Apply the protocol's Fals
    - Extract each qualifying claim's block and its rebuttal from the staged `X`/`Y` files into
      files of their own, and build that verifier's brief with
      `node "<skill-dir>/scripts/review-run.mjs" verifier-brief --claim <claim block file> --rebuttal <rebuttal file> --target-dir <target-dir> --out <run-dir>/phase3/verifier-<n>/brief.txt`
-     (add `--source-dir <repo>` for each other repository the packet reviews).
+     (add `--source-dir <repo>` for each other repository the packet reviews; for a CLI verifier
+     only, add `--time-limit-s <t>`: `<t>` is run.json `flags.timeoutS`, or 3600 when it is unset; 0 = no limit).
    - Start one fresh verifier per qualifying claim with only that brief, read-only target access,
      and review-protocol.md (Auditor and verifier snapshot, below, says how). It returns a
      fixed-schema block: `Claim: <its own X|Y id>`,
@@ -149,7 +150,7 @@ g. **Translate.** `audit --finish` translates the auditor's `X`/`Y` file back to
    translate refuses the auditor's file, `findings.json` was not written: the refused file is kept
    as `phase3/findings.audit.attempt-<n>.json`, and the step writes `phase3/prompt-auditor-fix.txt`
    for a native auditor (send it that message; never edit its file yourself); for a CLI auditor it
-   moves the attempt aside, so rerunning `audit --finish` dispatches it again (a new paid run). Do not report synthesis complete until
+   moves the attempt aside, so rerunning `audit --finish` dispatches it again (a new paid run). A refused file does not count as a failed attempt, so each rerun dispatches again: ask the user before a second one. Do not report synthesis complete until
    `audit --finish` passes this step.
 h. **Scorecard.** `audit --finish` writes `<run-dir>/phase3/scorecard.md` from the translated
    `findings.json`, one row per finding, with a Hypotheses column when the packet tags claims
@@ -176,7 +177,8 @@ target. The auditor never reads a seat's worktree, and no actor reads another ac
 `review-run.mjs audit --finish` checks the fingerprint before every auditor dispatch. A verifier
 is the one actor `review-run` does not start: a native verifier is a fresh agent you spawn with its
 brief; dispatch each CLI Claude verifier with
-`node "<skill-dir>/scripts/claude-dispatch.mjs" --run-dir "<run-dir>" --brief "<run-dir>/phase3/verifier-<n>/brief.txt" --cd "<target-dir>" --model <model>`,
+`node "<skill-dir>/scripts/claude-dispatch.mjs" --run-dir "<run-dir>" --brief "<run-dir>/phase3/verifier-<n>/brief.txt" --cd "<target-dir>" --model <model> --timeout <t>`
+(`<t>` is run.json `flags.timeoutS`, or 3600 when it is unset (0 = no limit); use the same `<t>` as the brief's `--time-limit-s`; a native verifier gets neither),
 which refuses a changed target before it builds the worktree and, with no environment option of its own, takes
 the auditor's environment settings from `run.json` (the host file names the verifier's model and transport). Give each CLI verifier its own dispatch folder, `<run-dir>/phase3/verifier-<n>/`
 (its brief goes there as `brief.txt` and its `result.json` is written beside the brief), so that
@@ -187,6 +189,9 @@ The auditor's staged folder (`<run-dir>-audit-input`) is kept: it is the auditor
 and a rerun of `audit --finish` reads it again. Delete it with the run folder. For a native auditor
 `audit --finish` prints the brief path; rerun it with `--native-agent auditor=<agent id>` (or
 `--native-done auditor` once its agent replied "written").
+
+An auditor that hit a usage limit cannot be switched: rerun `audit --finish` after the limit resets (with `--limit-passed` when
+the user says it is over before the printed time, or the CLI printed no time the script can read), or start a new run.
 
 ## Isolation cleanup
 
@@ -379,6 +384,24 @@ prompt-only (`shell: prompt-only`), so a shell can still read peer files and wri
 path. `touchedFiles` in each `result.json`, checked against the real target after every actor,
 is the check. `review-run audit --finish` reads every verifier's `result.json` and attempt files and stops on a recorded write; a result that says `node_modules` was not inventoried (`touchedFilesNote`) is reported in the run line. The manifest records `readOnly` per actor, with `cwd` as `worktree` or `target`.
 
+## Fix pass
+
+When the user wants the review's findings fixed before a re-review, the run is one gate: review, fix, and one re-review of
+the fix. It is not a loop that runs until clean.
+
+1. The user picks the findings to fix, by ID. Never fix a finding the user did not pick.
+2. Write `review-run report --run-dir "<run-dir>" --json "<run-dir>/phase3/report.json"`. Each finding there carries
+   `title`, `severity`, `fix`, `trigger` and `sameShape` (the other places with the same defect).
+3. Keep the state before the fix: the run's kept target copy (`preflight --keep-target-copy`), or copy the target to a
+   folder outside it now. The re-review diffs against it.
+4. Give one fresh agent the picked findings' entries from `report.json`. Its brief: fix only these findings, including
+   every `sameShape` location; add or update a test that fails without each fix when the target has tests; change
+   nothing else; reply with the files changed per finding and the test command and its result.
+5. Read the agent's diff, then record each finding's outcome with `review-run outcome` (fixed, or wrong with the reason).
+6. Draft the re-review with `review-run recheck --from-run <old-run-dir> --out <new-run-dir>/task-packet.md --since-dirs "<before copy>" "<target>"` (below). Round 2 reviews the fix diff only.
+   Stop there unless round 2 raised a finding on the changed code that only one seat raised (see SKILL.md, Reviewing the
+   same code again); never start round 3 without the user.
+
 ## Re-review
 
 `review-run recheck` writes a draft task packet for a new review of an earlier run's target after
@@ -399,7 +422,8 @@ It reads `<old-run-dir>/task-packet.md` and `<old-run-dir>/phase3/findings.json`
   dropped, because their numbers would clash. After them one more hypothesis, not a previous finding
   (for a packet whose Profile includes Code, or has no Profile line): a
   field the changed code reads is handled wrongly when null, missing, empty, zero or negative;
-- "Known deviations" gets a FILL line;
+- "Known deviations": gets a FILL line only if the old packet has this section; a new section is
+  added only when a finding is decided (see below);
 - "Evidence both seats may cite" is reset to FILL, because the old snapshot hash and test counts
   are stale;
 - "Author-reported evidence (not reproducible; do not cite as EXECUTED)": a FILL slot after the

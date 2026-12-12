@@ -75,6 +75,18 @@ function defaultRuntime(provider) {
   return Object.hasOwn(PROVIDERS, provider) ? PROVIDERS[provider].runtimes[0] : null;
 }
 
+// The provider the catalog lists a model under, when exactly one does; a given provider that conflicts is refused.
+export function inferProvider(model, provider = undefined) {
+  const hits = Object.entries(PROVIDERS).filter(([, p]) => p.models.some((m) => m.id === model)).map(([name]) => name);
+  if (hits.length !== 1) return provider;
+  if (provider !== undefined && provider !== hits[0]) throw new Error(`Model ${model} is listed under provider ${hits[0]} in the catalog, not ${provider}`);
+  return hits[0];
+}
+
+export function defaultRuntimeOf(provider) {
+  return defaultRuntime(provider);
+}
+
 function normalizeConfig(config, skill) {
   if (!config || config.skill !== skill) throw new Error('Unsupported configuration version or wrong skill');
   if (config.version === 2) return structuredClone(config);
@@ -155,8 +167,9 @@ export function resolveConfig(saved, skill, options = {}) {
     const seat = config.reviewers[role];
     const providerKey = `${key}-provider`;
     const runtimeKey = `${key}-runtime`;
-    if (options[providerKey] !== undefined && options[providerKey] !== seat.provider) {
-      seat.provider = options[providerKey];
+    const provider = options[key] === undefined ? options[providerKey] : inferProvider(options[key], options[providerKey]);
+    if (provider !== undefined && provider !== seat.provider) {
+      seat.provider = provider;
       seat.runtime = defaultRuntime(seat.provider);
       seat.model = '';
       seat.effort = 'default';
@@ -219,6 +232,8 @@ export function buildSeats(config, host, { transport = null, repoOnly = false, f
   if (transport !== null && !['native', 'cli'].includes(transport)) throw new Error('--transport must be native or cli');
   if (auditorModel !== null && !/^[^\s]+$/.test(auditorModel)) throw new Error('--auditor must be one model id with no spaces');
   if (auditorEffort !== null && auditorModel === null) throw new Error('--auditor-effort needs --auditor');
+  // The auditor runs on seat A's provider: a catalog model of another provider is refused here, as for a reviewer override.
+  if (auditorModel !== null) inferProvider(auditorModel, config.reviewers.A.provider);
   const actor = (seat) => ({
     provider: seat.provider, runtime: seat.runtime, model: seat.model,
     effort: seat.effort === 'default' ? null : seat.effort,
@@ -332,11 +347,11 @@ async function main() {
       seats[`seat${role}`].selectionSource = saved !== null && !overridden ? 'saved' : 'explicit';
     }
     const text = JSON.stringify(seats, null, 2) + '\n';
-    // A field run on Codex's default effort got a 61-second pass with one claim, and Codex does not report the effort it chose.
+    // No effort is chosen for the user; the note says where Codex takes its default from, which the rollout may not report.
     for (const role of ['A', 'B']) {
       const seat = seats[`seat${role}`];
       if (seat.runtime === 'codex' && seat.transport === 'cli' && !seat.effort) {
-        process.stderr.write(`review-config: WARNING: seat ${role} (codex) runs on Codex's default effort, which the rollout does not report; set one with --${role.toLowerCase()}-effort high if the review needs depth\n`);
+        process.stderr.write(`review-config: note: seat ${role} (codex) runs on its default effort: model_reasoning_effort in the user's Codex config.toml, else the model's own default; --${role.toLowerCase()}-effort <level> sets one for this run\n`);
       }
     }
     // A native agent starts with whatever the host loads into every agent (the user's global instructions, memory).

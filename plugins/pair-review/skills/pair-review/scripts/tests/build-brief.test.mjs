@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { promises as fs, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseArgs, extractSection, build, RelayError } from '../build-brief.mjs';
+import { fileURLToPath } from 'node:url';
+import { parseArgs, extractSection, build, RelayError, timeLimitText, continueBrief } from '../build-brief.mjs';
 
 async function tmp(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'build-brief-test-'));
@@ -68,6 +69,8 @@ test('build phase1: the brief carries the seat header, the verbatim seat rules, 
   assert.equal(await fs.readFile(out, 'utf8'), text);
   assert.match(text, /Last rule, easy to miss: never write a claim ID \(yours such as B3, or anyone else's\) inside an Evidence fence or inline code\.[^\n]*\n$/,
     'the own-ID rule closes the brief, after the packet');
+  // Field reports: a "- Blocked: none" list mark and a paraphrased tool name each cost a rewrite round.
+  assert.match(text, /End `## Checks performed` \(or `## No findings`\) with the bare line `Blocked: none`[^\n]*no list mark, no bold\.[^\n]*never name it in your own words\.\n$/);
   assert.match(text, /including one of your own\s+claims/, 'the protocol rule itself names the seat\'s own IDs');
   assert.doesNotMatch(text, /## Model identity|Resolve settings before dispatch|--forbid-seats|Three label layers/, 'orchestrator-only text stays out of a seat brief');
   assert.match(text, /Never name your own vendor, model, or runtime/, 'the seat identity rule is still there, in All seats');
@@ -121,8 +124,10 @@ test('build auditor: a clean staged folder yields the scorecard instructions, th
   const out = path.join(await tmp(t), 'auditor.txt');
   const text = await build({ mode: 'auditor', packet, auditDir: dir, targetDir: dir, runDir: path.join(os.tmpdir(), 'no-such-run-dir'), out,
     outputPath: path.join(dir, 'findings.audit.json') });
-  assert.match(text, /Check every claim itself, using its own read-only target access/);
+  assert.match(text, /Check every claim yourself, using your own read-only target access/);
+  assert.doesNotMatch(text, /Instruct the auditor|in the auditor's own task prompt|see Falsification pass/, 'the auditor brief addresses the auditor and points at no section it lacks');
   assert.match(text, /never write a claim ID/);
+  assert.match(text, /\(the letter X, Y or P\s+followed by digits, such as X3 or P4\)/, 'the claim ID shape is X, Y or P plus digits, so the Q1 alias is not one');
   assert.match(text, /X-findings\.md, Y-findings\.md/);
   assert.ok(text.includes(path.join(dir, 'findings.audit.json')));
   assert.doesNotMatch(text, /State this limitation explicitly/, 'orchestrator-only report text must not reach the auditor');
@@ -135,7 +140,12 @@ test('build auditor: a clean staged folder yields the scorecard instructions, th
   await fs.writeFile(path.join(vDir, 'claim.md'), '## X1 — c\nSeverity: HIGH\n');
   await fs.writeFile(path.join(vDir, 'rebuttal.md'), '### X1\nAction: DISPUTE\n');
   const verifier = await build({ mode: 'verifier', claim: path.join(vDir, 'claim.md'), rebuttal: path.join(vDir, 'rebuttal.md'), targetDir: dir, out: path.join(vDir, 'v.txt') });
-  assert.match(verifier, /The verifier works alone: no sub-agents[\s\S]*?in one\s+turn[\s\S]*?stops every\s+background command it started/, 'the verifier gets the same working rules');
+  assert.match(verifier, /Work alone: no sub-agents[\s\S]*?in one turn[\s\S]*?stop every\s+background command you started/, 'the verifier gets the same working rules');
+  assert.match(verifier, /### Falsification verifier rules/, 'the verifier brief carries its own rules subsection');
+  assert.match(verifier, /REFUTED verdict needs a command and its output/);
+  assert.match(verifier, /Never modify the target\./);
+  assert.doesNotMatch(verifier, /Selection is mechanical, from the real/, 'orchestrator-only selection text stays out of the verifier brief');
+  assert.doesNotMatch(verifier, /review-run scan|coin-flip relabel/, 'no tool or step the verifier lacks');
   const { scanText } = await import('../blind-relabel.mjs');
   const scanned = await scanText(verifier, undefined, []);
   assert.deepEqual([scanned.selfIdHits, scanned.identityHits], [[], []], 'the protocol text a verifier brief copies passes the identity scan');
@@ -357,6 +367,20 @@ test('build: every brief records its skill version in <run-dir>/skill-versions.j
   await fs.mkdir(path.join(run, 'phase1', 'A', 'deep'), { recursive: true });
   await build({ mode: 'phase1', packet, seat: 'A', out: path.join(run, 'phase1', 'A', 'deep', 'brief.txt') });
   assert.equal((await fs.readFile(path.join(run, 'skill-versions.jsonl'), 'utf8')).trim().split('\n').length, 3, 'still three rows');
+});
+
+test('build: --no-record builds the same brief and adds no row to skill-versions.jsonl', async (t) => {
+  const run = await tmp(t);
+  const packet = path.join(run, 'task-packet.md');
+  await fs.writeFile(packet, 'packet');
+  await fs.mkdir(path.join(run, 'phase1', 'B'), { recursive: true });
+  const out = path.join(run, 'phase1', 'B', 'brief.txt');
+  const probe = path.join(run, 'probe.txt');
+  await build({ mode: 'phase1', packet, seat: 'B', out, runDir: run });
+  await build({ mode: 'phase1', packet, seat: 'B', out: probe, runDir: run, noRecord: true });
+  assert.equal(await fs.readFile(probe, 'utf8'), await fs.readFile(out, 'utf8'));
+  assert.equal((await fs.readFile(path.join(run, 'skill-versions.jsonl'), 'utf8')).trim().split('\n').length, 1, 'only the recorded build wrote a row');
+  assert.equal(parseArgs(['--mode', 'phase1', '--packet', 'p.md', '--seat', 'B', '--out', 'b.txt', '--no-record']).noRecord, true);
 });
 
 test('parseArgs: a path holding a shell variable a loop never expanded is refused, while a Windows admin share and a plain dollar or percent sign pass', () => {
@@ -864,4 +888,94 @@ test('build auditor: the brief names the fields translate refuses a claim ID in,
   assert.match(text, /In summary, recommended_fix, auditor_check\.evidence, auditor_check\.reason and auditor_check\.severity_reason never write a claim ID/);
   assert.match(text, /The translate step refuses one in summary, recommended_fix, title, auditor_check\.reason and auditor_check\.severity_reason; auditor_check\.evidence is neither checked nor rewritten/);
   assert.doesNotMatch(text, /The translate step refuses otherwise/);
+});
+
+test("--time-limit-s: a set limit is stated in the phase1, delta and auditor briefs, 0 states no limit, absent states nothing, a verifier gets the same", async (t) => {
+  const dir = await tmp(t);
+  const packet = path.join(dir, "task-packet.md");
+  await fs.writeFile(packet, "packet");
+  const line = /Time limit: this run stops your process after 600 seconds \(about 10 minutes\)/;
+  const p1 = (extra) => build({ mode: "phase1", packet, seat: "A", out: path.join(dir, "b.txt"), outputPath: path.join(dir, "A-findings.md"), repoOnly: true, ...extra });
+  assert.match(await p1({ timeLimitS: 600 }), line);
+  const none = await p1({ timeLimitS: 0 });
+  assert.doesNotMatch(none, /Time limit:/);
+  assert.match(none, /Time: this run sets no time limit on you\. Take the time a check needs/);
+  assert.doesNotMatch(await p1({}), /Time limit:|Time: this run/, 'a native seat is told nothing');
+  const peer = path.join(dir, "peer.md");
+  await fs.writeFile(peer, "# Seat P findings\n");
+  assert.match(await build({ mode: "delta", peerView: peer, out: path.join(dir, "d.txt"), outputPath: null, timeLimitS: 600 }), /A rebuttal that is not in your reply is lost/);
+  await fs.writeFile(path.join(dir, "X-findings.md"), "x");
+  await fs.writeFile(path.join(dir, "Y-findings.md"), "y");
+  const audit = await build({ mode: "auditor", packet, auditDir: dir, targetDir: dir, runDir: path.join(os.tmpdir(), "no-such-run-dir"), out: path.join(await tmp(t), "a.txt"), outputPath: path.join(dir, "findings.audit.json"), timeLimitS: 600 });
+  assert.match(audit, /Your JSON is lost if it is not written by then/);
+  assert.equal(parseArgs(["--mode", "phase1", "--packet", "p", "--seat", "A", "--out", "o", "--time-limit-s", "90"]).timeLimitS, 90);
+  assert.throws(() => parseArgs(["--mode", "phase1", "--packet", "p", "--seat", "A", "--out", "o", "--time-limit-s", "1.5"]), /whole number of seconds/);
+  assert.equal(parseArgs(["--mode", "verifier", "--claim", "c", "--rebuttal", "r", "--target-dir", "t", "--out", "o", "--time-limit-s", "60"]).timeLimitS, 60);
+  await fs.writeFile(path.join(dir, "claim.md"), "## X1 - c\nSeverity: HIGH\n");
+  await fs.writeFile(path.join(dir, "rebuttal.md"), "### X1\nAction: DISPUTE\n");
+  const ver = (extra) => build({ mode: "verifier", claim: path.join(dir, "claim.md"), rebuttal: path.join(dir, "rebuttal.md"), targetDir: dir, out: path.join(dir, "v.txt"), ...extra });
+  const limited = await ver({ timeLimitS: 900 });
+  assert.match(limited, /Time limit: this run stops your process after 900 seconds \(about 15 minutes\) of wall-clock time, counted from when it starts\. Your environment variables REVIEW_STARTED_AT and REVIEW_DEADLINE hold the start and stop times \(UTC\); read them with a shell command when you need the time left\. Your verdict is lost if your reply is not finished by then\./);
+  assert.doesNotMatch(limited, /write as you go|not written by then/, 'the verifier writes no file');
+  const noLimit = await ver({ timeLimitS: 0 });
+  assert.match(noLimit, /Time: this run sets no time limit on you\.(\n|$)/);
+  assert.doesNotMatch(noLimit, /Take the time a check needs|write rules/, 'the verifier brief has no write rules');
+  assert.doesNotMatch(noLimit, /Time limit:/);
+  assert.equal(timeLimitText(0, 'x', { short: true }), 'Time: this run sets no time limit on you.');
+  assert.match(timeLimitText(60, 'x', { reply: true }), /^Time limit: this run stops your process after 60 seconds \(about 1 minutes\) of wall-clock time, counted from when it starts\. Your environment variables REVIEW_STARTED_AT and REVIEW_DEADLINE hold the start and stop times \(UTC\); read them with a shell command when you need the time left\. x is lost if your reply is not finished by then\.$/);
+  assert.doesNotMatch(await ver({}), /Time limit:|Time: this run/, 'a native verifier is told nothing');
+});
+
+test('timeLimitText: a set limit names REVIEW_STARTED_AT and REVIEW_DEADLINE in every variant; no limit names neither', () => {
+  for (const options of [{}, { reply: true }, { once: true }, { short: true }]) {
+    assert.match(timeLimitText(300, 'x', options), /Your environment variables REVIEW_STARTED_AT and REVIEW_DEADLINE hold the start and stop times \(UTC\); read them with a shell command when you need the time left\./);
+    assert.doesNotMatch(timeLimitText(0, 'x', options), /REVIEW_/);
+  }
+});
+
+test('phase1 brief: a file-channel seat is told to run the format check on its file with the absolute seat-file.mjs path quoted; a final-message seat is not', async (t) => {
+  const dir = await tmp(t);
+  const packet = path.join(dir, 'task-packet.md');
+  await fs.writeFile(packet, '# Target\nreview article.md\n');
+  const spaced = path.join(dir, 'out dir', 'A-findings.md');
+  const file = await build({ mode: 'phase1', packet, seat: 'A', out: path.join(dir, 'a.txt'), outputPath: spaced, channel: 'file', repoOnly: false });
+  const script = fileURLToPath(new URL('../seat-file.mjs', import.meta.url));
+  assert.ok(file.includes(`Before you finish, check your file's format: node "${script}" --check "${path.resolve(spaced)}" --role A; fix every problem it prints.`));
+  assert.ok(path.isAbsolute(script));
+  const reply = await build({ mode: 'phase1', packet, seat: 'B', out: path.join(dir, 'b.txt'), outputPath: null, channel: 'final-message', repoOnly: false });
+  assert.doesNotMatch(reply, /seat-file\.mjs|check your file's format/);
+});
+
+test('continueBrief: names the stop status, the file or the reply, the self-check line for a file, and the time limit', () => {
+  const file = continueBrief({ status: 'timed-out', role: 'B', outputPath: path.join(os.tmpdir(), 'my out', 'B.md'), timeLimitS: 600 });
+  assert.match(file, /^Your earlier run of this review stopped before it finished \(status timed-out\)\. Continue the same task in this session: finish your findings file in the required format\. A check whose result you did not see before the stop is not done: run it again or leave it out\./);
+  assert.ok(file.includes(path.join(os.tmpdir(), 'my out', 'B.md')));
+  assert.match(file, /--check "[^"]*B\.md" --role B; fix every problem it prints\./);
+  assert.match(file, /Time limit: this run stops your process after 600 seconds[^]*REVIEW_DEADLINE/);
+  const reply = continueBrief({ status: 'error', role: 'A', timeLimitS: 0 });
+  assert.match(reply, /finish your final message in the required format/);
+  assert.match(reply, /Return your findings as your final response/);
+  assert.doesNotMatch(reply, /--check/);
+  assert.match(reply, /Time: this run sets no time limit on you\./);
+  assert.match(file, /write as you go/);
+  const timedReply = continueBrief({ status: 'error', role: 'A', timeLimitS: 600 });
+  assert.match(timedReply, /is lost if your reply is not finished by then\./);
+  assert.doesNotMatch(timedReply, /write as you go|not written by then/, 'a final-message seat has no file to write into');
+});
+
+test('build auditor: the intro says no rebuttal exchange ran when run.json has mode none, and keeps "rebutted each other" otherwise', async (t) => {
+  const dir = await tmp(t);
+  const packet = path.join(dir, 'task-packet.md');
+  await fs.writeFile(packet, 'packet');
+  await fs.writeFile(path.join(dir, 'X-findings.md'), 'x');
+  await fs.writeFile(path.join(dir, 'Y-findings.md'), 'y');
+  const briefFor = async (mode) => {
+    const run = await tmp(t);
+    if (mode) await fs.writeFile(path.join(run, 'run.json'), JSON.stringify({ flags: { mode } }));
+    return build({ mode: 'auditor', packet, auditDir: dir, targetDir: dir, runDir: run, out: path.join(await tmp(t), 'a.txt') });
+  };
+  const none = await briefFor('none');
+  assert.match(none, /independently; no rebuttal exchange ran\./);
+  assert.doesNotMatch(none, /rebutted each other/);
+  for (const mode of ['adversarial', null]) assert.match(await briefFor(mode), /and then rebutted each other/);
 });

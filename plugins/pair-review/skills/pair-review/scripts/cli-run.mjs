@@ -33,6 +33,13 @@ export function installSignalForwarding(child, { proc = process, killTreeFn, exi
 // On Windows the CLI runs in a job object, which stops what it started when it ends; REVIEW_SEAT_JOB=off turns that off.
 export const seatJob = (env = process.env, platform = process.platform) => platform === 'win32' && env.REVIEW_SEAT_JOB !== 'off';
 
+// The CLI's start and stop times (UTC, whole seconds), set after env filtering so they always reach it; no stop time without a timeout.
+export function timeEnv(nowMs, timeoutS) {
+  const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const startMs = Math.floor(nowMs / 1000) * 1000;
+  return { REVIEW_STARTED_AT: iso(startMs), ...(timeoutS > 0 ? { REVIEW_DEADLINE: iso(startMs + timeoutS * 1000) } : {}) };
+}
+
 // onLine(line) is the runtime's adapter: it returns true for the line that completes a successful final answer.
 // exit(code) ends the process after a stop signal (the dispatcher's own exit). Resolves with the run's outcome:
 // { code, timedOut, stoppedAfterAnswer, stoppedAtTimeout, exitedBeforeStop, stopIncomplete, exitedOutputOpen, stderr, leftoversStopped, jobRefused }.
@@ -42,7 +49,7 @@ export function runCli({ command, args, cwd, env, input, timeoutS = 0, onLine, o
     // Every process the CLI starts inherits this id, so on Linux and macOS what it leaves running is found also outside its groups.
     const runId = randomUUID();
     try {
-      child = start(command, args, { cwd, env: { ...(env ?? process.env), REVIEW_SEAT_RUN_ID: runId } }, { job });
+      child = start(command, args, { cwd, env: { ...(env ?? process.env), REVIEW_SEAT_RUN_ID: runId, ...timeEnv(Date.now(), timeoutS) } }, { job });
     } catch (error) {
       reject(new Error(`failed to spawn "${command}": ${error.message}`));
       return;

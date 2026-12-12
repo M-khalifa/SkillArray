@@ -761,7 +761,7 @@ test('preflightEvidence: the last summary line, the stderr log, and a warning wh
     tier2: { snapshotHash: 'before', snapshotHashAfter: 'after', targetChanged: true, results: [command('npm test', 1, 4)] },
     tier2Repos: [{ path: '/other', snapshotHash: 'o1', snapshotHashAfter: 'o2', targetChanged: true, results: [command('make', 2, 0)] }] }, '/ev/pf.json');
   assert.match(text, /^- `npm test`: exit 1 \(# fail 1\); log \/ev\/command-1\.stdout\.log; stderr log \/ev\/command-1\.stderr\.log$/m);
-  assert.match(text, /^- `make`: exit 1 \(# fail 1\); log \/ev\/command-2\.stdout\.log$/m, 'an empty stderr log is not named');
+  assert.match(text, /^- `make` \(in \/other\): exit 1 \(# fail 1\); log \/ev\/command-2\.stdout\.log$/m, 'an empty stderr log is not named');
   assert.match(text, /^- WARNING: a command changed the target during the run \(snapshotHash before -> after\); these results are not of the reviewed snapshot$/m);
   assert.match(text, /^- WARNING: a command changed the target \/other during the run \(snapshotHash o1 -> o2\)/m);
   assert.match(text, /^- WARNING: an --exec-in command changed files of the target; its snapshotHash above is stale/m);
@@ -895,4 +895,12 @@ test('--since-commit lists a submodule pointer change when the user Git config s
   const r = await runCli(['--from-run', run, '--out', out, '--since-commit', base], { GIT_CONFIG_GLOBAL: cfg, GIT_CONFIG_NOSYSTEM: '1' });
   assert.equal(r.status, 0, r.stderr);
   assert.match(await fs.readFile(out, 'utf8'), /^- sub \(\+1 -1\)$/m);
+});
+
+test('S2-4: a second repository\'s command line says where it ran; the target\'s own line is unchanged', async () => {
+  const { preflightEvidence } = await import('../build-recheck-packet.mjs');
+  const command = (name) => ({ command: name, exitCode: 0, timedOut: false, stdout: { summary: ['ok'], tail: [] }, stderr: { bytes: 0 } });
+  const text = preflightEvidence({ snapshotHash: 'h', tier2: { path: '/target', results: [command('npm test')] }, tier2Repos: [{ path: '/other', results: [command('make')] }] }, '/ev/pf.json');
+  assert.match(text, /^- `npm test`: exit 0/m);
+  assert.match(text, /^- `make` \(in \/other\): exit 0/m);
 });

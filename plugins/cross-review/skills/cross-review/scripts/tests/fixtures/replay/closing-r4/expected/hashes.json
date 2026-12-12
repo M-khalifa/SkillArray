@@ -1,7 +1,7 @@
 {
   "step validate": "d24f526a87dfee4f14e618354194da892a6eea3b14dc0a511cfc718c8cdb13d2",
   "step exchange prepare": "4f0f2b38a8825e65fae805509ce9c46f001e4ec86db807b73ad5ada00ae2ddb4",
-  "step exchange finish": "3b838259819e98ca789b941d96ffe58481d9445f1067bd358cd7754955063c7b",
+  "step exchange finish": "8d4a7a5845a62afd091c6653de3d1969fa5f85bcab7e97498f3f2e9b66fe6ca5",
   "step audit-prep": "47f8a5c9ee90e43e98c3b3c99de0c2de4ebea0e42e6a2b523fd638631d689ff8",
   "phase1/A-findings.md": "5081a77057fc924bc0df5583173decd9b42759fc67f709959496dae7cff887ce",
   "phase2/peer-view-for-A.md": "6410fa98d73a6c3b3a857acc7e25a6be98620855dda9b57f1a97c194c278ba28",

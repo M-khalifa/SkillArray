@@ -57,8 +57,9 @@ to prove the target did not change.
 `scripts/preflight.mjs` against the target directory and include its output
 in the task packet as a citable evidence source both seats may reference. By
 default (no `--exec`) this runs Tier 1 only: `git diff`, `git status`, and the
-changed-file list — pure repository-state inspection, never execution of
-anything the target defines. Tier 2 (running the target's own test/lint/build
+changed-file list — git read commands only; git applies the target's own
+`.git` config (filter drivers), so a `.git` folder you did not create is trusted
+like code. Tier 2 (running the target's own test/lint/build
 commands) requires the explicit `--exec "<command>"` flag per run; it is never
 enabled silently. Every Tier 2 result is bound to a `snapshotHash` of the
 target's exact state at capture time (git HEAD + diff + untracked contents for
@@ -253,8 +254,8 @@ re-save `finalMessage` through a shell (Windows PowerShell 5.1 reads UTF-8 as th
 and garbles every non-ASCII character), and never retype it. `--wait` waits for every seat, copies
 each file-channel CLI seat's own file (`phase1/seat-<role>/`) to the canonical
 `phase1/<role>-findings.md`, and runs the completion gate below. Each `--wait` call stops after
-`--max-wait` (480 s by default) with exit 3: rerun the same command. A seat has no time limit unless
-`run.json` `flags.timeoutS` names one; a seat stopped by that bound writes `status: "timed-out"`.
+`--max-wait` (480 s by default) with exit 3: rerun the same command. A seat runs under
+`run.json` `flags.timeoutS` (absent = 3600 s, 0 = no limit); a seat stopped by that bound writes `status: "timed-out"`.
 
 The brief must still carry the Web verification rules verbatim, since web access alone does not
 tell the model when or how to use the capability. The web flag is Codex's global `--search` flag,
@@ -311,8 +312,9 @@ peer files and write by absolute path, so the report says so, and `touchedFiles`
 A seat file must be in the strict format (`scripts/seat-file.mjs`: claim headings, exactly `## Checks performed` or only `## No findings`, and in that section exactly one `Blocked:` line; every claim has a `Same shape elsewhere:` line); `review-run phase1 --wait` returns a refused file to its seat once to rewrite (a CLI seat is resumed, a native seat gets a message file), and a file refused again makes the review INCOMPLETE (`phase1/format-refused.json`, shown by the manifest and the report). A `## No findings` seat that names a block is incomplete; a seat with claims and a block gets the "may have reviewed blind" caveat.
 
 Wait for both processes/agents to finish. `review-run phase1 --wait` requires a completed result
-for every CLI seat (`status: completed`; a `timed-out` status ends this attempt the same as any
-other failed pass — diagnose before retrying, and do not silently drop the timeout on retry), and
+for every CLI seat (`status: completed`; a `timed-out` status stops the step and is started again
+only with `--redispatch`, and a second failure of any kind stops it too — diagnose before
+retrying, and do not silently drop the timeout on retry), and
 then runs `validate` on both seat files. A failed `validate` means at least one claim block is
 missing a recognized `Severity:`, `Basis:`, `Evidence strength:`, or non-empty `Evidence:` —
 return the affected seat's file to its OWN context for reformatting (restate the required field
@@ -347,9 +349,11 @@ and must be set for the user (SKILL.md, Quickstart). Read `result.json` as UTF-8
 
 **A seat that ended badly.** When a CLI seat's call ended with an error, or its detached worker
 died and left `status: "running"` behind (for example the harness stopped a background shell for
-low memory), the next `review-run phase1 --wait` dispatches that seat again as a new session in the
-same worktree (it does not resume the failed session) and keeps the earlier `result.json` as
-`result.attempt-1.json` (then `-2`, ...), so nothing needs renaming by hand. The user can turn the harness's stopping of background shells off
+low memory), the next `review-run phase1 --wait` resumes the failed session in the same worktree
+with a short continuation brief (`continue-brief.txt`), or dispatches the seat again as a new session
+when the failed call recorded no session id, and keeps the earlier `result.json` as
+`result.attempt-1.json` (then `-2`, ...), so nothing needs renaming by hand. A time-out, or a second
+failure of the same seat, stops the step instead; `--redispatch` starts it again. The user can turn the harness's stopping of background shells off
 for Claude Code (the Claude Code host file says how). Tell the user; never change their environment
 yourself. In the manifest, record the interruption in that reviewer's entry as
 `"interrupted_resumes": <n>`.
@@ -357,8 +361,11 @@ yourself. In the manifest, record the interruption in that reviewer's entry as
 **A usage limit.** `status: "rate-limited"` means the account hit a usage limit. `review-run
 phase1 --wait` then exits 3 with the time in `retryAfter` (Codex's own text, in this machine's local
 time) until that time has passed, and dispatches the seat again after it. `retryAfter` can be days
-away (one run showed "Oct 3rd, 2026 1:51 PM") and can be pessimistic: when the user says the quota
-is back, rerun `--wait`; a second `rate-limited` result means wait. For a wait of an hour or more,
+away (one run showed "Oct 3rd, 2026 1:51 PM"; a Claude weekly limit names a weekday or date). When
+it holds no time the script can read, `--wait` stops with exit 1 instead of dispatching into the same
+limit; when the user says the quota is back, rerun `--wait --limit-passed <seat>`, naming only the seats
+whose provider limit is over (bare `--limit-passed` covers every seat). A time can also be
+pessimistic: then too, `--limit-passed` after the user's word; a second `rate-limited` result means wait. For a wait of an hour or more,
 rerun `--wait` in the foreground (it returns within `--max-wait`) rather than as a long loop in a
 background shell, which the harness can stop when memory is low; or ask the user to say when the
 quota is back. If the user would rather not wait, see A provider becomes unavailable during
@@ -425,16 +432,54 @@ never replaced. A harness seat is resumed from the orchestrator session that
 started it; if that session ended, resume the session first
 (phase-2-cross-examination.md, When the orchestrator session ended).
 **A provider becomes unavailable during Phase 1** (a usage limit the user will
-not wait out, a lost login). Before any findings are exchanged, that seat may
-move to another provider under the replacement rule above, and the run may move
-to the other skill when only that skill allows the new pairing (two models of one vendor:
-pair-review; two vendors: cross-review). Move the unused seat's
-folder out of `phase1/` and keep it, and build the new seat's brief with the
-skill that now runs the review, from the same task packet. A seat that is
-running or finished keeps its pass only when its brief differs from the brief that
-skill's `review-run phase1 --start` builds for the same packet and seat in text that is not a
-rule (for example a new note on sizing the web cap); say which lines differ in
-the report. Any changed rule means that seat starts over too. Record
-`skill_versions` per phase and seat, the reason, and `"restarts"` on the
-replaced seat. After the exchange has started there is no switch: resume the
-seat, or report the review incomplete.
+not wait out, a lost login). Field case: several Codex seats ran at the same
+time and hit one usage limit while the Claude seats finished. Use
+`node "<skill-dir>/scripts/review-run.mjs" switch-seat --run-dir "<run-dir>" --seat A|B --model <id> --reason "<why>"`
+(`--effort` is optional. `--provider` and `--runtime` are optional only when the
+model catalog lists the model under exactly one provider; otherwise give both).
+Run one `review-run` command at a time per run folder. Rules:
+
+- CLI seats only: both seats must run as CLI seats, so build the seats file with
+  `review-config seats --transport cli`. A native seat, `--transport native` and
+  the auditor are refused; for the auditor rerun `audit --finish` after the limit
+  resets, or start a new run.
+- Phase 1 only. The command refuses once `phase1-done.json` exists (Phase 1
+  validated), in every mode, and when `phase1/original/` or any Phase 2 brief
+  exists: resume the seat, or report the review incomplete. It also refuses when
+  `manifest.json` or a manifest body exists, or when the requested route is the
+  one the seat already runs.
+- Seat letters never change, because claim IDs carry them. A pair-review OpenAI
+  pair whose seat B moves to Claude is refused by both skills.
+- Run the command with the `review-run.mjs` of the skill that will run the
+  review after the switch (two models of one vendor: pair-review; two vendors:
+  cross-review). It is the only command that accepts a run made by the other
+  skill, and it then rewrites `skill` and `skillDir` in `run.json`. If the new
+  pairing fits only the other skill, it refuses and names that skill. Moving to
+  cross-review sets the mode to `adversarial`.
+- The finished seat is kept. The switched seat always starts over. The command
+  moves, and never deletes, that seat's dispatch folder, `seat-<role>` folder,
+  findings file, brief and its warning records into `<run-dir>/replaced/<n>-<role>/`.
+  It removes the seat's worktree when the dispatcher marked it complete; any other
+  worktree is named in a warning, to remove with `git worktree remove`. It appends `seat-switches.json` (time, role, reason, old and new
+  seat, both skills, where the files went). The manifest copies it to
+  `seat_switches` and adds `"restarts"` to that reviewer.
+- The kept seat's stored brief must equal the brief this skill builds now. If one
+  line differs, the command refuses and names it: the kept pass would have
+  followed other rules, so start a new run. A kept pass made under an older
+  release is refused this way.
+- Other refusals: the replaced seat's worker is still running, or its CLI could not
+  be stopped (stop it first); the seat already finished its pass (move its findings
+  file and `result.json` aside to replace it anyway; a seat whose file was refused twice
+  can be switched as it is);
+  the target changed since the Phase 1 snapshot; the new table fails the pairing
+  or host rules (auditor and verifiers included). A Codex seat in a run that
+  never probed Codex gets a warning: run `preflight` with `--run-dir` to
+  check sandbox tools and codex doctor.
+- A switch that stopped half way is finished by the same command; `phase1 --start`,
+  `phase1 --wait` and `status` name it and print the command with every route flag.
+- Then run `review-run phase1 --run-dir "<run-dir>" --start`: it starts only the
+  new seat.
+
+After the exchange has started no seat can be switched. The run waits for the
+limit (`phase2 --wait` dispatches the seat again after the reset time) or is
+reported incomplete.

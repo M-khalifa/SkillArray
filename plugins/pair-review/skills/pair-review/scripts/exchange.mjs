@@ -7,7 +7,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { scrubDir } from './path-utils.mjs';
-import { parseFenceLines, parseRebuttalEntries, runStep as relabelStep } from './blind-relabel.mjs';
+import { extractClaimHeadings, parseFenceLines, parseRebuttalEntries, runStep as relabelStep } from './blind-relabel.mjs';
 import { runDirNamedIn, runStep as briefStep } from './build-brief.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
 import {
@@ -129,6 +129,8 @@ function seatPlans(args, p, desc) {
       altBrief: channel === 'file' ? path.join(p.phase2, seat, 'delta-brief.txt') : path.join(p.phase2, `delta-brief-${seat}.txt`),
       privateRaw: cli ? privateOutputPath(desc, 'phase2', seat) : null,
       outputPath: channel !== 'file' ? null : cli ? privateOutputPath(desc, 'phase2', seat) : p.raw[seat],
+      // The --timeout a CLI seat runs under (0 = none), stated in its delta brief; null for a native seat.
+      timeLimitS: actor?.transport === 'cli' ? (desc.flags?.timeoutS > 0 ? desc.flags.timeoutS : 0) : null,
     };
   }
   return plans;
@@ -211,6 +213,7 @@ async function prepare(args) {
     await fs.mkdir(plan.channel === 'final-message' ? path.dirname(plan.brief) : plan.privateRaw ? path.dirname(plan.privateRaw) : p.phase2, { recursive: true });
     const argv = ['--mode', 'delta', '--peer-view', p.peerView[seat], '--out', plan.brief, '--channel', plan.channel];
     if (plan.outputPath) argv.push('--output-path', plan.outputPath);
+    if (plan.timeLimitS !== null) argv.push('--time-limit-s', String(plan.timeLimitS));
     if (!await step(`build seat ${seat} delta brief`, 'build-brief.mjs', argv)) {
       if (seat === 'A') throw new RelayError('build-brief failed for seat A');
       await fs.rm(plans.A.brief, { force: true });
@@ -223,7 +226,7 @@ async function prepare(args) {
 }
 
 function peerClaimCount(peerViewText) {
-  return (unfenced(peerViewText).match(/^## P\d+\b/gm) ?? []).length;
+  return (unfenced(peerViewText).match(/^##[ \t]+P\d+\b/gm) ?? []).length;
 }
 
 async function finish(args) {
@@ -282,7 +285,28 @@ async function finish(args) {
       throw new RelayError(`append-rebuttals refused seat ${seat}'s rebuttals; both findings files were restored. Send the correction request to seat ${seat}`);
     }
   }
-  if (!await step('validate after the exchange', 'blind-relabel.mjs', ['validate', '--phase1-dir', p.phase1, ...sharedFlags(args)])) {
+  for (const seat of ['A', 'B']) {
+    const originalFile = path.join(p.original, `${seat}-findings.md`);
+    if (!(await exists(originalFile))) continue;
+    let was;
+    let now;
+    try {
+      was = extractClaimHeadings(await fs.readFile(originalFile, 'utf8'));
+      now = extractClaimHeadings(await fs.readFile(p.findings[seat], 'utf8'));
+    } catch (err) {
+      await restore();
+      throw new RelayError(`seat ${seat}'s claims could not be compared with phase1/original/ (${err.message}); both findings files were restored`);
+    }
+    const extra = [...now].filter((id) => !was.has(id));
+    const missing = [...was].filter((id) => !now.has(id));
+    if (extra.length > 0 || missing.length > 0) {
+      await restore();
+      throw new RelayError(`seat ${seat}'s claims changed during the exchange (extra: [${extra.join(', ')}], missing: [${missing.join(', ')}]) compared with phase1/original/; both findings files were restored`);
+    }
+  }
+  const packet = path.join(args.runDir, 'task-packet.md');
+  const packetFlag = (await exists(packet)) ? ['--packet', packet] : [];
+  if (!await step('validate after the exchange', 'blind-relabel.mjs', ['validate', '--phase1-dir', p.phase1, ...sharedFlags(args), ...packetFlag])) {
     await restore();
     throw new RelayError('validate failed after appending; both findings files were restored');
   }

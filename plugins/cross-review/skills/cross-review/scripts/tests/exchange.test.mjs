@@ -77,6 +77,14 @@ test('prepare: writes original/ copies, both peer views and both briefs; seat A 
   assert.deepEqual(out, { briefs: { A: s.p('phase2', 'delta-brief-A.txt'), B: s.p('phase2', 'B', 'delta-brief.txt') }, rebuttals: { A: s.p('phase2', 'A-rebuttals-raw.md'), B: null }, skipped: {} });
 });
 
+test('prepare: a claim heading with two spaces, which the seat-file check accepts, still counts as a peer claim [slow]', async (t) => {
+  const wide = (text) => text.replace(/^## ([AB]\d)/gm, '##  $1');
+  const s = await setup(t, { a: wide(A_TEXT), b: wide(B_TEXT) });
+  const r = await run(prepareArgs(s));
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).skipped, {}, 'no seat is skipped as having no peer findings');
+});
+
 test('Linux round: a run-folder path a seat pasted reaches the peer view and the delta brief as <run-dir>, in any spelling; the seat file keeps it [slow]', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'exchange-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -196,6 +204,33 @@ test('finish: when seat B\'s rebuttals are refused after seat A\'s were appended
   assert.equal(r.status, 1);
   assert.match(r.stderr, /no rebuttal entry for peer-view claim\(s\) \[P2\]/);
   assert.match(r.stderr, /refused seat B's rebuttals; both findings files were restored/);
+  assert.equal(await fs.readFile(s.p('phase1', 'A-findings.md'), 'utf8'), A_TEXT);
+  assert.equal(await fs.readFile(s.p('phase1', 'B-findings.md'), 'utf8'), B_TEXT);
+});
+
+test('finish: a claim set that differs from phase1/original/ is refused and both findings files are restored [slow]', async (t) => {
+  const s = await setup(t);
+  assert.equal((await run(prepareArgs(s))).status, 0);
+  await fs.writeFile(s.p('phase2', 'A-rebuttals-raw.md'), RAW_FOR_ONE);
+  await fs.writeFile(s.p('phase2', 'B-rebuttals-raw.md'), RAW_FOR_TWO);
+  await fs.writeFile(s.p('phase1', 'original', 'A-findings.md'), `# Seat A findings\n\n${claim('A1')}`);
+  const r = await run(finishArgs(s));
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /seat A's claims changed during the exchange \(extra: \[A2\], missing: \[\]\)/);
+  assert.equal(await fs.readFile(s.p('phase1', 'A-findings.md'), 'utf8'), A_TEXT);
+  assert.equal(await fs.readFile(s.p('phase1', 'B-findings.md'), 'utf8'), B_TEXT);
+  await assert.rejects(fs.access(s.p('phase2', 'exchange-result.json')));
+});
+
+test('finish: an original findings file the claim comparison cannot read is refused and both findings files are restored [slow]', async (t) => {
+  const s = await setup(t);
+  assert.equal((await run(prepareArgs(s))).status, 0);
+  await fs.writeFile(s.p('phase2', 'A-rebuttals-raw.md'), RAW_FOR_ONE);
+  await fs.writeFile(s.p('phase2', 'B-rebuttals-raw.md'), RAW_FOR_TWO);
+  await fs.writeFile(s.p('phase1', 'original', 'A-findings.md'), '# Seat A findings\n\n```\nunclosed\n');
+  const r = await run(finishArgs(s));
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /seat A's claims could not be compared with phase1\/original\/ .*; both findings files were restored/);
   assert.equal(await fs.readFile(s.p('phase1', 'A-findings.md'), 'utf8'), A_TEXT);
   assert.equal(await fs.readFile(s.p('phase1', 'B-findings.md'), 'utf8'), B_TEXT);
 });

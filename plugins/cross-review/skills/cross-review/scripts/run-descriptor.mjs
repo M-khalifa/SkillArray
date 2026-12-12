@@ -11,6 +11,9 @@ import { isInsidePath } from './path-utils.mjs';
 
 class RunDescriptorError extends Error {}
 
+// A seat's time limit when run.json sets no flags.timeoutS (0 there means no limit); 99% of measured sessions end under 29 min.
+const DEFAULT_TIMEOUT_S = 3600;
+
 const PHASES = ['phase1', 'phase2'];
 const SEATS = ['A', 'B'];
 const TRANSPORTS = ['native', 'cli'];
@@ -170,6 +173,7 @@ async function readRunDescriptor(runDir) {
     throw new RunDescriptorError(`run descriptor ${file} is not valid JSON: ${err.message}`);
   }
   validate(data, file);
+  if (!present(data.flags.timeoutS)) data.flags.timeoutS = DEFAULT_TIMEOUT_S;
   return { ...data, runDir: resolved };
 }
 
@@ -183,6 +187,25 @@ async function writeRunDescriptor(runDir, descriptor) {
   } catch (err) {
     if (err.code === 'EEXIST') throw new RunDescriptorError(`${file} already exists; refusing to overwrite a run descriptor`);
     throw err;
+  }
+  return file;
+}
+
+// switch-seat's rewrite of an existing run.json: validated, written beside it and renamed over it.
+async function rewriteRunDescriptor(runDir, descriptor) {
+  const file = path.join(path.resolve(runDir), 'run.json');
+  const { runDir: _runDir, ...data } = descriptor;
+  validate(data, file);
+  // A limit the file never set stays unset: the default is applied on read, not stored.
+  const onDisk = await fs.readFile(file, 'utf8').then((t) => JSON.parse(t.charCodeAt(0) === 0xfeff ? t.slice(1) : t), () => null);
+  if (onDisk?.flags && !present(onDisk.flags.timeoutS) && data.flags.timeoutS === DEFAULT_TIMEOUT_S) data.flags = Object.fromEntries(Object.entries(data.flags).filter(([k]) => k !== 'timeoutS'));
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    await fs.writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+    await fs.rename(temp, file);
+  } catch (err) {
+    const rmErr = await fs.rm(temp, { force: true }).then(() => null, (e) => e);
+    throw new RunDescriptorError(`could not write ${file}: ${err.code ?? err.message}${rmErr ? `; temp file ${temp} not removed: ${rmErr.code ?? rmErr.message}` : ''}`);
   }
   return file;
 }
@@ -339,6 +362,6 @@ async function assertGrantsIsolated(desc) {
 }
 
 export {
-  RunDescriptorError, readRunDescriptor, writeRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
+  DEFAULT_TIMEOUT_S, RunDescriptorError, readRunDescriptor, writeRunDescriptor, rewriteRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
   assertGrantsIsolated, seatTable, grantedFolders,
 };

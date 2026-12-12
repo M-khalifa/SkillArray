@@ -12,7 +12,7 @@ const ISOLATED_HOME = mkdtempSync(path.join(os.tmpdir(), 'build-manifest-homes-'
 process.env.CODEX_HOME = path.join(ISOLATED_HOME, 'codex');
 process.env.CLAUDE_CONFIG_DIR = path.join(ISOLATED_HOME, 'claude');
 process.on('exit', () => rmSync(ISOLATED_HOME, { recursive: true, force: true }));
-import { parseArgs, buildHashes, run, sha256, initBody, RelayError } from '../build-manifest.mjs';
+import { parseArgs, buildHashes, run, sha256, initBody, RelayError, readWindowLines } from '../build-manifest.mjs';
 
 async function tmpDir(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'build-manifest-test-'));
@@ -1652,6 +1652,31 @@ test('commands: a Claude CLI seat counts its session transcript; a body value is
   assert.ok(!('commands' in (await build('--reviewer-result', 'B=' + opencode)).reviewers[0]));
 });
 
+test('longest_gap_s: the longest gap between timestamped events of a CLI seat or auditor record; null when its record is not found', async (t) => {
+  const { dir, fixture, rollout, build } = await commandHomes(t);
+  const codexResult = JSON.parse(await fs.readFile(fixture('codex-seat-result.json'), 'utf8'));
+  const codexFile = path.join(dir, 'codex.json');
+  await fs.writeFile(codexFile, JSON.stringify(codexResult));
+  assert.equal((await build('--reviewer-result', 'B=' + codexFile)).reviewers[0].longest_gap_s, null, 'no rollout: unknown, never 0');
+  await rollout('codex-sandbox-rollout.jsonl', codexResult.threadId);
+  // The rollout's last event (17:17:03) is after this call finished (17:10:49), so its 1060 s gap is not the seat's.
+  assert.equal((await build('--reviewer-result', 'B=' + codexFile)).reviewers[0].longest_gap_s, 7);
+  assert.equal((await build('--reviewer-result', 'auditor=' + codexFile)).actors[0].longest_gap_s, 7, 'a CLI auditor is read the same way');
+  const resumed = path.join(dir, 'codex-resumed.json');
+  await fs.writeFile(resumed, JSON.stringify({ ...codexResult, startedAt: '2026-10-08T17:16:00.000Z', finishedAt: '2026-10-08T17:18:00.000Z' }));
+  assert.equal((await build('--reviewer-result', 'B=' + codexFile, '--reviewer-result', 'B=' + resumed)).reviewers[0].longest_gap_s, 7, 'the time between two calls of one resumed session is no gap');
+  await fs.writeFile(resumed, JSON.stringify({ ...codexResult, finishedAt: '2026-10-08T17:18:00.000Z' }));
+  assert.equal((await build('--reviewer-result', 'B=' + resumed)).reviewers[0].longest_gap_s, 1060, 'a gap inside one call counts');
+  const claudeResult = JSON.parse(await fs.readFile(fixture('claude-cli-result.json'), 'utf8'));
+  const claudeFile = path.join(dir, 'claude.json');
+  await fs.writeFile(claudeFile, JSON.stringify(claudeResult));
+  const session = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'C--target', `${claudeResult.sessionId}.jsonl`);
+  await fs.mkdir(path.dirname(session), { recursive: true });
+  await fs.copyFile(fixture('claude-cli-session.jsonl'), session);
+  // Events after this call finished (13:42:58) belong to a later resume, so the 217 s gap there is not counted.
+  assert.equal((await build('--reviewer-result', 'A=' + claudeFile)).reviewers[0].longest_gap_s, 47);
+});
+
 test('commands: a native seat transcript records its Bash calls in seat_usage, inside the usage window', async (t) => {
   const { fixture, build } = await commandHomes(t);
   const file = fixture('claude-agent-transcript.jsonl');
@@ -1679,6 +1704,34 @@ test('initBody: each reviewer records the model run.json requested, so a native 
   const marked = await initBody(descriptor, dir);
   assert.deepEqual(marked.seat_blind_lines, { B: ['Blocked: rg missing'] });
   assert.deepEqual(marked.stop_incomplete, ['seat B (phase1)', 'auditor (audit)']);
+});
+
+test('initBody: a replaced seat\'s stop-incomplete record under replaced/ stays in stop_incomplete, prefixed', async (t) => {
+  const dir = await tmpDir(t);
+  const descriptor = {
+    skill: 'cross-review', flags: { falsification: false, mode: 'adversarial', auditDepth: 'light' },
+    seatA: { provider: 'anthropic', model: 'opus', transport: 'native' }, seatB: { provider: 'openai', model: 'gpt-6.1-sol' }, auditor: { provider: 'anthropic' },
+  };
+  await fs.mkdir(path.join(dir, 'replaced', '1-B'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'replaced', '1-B', 'stop-incomplete.json'), JSON.stringify({ 'seat B (phase1)': true }));
+  assert.deepEqual((await initBody(descriptor, dir)).stop_incomplete, ['replaced seat B (phase1)']);
+  await fs.writeFile(path.join(dir, 'stop-incomplete.json'), JSON.stringify({ 'seat A (phase1)': true }));
+  assert.deepEqual((await initBody(descriptor, dir)).stop_incomplete, ['seat A (phase1)', 'replaced seat B (phase1)']);
+  await fs.mkdir(path.join(dir, 'replaced', '2-B'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'replaced', '2-B', 'stop-incomplete.json'), JSON.stringify({ 'seat B (phase1)': true }));
+  assert.deepEqual((await initBody(descriptor, dir)).stop_incomplete, ['seat A (phase1)', 'replaced seat B (phase1)', 'replaced seat B (phase1) #2'], 'a seat switched twice keeps both records');
+});
+
+test('initBody: a stray file under replaced/ is skipped and the replaced seat folder keeps its record', async (t) => {
+  const dir = await tmpDir(t);
+  const descriptor = {
+    skill: 'cross-review', flags: { falsification: false, mode: 'adversarial', auditDepth: 'light' },
+    seatA: { provider: 'anthropic', model: 'opus', transport: 'native' }, seatB: { provider: 'openai', model: 'gpt-6.1-sol' }, auditor: { provider: 'anthropic' },
+  };
+  await fs.mkdir(path.join(dir, 'replaced', '1-B'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'replaced', '.DS_Store'), 'x');
+  await fs.writeFile(path.join(dir, 'replaced', '1-B', 'stop-incomplete.json'), JSON.stringify({ 'seat B (phase1)': true }));
+  assert.deepEqual((await initBody(descriptor, dir)).stop_incomplete, ['replaced seat B (phase1)']);
 });
 
 test('initBody: a run whose exchange finished with an incomplete seat is incomplete, and the exchange record names the seat and the no-claims seats', async (t) => {
@@ -1941,4 +1994,68 @@ test('the late-start warning reads the earliest start of several windows, given 
   assert.ok(!(await build(1, `${at(0)}/${at(300)}`, `${at(600)}/${at(900)}`)).some(late), 'the earliest start is on time');
   assert.ok(!(await build(2, `${at(600)}/${at(900)}`, `${at(0)}/${at(300)}`)).some(late));
   assert.ok((await build(3, `${at(650)}/${at(900)}`, `${at(600)}/${at(640)}`)).some(late), 'every window starts late');
+});
+
+test('readWindowLines keeps the first line, the window, untimed lines and the last Codex baseline lines before it', async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'bm-window-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 't.jsonl');
+  const at = (h) => `2026-12-09T0${h}:00:00.000Z`;
+  const lines = [
+    JSON.stringify({ type: 'session_meta', timestamp: at(1) }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { n: 1 } } }, timestamp: at(2) }),
+    JSON.stringify({ type: 'turn_context', timestamp: at(2) }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { n: 2 } } }, timestamp: at(3) }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: null }, timestamp: at(3) }),
+    JSON.stringify({ type: 'assistant', timestamp: at(3) }),
+    JSON.stringify({ type: 'summary' }),
+    JSON.stringify({ type: 'assistant', n: 'in', message: { content: [{ type: 'tool_use', id: 'toolu_late', name: 'Bash' }, { type: 'tool_use', id: 'toolu_done', name: 'Bash' }] }, timestamp: at(5) }),
+    JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_done', is_error: false }] }, timestamp: at(5) }),
+    JSON.stringify({ type: 'assistant', n: 'after', timestamp: at(7) }),
+    JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_late', is_error: false }] }, timestamp: at(7) }),
+    JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_other', is_error: false }] }, timestamp: at(8) }),
+    JSON.stringify({ type: 'turn_context', n: 'later', timestamp: at(8) }),
+    JSON.stringify({ type: 'turn_context', n: 'last', timestamp: at(9) }),
+  ];
+  await fs.writeFile(file, lines.join('\n') + '\n');
+  const kept = (await readWindowLines(file, Date.parse(at(4)), Date.parse(at(6)))).split('\n');
+  // The baseline is the last usage line with a total (an info: null line is not one), and a call made in the window
+  // keeps its late result; the last turn_context of the file comes last, as a full read would see it.
+  assert.deepEqual(kept, [lines[0], lines[2], lines[3], lines[6], lines[7], lines[8], lines[10], lines[13]]);
+});
+
+test('readWindowLines uses the top-level timestamp, not one nested in a tool input, and keeps a line at exactly the end', async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'bm-window-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 't.jsonl');
+  const at = (h) => `2026-12-09T0${h}:00:00.000Z`;
+  const lines = [
+    JSON.stringify({ type: 'summary', timestamp: at(1) }),
+    JSON.stringify({ type: 'assistant', n: 'nested', message: { content: [{ type: 'tool_use', id: 'toolu_n', name: 'Bash', input: { timestamp: '2020-01-01T00:00:00Z' } }] }, timestamp: at(5) }),
+    JSON.stringify({ type: 'assistant', n: 'plain', timestamp: at(5) }),
+    JSON.stringify({ type: 'assistant', n: 'at-end', timestamp: at(6) }),
+    JSON.stringify({ type: 'file-history-snapshot', snapshot: { timestamp: '2020-01-01T00:00:00Z' } }),
+    JSON.stringify({ type: 'assistant', n: 'after', timestamp: at(7) }),
+  ];
+  await fs.writeFile(file, lines.join('\n') + '\n');
+  const kept = (await readWindowLines(file, Date.parse(at(4)), Date.parse(at(6)))).split('\n');
+  // A line at exactly the end stays (the usage total counts it); a line with only a nested timestamp has no time of its own.
+  assert.deepEqual(kept, [lines[0], lines[1], lines[2], lines[3], lines[4]]);
+});
+
+test('a pending switch record with no target model does not print "undefined"', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  await fs.writeFile(path.join(runDir, 'seat-switches.json'), JSON.stringify([{ role: 'B', pending: true }]));
+  await assert.rejects(run(parseArgs(['--run-dir', runDir, '--out', path.join(runDir, 'pending.json')])), (err) => err instanceof RelayError && !err.message.includes('undefined') && err.message.includes('the new model'));
+});
+
+test('--init: a mode none run records no exchange even when a Phase 1 file holds a rebuttal-shaped section', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  const file = path.join(runDir, 'run.json');
+  const desc = JSON.parse(await fs.readFile(file, 'utf8'));
+  await fs.writeFile(file, JSON.stringify({ ...desc, skill: 'pair-review', flags: { ...desc.flags, mode: 'none' }, seatB: { ...desc.seatB, provider: 'anthropic', runtime: 'claude', model: 'sonnet' } }));
+  await fs.writeFile(path.join(runDir, 'phase1', 'B-findings.md'), '## B1 x\n\n## Rebuttals (from A) of B claims\n\n### B1\nAction: CONCEDE\n');
+  const out = path.join(runDir, 'body-none-mode.json');
+  assert.equal(await run(parseArgs(['--init', '--run-dir', runDir, '--out', out])), null);
+  assert.equal(JSON.parse(await fs.readFile(out, 'utf8')).exchange.blinded, false);
 });

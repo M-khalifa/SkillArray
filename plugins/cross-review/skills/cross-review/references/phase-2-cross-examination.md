@@ -326,7 +326,7 @@ B claims` appended to `B-findings.md` for seat A's rebuttals of seat B's
 claims — because Phase 3's double relabel matches this heading by exact regex to detect and
 rewrite it; any other wording (e.g. "Rebuttals of peer findings") is invisible to it and a second
 relabel pass on that file finds zero targets. Do not require direct reviewer-to-reviewer
-messaging. It prints the CONCEDE and DISPUTE counts, with a WARNING when every rebuttal conceded.
+messaging. It prints the CONCEDE and DISPUTE counts; the audit re-checks every claim, conceded or not.
 
 A failed call, `status: error`, `status: timed-out`, absent or mismatched
 session ID, missing response, or incomplete rebuttal coverage blocks the

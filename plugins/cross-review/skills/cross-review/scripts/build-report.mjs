@@ -8,7 +8,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 import { parseFenceLines, splitLineSpans } from './blind-relabel.mjs';
-import { parseSeatFile } from './seat-file.mjs';
+import { parseSeatFile, stripCtl } from './seat-file.mjs';
 import { compareVersions } from './path-utils.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
 import { isCodeProfile, packetProfile } from './preflight.mjs';
@@ -115,7 +115,7 @@ export function firstSentence(text) {
 }
 
 export function shortTitle(f, cap = 110) {
-  const text = String(f.title ?? f.summary ?? '').replace(/\s+/g, ' ').trim();
+  const text = stripCtl(String(f.title?.trim?.() || f.summary || '').replace(/\s+/g, ' ').trim());
   const first = firstSentence(text);
   if (first.length <= cap) return first;
   // A clause ends at ": " or "; ", never at the colon inside "${env:X}" or "C:\".
@@ -614,7 +614,7 @@ export function notesSections(text) {
 // "A1: text" lines from translate joined into one; with skipNone, "A1: none found ..." entries are left out.
 export function seatLines(list, skipNone = false) {
   if (!Array.isArray(list)) return '';
-  return list.map((s) => String(s).replace(/\s+/g, ' ').trim())
+  return list.map((s) => stripCtl(String(s).replace(/\s+/g, ' ').trim()))
     .filter((s) => s !== '' && !(skipNone && /^(?:[AB]\d+:\s*)?none\b/i.test(s))).join(' | ');
 }
 
@@ -789,10 +789,19 @@ export function unopenedWebConcedes(rebuttalTexts) {
       if (!inFence && FIELD_LINE_RE.test(line)) inEvidence = /^Evidence:/.test(line);
       if (section) {
         const h = !inFence ? /^###\s+([AB]\d+)\b/.exec(line) : null;
+        const cl = !inFence && !h ? /^Claim:\s*([AB]\d+)\b/.exec(line) : null;
         if (h) {
-          entry = { rebutter: section.rebutter, id: h[1], action: null, evidence: [] };
+          entry = { rebutter: section.rebutter, id: h[1], action: null, evidence: [], claimed: false };
           entries.push(entry);
           inEvidence = false;
+        } else if (cl) {
+          if (entry === null || entry.claimed) {
+            entry = { rebutter: section.rebutter, id: cl[1], action: null, evidence: [], claimed: true };
+            entries.push(entry);
+          } else {
+            entry.id = cl[1];
+            entry.claimed = true;
+          }
         } else if (entry) {
           const a = !inFence ? /^Action:\s*([A-Za-z_-]+)/.exec(line) : null;
           if (a && entry.action === null) entry.action = a[1];
@@ -877,6 +886,10 @@ function certaintyCaveats({ findingsDoc, withdrawnIds, seatTexts, checksBySeat, 
   return { caveats: out, minors };
 }
 
+// Model and target text reaches the terminal in every renderer: drop control characters from every string in the report.
+const cleanText = (v) => (typeof v === 'string' ? stripCtl(v) : Array.isArray(v) ? v.map(cleanText)
+  : v !== null && typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, cleanText(x)])) : v);
+
 export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts = {}, notesText = '', files = {}, timing = null, changeDiffs = [], briefText = null, staleManifest = false, rebuttalTexts = null, update = null }) {
   if (!findingsDoc || !Array.isArray(findingsDoc.findings)) throw new ReportError('findings.json has no "findings" array');
   const hunks = changeDiffs.map((d) => diffHunks(d.text));
@@ -885,7 +898,11 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
     id: f.id,
     severity: finalSeverity(f) || 'UNKNOWN',
     claimedSeverity: f.severity_audited && f.severity && f.severity_audited !== f.severity ? f.severity : null,
-    fix: String(f.recommended_fix ?? f.suggested_fix ?? '').replace(/\s+/g, ' ').trim(),
+    fix: (() => {
+      const raw = f.recommended_fix ?? f.suggested_fix ?? '';
+      return Array.isArray(raw) ? seatLines(raw) : String(raw).replace(/\s+/g, ' ').trim();
+    })(),
+    priority: [1, 2, 3].includes(f.priority) ? f.priority : null,
     severityReason: String(f.auditor_check?.severity_reason ?? '').replace(/\s+/g, ' ').trim(),
     trigger: seatLines(f.trigger),
     sameShape: seatLines(f.same_shape, true),
@@ -988,7 +1005,7 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
   for (const [seat, reason] of Object.entries(m.seat_format_notes && typeof m.seat_format_notes === 'object' ? m.seat_format_notes : {})) {
     caveats.push(`Seat ${seat}'s findings file does not follow the current seat file format (${String(reason).slice(0, 140)}); it was written before that rule, so its Blocked: line may not have been read.`);
   }
-  if (Array.isArray(m.stop_incomplete) && m.stop_incomplete.length > 0) caveats.push(`Stopped after its answer, but its output stayed open: ${m.stop_incomplete.join(', ')}. A process it started may still be running; check the process list.`);
+  if (Array.isArray(m.stop_incomplete) && m.stop_incomplete.length > 0) caveats.push(`Its output stayed open after it stopped: ${m.stop_incomplete.join(', ')}. A process it started may still be running; check the process list.`);
   if (Array.isArray(m.drift_accepted) && m.drift_accepted.length > 0) {
     const files = [...new Set(m.drift_accepted.flatMap((d) => (Array.isArray(d?.files) ? d.files : [])))];
     const named = files.length > 0 ? files.slice(0, 5).join(', ') + (files.length > 5 ? ` and ${files.length - 5} more` : '') : 'files not listed';
@@ -997,6 +1014,11 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
     caveats.push(seatsSaw
       ? `The target changed while the seats were reviewing it and the review went on with --accept-drift (${named}); a seat or the auditor may have read the changed version of those files.`
       : `The target changed after Phase 1 and the audit went on with --accept-drift (${named}); the auditor reads the current target, so its checks of those files may describe the changed version.`);
+  }
+  for (const s of Array.isArray(m.seat_switches) ? m.seat_switches : []) {
+    const name = `seat ${s?.role}`;
+    const route = (r) => (r?.model ? `${r.model} (effort ${r.effort ?? 'default'})` : 'unknown model');
+    minor(`${name} switched from ${route(s?.from)} to ${route(s?.to)}: ${String(s?.reason ?? '').slice(0, 200)}`, `${name} switched`);
   }
   const rulesCopy = m.review_rules?.mode === 'worktree' ? 'working-tree' : m.review_rules?.base_unknown ? 'branch-tip (HEAD)' : 'merge-base';
   if (m.review_rules?.changed_by_target === true) caveats.push(`The review rules (REVIEW.md) differ from the committed copy (the working tree or the branch changed them, possibly another session); the seats used the ${rulesCopy} copy.`);
@@ -1020,6 +1042,12 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
     const role = String(row.role);
     const who = /^[A-Z]$/.test(role) ? `Seat ${role}` : /^verifier-/.test(role) ? `Verifier ${role.slice('verifier-'.length)}` : `The ${role}`;
     minor(`${who}: Claude Code refused ${d.count} tool call${d.count === 1 ? '' : 's'}${tools ? ` (${tools})` : ''}; it may have reviewed with less than it asked for. See permissionDenials in its result.json.`, `${d.count} refused tool call${d.count === 1 ? '' : 's'}`, { kind: 'refused', n: d.count });
+  }
+  // The Claude CLI never reports the effort it ran, so only a runtime that can (Codex) is named.
+  const unconfirmed = [...(m.reviewers ?? []), ...(m.actors ?? [])].filter((r) => r?.role && typeof r.effort_requested === 'string' && r.effort_requested !== 'default' && !r.effort_resolved && r.provider !== 'anthropic');
+  if (unconfirmed.length > 0) {
+    const named = unconfirmed.map((r) => `${/^[A-Z]$/.test(String(r.role)) ? `seat ${r.role}` : String(r.role)} effort ${r.effort_requested} requested, not confirmed`);
+    minor(`${named.join('; ')} (the CLI did not report the effort it ran).`, 'effort not confirmed');
   }
   if ((m.reviewers ?? []).some((r) => r.provider === 'anthropic' && r.transport === 'cli')) {
     minor('Claude CLI seats: file tools are enforced (fileTools: enforced) and the shell is prompt-only (shell: prompt-only), so a shell can still read peer files and write by absolute path; touchedFiles in each result.json is the check.', 'CLI shell note');
@@ -1092,7 +1120,7 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
   const round = Number(/^Review round:\s*(\d+)\s*$/m.exec(packetText)?.[1]) || null;
   if (round >= 3) caveats.push(stepBackNote(round, isCodeProfile(packetProfile(packetText))));
 
-  return {
+  return cleanText({
     generator: generatorInfo(m.skill_version),
     ...(update?.newer === true && ['published', 'installed', 'plugin', 'marketplace'].every((k) => typeof update[k] === 'string' && update[k] !== '') && compareVersions(update.published, update.installed) > 0 ? { update } : {}),
     round,
@@ -1118,7 +1146,7 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
     openItems: notes['open items'] || null,
     criteriaSource: notes['criteria source'] || null,
     files,
-  };
+  });
 }
 
 // ---- renderers ----
@@ -1266,6 +1294,8 @@ export function renderText(report, { color = false } = {}) {
 }
 
 const mdEsc = (text) => String(text ?? '').replace(/[\\`*_{}[\]<>|#]/g, '\\$&');
+// A caveat stays on its own list or quote line.
+const mdLine = (text) => mdEsc(text).replace(/\s*[\r\n]+\s*/g, ' ');
 const cell = (text) => mdEsc(text).replace(/\r?\n/g, ' ');
 
 export function renderMarkdown(report) {
@@ -1276,9 +1306,10 @@ export function renderMarkdown(report) {
     out.push(`## ${title}`, '');
     for (const f of items) {
       out.push(`- **${f.severity}** ${f.id}: ${mdEsc(f.title)} (${f.state}; ${f.basis} ${f.evidenceStrength}; auditor ${f.auditorCheck}${f.claimedSeverity ? `; claimed ${f.claimedSeverity}` : ''})${f.status ? ` **[${mdEsc(f.status)}]**` : ''}`);
-      if (f.where) out.push(`  Where: ${f.where.tag}${f.where.at ? ` (${mdEsc(f.where.at)})` : ''}`);
+      if (f.where) out.push(`  Where: ${mdEsc(f.where.tag)}${f.where.at ? ` (${mdEsc(f.where.at)})` : ''}`);
       if (f.trigger) out.push(`  Trigger: ${mdEsc(f.trigger)}`);
       if (f.fix) out.push(`  Fix: ${mdEsc(f.fix)}`);
+      if (f.priority) out.push(`  Priority: ${f.priority} (${['fix before the next release', 'next release', 'backlog'][f.priority - 1]}; the auditor's)`);
       if (f.sameShape) out.push(`  Same shape: ${mdEsc(f.sameShape)}`);
     }
     out.push('');
@@ -1311,7 +1342,7 @@ export function renderMarkdown(report) {
   out.push('');
   if (report.openItems) out.push('## Open items (not findings)', '', report.openItems, '');
   if (report.decisions) out.push('## Decisions needed', '', report.decisions, '');
-  if (report.caveats.length > 0) out.push('## Caveats', '', ...report.caveats.flatMap((c) => [`- ${c}`, ...splitHypLines(report, c).map((l) => `  - ${mdEsc(l)}`)]), '');
+  if (report.caveats.length > 0) out.push('## Caveats', '', ...report.caveats.flatMap((c) => [`- ${mdLine(c)}`, ...splitHypLines(report, c).map((l) => `  - ${mdLine(l)}`)]), '');
   if (report.cost.length > 0) {
     const hasWrite = report.cost.some((r) => r.cacheWrite != null);
     const hasCmds = report.cost.some((r) => r.commands);
@@ -1674,7 +1705,7 @@ export function renderChat(report, { all = false } = {}) {
   }
   if (report.decisions) out.push('**Decisions needed**', '', report.decisions, '');
   const minorTexts = new Set(all ? [] : (report.minorCaveats ?? []).map((c) => c.text));
-  for (const caveat of report.caveats) if (!minorTexts.has(caveat)) out.push(`> Caveat: ${caveat}`, '');
+  for (const caveat of report.caveats) if (!minorTexts.has(caveat)) out.push(`> Caveat: ${mdLine(caveat)}`, '');
   if (!all) out.push(closingLine(report, groups));
   else out.push('---', '', renderMarkdown(report).trimEnd());
   if (!all) out.push('', generatorLine(report.generator));

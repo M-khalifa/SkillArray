@@ -8,23 +8,25 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import {
-  RunDescriptorError, readRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
-  assertGrantsIsolated,
+  RunDescriptorError, readRunDescriptor, rewriteRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
+  assertGrantsIsolated, DEFAULT_TIMEOUT_S,
 } from './run-descriptor.mjs';
 import { createHash } from 'node:crypto';
-import { computeSnapshotHash, snapshotMatches, driftedFiles, fingerprintFiles, isCodeProfile, isGitRepo, outsideReadWarning, packetProfile, packetReach, readReviewRules } from './preflight.mjs';
-import { approvedRulesFile, readApprovedRules } from './review-config.mjs';
+import { actorWithDefaults, runFolderInRepo, computeSnapshotHash, snapshotMatches, driftedFiles, fingerprintFiles, isCodeProfile, isGitRepo, outsideReadWarning, packetProfile, packetReach, readReviewRules } from './preflight.mjs';
+import { approvedRulesFile, defaultRuntimeOf, inferProvider, readApprovedRules, validateConfig } from './review-config.mjs';
+import { evaluateSupport } from './host-support.mjs';
 import { parseFenceLines, refutesByInference, runStep as relabelStep, seatClaimProblems } from './blind-relabel.mjs';
 import { runStep as exchangeStep } from './exchange.mjs';
-import { runDirNamedIn, runStep as briefStep } from './build-brief.mjs';
+import { runDirNamedIn, seatScratchName, timeLimitText, continueBrief, runStep as briefStep } from './build-brief.mjs';
 import { firstBriefTime, hashFile, runStep as manifestStep } from './build-manifest.mjs';
 import { OUTCOMES, finalSeverity, seatLines, runStep as reportStep } from './build-report.mjs';
 import { notesOutcomes, runStep as recheckStep } from './build-recheck-packet.mjs';
-import { parseSeatFile, hasPassContent } from './seat-file.mjs';
-import { processExists, recordedWorkerProven, workerIsLive, retryDeadline, stopRecordedChild, stopRecordedWorker } from './detach-utils.mjs';
+import { parseSeatFile, hasPassContent, stripCtl } from './seat-file.mjs';
+import { processExists, recordedChildMayRun, recordedWorkerProven, workerIsLive, retryDeadline, stopRecordedChild, stopRecordedWorker } from './detach-utils.mjs';
 import { findAgentTranscripts, agentState, agentLastReply, agentStats } from './native-agent.mjs';
 import { comparablePath, foldsCase, isInsidePath, isMainModule, setFoldsCase } from './path-utils.mjs';
 import { isCachePath } from './snapshot-utils.mjs';
+import { preserveEarlierResult } from './spawn-utils.mjs';
 
 const SCRIPTS = path.dirname(fileURLToPath(import.meta.url));
 const SKILL = path.basename(path.dirname(SCRIPTS));
@@ -34,6 +36,8 @@ const MAX_LINES = 10;
 // One --wait call spends at most this many seconds in total across both seats (and an agent); it stays under a 10-minute tool limit with the work around it.
 const DEFAULT_MAX_WAIT_S = 480;
 const POLL_MS = 500;
+// A path in a printed command: bare when it holds only safe characters, else quoted.
+const cmdPath = (p) => (/^[A-Za-z0-9_./:\\-]+$/.test(p) ? p : /["$`]/.test(p) ? `'${p.replace(/'/g, "'\\''")}'` : `"${p}"`);
 const SEATS = ['A', 'B'];
 const HALVES = { phase1: ['--start', '--wait'], phase2: ['--start', '--wait'], audit: ['--prepare', '--finish'] };
 // Commands that hand their arguments to one step: the manifest, the report and the re-review packet.
@@ -48,8 +52,8 @@ const FORWARD = {
 const USAGE = `review-run.mjs -- run one documented step of a review from <run-dir>/run.json.
 
 Usage:
-  node review-run.mjs phase1 --run-dir <dir> --start | --wait [--max-wait <seconds>] [--native-done <A|B|A,B>] [--native-agent <A|B>=<agent id, Codex thread id or rollout path>] [--accept-drift] [--local]
-  node review-run.mjs phase2 --run-dir <dir> --start | --wait [--max-wait <seconds>] [--native-done <A|B|A,B>] [--native-agent <A|B>=<agent id, Codex thread id or rollout path>] [--accept-drift] [--incomplete-seat <A|B>] [--local]
+  node review-run.mjs phase1 --run-dir <dir> --start | --wait [--max-wait <seconds>] [--native-done <A|B|A,B>] [--native-agent <A|B>=<agent id, Codex thread id or rollout path>] [--accept-drift] [--limit-passed [A|B|A,B]] [--redispatch] [--local]
+  node review-run.mjs phase2 --run-dir <dir> --start | --wait [--max-wait <seconds>] [--native-done <A|B|A,B>] [--native-agent <A|B>=<agent id, Codex thread id or rollout path>] [--accept-drift] [--limit-passed [A|B|A,B]] [--redispatch] [--incomplete-seat <A|B>] [--local]
   node review-run.mjs status --run-dir <dir> [--run-dir <dir>]...
   node review-run.mjs cleanup --run-dir <dir> [--yes]
   node review-run.mjs manifest --run-dir <dir> [--seat-transcript <role>=<agent id, .jsonl or auto@<start>/<end>>]... [--seat-usage <role>=<tokens>,<ms>[,clock|estimated]]... [--reviewer-result <role>=<result.json>]... [--extra-artifact <name>=<path>]... [--init]
@@ -60,8 +64,9 @@ Usage:
   node review-run.mjs outcome  --run-dir <dir> <ID>=<fixed|wrong|intentional|not-worth-it|pre-existing|decided>[:<reason>]...
   node review-run.mjs rules-suggest --runs-root <dir> --repo <target dir> [--min-severity CRITICAL|HIGH|MEDIUM|LOW] [--json]
   node review-run.mjs rules-write --repo <dir> (--line "<text>" [--line "<text>"]... [--section "<heading>"] | --approve-existing) [--dry-run]
-  node review-run.mjs verifier-brief --claim <claim block file> --rebuttal <rebuttal file> --target-dir <dir> --out <brief.txt> [--source-dir <dir>]...
-  node review-run.mjs audit  --run-dir <dir> --prepare | --finish [--max-wait <seconds>] [--native-done auditor] [--native-agent auditor=<agent id, Codex thread id or rollout path>] [--accept-missing-verifiers] [--accept-drift] [--local]
+  node review-run.mjs verifier-brief --claim <claim block file> --rebuttal <rebuttal file> --target-dir <dir> --out <brief.txt> [--source-dir <dir>]... [--time-limit-s <seconds>]
+  node review-run.mjs audit  --run-dir <dir> --prepare | --finish [--max-wait <seconds>] [--native-done auditor] [--native-agent auditor=<agent id, Codex thread id or rollout path>] [--accept-missing-verifiers] [--accept-drift] [--limit-passed] [--redispatch] [--local]
+  node review-run.mjs switch-seat --run-dir <dir> --seat A|B --model <id> [--provider <p> --runtime <r>] [--effort <level>] [--transport cli] --reason "<text>"
 
 phase1 --start builds both Phase 1 briefs, starts every CLI seat detached and prints the brief of
 each native seat. --wait waits for every seat, publishes file-channel seat output, checks that a
@@ -71,6 +76,10 @@ phase2 --start runs exchange prepare and resumes every CLI seat on its Phase 1 s
 audit --prepare runs flip and audit-prep and stops, so verifiers can run. --finish builds the
 auditor brief, dispatches a CLI auditor (a native auditor is spawned by you: rerun --finish
 --native-done auditor once its agent replied written), then translate, scorecard, clear-cache and worktree cleanup.
+--limit-passed (phase1 --wait, phase2 --wait, audit --finish): the user says a usage limit is over, so a rate-limited seat
+or auditor is dispatched again before its reset time, or when the CLI gave no time the script can read (that case stops without it).
+Seat letters limit it to those seats: name only the seats whose provider limit the user says is over.
+--redispatch (phase1 --wait, phase2 --wait, audit --finish): start again a seat or auditor that timed out or failed twice; without it the step stops and says so.
 --accept-drift (phase1 --wait, phase2, audit --finish): a target that changed after the Phase 1 snapshot (for example another
 session's edit to files outside this review) is recorded in phase3/drift-accepted.json, which the manifest and the report
 show, instead of stopping the step; without it the refusal names the changed files. phase1 --start never accepts it.
@@ -87,6 +96,9 @@ section "Always check"; a line already there is skipped; 8192 bytes at most, cou
 records the file's hash as approved, so the next review reads it without a commit; --approve-existing only records the hash of
 a REVIEW.md that is already there; --dry-run writes nothing. cleanup lists the seats' scratch folders of a finished run with their sizes; --yes deletes them.
 --local adds a first line with the current time on this machine's clock and in UTC.
+switch-seat moves one CLI seat (in Phase 1, until it is validated) to another model and keeps the other seat's
+finished pass: the replaced files move to <run-dir>/replaced/<n>-<role>/ and seat-switches.json records it. Run it with the
+review-run.mjs of the skill that runs the review afterwards: it is the only command that accepts a run.json made for the other skill.
 A native seat's file alone never ends --wait (the agent writes findings as it goes): once its agent
 replied "written", pass --native-done with its letter.
 phase1, phase2 and audit print at most ${MAX_LINES} lines plus one "next:" line (the other commands print what they\nproduce). Exit 0 done, 1 failed step, 2 bad
@@ -177,8 +189,24 @@ function parseArgs(argv) {
     if (args.approveExisting && args.section !== null) throw new UsageError('--section goes with --line');
     return args;
   }
+  if (command === 'switch-seat') {
+    const usage = 'switch-seat takes --run-dir <dir> --seat A|B --model <id> [--provider <p> --runtime <r>] [--effort <level>] [--transport cli] --reason "<text>"';
+    const keys = { '--run-dir': 'runDir', '--seat': 'seat', '--model': 'model', '--provider': 'provider', '--runtime': 'runtime', '--effort': 'effort', '--transport': 'transport', '--reason': 'reason' };
+    const args = { command, runDir: null, seat: null, model: null, provider: null, runtime: null, effort: null, transport: null, reason: null };
+    for (let i = 0; i < rest.length; i++) {
+      const v = rest[i + 1];
+      if (!Object.hasOwn(keys, rest[i]) || v === undefined || (rest[i] !== '--reason' && v.startsWith('--')) || args[keys[rest[i]]] !== null) throw new UsageError(usage);
+      args[keys[rest[i]]] = v;
+      i++;
+    }
+    args.reason = args.reason?.replace(/\s+/g, ' ').trim() ?? null;
+    if (!args.runDir || !args.model || !args.reason) throw new UsageError(usage);
+    if (![...SEATS, 'auditor'].includes(args.seat)) throw new UsageError('--seat takes A, B or auditor');
+    if (args.transport !== null && !['cli', 'native'].includes(args.transport)) throw new UsageError('--transport takes cli or native');
+    return args;
+  }
   if (Object.hasOwn(FORWARD, command)) return { command, forward: rest };
-  if (!Object.hasOwn(HALVES, command)) throw new UsageError(`first argument must be phase1, phase2, audit, manifest, report, recheck, splice, scan, verifier-brief, outcome, rules-suggest, rules-write, status or cleanup, got "${command}"`);
+  if (!Object.hasOwn(HALVES, command)) throw new UsageError(`first argument must be phase1, phase2, audit, switch-seat, manifest, report, recheck, splice, scan, verifier-brief, outcome, rules-suggest, rules-write, status or cleanup, got "${command}"`);
   const args = { command, runDir: null, half: null, maxWait: DEFAULT_MAX_WAIT_S, nativeDone: [], nativeAgents: {}, acceptMissingVerifiers: false, acceptDrift: false, local: false, incompleteSeat: null };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
@@ -210,6 +238,14 @@ function parseArgs(argv) {
       if (command !== 'phase2') throw new UsageError('--incomplete-seat is only accepted by phase2 --wait');
       if (!SEATS.includes(v)) throw new UsageError(`--incomplete-seat takes one seat letter (${SEATS.join(' or ')})`);
       args.incompleteSeat = v;
+    } else if (a === '--limit-passed') {
+      if (command !== 'audit' && command !== 'phase1' && command !== 'phase2') throw new UsageError('--limit-passed is only accepted by phase1, phase2 and audit');
+      // An optional seat list (phase1/phase2) limits it to the seats whose limit the user says is over; a repeated flag adds to it.
+      const seats = command !== 'audit' && /^[AB](?:,[AB])?$/.test(rest[i + 1] ?? '') ? rest[++i].split(',') : null;
+      args.limitPassed = new Set([...(args.limitPassed ?? []), ...(seats ?? (command === 'audit' ? ['auditor'] : SEATS))]);
+    } else if (a === '--redispatch') {
+      if (command !== 'audit' && command !== 'phase1' && command !== 'phase2') throw new UsageError('--redispatch is only accepted by phase1, phase2 and audit');
+      args.redispatch = true;
     } else if (a === '--accept-drift') {
       if (command !== 'audit' && command !== 'phase1' && command !== 'phase2') throw new UsageError('--accept-drift is only accepted by phase1, phase2 and audit');
       args.acceptDrift = true;
@@ -225,6 +261,8 @@ function parseArgs(argv) {
   if (!args.runDir) throw new UsageError('--run-dir is required');
   if (args.half === null) throw new UsageError(`${command} needs one of ${HALVES[command].join(' / ')}`);
   if (args.incompleteSeat && args.half !== 'wait') throw new UsageError('--incomplete-seat is only accepted by phase2 --wait');
+  if (args.limitPassed && args.half !== 'wait' && args.half !== 'finish') throw new UsageError('--limit-passed is only accepted by phase1 --wait, phase2 --wait and audit --finish');
+  if (args.redispatch && args.half !== 'wait' && args.half !== 'finish') throw new UsageError('--redispatch is only accepted by phase1 --wait, phase2 --wait and audit --finish');
   return args;
 }
 
@@ -321,12 +359,69 @@ export async function endedBadlyNow(file, record) {
 }
 
 // A usage limit ends a call cleanly; running the next --wait at once only burns a new session against the same limit.
-function rateLimitGate(label, record) {
+// With no reset time this script can read, only the user knows when the limit is over: --limit-passed says so.
+function rateLimitGate(label, role, record, args, next, alt = '') {
   if (record?.status !== 'rate-limited') return;
   const deadline = retryDeadline(record.retryAfter, new Date(), { after: record.finishedAt ?? record.startedAt });
-  if (deadline && Date.now() < deadline.getTime()) {
-    throw new StillRunning(`${label} hit a usage limit until ${record.retryAfter} (this machine's clock); rerun this command after that time, it dispatches a new session then`);
+  const passed = Boolean(args.limitPassed?.has(role));
+  const flag = role === 'auditor' ? '--limit-passed' : `--limit-passed ${role}`;
+  if (deadline && Date.now() < deadline.getTime() && !passed) {
+    throw new StillRunning(`${label} hit a usage limit until ${record.retryAfter} (this machine's clock); rerun this command after that time, it dispatches a new session then (or now with ${flag}, if the user says the limit is over)`);
   }
+  if (!deadline && !passed) {
+    const printed = record.retryAfter ? ` (the CLI said it resets ${JSON.stringify(record.retryAfter)})` : '';
+    throw Object.assign(new StepError(label, `${label} hit a usage limit with no reset time this script can read${printed}, so it is not dispatched again`),
+      { next: `once the limit is over, rerun ${next} ${flag}${alt}; or report the review incomplete (rule 4: review-run manifest, then report)` });
+  }
+}
+
+const withoutSeat = (desc, role) => `; or finish Phase 2 without this seat: review-run phase2 --run-dir ${cmdPath(desc.runDir)} --wait --incomplete-seat ${role}`;
+
+// Earlier attempts of one actor (result.attempt-<n>.json in its dispatch folder) that failed after its last completed one,
+// so a rewrite counts only its own failures; a usage limit does not count, an unreadable file does.
+async function failedAttempts(dir) {
+  let names = [];
+  try {
+    names = await fs.readdir(dir);
+  } catch {
+    return 0;
+  }
+  const attempts = names.map((n) => /^result\.attempt-(\d+)\.json$/.exec(n)).filter(Boolean).sort((x, y) => Number(x[1]) - Number(y[1]));
+  let failed = 0;
+  for (const [name] of attempts) {
+    const record = await readResultAt(path.join(dir, name));
+    if (record?.status === 'completed') failed = 0;
+    else if (record?.status !== 'rate-limited') failed += 1;
+  }
+  return failed;
+}
+
+// Without --redispatch an actor that timed out, or failed a second time, is not started again: each start is a new paid session.
+// Returns the error to throw (after the caller has stopped the old child and checked its writes), or null when the actor may start.
+async function redispatchGate(label, dir, record, desc, args, next, alt = '') {
+  if (args.redispatch || !record || record.status === 'rate-limited') return null;
+  const stop = (message) => Object.assign(new StepError(label, message),
+    { next: `rerun ${next} --redispatch to start it again with the same limit${alt}; or report the review incomplete (rule 4: review-run manifest, then report)` });
+  if (record.status === 'timed-out') {
+    const limit = desc.flags.timeoutS > 0 ? `${desc.flags.timeoutS} seconds` : 'its time limit';
+    return stop(`${label} stopped at the run's time limit (${limit}) and was not started again`);
+  }
+  if (await failedAttempts(dir) >= 1) return stop(`${label} failed twice (this attempt ended with status ${endedAs(record)}) and was not started a third time`);
+  return null;
+}
+
+// What a plain rerun does after this actor's attempt failed, by the same rule as redispatchGate.
+async function rerunText(dir, record, who) {
+  if (record?.status === 'timed-out') return 'rerunning this command stops: timed out; --redispatch starts it';
+  if (record?.status === 'rate-limited') {
+    const flag = who.startsWith('seat ') ? `--limit-passed ${who.slice(5)}` : '--limit-passed';
+    if (!retryDeadline(record.retryAfter, new Date(), { after: record.finishedAt ?? record.startedAt })) {
+      return `rerunning this command does not start ${who}: the usage limit has no reset time this script can read; ${flag} starts it once the user says the limit is over`;
+    }
+    return `rerunning this command does not start ${who} before the usage limit resets${record.retryAfter ? ` (${record.retryAfter})` : ''}; ${flag} starts it once the user says the limit is over`;
+  }
+  if (record && await failedAttempts(dir) >= 1) return 'rerunning this command stops: second failure; --redispatch starts it';
+  return `rerunning this command dispatches ${who} again`;
 }
 
 async function agentTranscript(value, role) {
@@ -349,13 +444,19 @@ async function agentFinished(value, role, seconds) {
   }
 }
 
+// The agent's last reply is model text printed to the terminal, so control characters are dropped.
+async function lastReplyText(transcript) {
+  const reply = await agentLastReply(transcript);
+  return reply === null ? null : stripCtl(reply);
+}
+
 // A finished agent whose file has content but whose last reply is "blocked: ..." stopped part way: the file is not a full pass.
 // A reply that is not "written" only warns, so an agent that worded its reply differently does not stall a healthy run.
 async function checkFinalReply(step, transcript, file, report) {
   if ((await agentState(transcript)) === 'aborted') {
     throw new StepError(step, `its agent's last turn was aborted, so ${file} may be partial; resume the same agent to finish it (never respawn it or write its file by hand), then rerun this command`);
   }
-  const reply = await agentLastReply(transcript);
+  const reply = await lastReplyText(transcript);
   if (reply !== null && /^\W*blocked\s*:/i.test(reply)) {
     throw new StepError(step, `its agent replied "${reply}", so ${file} is from an unfinished pass. If that reports a tool, shell or permission failure it is a host failure, not a finding: keep the agent and the run folder, report the review incomplete, and resume the same agent when the tools work (never respawn it or write its file by hand)`);
   }
@@ -502,7 +603,7 @@ async function assertFingerprint(desc, { acceptDrift = false, report = null, ste
   }
   const err = new StepError('fingerprint', `the target no longer matches the fingerprint recorded for Phase 1 (${named}); the review describes the Phase 1 snapshot`);
   err.next = step === 'audit'
-    ? `if those files are outside what this review covers, rerun: review-run audit --run-dir ${desc.runDir} --finish --accept-drift (the manifest and the report record the drift); otherwise restore them, or start a new run`
+    ? `if those files are outside what this review covers, rerun: review-run audit --run-dir ${cmdPath(desc.runDir)} --finish --accept-drift (the manifest and the report record the drift); otherwise restore them, or start a new run`
     : step === 'phase1' || step === 'phase2'
     ? `if those files are outside what this review covers (another session's work), rerun this command with --accept-drift (the manifest and the report record the drift); otherwise restore them, or start a new run`
     : 'restore those files and rerun this command, or start a new run (the seats must review one snapshot)';
@@ -544,9 +645,9 @@ function isCli(actor) {
   return actor.transport === 'cli';
 }
 
-// A seat is never time-limited unless run.json flags.timeoutS says so (0 or absent: no limit); every dispatcher defaults to 1800 s when --timeout is omitted.
+// flags.timeoutS is a number once read (absent in run.json reads as DEFAULT_TIMEOUT_S); 0 is no limit.
 function timeoutFlags(desc) {
-  return ['--timeout', String(desc.flags.timeoutS ?? 0)];
+  return ['--timeout', String(desc.flags.timeoutS ?? DEFAULT_TIMEOUT_S)];
 }
 
 // Outside checklist labels (flags.checklists) the scanner and validator should not read as claim IDs.
@@ -603,6 +704,11 @@ function dispatcherFor(actor) {
 
 // The session to resume: from previousResult when the caller kept one (a rewrite's own failed attempt may have no id),
 // else from the Phase 1 result.json, else from run.json.
+// A Claude session id and a Codex thread id are UUID-like; anything else in a run-folder file is not resumed.
+function assertSessionShape(session, file) {
+  if (typeof session !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(session)) throw new StepError('resume', `${file} holds a session id that is not an id (${JSON.stringify(String(session).slice(0, 80))}); it is not resumed`);
+}
+
 async function previousSession(desc, role, phase, resume = phase !== 'phase1', previousResult = null) {
   const actor = desc[`seat${role}`];
   if (!resume) return { session: null, previous: null, worktree: (await readResultAt(resultFile(desc, 'phase1', role)))?.worktreePath ?? actor.worktreePath };
@@ -610,8 +716,10 @@ async function previousSession(desc, role, phase, resume = phase !== 'phase1', p
   for (const file of previousResult ? [previousResult, current] : [current]) {
     const record = (await readResultAt(file)) ?? {};
     const session = record.sessionId ?? record.threadId;
+    if (session) assertSessionShape(session, file);
     if (session) return { session, previous: file, worktree: record.worktreePath ?? actor.worktreePath };
   }
+  if (actor.sessionId) assertSessionShape(actor.sessionId, 'run.json');
   if (!actor.sessionId) throw new StepError(`resume seat ${role}`, `no session id for seat ${role} in ${previousResult ? `${previousResult}, ` : ''}${current} or run.json; Phase 1 must have completed`);
   return { session: actor.sessionId, previous: previousResult ?? current, worktree: actor.worktreePath };
 }
@@ -667,7 +775,27 @@ async function publishOnce(desc, phase, role) {
   }
 }
 
-async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nativeDone = [], nativeAgents = {}) {
+// A Phase 1 seat that failed with a session id is resumed on it with a short continuation brief; false when that could not be set up.
+async function continueSeat(desc, role, record, report) {
+  const actor = desc[`seat${role}`];
+  const dir = dispatchDir(desc, 'phase1', role);
+  // The dispatcher moves result.json aside as an attempt file; a copy keeps the failed call for the usage delta.
+  const previousResult = path.join(dir, 'result.before-continue.json');
+  try {
+    await fs.copyFile(resultFile(desc, 'phase1', role), previousResult);
+  } catch (err) {
+    report.lines.push(`warning: seat ${role}: its failed result.json was not copied (${err.code ?? err.message}); it is started again from its full brief`);
+    return false;
+  }
+  const brief = path.join(dir, 'continue-brief.txt');
+  const outputPath = channelFor(actor, desc.host) === 'file' ? privateOutputPath(desc, 'phase1', role) : null;
+  await fs.writeFile(brief, continueBrief({ status: endedAs(record), role, outputPath, timeLimitS: desc.flags.timeoutS > 0 ? desc.flags.timeoutS : 0 }), 'utf8');
+  await startSeat(desc, role, 'phase1', brief, { resume: true, previousResult });
+  return true;
+}
+
+async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nativeDone = [], nativeAgents = {}, args = {}) {
+  const again = `review-run ${phase} --run-dir ${cmdPath(desc.runDir)} --wait`;
   const began = Date.now();
   const budget = () => Math.max(0, Math.floor(maxWait - (Date.now() - began) / 1000));
   for (const role of roles) {
@@ -676,7 +804,8 @@ async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nati
     const nativePeer = otherRole ? `seat ${otherRole}` : null;
     if (isCli(actor)) {
       const prior = await recheckGone(resultFile(desc, phase, role), await readResult(desc, phase, role));
-      rateLimitGate(`seat ${role}`, prior);
+      const alt = phase === 'phase2' ? withoutSeat(desc, role) : '';
+      rateLimitGate(`seat ${role}`, role, prior, args, again, alt);
       const brief = path.join(dispatchDir(desc, phase, role), phase === 'phase1' ? 'brief.txt' : 'delta-brief.txt');
       // No result.json and no dispatcher record: an earlier --start stopped before it started this seat, and a second
       // phase2 --start cannot help (exchange prepare refuses to run twice), so the seat is started here from its brief.
@@ -689,21 +818,51 @@ async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nati
           await fs.copyFile(shared, brief);
         }
         neverStarted = await exists(brief);
+        if (phase === 'phase1' && !neverStarted) {
+          await assertDescriptorUnchanged(desc);
+          throw Object.assign(new StepError(`seat ${role}`, `seat ${role} has no Phase 1 brief and no result.json (switch-seat moved its files aside, or phase1 --start did not run for it)`), { next: `review-run phase1 --run-dir ${cmdPath(desc.runDir)} --start` });
+        }
       }
       const ended = prior ? await endedBadlyNow(resultFile(desc, phase, role), prior) : null;
-      if (ended) rateLimitGate(`seat ${role}`, ended);
+      if (ended) rateLimitGate(`seat ${role}`, role, ended, args, again, alt);
+      // A format rewrite that failed is dispatched again as the rewrite, on the same session, not as a new pass.
+      const rewriteBrief = path.join(dispatchDir(desc, phase, role), 'rewrite-brief.txt');
+      const rewriting = phase === 'phase1' && Boolean((await readResultAt(rewritesFile(desc)))?.[role]) && (await exists(rewriteBrief));
+      const gateStop = ended ? await redispatchGate(`seat ${role}`, dispatchDir(desc, phase, role), ended, desc, args, again, alt) : null;
       if (ended || neverStarted) {
         stopRecordedChild(prior);
         const earlier = prior ? await checkTouched(`seat ${role}`, resultFile(desc, phase, role), nativePeer) : '';
         if (earlier) report.lines.push(`seat ${role}: earlier attempt: ${earlier}`);
+        if (gateStop) throw gateStop;
         await assertFingerprint(desc, { report, step: phase });
-        // A format rewrite that failed is dispatched again as the rewrite, on the same session, not as a new pass.
-        const rewriteBrief = path.join(dispatchDir(desc, phase, role), 'rewrite-brief.txt');
-        const rewriting = phase === 'phase1' && Boolean((await readResultAt(rewritesFile(desc)))?.[role]) && (await exists(rewriteBrief));
+        await assertDescriptorUnchanged(desc);
+        // A file beside a worker that died still "running" may be a finished answer (a final-message seat's file is written only
+        // after the dispatcher's checks pass; a file-channel seat writes its own during the run), so the step stops instead of paying again.
+        // After a real failure the file is kept as an attempt file, as the auditor's leftover is.
+        const leftover = canonicalPath(desc, phase, role);
+        // A file-channel CLI seat writes its own copy first; the canonical file exists only after a completed wait publishes it.
+        const written = channelFor(actor, desc.host) === 'file' ? privateOutputPath(desc, phase, role) : leftover;
+        // Only a worker that ran (a recorded pid) and a file written after this attempt started can be its answer.
+        const leftoverMs = (await fs.stat(written).catch(() => null))?.mtimeMs;
+        if (ended?.status === 'running' && ended.workerPid && leftoverMs !== undefined && leftoverMs >= Date.parse(ended.startedAt ?? '')) {
+          throw Object.assign(new StepError(`seat ${role}`, `seat ${role}'s worker stopped after writing ${written} but before its final record, so that file is probably a finished answer with no status record`), {
+            next: `read ${written}; to dispatch seat ${role} again (a new paid run) move it aside first, then rerun: review-run ${phase} --run-dir ${cmdPath(desc.runDir)} --wait; or report the review incomplete (rule 4)`,
+          });
+        }
+        if (ended && await exists(leftover)) {
+          const ext = path.extname(leftover);
+          let n = 1;
+          while (await exists(`${leftover.slice(0, -ext.length)}.attempt-${n}${ext}`)) n += 1;
+          const kept = `${leftover.slice(0, -ext.length)}.attempt-${n}${ext}`;
+          await fs.rename(leftover, kept);
+          report.lines.push(`seat ${role}: the stopped attempt's file is kept as ${path.basename(kept)}`);
+        }
+        let resumed = false;
         if (rewriting) await startSeat(desc, role, phase, rewriteBrief, { resume: true, previousResult: path.join(dispatchDir(desc, phase, role), 'result.before-rewrite.json') });
-        else await startSeat(desc, role, phase, brief);
+        else if (phase === 'phase1' && ended && !neverStarted && (ended.sessionId ?? ended.threadId)) resumed = await continueSeat(desc, role, ended, report);
+        if (!rewriting && !resumed) await startSeat(desc, role, phase, brief);
         report.lines.push(prior
-          ? `seat ${role}: previous attempt ended with status ${endedAs(ended ?? prior)}; dispatched again (the earlier result is kept as an attempt file)`
+          ? `seat ${role}: previous attempt ended with status ${endedAs(ended ?? prior)}; ${resumed ? 'resumed its session' : 'dispatched again'} (the earlier result is kept as an attempt file)`
           : `seat ${role}: not started by an earlier --start (no result.json); dispatched now`);
       }
       const redispatched = Boolean(prior) && Boolean(ended || neverStarted);
@@ -713,8 +872,9 @@ async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nati
         done = await waitCli(desc, role, phase, Math.max(1, budget()));
       } catch (err) {
         // A failed attempt whose output stayed open is recorded too: a process it started may still be running.
-        await noteAnswerStop(desc, await readResult(desc, phase, role), `seat ${role}`, phase, report);
-        if (err instanceof StepError) throw new StepError(err.step, `${err.message}; rerunning this command dispatches seat ${role} again`);
+        const failed = await readResult(desc, phase, role);
+        await noteAnswerStop(desc, failed, `seat ${role}`, phase, report);
+        if (err instanceof StepError) throw new StepError(err.step, `${err.message}; ${await rerunText(dispatchDir(desc, phase, role), failed, `seat ${role}`)}`);
         throw err;
       }
       if (!done) throw new StillRunning(`seat ${role} (${actor.runtime}) is still running; rerun this command`);
@@ -731,7 +891,7 @@ async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nati
         throw new StepError(`seat ${role}`, `--native-done ${role} says its agent finished, but ${file} ${state === 'missing' ? 'does not exist' : `has no claim heading (${phase === 'phase1' ? `"## ${role}<n>" or "## No findings"` : '"### P<n>"'})`}; return the file to the seat to rewrite (do not hand-edit), or drop --native-done ${role} if it is still working`);
       }
       if (state === 'agent-ended') {
-        const reply = await agentLastReply(transcript);
+        const reply = await lastReplyText(transcript);
         throw new StepError(`seat ${role}`, `its agent finished without a usable ${file}; last reply: ${reply === null ? '(none found)' : `"${reply}"`}. If that reports a tool, shell or permission failure it is a host failure, not a finding: keep the agent and the run folder, report the review incomplete, and resume the same agent when the tools work (never respawn it or write its file by hand). Otherwise return the file to the agent`);
       }
       // With the agent's transcript known the seat was spawned; only a seat with no known agent may still need spawning.
@@ -778,6 +938,21 @@ async function alreadyStarted(desc, role, phase) {
   return record ? `result.json says ${record.status}` : null;
 }
 
+const storedBrief = (desc, role) => (isCli(desc[`seat${role}`]) ? path.join(dispatchDir(desc, 'phase1', role), 'brief.txt') : path.join(desc.runDir, 'phase1', `brief-${role}.txt`));
+
+function phase1BriefArgs(desc, role, brief, extra = []) {
+  const actor = desc[`seat${role}`];
+  const channel = channelFor(actor, desc.host);
+  const output = channel !== 'file' ? [] : ['--output-path', isCli(actor) ? privateOutputPath(desc, 'phase1', role) : canonicalPath(desc, 'phase1', role)];
+  return ['--mode', 'phase1', '--packet', path.join(desc.runDir, 'task-packet.md'), '--seat', role, '--out', brief, '--channel', channel, '--run-dir', desc.runDir, '--target-dir', desc.targetDir, ...output,
+    ...(desc.flags.repoOnly === true ? ['--repo-only'] : []), ...rulesFlags(desc), ...timeLimitFlags(desc, actor), ...extra];
+}
+
+// The --timeout a CLI reader runs under (0 = none), stated in its brief; a native reader's budget is the host's, so none.
+function timeLimitFlags(desc, actor) {
+  return isCli(actor) ? ['--time-limit-s', String(desc.flags.timeoutS > 0 ? desc.flags.timeoutS : 0)] : [];
+}
+
 async function phase1Start(desc, args, report) {
   await assertGrantsIsolated(desc);
   await assertFingerprint(desc);
@@ -803,7 +978,7 @@ async function phase1Start(desc, args, report) {
   const read = new Set((probe?.ran === true && Array.isArray(probe.results) ? probe.results : []).filter((r) => r?.ok === true && typeof r.item === 'string' && r.item.startsWith('READ ')).map((r) => r.item.slice(5)));
   const unread = reach.outside.filter((p) => !read.has(p));
   const outsideWarning = codexSeat ? outsideReadWarning(unread) : null;
-  if (outsideWarning) report.lines.push(`warning: ${outsideWarning.replace('--host ...', `--host ${desc.host} --cd <target> --run-dir ${desc.runDir}`)} (no reach probe of this run read them)`);
+  if (outsideWarning) report.lines.push(`warning: ${outsideWarning.replace('--host ...', `--host ${desc.host} --cd <target> --run-dir ${cmdPath(desc.runDir)}`)} (no reach probe of this run read them)`);
   for (const role of SEATS) {
     const actor = desc[`seat${role}`];
     const cli = isCli(actor);
@@ -815,12 +990,10 @@ async function phase1Start(desc, args, report) {
     }
     // A seat started again, or a brief built again, makes an earlier "Phase 1 finished" record stale.
     await fs.rm(phase1DoneFile(desc), { force: true });
-    const brief = cli ? path.join(dispatchDir(desc, 'phase1', role), 'brief.txt') : path.join(desc.runDir, 'phase1', `brief-${role}.txt`);
+    const brief = storedBrief(desc, role);
     await fs.mkdir(path.dirname(brief), { recursive: true });
     if (cli && channel === 'file') await fs.mkdir(seatOutputDir(desc, 'phase1', role), { recursive: true });
-    const output = channel !== 'file' ? [] : ['--output-path', cli ? privateOutputPath(desc, 'phase1', role) : canonicalPath(desc, 'phase1', role)];
-    await runScript(`build seat ${role} brief`, 'build-brief.mjs', ['--mode', 'phase1', '--packet', task, '--seat', role, '--out', brief, '--channel', channel, '--run-dir', desc.runDir, '--target-dir', desc.targetDir, ...output,
-      ...(desc.flags.repoOnly === true ? ['--repo-only'] : []), ...rulesFlags(desc)]);
+    await runScript(`build seat ${role} brief`, 'build-brief.mjs', phase1BriefArgs(desc, role, brief));
     if (cli) {
       await startSeat(desc, role, 'phase1', brief);
       report.lines.push(`seat ${role}: started (cli ${actor.runtime}, ${channel} channel); status record ${resultFile(desc, 'phase1', role)}`);
@@ -830,7 +1003,7 @@ async function phase1Start(desc, args, report) {
     }
   }
   const native = SEATS.some((role) => !isCli(desc[`seat${role}`]));
-  report.next = `${native ? 'spawn each native seat, then run' : 'run'}: review-run phase1 --run-dir ${desc.runDir} --wait${native ? ' --native-agent <seat>=<agent id> (it waits on the agent itself; or --native-done <seat> once the agent replied "written")' : ''}`;
+  report.next = `${native ? 'spawn each native seat, then run' : 'run'}: review-run phase1 --run-dir ${cmdPath(desc.runDir)} --wait${native ? ' --native-agent <seat>=<agent id> (it waits on the agent itself; or --native-done <seat> once the agent replied "written")' : ''}`;
 }
 
 const NO_FINDINGS_RE = /^##\s+No findings\s*$/;
@@ -845,7 +1018,14 @@ export function execFailureCount(stderrText) {
 export function seatDepth(text, role) {
   const own = parseFenceLines(String(text ?? '')).lines.filter((l) => !l.inFence).map((l) => l.text);
   const web = own.map((l) => /^web:\s*(\d+)\s+quer\w*,\s*(\d+)\s+page/i.exec(l.trim())).find(Boolean);
-  return { claims: parseSeatFile(text, role).claims.length, web: web ? Number(web[1]) + Number(web[2]) : null };
+  // The Checks performed lines (web and Blocked lines excluded) and its Blocked value, so a quiet seat's own account shows in the note.
+  const at = own.findIndex((l) => /^##\s+(Checks performed|No findings)\s*$/.test(l));
+  const rest = at < 0 ? [] : own.slice(at + 1);
+  const next = rest.findIndex((l) => /^##\s/.test(l));
+  const raw = next < 0 ? rest : rest.slice(0, next);
+  const section = raw.filter((l) => l.trim() && !/^(web|Blocked):/i.test(l.trim()));
+  const blocked = raw.map((l) => /^Blocked:\s*(.*)$/.exec(l.trim())).find(Boolean);
+  return { claims: parseSeatFile(text, role).claims.length, web: web ? Number(web[1]) + Number(web[2]) : null, checks: at < 0 ? null : section.length, blocked: blocked ? stripCtl(blocked[1]).trim().slice(0, 80) : null };
 }
 
 // A seat far below its peer (a quarter or less of the claims, and of the web use when both report it) may have stopped early
@@ -859,7 +1039,8 @@ export function shallowSeatNote([a, b]) {
   if (!low) return null;
   const [lo, hi, peer] = low === 'A' ? [a, b, 'B'] : [b, a, 'A'];
   const parts = [...(claimLow === low ? [`${lo.claims} claim(s) against seat ${peer}'s ${hi.claims}`] : []), ...(webLow === low ? [`web use ${lo.web} against ${hi.web}`] : [])];
-  return `seat ${low} did far less than seat ${peer} (${parts.join('; ')}); check seat ${low}'s Checks performed for an early stop before trusting its share of the result`;
+  const own = lo.checks === null || lo.checks === undefined ? '' : `; seat ${low}'s Checks performed: ${lo.checks} line(s)${lo.blocked ? `, Blocked: ${lo.blocked}` : ''}`;
+  return `seat ${low} did far less than seat ${peer} (${parts.join('; ')}${own}); check seat ${low}'s Checks performed for an early stop before trusting its share of the result`;
 }
 
 // A CLI stopped after its answer (its dispatcher's result.json says so) is noted; one whose output stayed open after the
@@ -949,7 +1130,7 @@ async function checkSeatFormat(desc, report) {
   if (again.length > 0) {
     await fs.writeFile(refusedFile(desc), `${JSON.stringify(Object.fromEntries(again.map(({ role, problems }) => [role, problems])), null, 2)}\n`, 'utf8');
     const err = new StepError('seat format', `seat ${again.map((r) => r.role).join(' and ')}'s file was refused again after its one rewrite (${again[0].problems[0].slice(0, 160)}): the review is INCOMPLETE, recorded in ${refusedFile(desc)}`);
-    err.next = `report the review as INCOMPLETE: run review-run manifest --run-dir ${desc.runDir}, then review-run report --run-dir ${desc.runDir} (both record the refusal); a new run starts the seats again`;
+    err.next = `report the review as INCOMPLETE: run review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)} (both record the refusal); a new run starts the seats again`;
     throw err;
   }
   // Each seat's rewrite is recorded as soon as it is sent, so a failure for the other seat cannot give it a second one.
@@ -966,6 +1147,7 @@ async function checkSeatFormat(desc, report) {
 
 // The refused file is kept as <role>-findings.refused.md; the seat writes its whole file again in the strict format.
 async function requestRewrite(desc, role, problems, report) {
+  await assertDescriptorUnchanged(desc);
   const actor = desc[`seat${role}`];
   const canonical = canonicalPath(desc, 'phase1', role);
   const output = isCli(actor) && channelFor(actor, desc.host) === 'file' ? privateOutputPath(desc, 'phase1', role) : canonical;
@@ -980,6 +1162,7 @@ async function requestRewrite(desc, role, problems, report) {
     '',
     `${where}, in the format your Phase 1 brief gives: each claim under "## ${role}<n> ...", then exactly "## Checks performed" (or only "## No findings" when you have no claim), and in that section exactly one line "Blocked: none" or "Blocked: <what>: <the error>"; every claim has a "Same shape elsewhere:" line (the other places with the same shape, or "none found" and what you searched). Quote any other Blocked text inside a code fence. Add a missing required line; change nothing else: keep every claim, its fields, evidence and wording. This is the only rewrite.`,
     file ? 'Reply with only the word written when the file is written.' : 'Your final message is the whole file and nothing else.',
+    ...(isCli(actor) ? [timeLimitText(desc.flags.timeoutS > 0 ? desc.flags.timeoutS : 0, 'Your rewritten file', file ? { short: true, once: true } : { short: true, reply: true })] : []),
     '',
   ].join(nl);
   if (isCli(actor)) {
@@ -1024,13 +1207,13 @@ async function laterStepDone(desc, phase, report) {
     if (desc.fingerprint?.snapshotHash && !(await snapshotMatches(desc.targetDir, desc.fingerprint.snapshotHash).catch(() => false))) {
       report.lines.push('note: the target changed after the review finished; the results describe the Phase 1 snapshot');
     }
-    report.next = `run: review-run manifest --run-dir ${desc.runDir}, then review-run report --run-dir ${desc.runDir}`;
+    report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}`;
     return true;
   }
   const exchangeFile = path.join(desc.runDir, 'phase2', 'exchange-result.json');
   if (await finishedRecord(exchangeFile)) {
     report.lines.push(`${phase}: already done (exchange finished); nothing was run`);
-    report.next = `run: review-run audit --run-dir ${desc.runDir} --prepare`;
+    report.next = `run: review-run audit --run-dir ${cmdPath(desc.runDir)} --prepare`;
     return true;
   }
   return false;
@@ -1038,7 +1221,8 @@ async function laterStepDone(desc, phase, report) {
 
 async function phase1Wait(desc, args, report) {
   if (await laterStepDone(desc, 'phase1', report)) return;
-  await waitSeats(desc, 'phase1', SEATS, args.maxWait, report, (role) => canonicalPath(desc, 'phase1', role), args.nativeDone, args.nativeAgents);
+  await waitSeats(desc, 'phase1', SEATS, args.maxWait, report, (role) => canonicalPath(desc, 'phase1', role), args.nativeDone, args.nativeAgents, args);
+  await assertDescriptorUnchanged(desc);
   await assertFingerprint(desc, { report, step: 'phase1' });
   for (const role of SEATS) {
     const actor = desc[`seat${role}`];
@@ -1072,8 +1256,9 @@ async function phase1Wait(desc, args, report) {
   report.lines.push(validateWarnings.length === 0 ? 'validate Phase 1: clean'
     : `validate Phase 1: clean, ${validateWarnings.length} warning(s), e.g. ${firstWarning}`);
   report.next = skillName === 'pair-review' && desc.flags.mode === 'none'
-    ? `mode none skips Phase 2: run review-run audit --run-dir ${desc.runDir} --prepare`
-    : `run: review-run phase2 --run-dir ${desc.runDir} --start`;
+    ? `mode none skips Phase 2: run review-run audit --run-dir ${cmdPath(desc.runDir)} --prepare`
+    : `run: review-run phase2 --run-dir ${cmdPath(desc.runDir)} --start`;
+  await assertDescriptorUnchanged(desc);
   // status reads this: a validated Phase 1 otherwise looks the same as one still running.
   await fs.writeFile(phase1DoneFile(desc), `${JSON.stringify({ at: new Date().toISOString(), next: report.next }, null, 2)}\n`, 'utf8');
 }
@@ -1146,7 +1331,12 @@ export async function cleanupScratch(runDir, yes) {
     }
   }
   const kept = `${desc.runDir}-scratch-kept`;
-  const dirs = new Set([kept, ...['phase1', 'phase2'].flatMap((phase) => [path.join(desc.runDir, phase), ...SEATS.map((role) => seatOutputDir(desc, phase, role))])]);
+  const replacedRoot = path.join(desc.runDir, 'replaced');
+  const replaced = (await fs.readdir(replacedRoot, { withFileTypes: true }).catch((err) => {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return [];
+    throw new StepError('cleanup', `cannot list ${replacedRoot}: ${err.code ?? err.message}`);
+  })).filter((e) => e.isDirectory()).flatMap((e) => [path.join(replacedRoot, e.name), ...SEATS.map((role) => path.join(replacedRoot, e.name, `seat-${role}`))]);
+  const dirs = new Set([kept, ...['phase1', 'phase2'].flatMap((phase) => [path.join(desc.runDir, phase), ...SEATS.map((role) => seatOutputDir(desc, phase, role))]), ...replaced]);
   const found = [];
   const skipped = [];
   // A folder searched here must be the real folder it names: a link anywhere below the run folder's own parent would
@@ -1197,20 +1387,20 @@ export async function cleanupScratch(runDir, yes) {
   const known = (list) => (list.some((f) => f.bytes === null) ? `${mb(list.reduce((n, f) => n + (f.bytes ?? 0), 0))} or more` : mb(list.reduce((n, f) => n + f.bytes, 0)));
   lines.push(found.length === 0 ? 'no seat scratch folder in this run' : yes ? `${done.length} of ${found.length} scratch folder(s) deleted, ${known(done)}` : `${found.length} scratch folder(s), ${known(found)}`);
   if (failed.length > 0) throw Object.assign(new StepError('cleanup', `${failed.length} scratch folder(s) could not be deleted`), { lines });
-  lines.push(found.length > 0 && !yes ? `next: rerun with --yes to delete them, once every native seat's agent has finished: review-run cleanup --run-dir ${desc.runDir} --yes` : 'next: nothing left to delete');
+  lines.push(found.length > 0 && !yes ? `next: rerun with --yes to delete them, once every native seat's agent has finished: review-run cleanup --run-dir ${cmdPath(desc.runDir)} --yes` : 'next: nothing left to delete');
   return lines;
 }
 
 async function phase2Start(desc, args, report) {
   if (skipsPhase2(desc)) {
     report.lines.push('mode none: Phase 2 skipped, no exchange');
-    report.next = `run: review-run audit --run-dir ${desc.runDir} --prepare`;
+    report.next = `run: review-run audit --run-dir ${cmdPath(desc.runDir)} --prepare`;
     return;
   }
   await assertFingerprint(desc, { report, step: 'phase2' });
   if (!(await finishedRecord(phase1DoneFile(desc)))) {
     const err = new StepError('phase2', `Phase 1 has not finished (no ${phase1DoneFile(desc)}): a seat may still be running, or its findings were not validated yet (a run started before this version has no marker: one phase1 --wait validates it and writes it)`);
-    err.next = `run: review-run phase1 --run-dir ${desc.runDir} --wait (rerun it while it exits 3), then phase2 --start`;
+    err.next = `run: review-run phase1 --run-dir ${cmdPath(desc.runDir)} --wait (rerun it while it exits 3), then phase2 --start`;
     throw err;
   }
   await moveLeftoverScratch(desc, report);
@@ -1250,13 +1440,13 @@ async function phase2Start(desc, args, report) {
   const hint = nativeRoles.length === 0 ? ''
     : missing.length === 0 ? ` (the phase 1 agent id of seat ${nativeRoles.join(' and ')} is remembered; no flag needed)`
       : ` ${missing.map((role) => `--native-agent ${role}=<agent id>`).join(' ')} (or --native-done <seat> once the agent replied "written")`;
-  report.next = `${nativeRoles.length > 0 ? 'resume each native seat, then run' : 'run'}: review-run phase2 --run-dir ${desc.runDir} --wait${hint}`;
+  report.next = `${nativeRoles.length > 0 ? 'resume each native seat, then run' : 'run'}: review-run phase2 --run-dir ${cmdPath(desc.runDir)} --wait${hint}`;
 }
 
 async function phase2Wait(desc, args, report) {
   if (skipsPhase2(desc)) {
     report.lines.push('mode none: Phase 2 skipped, no exchange');
-    report.next = `run: review-run audit --run-dir ${desc.runDir} --prepare`;
+    report.next = `run: review-run audit --run-dir ${cmdPath(desc.runDir)} --prepare`;
     return;
   }
   if (await laterStepDone(desc, 'phase2', report)) return;
@@ -1282,7 +1472,7 @@ async function phase2Wait(desc, args, report) {
     } else if ((await Promise.all(briefOf(desc, role).map(exists))).some(Boolean)) roles.push(role);
     else report.lines.push(`seat ${role}: no delta brief, nothing to wait for`);
   }
-  await waitSeats(desc, 'phase2', roles, args.maxWait, report, (role) => canonicalPath(desc, 'phase2', role), args.nativeDone, args.nativeAgents);
+  await waitSeats(desc, 'phase2', roles, args.maxWait, report, (role) => canonicalPath(desc, 'phase2', role), args.nativeDone, args.nativeAgents, args);
   await assertFingerprint(desc, { report, step: 'phase2' });
   const finished = await runScript('exchange finish', 'exchange.mjs', ['finish', '--run-dir', desc.runDir, '--target-dir', desc.targetDir, ...sourceFlags(desc), ...checklistFlags(desc), ...(args.incompleteSeat ? ['--incomplete-seats', args.incompleteSeat] : [])]);
   let summary = '';
@@ -1295,7 +1485,7 @@ async function phase2Wait(desc, args, report) {
   report.lines.push(`exchange finish: done${summary}`);
   const warnings = String(finished.stderr ?? '').split(/\r?\n/).map((line) => line.trim()).filter((line) => line.includes('WARNING'));
   for (const warning of warnings) report.lines.push(warning.length > 230 ? `${warning.slice(0, 227)}...` : warning);
-  report.next = `run: review-run audit --run-dir ${desc.runDir} --prepare`;
+  report.next = `run: review-run audit --run-dir ${cmdPath(desc.runDir)} --prepare`;
 }
 
 // Both seats raised no claim: there is nothing for an auditor to confirm or refute, so the findings file is written empty.
@@ -1324,14 +1514,14 @@ async function finishZeroClaimRun(desc, report, args) {
   report.lines.push('no claims from either seat: the auditor and the scorecard are not needed; wrote phase3/findings.json with no findings');
   await runScript('clear-cache', 'blind-relabel.mjs', ['clear-cache']);
   await removeWorktrees(desc, report);
-  report.next = `run: review-run manifest --run-dir ${desc.runDir}, then review-run report --run-dir ${desc.runDir}`;
+  report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}`;
 }
 
 async function auditPrepare(desc, args, report) {
   // Audit prep needs the Phase 1 done marker, or a finished exchange, which implies Phase 1 passed.
   if (!(await finishedRecord(phase1DoneFile(desc))) && !(await finishedRecord(path.join(desc.runDir, 'phase2', 'exchange-result.json')))) {
     const err = new StepError('audit-prep', `Phase 1 has not finished (no ${phase1DoneFile(desc)}): a seat may still be running, or its findings were not validated yet (a run started before this version has no marker: one phase1 --wait validates it and writes it)`);
-    err.next = `run: review-run phase1 --run-dir ${desc.runDir} --wait (rerun it while it exits 3), then audit --prepare`;
+    err.next = `run: review-run phase1 --run-dir ${cmdPath(desc.runDir)} --wait (rerun it while it exits 3), then audit --prepare`;
     throw err;
   }
   const p1 = path.join(desc.runDir, 'phase1');
@@ -1368,8 +1558,8 @@ async function auditPrepare(desc, args, report) {
     return;
   }
   report.next = desc.flags.falsification && qualified > 0
-    ? `run ${qualified} verifier(s) on the qualified claims and save their verification-<id>.md files in ${path.join(desc.runDir, 'phase3')}, then run: review-run audit --run-dir ${desc.runDir} --finish${nativeAuditorHint(desc)}`
-    : `run: review-run audit --run-dir ${desc.runDir} --finish${nativeAuditorHint(desc)}`;
+    ? `run ${qualified} verifier(s) on the qualified claims and save their verification-<id>.md files in ${path.join(desc.runDir, 'phase3')}, then run: review-run audit --run-dir ${cmdPath(desc.runDir)} --finish${nativeAuditorHint(desc)}`
+    : `run: review-run audit --run-dir ${cmdPath(desc.runDir)} --finish${nativeAuditorHint(desc)}`;
 }
 
 // A native auditor is spawned between the two finish runs; the second one needs the flag.
@@ -1457,15 +1647,18 @@ async function dispatchAuditor(desc, args, report, briefPath, outputExists) {
   const dir = path.dirname(briefPath);
   const result = path.join(dir, 'result.json');
   const prior = await recheckGone(result, await readResultAt(result));
-  rateLimitGate('the auditor', prior);
+  const again = `review-run audit --run-dir ${cmdPath(desc.runDir)} --finish`;
+  rateLimitGate('the auditor', 'auditor', prior, args, again);
   if (!prior && outputExists) throw new StepError('auditor output', `the auditor output exists but there is no result.json at ${result}, so the CLI auditor's completion cannot be confirmed; remove the output file to dispatch the auditor again`);
   const ended = prior ? await endedBadlyNow(result, prior) : null;
-  if (ended) rateLimitGate('the auditor', ended);
+  if (ended) rateLimitGate('the auditor', 'auditor', ended, args, again);
+  const gateStop = ended ? await redispatchGate('the auditor', dir, ended, desc, args, again) : null;
   const redispatch = !prior || Boolean(ended);
   if (redispatch) {
     stopRecordedChild(prior);
     const earlier = prior ? await checkTouched('auditor', result) : '';
     if (earlier) report.lines.push(`auditor: earlier attempt: ${earlier}`);
+    if (gateStop) throw gateStop;
     await assertFingerprint(desc, { acceptDrift: args.acceptDrift, report, step: 'audit' });
     const leftover = path.join(auditInputDir(desc), 'findings.audit.json');
     if (await exists(leftover)) report.lines.push(`auditor: the failed attempt's output is kept as ${await archiveAuditOutput(path.join(desc.runDir, 'phase3'), leftover)}`);
@@ -1483,8 +1676,9 @@ async function dispatchAuditor(desc, args, report, briefPath, outputExists) {
     try {
       waited = await runScript('auditor wait', dispatcher, ['--wait', result, '--max-wait', String(args.maxWait)], { allow: [0, 3] });
     } catch (err) {
-      await noteAnswerStop(desc, await readResultAt(result), 'auditor', 'audit', report);
-      if (err instanceof StepError) throw new StepError(err.step, `${err.message}; rerunning this command dispatches the auditor again`);
+      const failed = await readResultAt(result);
+      await noteAnswerStop(desc, failed, 'auditor', 'audit', report);
+      if (err instanceof StepError) throw new StepError(err.step, `${err.message}; ${await rerunText(dir, failed, 'the auditor')}`);
       throw err;
     }
     if (waited.status === 3) throw new StillRunning('the auditor is still running; rerun this command');
@@ -1529,9 +1723,22 @@ async function removeWorktrees(desc, report) {
       // a missing or unreadable result lists no worktree
     }
   }
-  // Counts only the worktrees still on disk and removed now, so a rerun after cleanup reports 0.
+  // Only worktrees the dispatcher marked are removed: a result file can name any path, such as the user's own worktree.
+  const unmarked = [];
+  report.lines.push(`worktrees: removed ${await removeWorktreeList(desc, worktrees, unmarked)}`);
+  for (const wt of unmarked) report.lines.push(keptWorktreeLine(desc, wt));
+}
+
+const keptWorktreeLine = (desc, wt) => `warning: worktree ${wt} has no dispatcher snapshot marker, so it was not removed; if it is not one of yours, remove it with git -C "${desc.targetDir}" worktree remove --force "${wt}"`;
+
+// Counts only worktrees still on disk and removed now (a rerun reports 0); with `unmarked`, only .snapshot-complete ones are removed and the rest listed there.
+async function removeWorktreeList(desc, worktrees, unmarked = null) {
   let removed = 0;
   for (const wt of worktrees) {
+    if (unmarked && !(await exists(`${wt}.snapshot-complete`))) {
+      if (await exists(wt)) unmarked.push(wt);
+      continue;
+    }
     if (await exists(wt)) {
       const r = spawnSync('git', ['-C', desc.targetDir, 'worktree', 'remove', '--force', wt], { windowsHide: true, encoding: 'utf8' });
       if (r.status !== 0) throw new StepError('worktree cleanup', `git worktree remove ${wt} failed: ${tail(r.stderr)}`);
@@ -1543,7 +1750,7 @@ async function removeWorktrees(desc, report) {
     const r = spawnSync('git', ['-C', desc.targetDir, 'worktree', 'prune'], { windowsHide: true, encoding: 'utf8' });
     if (r.status !== 0) throw new StepError('worktree cleanup', `git worktree prune failed: ${tail(r.stderr)}`);
   }
-  report.lines.push(`worktrees: removed ${removed}`);
+  return removed;
 }
 
 async function auditFinish(desc, args, report) {
@@ -1571,7 +1778,7 @@ async function auditFinish(desc, args, report) {
     const staged = await stageVerification(desc, ai, args, report);
     await fs.mkdir(path.dirname(briefPath), { recursive: true });
     await runScript('auditor brief', 'build-brief.mjs', ['--mode', 'auditor', '--packet', task, '--audit-dir', ai, '--target-dir', desc.targetDir, '--run-dir', desc.runDir, '--out', briefPath,
-      ...(channelFor(desc.auditor, desc.host) === 'file' ? ['--output-path', audited] : []), '--channel', channelFor(desc.auditor, desc.host), ...sourceFlags(desc), ...rulesFlags(desc)]);
+      ...(channelFor(desc.auditor, desc.host) === 'file' ? ['--output-path', audited] : []), '--channel', channelFor(desc.auditor, desc.host), ...sourceFlags(desc), ...rulesFlags(desc), ...timeLimitFlags(desc, desc.auditor)]);
     report.lines.push(`auditor brief: built (every claim is re-checked${staged > 0 ? `, ${staged} verification file(s) staged` : ''})`);
   } else if (await exists(path.join(desc.runDir, 'phase3', 'findings.json'))) {
     // A deep verify after the finished audit: its verification files are scanned and staged for the resumed auditor. Only a
@@ -1580,8 +1787,18 @@ async function auditFinish(desc, args, report) {
     const before = new Set(await fs.readdir(ai).catch(() => []));
     await stageVerification(desc, ai, args, report, { gate: false });
     const fresh = (await fs.readdir(ai).catch(() => [])).filter((f) => /^verification-.+\.md$/.test(f) && !before.has(f));
-    if (fresh.length > 0 && cliAuditor) throw new StepError('stage verification', `${fresh.join(', ')} staged after the audit, but a CLI auditor cannot be resumed to read them: run the review again with falsification (review-config seats --falsification) for these claims`);
-    if (fresh.length > 0) throw new StillRunning(`${fresh.join(', ')} staged for the auditor: resume the same auditor to add verifications[] and update final_state for those findings, then rerun with --native-done auditor once it replied`);
+    // Staged files stay pending until a resumed native auditor rewrites its answer, so a plain rerun stops again.
+    const pendingFile = path.join(p3, 'staged-after-audit.json');
+    const taken = path.join(p3, 'findings.audit.json');
+    const answered = !cliAuditor && (await exists(taken)) && (await exists(audited)) && !(await fs.readFile(taken)).equals(await fs.readFile(audited));
+    const earlier = answered ? [] : (await readResultAt(pendingFile))?.files;
+    // A file moved out of phase3 is not read by translate, so it no longer holds the step.
+    const inP3 = new Set(await fs.readdir(p3).catch(() => []));
+    const pending = [...new Set([...(Array.isArray(earlier) ? earlier : []), ...fresh])].filter((f) => typeof f === 'string' && inP3.has(f));
+    if (pending.length === 0) await fs.rm(pendingFile, { force: true });
+    else await fs.writeFile(pendingFile, `${JSON.stringify({ files: pending })}\n`);
+    if (pending.length > 0 && cliAuditor) throw new StepError('stage verification', `${pending.join(', ')} staged after the audit, but a CLI auditor cannot be resumed to read them: run the review again with falsification (review-config seats --falsification) for these claims, or move them out of phase3 to go on without them`);
+    if (pending.length > 0) throw new StillRunning(`${pending.join(', ')} staged for the auditor: resume the same auditor to add verifications[] and update final_state for those findings, then rerun with --native-done auditor once it replied`);
   } else {
     // Verifiers run between audit --prepare and --finish: a file that arrived after the brief was built is not in the
     // auditor's inputs and the audit cannot cite it, so the step stops on it instead of dropping it.
@@ -1614,7 +1831,7 @@ async function auditFinish(desc, args, report) {
     } else {
       const prompt = await writePrompt(desc, 'auditor', 'auditor', briefPath, audited);
       report.lines.push(`auditor: native; spawn it with brief ${briefPath}; it writes ${audited}; prompt to give it: ${prompt}`);
-      report.next = `spawn the auditor, then rerun: review-run audit --run-dir ${desc.runDir} --finish --native-agent auditor=<its agent id> (or --native-done auditor once it replied "written")`;
+      report.next = `spawn the auditor, then rerun: review-run audit --run-dir ${cmdPath(desc.runDir)} --finish --native-agent auditor=<its agent id> (or --native-done auditor once it replied "written")`;
       return;
     }
   }
@@ -1643,7 +1860,8 @@ async function auditFinish(desc, args, report) {
   const findings = path.join(p3, 'findings.json');
   try {
     await runScript('translate', 'blind-relabel.mjs', ['translate', '--in', audit, '--out', findings, '--mapping', mappingFile(desc), '--phase1-dir', p1,
-      ...(desc.flags.falsification === true || (await fs.readdir(p3).catch(() => [])).some((f) => /^verification-.+\.md$/.test(f)) ? ['--verification-dir', p3] : []), '--audit-depth', depth, ...checklistFlags(desc)]);
+      ...(desc.flags.falsification === true || (await fs.readdir(p3).catch(() => [])).some((f) => /^verification-.+\.md$/.test(f)) ? ['--verification-dir', p3] : []), '--audit-depth', depth, ...checklistFlags(desc),
+      ...((await finishedRecord(path.join(desc.runDir, 'phase2', 'exchange-result.json'))) ? ['--exchange-ran'] : [])]);
   } catch (err) {
     if (!(err instanceof StepError)) throw err;
     // A crash or an unreadable run file is not the auditor's to fix: the step fails as before.
@@ -1654,13 +1872,10 @@ async function auditFinish(desc, args, report) {
     await archiveAuditOutput(path.dirname(audited), audited);
     // A CLI auditor's result.json is moved aside too, so the rerun dispatches it again with no file removed by hand.
     const cliResult = path.join(path.dirname(briefPath), 'result.json');
-    if (cliAuditor && await exists(cliResult)) {
-      let n = 1;
-      while (await exists(path.join(path.dirname(cliResult), `result.attempt-${n}.json`))) n += 1;
-      await fs.rename(cliResult, path.join(path.dirname(cliResult), `result.attempt-${n}.json`));
-    }
+    // Its stderr logs move with it, as a dispatcher retry moves them.
+    if (cliAuditor) await preserveEarlierResult(cliResult);
     const fix = path.join(p3, 'prompt-auditor-fix.txt');
-    const reason = (err.lastLine || err.message).replace(/^blind-relabel\.mjs exited \d+: /, '').replace(/^blind-relabel: /, '');
+    const reason = stripCtl(err.lastLine || err.message).replace(/^blind-relabel\.mjs exited \d+: /, '').replace(/^blind-relabel: /, '');
     // translate checks the ids after mapping them to seat letters; the auditor only ever sees the blind X/Y labels.
     const labels = (await readResultAt(mappingFile(desc))) ?? {};
     const toLabel = (whole, seat, rest) => (typeof labels[seat] === 'string' ? `${labels[seat]}${rest}` : whole);
@@ -1670,8 +1885,8 @@ async function auditFinish(desc, args, report) {
     await fs.writeFile(fix, `Your audit file ${audited} was refused: ${blindReason}. Read the Output section of your brief ${briefPath} again, correct the file to that schema and rewrite it in one write. Do not edit any other file. Reply with only the word written.${String.fromCharCode(10)}`, 'utf8');
     const failed = new StepError('auditor output', `the auditor's file was refused (kept as ${kept}): ${reason}`);
     failed.next = cliAuditor
-      ? `rerun: review-run audit --run-dir ${desc.runDir} --finish (it dispatches the auditor again, a new paid run; the refused attempt is kept)`
-      : `send the auditor agent the message in ${fix} (never edit its file yourself), then rerun: review-run audit --run-dir ${desc.runDir} --finish --native-agent auditor=<its agent id>`;
+      ? `rerun: review-run audit --run-dir ${cmdPath(desc.runDir)} --finish (it dispatches the auditor again, a new paid run; the refused attempt is kept)`
+      : `send the auditor agent the message in ${fix} (never edit its file yourself), then rerun: review-run audit --run-dir ${cmdPath(desc.runDir)} --finish --native-agent auditor=<its agent id>`;
     throw failed;
   }
   // The auditor's file passed: an earlier refusal's fix message is done with.
@@ -1680,7 +1895,7 @@ async function auditFinish(desc, args, report) {
   await runScript('clear-cache', 'blind-relabel.mjs', ['clear-cache']);
   report.lines.push('translate, scorecard, clear-cache: done');
   await removeWorktrees(desc, report);
-  report.next = `run: review-run manifest --run-dir ${desc.runDir}, then review-run report --run-dir ${desc.runDir}`;
+  report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}`;
 }
 
 const HANDLERS = {
@@ -1717,9 +1932,22 @@ export async function seatStatusLines(desc, phase, nativeAgents = {}, nowMs = Da
   for (const role of SEATS) {
     const actor = desc[`seat${role}`];
     if (isCli(actor)) {
-      const record = await readResult(desc, phase, role);
+      let record = await readResult(desc, phase, role);
+      // Same rule as --wait (workerGone): a gone or reused worker pid, or no pid after the start window.
+      const vanished = (r) => workerGone(r);
+      let gone = vanished(record);
+      if (gone) {
+        record = (await readResult(desc, phase, role)) ?? record;
+        gone = vanished(record);
+      }
       if (!record) {
         lines.push(`seat ${role}: ${actor.runtime} cli, no status record yet`);
+      } else if (gone && recordedChildMayRun(record)) {
+        const second = await failedAttempts(dispatchDir(desc, phase, role)) >= 1;
+        lines.push(`seat ${role}: ${actor.runtime} worker gone, CLI still running (pid ${record.childPid}); ${phase} --wait stops it and ${second ? 'stops the seat (its second failure; --redispatch starts it again)' : 'dispatches the seat again'}`);
+      } else if (gone) {
+        const second = await failedAttempts(dispatchDir(desc, phase, role)) >= 1;
+        lines.push(`seat ${role}: ${actor.runtime} stopped: its worker${record.workerPid ? ` (pid ${record.workerPid})` : ''} is gone without a final result; ${phase} --wait ${second ? 'stops (its second failure; --redispatch starts it again)' : 'dispatches it again'}`);
       } else if (record.status === 'running') {
         const liveFile = path.join(dispatchDir(desc, phase, role), 'result.stderr.live.log');
         const live = await fs.readFile(liveFile, 'utf8').catch(() => '');
@@ -1760,8 +1988,10 @@ async function runStatusLine(dir) {
     // The message repeats the run folder already printed in front of it; the cause (ENOENT, not valid JSON) is what is new.
     return `run.json not readable (${err.message.split(path.join(path.resolve(dir), 'run.json')).join('run.json').slice(0, 160)})`;
   }
+  const unfinished = await pendingSwitch(desc);
+  if (unfinished) return `the switch of seat ${unfinished.role} to ${unfinished.to?.model} did not finish; next: ${switchCommand(desc, unfinished)}`;
   const refused = await readResultAt(refusedFile(desc));
-  const refusedLine = refused && typeof refused === 'object' ? `INCOMPLETE: seat ${Object.keys(refused).join(' and ')}'s findings file was refused again after its one rewrite (${refusedFile(desc)})` : null;
+  const refusedLine =refused && typeof refused === 'object' ? `INCOMPLETE: seat ${Object.keys(refused).join(' and ')}'s findings file was refused again after its one rewrite (${refusedFile(desc)})` : null;
   const findingsFile = path.join(desc.runDir, 'phase3', 'findings.json');
   if (await finishedRecord(path.join(desc.runDir, 'manifest.json'))) {
     const manifest = await readResultAt(path.join(desc.runDir, 'manifest.json'));
@@ -1790,7 +2020,7 @@ async function runStatusLine(dir) {
     const marks = phase === 'phase2' ? SEATS.flatMap((role) => briefOf(desc, role)) : SEATS.flatMap((role) => [path.join(desc.runDir, 'phase1', `brief-${role}.txt`), path.join(desc.runDir, 'phase1', role)]);
     const started = (await Promise.all(marks.map(exists))).some(Boolean);
     if (!started) continue;
-    if (phase === 'phase1' && (await finishedRecord(phase1DoneFile(desc)))) return `phase1 finished; next: ${(await readResultAt(phase1DoneFile(desc))).next ?? `review-run phase2 --run-dir ${desc.runDir} --start`}`;
+    if (phase === 'phase1' && (await finishedRecord(phase1DoneFile(desc)))) return `phase1 finished; next: ${(await readResultAt(phase1DoneFile(desc))).next ?? `review-run phase2 --run-dir ${cmdPath(desc.runDir)} --start`}`;
     return `${phase}: ${(await seatStatusLines(desc, phase, agents)).join('; ')}`;
   }
   return 'not started; next: phase1 --start';
@@ -1801,7 +2031,7 @@ export function otherPendingSeats(message, statusLines) {
   const named = /seat ([AB])/.exec(message)?.[1];
   const pending = statusLines
     .map((l) => /^seat ([AB]): (.*)$/.exec(l))
-    .filter((m) => m && m[1] !== named && /running|working|no status record|not readable|pass --native-agent/.test(m[2]))
+    .filter((m) => m && m[1] !== named && /running|stopped|working|no status record|not readable|pass --native-agent/.test(m[2]))
     .map((m) => m[1]);
   return pending.length > 0 ? ` (seat ${pending.join(', ')} is not finished either)` : '';
 }
@@ -1825,7 +2055,7 @@ export function print(report, out) {
       lines = [...body.filter((l) => keep.has(l.i)).map((l) => l.text), `... ${body.length - keep.size} more line(s) omitted`, lines.at(-1)];
     }
   }
-  out.write(`${lines.join('\n')}${lines.length > 0 ? '\n' : ''}next: ${report.next}\n`);
+  out.write(stripCtl(`${lines.join('\n')}${lines.length > 0 ? '\n' : ''}next: ${report.next}\n`));
 }
 
 const NO_REASON_OK = ['fixed', 'pre-existing'];
@@ -1929,7 +2159,7 @@ async function recordOutcomes(runDir, specs) {
 
 const SEVERITY_RANK = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1 };
 const REVIEW_MD_LIMIT = 8192;
-const oneLine = (s, n = 240) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
+const oneLine = (s, n = 240) => stripCtl(String(s ?? '').replace(/\s+/g, ' ').trim()).slice(0, n);
 
 // Run folders under root, up to 3 levels deep, that hold run.json and phase3/findings.json.
 async function findRunFolders(root, errOut = process.stderr) {
@@ -1989,13 +2219,12 @@ async function reviewMdRead(repo) {
 async function reviewMdStatus(repo) {
   const top = gitTop(repo);
   const file = reviewMdFile(repo);
-  let raw = null;
-  try {
-    raw = await fs.readFile(file);
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-    raw = null;
-  }
+  // A link or non-file reads as none; an error other than a missing file is still reported.
+  const info = await fs.lstat(file).catch((err) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  });
+  const raw = info?.isFile() ? await fs.readFile(file) : null;
   const tracked = top === null ? null : spawnSync('git', ['ls-files', '--error-unmatch', 'REVIEW.md'], { cwd: top, encoding: 'utf8', windowsHide: true }).status === 0;
   let approved = null;
   let approvedError = null;
@@ -2066,7 +2295,7 @@ async function suggestRules(args, errOut) {
       const label = word === 'fixed' ? 'author-confirmed'
         : word === undefined && f.final_state === 'settled-agree' ? 'review-confirmed'
           : word === 'pre-existing' && f.final_state === 'settled-agree' ? 'review-confirmed (pre-existing)' : null;
-      if (label) rows.push({ run: rel, id: f.id, severity, label, summary: oneLine(f.summary || f.title), same_shape: Array.isArray(f.same_shape) ? f.same_shape.filter((s) => seatLines([s], true) !== '').map((s) => oneLine(s)) : oneLine(f.same_shape) });
+      if (label) rows.push({ run: rel, id: stripCtl(f.id), severity, label, summary: oneLine(f.summary || f.title), same_shape: Array.isArray(f.same_shape) ? f.same_shape.filter((s) => seatLines([s], true) !== '').map((s) => oneLine(s)) : oneLine(f.same_shape) });
     }
   }
   rows.sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || (a.run < b.run ? -1 : a.run > b.run ? 1 : 0) || a.id.localeCompare(b.id, 'en', { numeric: true }));
@@ -2145,6 +2374,11 @@ async function writeRules(args) {
   const repo = path.resolve(args.repo);
   if (!(await fs.stat(repo).then((s) => s.isDirectory(), () => false))) return fail(`${repo} is not a folder`);
   const file = reviewMdFile(repo);
+  const info = await fs.lstat(file).catch((err) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (info !== null && !info.isFile()) return fail('REVIEW.md is a link or not a regular file; rules-write only edits a plain REVIEW.md');
   const raw = await fs.readFile(file).catch((err) => {
     if (err.code === 'ENOENT') return null;
     throw err;
@@ -2204,6 +2438,353 @@ async function writeRules(args) {
   return { code: 0, lines: [...lines, `file: ${file}`, `size: ${ruleBytes(next)} bytes (limit ${limit} bytes)`, `approved: ${sha.slice(0, 12)} at ${at}`, RULES_NEXT] };
 }
 
+const switchesFile = (desc) => path.join(desc.runDir, 'seat-switches.json');
+
+function refusal(message, next) {
+  const err = new StepError('switch-seat', message);
+  err.next = next;
+  return err;
+}
+
+const routeOf = (a) => ({ provider: a.provider, runtime: a.runtime, model: a.model, effort: a.effort ?? null, transport: a.transport });
+const routeText = (a) => `${a.model} (${a.provider}/${a.runtime}, ${a.transport}, effort ${a.effort ?? 'default'})`;
+
+// The first line two texts differ on, for the refusal that names it.
+function firstDifference(stored, now) {
+  const x = stored.split(/\r?\n/);
+  const y = now.split(/\r?\n/);
+  let i = 0;
+  while (i < Math.max(x.length, y.length) && x[i] === y[i]) i++;
+  const cut = (l) => (l === undefined ? '(end of text)' : `"${l.length > 100 ? `${l.slice(0, 97)}...` : l}"`);
+  return `line ${i + 1}: stored ${cut(x[i])}, built now ${cut(y[i])}`;
+}
+
+// The first sign that the exchange started: Phase 1 files copied aside, a delta brief or the exchange result.
+async function exchangeStartedBy(desc) {
+  const marks = [path.join(desc.runDir, 'phase1', 'original'), path.join(desc.runDir, 'phase2', 'exchange-result.json'), ...SEATS.flatMap((role) => briefOf(desc, role))];
+  for (const file of marks) if (await exists(file)) return path.relative(desc.runDir, file);
+  return null;
+}
+
+async function moveAside(into, from) {
+  if (!(await exists(from))) return;
+  await fs.mkdir(into, { recursive: true });
+  try {
+    await fs.rename(from, path.join(into, path.basename(from)));
+  } catch (err) {
+    throw new StepError('switch-seat', `could not move ${from} to ${into}: ${err.code ?? err.message}; the run's seat table is already changed and the switch is recorded as pending: free that path, then rerun this same switch-seat command to finish it`);
+  }
+}
+
+// Written beside the file and renamed over it; a failure is a StepError and leaves no temp file.
+async function writeJsonFile(file, data) {
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    await fs.writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+    await fs.rename(temp, file);
+  } catch (err) {
+    const rmErr = await fs.rm(temp, { force: true }).then(() => null, (e) => e);
+    throw new StepError('switch-seat', `could not write ${file}: ${err.code ?? err.message}${rmErr ? `; temp file ${temp} not removed: ${rmErr.code ?? rmErr.message}` : ''}`);
+  }
+}
+
+// Removes the keys `drop` accepts from a JSON object file and returns them; with keepIn the removed part is saved there under the same name.
+async function dropFrom(file, drop, keepIn = null) {
+  const data = await readResultAt(file);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return [];
+  const removed = Object.fromEntries(Object.entries(data).filter(([key]) => drop(key)));
+  if (Object.keys(removed).length === 0) return [];
+  if (keepIn) {
+    await fs.mkdir(keepIn, { recursive: true });
+    await writeJsonFile(path.join(keepIn, path.basename(file)), removed);
+  }
+  const rest = Object.fromEntries(Object.entries(data).filter(([key]) => !drop(key)));
+  if (Object.keys(rest).length === 0) await fs.rm(file, { force: true });
+  else await writeJsonFile(file, rest);
+  return Object.keys(removed);
+}
+
+const dropRoleFrom = (file, role, keepIn = null) => dropFrom(file, (key) => key === role, keepIn);
+
+// A missing folder lists as empty; any other failure stops the switch.
+const listDir = (dir) => fs.readdir(dir).catch((err) => {
+  if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return [];
+  throw new StepError('switch-seat', `cannot list ${dir}: ${err.code ?? err.message}`);
+});
+
+// The worktrees a replaced actor's dispatch folder (result.json and its attempt files) and run.json name.
+async function recordedWorktrees(dir, actor) {
+  const found = new Set(actor.worktreePath ? [path.resolve(actor.worktreePath)] : []);
+  for (const f of await listDir(dir)) {
+    if (!/^result(\.attempt-\d+)?\.json$/.test(f)) continue;
+    const wt = (await readResultAt(path.join(dir, f)))?.worktreePath;
+    if (typeof wt === 'string' && wt) found.add(path.resolve(wt));
+  }
+  return found;
+}
+
+// A kept seat's stored Phase 1 brief must be what this version builds now, or its pass was made under other rules.
+// Returns whether a stored brief was compared.
+async function assertKeptBrief(desc, role) {
+  const stored = await fs.readFile(storedBrief(desc, role), 'utf8').catch((err) => {
+    if (err.code === 'ENOENT') return null;
+    throw new StepError('switch-seat', `cannot read ${storedBrief(desc, role)}: ${err.code ?? err.message}`);
+  });
+  if (stored === null) {
+    const finished = await exists(canonicalPath(desc, 'phase1', role)) || (await readResultAt(resultFile(desc, 'phase1', role)))?.status === 'completed';
+    if (finished) throw refusal(`seat ${role} has finished work but no stored Phase 1 brief (${storedBrief(desc, role)}), so what it was asked cannot be checked`, 'start a new run (review-config seats, then preflight) with the models you want');
+    return false;
+  }
+  const probe = path.join(desc.runDir, `brief-check-${role}.tmp`);
+  try {
+    await runScript(`rebuild seat ${role} brief`, 'build-brief.mjs', phase1BriefArgs(desc, role, probe, ['--no-record']));
+    const now = await fs.readFile(probe, 'utf8');
+    // The run folder spelled in another case changes the embedded paths and the hashed scratch name, not the rules.
+    const runRe = new RegExp([desc.runDir, desc.runDir.replace(/\\/g, '/')].map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi');
+    const norm = (x) => x.replace(runRe, '<RUN>').replace(/scratch-[0-9a-f]{8}/g, 'scratch-x');
+    const sameFolded = (a, b) => norm(a) === norm(b);
+    // The format-check line names the running skill's own seat-file.mjs, so a switch through the other skill differs there only.
+    const plain = (x) => x.replace(/node "[^"\r\n]*[\\/]seat-file\.mjs"/g, 'node "<SEAT-FILE>"');
+    if (plain(now) !== plain(stored) && !(desc.flags.foldsCase && sameFolded(plain(now), plain(stored)))) {
+      throw refusal(`seat ${role}'s stored Phase 1 brief differs from the one this version builds (${firstDifference(stored, now)}): the kept pass was made under other rules`, 'start a new run (review-config seats, then preflight) with the models you want; a run started under an older release always fails this check');
+    }
+  } finally {
+    await fs.rm(probe, { force: true });
+  }
+  return true;
+}
+
+const layoutProblem = (skill, mode, d) => {
+  const seat = (a) => ({ provider: a.provider, runtime: a.runtime, model: a.model, effort: a.effort ?? 'default' });
+  try {
+    validateConfig({ version: 2, skill, mode, reviewers: { A: seat(d.seatA), B: seat(d.seatB) } }, skill);
+    return null;
+  } catch (err) {
+    return err.message;
+  }
+};
+
+const pendingSwitch = async (desc) => {
+  const list = await readResultAt(switchesFile(desc));
+  return (Array.isArray(list) ? list : []).find((e) => e?.pending === true) ?? null;
+};
+
+const sameRoute = (a, b) => JSON.stringify(routeOf(a)) === JSON.stringify(routeOf(b));
+
+const switchCommand = (desc, p) => {
+  const to = p.to ?? {};
+  return `review-run switch-seat --run-dir ${cmdPath(desc.runDir)} --seat ${p.role} --provider ${to.provider} --runtime ${to.runtime} --model ${to.model}${to.effort ? ` --effort ${to.effort}` : ''} --transport ${to.transport} --reason "${String(p.reason).replace(/["$`]/g, "'").replace(/\\/g, '/').replace(/[\r\n]+/g, ' ')}"`;
+};
+
+async function assertNoPendingSwitch(desc, what) {
+  const p = await pendingSwitch(desc);
+  if (p) throw new StepError(what, `the switch of seat ${p.role} to ${p.to?.model} did not finish (its replaced files are not all moved aside); rerun: ${switchCommand(desc, p)}`);
+}
+
+// A step that read run.json before a switch-seat must not dispatch or publish for the replaced model after it.
+async function assertDescriptorUnchanged(desc) {
+  await assertNoPendingSwitch(desc, 'run.json');
+  const now = await readRunDescriptor(desc.runDir);
+  if (now.skill !== desc.skill || !SEATS.every((role) => sameRoute(now[`seat${role}`], desc[`seat${role}`]))) {
+    throw new StepError('run.json', 'run.json was changed by switch-seat after this command started; rerun this command');
+  }
+}
+
+// Moves the replaced seat's files aside, drops its records and removes its worktrees; safe to repeat after a failure.
+async function settleSwitch(desc, entry) {
+  const role = entry.role;
+  const movedTo = entry.movedTo;
+  // The stored destination is re-checked: a switch only moves files into this run's replaced/<n>-<role>.
+  const fold = (p) => (desc.flags.foldsCase ? path.resolve(p).toLowerCase() : path.resolve(p));
+  if (!SEATS.includes(role) || typeof movedTo !== 'string' || fold(path.dirname(movedTo)) !== fold(path.join(desc.runDir, 'replaced')) || !new RegExp(`^\\d+-${role}$`).test(path.basename(movedTo))) {
+    throw new StepError('switch-seat', `the recorded switch destination ${JSON.stringify(movedTo)} is not a replaced/<n>-${role} folder of this run`);
+  }
+  const p1 = path.join(desc.runDir, 'phase1');
+  // A CLI seat's scratch folder sits in seat-<role> and moves with it; this one is a native file seat's, beside phase1.
+  const scratch = seatScratchName(role, path.join(desc.runDir, 'task-packet.md'), p1);
+  const attempts = (await fs.readdir(p1).catch(() => [])).filter((name) => new RegExp(`^${role}-findings\\.attempt-\\d+\\.md$`).test(name));
+  for (const name of [role, `seat-${role}`, `${role}-findings.md`, `${role}-findings.refused.md`, ...attempts, `brief-${role}.txt`, `prompt-${role}.txt`, `prompt-rewrite-${role}.txt`, scratch]) await moveAside(movedTo, path.join(p1, name));
+  await dropRoleFrom(rewritesFile(desc), role);
+  await dropRoleFrom(refusedFile(desc), role);
+  await fs.rm(phase1DoneFile(desc), { force: true });
+  await dropRoleFrom(path.join(desc.runDir, 'seat-transcripts.json'), role, movedTo);
+  // The replaced seat's records move with its files, so they are not charged to the new model and are not lost.
+  const leftovers = await dropFrom(path.join(desc.runDir, 'stop-incomplete.json'), (name) => name.startsWith(`seat ${role} (`), movedTo);
+  const warningsFile = path.join(desc.runDir, 'seat-warnings-phase1.json');
+  const seatWarnings = await readResultAt(warningsFile);
+  if (seatWarnings?.blind && typeof seatWarnings.blind === 'object' && Object.hasOwn(seatWarnings.blind, role)) {
+    await fs.mkdir(movedTo, { recursive: true });
+    await writeJsonFile(path.join(movedTo, 'seat-warnings-phase1.json'), { blind: { [role]: seatWarnings.blind[role] } });
+    const { [role]: _replaced, ...blind } = seatWarnings.blind;
+    if (Object.keys(blind).length > 0) await writeJsonFile(warningsFile, { ...seatWarnings, blind });
+    else await fs.rm(warningsFile, { force: true });
+  }
+  const skipped = [];
+  const removed = await removeWorktreeList(desc, new Set((entry.worktrees ?? []).map((w) => path.resolve(w))), skipped);
+  const earlier = await readResultAt(switchesFile(desc));
+  const { pending: _pending, worktrees: _worktrees, descriptor: _descriptor, ...done } = entry;
+  await writeJsonFile(switchesFile(desc), (Array.isArray(earlier) ? earlier : []).map((e) => (e?.pending === true && e.role === role ? done : e)));
+  return { removed, skipped, leftovers };
+}
+
+// The report lines both switch paths print after settleSwitch.
+function settledLines(desc, report, settled, movedTo) {
+  if (settled.removed > 0) report.lines.push(`worktrees: removed ${settled.removed}`);
+  for (const wt of settled.skipped) report.lines.push(keptWorktreeLine(desc, wt));
+  for (const name of settled.leftovers) report.lines.push(`warning: ${name} of the replaced model left its output open after it stopped, so a process it started may still run; the record is kept in ${movedTo}`);
+}
+
+function auditorStillOld(desc, role, oldModel, report) {
+  const sameModel = role === 'A' ? [desc.auditor, ...desc.verifiers].filter((a) => a.model === oldModel) : [];
+  if (sameModel.length > 0) report.lines.push(`warning: the ${sameModel.map((a) => a.role).join(' and ')} still runs ${oldModel}, the model seat A ran before; no command changes it after preflight, so start a new run with review-config seats --auditor <model> if you want another`);
+}
+
+async function switchSeat(args, report, io) {
+  const role = args.seat;
+  if (role === 'auditor') throw refusal('switching the auditor is not supported; rerun audit --finish after the limit resets, or start a new run', 'rerun review-run audit --finish after the limit resets, or start a new run (review-config seats, then preflight)');
+  const desc = await readRunDescriptor(args.runDir);
+  setFoldsCase(desc.flags.foldsCase);
+  const key = `seat${role}`;
+  const who = `seat ${role}`;
+  const runNext = `run: review-run phase1 --run-dir ${cmdPath(desc.runDir)} --start (it starts only the new seat), then --wait`;
+  // The cutoffs come first, so not even an interrupted switch is finished once the exchange, Phase 1 or a manifest is past.
+  const started = await exchangeStartedBy(desc);
+  if (started) {
+    throw refusal(`the exchange has started (${started}), so ${who} cannot be switched: the peer already answered its Phase 1 file`,
+      `resume ${who} (review-run phase2 --run-dir ${cmdPath(desc.runDir)} --wait dispatches it again after a usage limit resets) or report the review incomplete (rule 4: review-run manifest, then report); no switch after the exchange`);
+  }
+  if (await exists(phase1DoneFile(desc))) {
+    const continueWith = skipsPhase2(desc) ? `review-run audit --run-dir ${cmdPath(desc.runDir)} --prepare` : `review-run phase2 --run-dir ${cmdPath(desc.runDir)} --start`;
+    throw refusal(`Phase 1 is already validated (phase1-done.json exists), so ${who} cannot be switched`,
+      `continue the run with ${continueWith} (after a usage limit resets, if one stopped the seat), or report the review incomplete (rule 4: review-run manifest, then report)`);
+  }
+  if (await exists(path.join(desc.runDir, 'manifest.json')) || await exists(path.join(desc.runDir, 'phase3', 'manifest-body.json'))) {
+    throw refusal('a manifest was already built; switch before building it', 'start a new run, or finish this one as it is (rule 4: review-run manifest, then report)');
+  }
+  // A pending record of this seat is finished first, on the route it recorded, whatever flags this command carries.
+  const pending = await pendingSwitch(desc);
+  if (pending) {
+    if (pending.role !== role) throw refusal(`an earlier switch of seat ${pending.role} to ${pending.to?.model} did not finish`, `finish it first: ${switchCommand(desc, pending)}`);
+    if (sameRoute(desc[key], pending.from)) await rewriteRunDescriptor(desc.runDir, pending.descriptor);
+    else if (!sameRoute(desc[key], pending.to)) {
+      throw refusal(`run.json holds ${who} on ${routeText(desc[key])}, which is neither the route the interrupted switch started from (${routeText(pending.from)}) nor the one it moves to (${routeText(pending.to)})`,
+        `put ${who} in run.json back to one of those two routes, then rerun: ${switchCommand(desc, pending)}`);
+    }
+    const settled = await settleSwitch(desc, pending);
+    report.lines.push(`finished the switch of ${who} to ${pending.to?.model}`, `replaced files kept in ${pending.movedTo}`);
+    if (pending.from?.model) auditorStillOld(desc, role, pending.from.model, report);
+    settledLines(desc, report, settled, pending.movedTo);
+    report.next = runNext;
+    return;
+  }
+  if (args.transport === 'native' || [desc.seatA, desc.seatB].some((a) => a.transport !== 'cli')) {
+    throw refusal('switch-seat supports CLI seats only', 'a seat can be switched only when both seats run as CLI seats: build the seats file with review-config seats --transport cli');
+  }
+  const old = desc[key];
+  const other = skillName === 'cross-review' ? 'pair-review' : 'cross-review';
+  const mode = skillName === 'cross-review' ? 'adversarial' : desc.flags.mode;
+  const record = await readResultAt(resultFile(desc, 'phase1', role));
+  const findings = canonicalPath(desc, 'phase1', role);
+  // A seat that stopped on a limit or an error may leave a partial findings file; only a completed result or a file with no such stop means the pass finished.
+  // A seat whose file was refused twice did not finish usefully: switching it is the way to finish the run.
+  const formatRefused = Object.hasOwn((await readJson(refusedFile(desc)).catch(() => null)) ?? {}, role);
+  if (!formatRefused && (record?.status === 'completed' || (await exists(findings) && !['rate-limited', 'error', 'timed-out', 'running'].includes(record?.status)))) {
+    throw refusal(`${who} already finished its Phase 1 pass`, `to replace it anyway, move ${findings} and ${resultFile(desc, 'phase1', role)} aside, then rerun this command`);
+  }
+  const stopIt = (pid) => `stop it first (end process ${pid} and the CLI it started), then rerun this command`;
+  if (Number.isInteger(record?.workerPid) && record.workerPid > 1 && workerIsLive(record.workerPid, record.workerStartedAt, { recordedToken: record.workerStartToken })) {
+    throw refusal(`${who}'s recorded worker (pid ${record.workerPid}) is still running`, stopIt(record.workerPid));
+  }
+  if (recordedChildMayRun(record)) throw refusal(`${who}'s recorded child (pid ${record.childPid}) is still running`, stopIt(record.childPid));
+  const stopOutcome = { failed: false };
+  if (record && (io.stopChild ?? stopRecordedChild)(record, { outcome: stopOutcome })) report.lines.push(`stopped a process the replaced seat's CLI left running (pid ${record.childPid})`);
+  if (stopOutcome.failed) throw refusal(`${who}'s recorded CLI process (pid ${record.childPid}) could not be stopped or checked`, `stop the replaced seat's CLI by hand (end process ${record.childPid} and what it started), then rerun this command`);
+  if (record?.status === 'running' && !record.workerPid && Date.now() - Date.parse(record.startedAt) <= START_WINDOW_MS) {
+    throw refusal(`${who}'s dispatch is running and has not recorded a worker pid yet`, 'wait a minute for it to record its pid or end, then rerun this command');
+  }
+  await assertFingerprint(desc, { step: 'switch' });
+  let provider;
+  try {
+    provider = inferProvider(args.model, args.provider ?? undefined);
+  } catch (err) {
+    throw refusal(err.message, 'leave --provider out to take the catalog provider, or pick a model of the provider you named');
+  }
+  if (inferProvider(args.model) === undefined && (args.provider === null || args.runtime === null)) {
+    throw refusal(`model ${args.model} is not listed under exactly one provider in the catalog`, 'give both --provider and --runtime (review-config.mjs catalog lists them)');
+  }
+  const runtime = args.runtime ?? defaultRuntimeOf(provider);
+  const actor = actorWithDefaults({
+    provider, runtime, model: args.model, effort: args.effort && args.effort !== 'default' ? args.effort : null, transport: 'cli',
+    ...(old.env && runtime === old.runtime ? { env: old.env } : {}), ...(old.grantDirs ? { grantDirs: old.grantDirs } : {}), selectionSource: 'switch',
+  }, role, old.outputDir);
+  if (sameRoute(actor, old)) throw refusal(`${who} already runs ${old.model}; nothing to switch`, 'pick another --model, or the same model with another --effort');
+  const skillDir = io.skillDir ?? path.dirname(SCRIPTS);
+  const next = { ...desc, skill: skillName, skillDir, flags: { ...desc.flags, mode }, [key]: actor };
+  const follows = (d) => [d.auditor, ...d.verifiers].every((a) => a.provider === d.seatA.provider);
+  const problem = layoutProblem(skillName, mode, next);
+  if (problem) {
+    const fitsOther = layoutProblem(other, other === 'cross-review' ? 'adversarial' : desc.flags.mode, next) === null && !(follows(desc) && !follows(next));
+    const distinct = /^Pair review requires two distinct models/.test(problem);
+    const pairing = /^(Pair|Cross) review requires/.test(problem);
+    const peer = desc[role === 'A' ? 'seatB' : 'seatA'];
+    throw refusal(`${who} on ${routeText(actor)} does not fit ${skillName}: ${problem}`, fitsOther
+      ? `this pairing fits only ${other}: run the same command with ${other}'s review-run.mjs`
+      : distinct ? `pick a model different from seat ${role === 'A' ? 'B' : 'A'}'s (${peer.model})`
+        : pairing ? 'seat letters never change; pick a model that keeps the pairing valid'
+        : 'give a valid --model and --effort (model: letters, digits and . _ : / -; effort: lower-case letters, digits, _ or -), then rerun this command');
+  }
+  if (follows(desc) && !follows(next)) {
+    throw refusal(`after the switch the auditor or a verifier no longer runs on seat A's provider (${next.seatA.provider})`,
+      'one switch cannot move seat A to another provider together with the auditor and verifiers that follow it: start a new run (review-config seats, then preflight) with the pairing you want');
+  }
+  const inRepo = await runFolderInRepo(desc.targetDir, desc.runDir, next, (await readJson(path.join(desc.runDir, 'target-copy.json')).catch(() => null))?.copied === true);
+  if (inRepo) throw refusal(`"${inRepo}" is inside the git repository that holds the target and is not git-ignored; a Claude CLI actor snapshots that whole repository, so the run's own files would be copied into its snapshot`, 'start a new run with the run folder (and the evidence and work folders) outside the repository, or in a folder the repository ignores');
+  const rows = evaluateSupport(next);
+  const unsupported = rows.find((r) => r.status === 'unsupported');
+  if (unsupported) throw refusal(`actor "${unsupported.role}" (${unsupported.runtime}, ${unsupported.transport}) is unsupported on host ${desc.host}: ${unsupported.reason}`, 'pick another model');
+  if (Array.isArray(desc.support)) {
+    const row = rows.find((r) => r.role === role);
+    const earlier = desc.support.find((r) => r?.role === role && r.status === 'trial' && r.runtime === row.runtime && r.transport === row.transport);
+    if (row.status !== 'supported' && !(earlier && (row.status !== 'probe' || earlier.probe?.ok === true))) {
+      throw refusal(`${who} (${row.runtime}, ${row.transport}) is a ${row.status} route on host ${desc.host}: ${row.reason}`, 'start a new run with preflight --allow-trial (and --probe-claude-session --yes-paid where it asks)');
+    }
+    const fresh = { role, runtime: row.runtime, transport: row.transport, status: row.status === 'supported' ? 'supported' : 'trial', ...(row.status !== 'supported' && earlier.probe ? { probe: earlier.probe } : {}) };
+    next.support = desc.support.some((r) => r?.role === role) ? desc.support.map((r) => (r?.role === role ? fresh : r)) : [...desc.support, fresh];
+  }
+  const checked = new Map();
+  for (const kept of SEATS.filter((r) => r !== role)) checked.set(kept, await assertKeptBrief(desc, kept));
+  const warnings = [];
+  if (runtime === 'codex' && !(await exists(path.join(desc.runDir, 'seat-tools.json')))) {
+    warnings.push(`warning: this run's preflight never probed the Codex CLI (no seat-tools.json), so the Codex sandbox tools and codex doctor checks were skipped; run them with preflight --host ${desc.host} --cd ${cmdPath(desc.targetDir)} --run-dir <a new folder> --seats <seats file>`);
+  }
+  const earlierSwitches = await readResultAt(switchesFile(desc));
+  // A switch that moved no file made no folder, so the numbers its record names count as taken too.
+  const recorded = (Array.isArray(earlierSwitches) ? earlierSwitches : []).map((e) => (typeof e?.movedTo === 'string' ? path.basename(e.movedTo) : ''));
+  const taken = [...(await listDir(path.join(desc.runDir, 'replaced'))), ...recorded].map((name) => Number(/^(\d+)-/.exec(name)?.[1] ?? 0));
+  const movedTo = path.join(desc.runDir, 'replaced', `${Math.max(0, ...taken) + 1}-${role}`);
+  const worktrees = await recordedWorktrees(dispatchDir(desc, 'phase1', role), old);
+  const entry = { at: new Date().toISOString(), role, reason: args.reason, from: routeOf(old), to: routeOf(actor), skillFrom: desc.skill, skillTo: skillName, movedTo, worktreePath: [...worktrees][0] ?? null };
+  // The pending record goes first, with the worktree list and the run.json to write, so a rerun can finish a switch that stopped anywhere after it.
+  const history = Array.isArray(earlierSwitches) ? earlierSwitches : [];
+  const pendingEntry = { ...entry, pending: true, worktrees: [...worktrees], descriptor: next };
+  await writeJsonFile(switchesFile(desc), [...history, pendingEntry]);
+  try {
+    await rewriteRunDescriptor(desc.runDir, next);
+  } catch (err) {
+    if (history.length > 0) await writeJsonFile(switchesFile(desc), history);
+    else await fs.rm(switchesFile(desc), { force: true });
+    throw err;
+  }
+  const settled = await settleSwitch(desc, pendingEntry);
+  report.lines.push(`switched ${who}: ${routeText(old)} -> ${routeText(actor)}`, `replaced files kept in ${movedTo}`);
+  for (const [kept, compared] of checked) report.lines.push(`seat ${kept}: kept as it is (${compared ? 'its stored Phase 1 brief matches this version' : 'no stored brief, no finished work'})`);
+  auditorStillOld(desc, role, old.model, report);
+  if (desc.skill !== skillName) report.lines.push(`run.json now says ${skillName} (was ${desc.skill}); flags.mode ${mode}`);
+  settledLines(desc, report, settled, movedTo);
+  report.lines.push(...warnings);
+  report.next = runNext;
+}
+
 async function run(argv, io = {}) {
   const out = io.stdout ?? process.stdout;
   const errOut = io.stderr ?? process.stderr;
@@ -2228,6 +2809,17 @@ async function run(argv, io = {}) {
       out.write(`${USAGE.split(String.fromCharCode(10)).filter((l) => l.startsWith(`  node review-run.mjs ${args.command} `)).join(String.fromCharCode(10))}${String.fromCharCode(10)}`);
       return 0;
     }
+    // A manifest or report built over an unfinished switch-seat would record a switch that has not happened.
+    const at = args.forward.indexOf('--run-dir');
+    if (['manifest', 'report'].includes(args.command) && at >= 0 && args.forward[at + 1]) {
+      const runDir = path.resolve(args.forward[at + 1]);
+      const p = await pendingSwitch({ runDir });
+      if (p) {
+        errOut.write(`review-run: ${args.command}: the switch of seat ${p.role} to ${p.to?.model} did not finish; finish it before the ${args.command}\n`);
+        out.write(`next: rerun: ${switchCommand({ runDir }, p)}\n`);
+        return 1;
+      }
+    }
     // The step's own refusal goes to stderr, its output to stdout; its exit code is review-run's.
     const r = await FORWARD[args.command](args.forward, { tty: out.isTTY === true });
     out.write(r.stdout);
@@ -2248,6 +2840,21 @@ async function run(argv, io = {}) {
     out.write(`${r.lines.join(String.fromCharCode(10))}${String.fromCharCode(10)}`);
     return r.code;
   }
+  if (args.command === 'switch-seat') {
+    const report = { lines: [], next: '' };
+    try {
+      await switchSeat(args, report, io);
+      print(report, out);
+      return 0;
+    } catch (err) {
+      if (!(err instanceof StepError) && !(err instanceof RunDescriptorError)) throw err;
+      report.lines.push(`FAILED ${err instanceof StepError ? err.step : 'run.json'}: ${err.message}`);
+      const given = [['--provider', args.provider], ['--runtime', args.runtime], ['--effort', args.effort], ['--transport', args.transport]].filter(([, v]) => v !== null).map(([flag, v]) => ` ${flag} ${v}`).join('');
+      report.next = err.next ?? `fix what is reported, then rerun: review-run switch-seat --run-dir ${cmdPath(path.resolve(args.runDir))} --seat ${args.seat} --model ${args.model}${given} --reason "<why>"`;
+      print(report, out);
+      return 1;
+    }
+  }
   if (args.command === 'status') {
     const lines = [];
     for (const dir of args.runDirs) lines.push(`${path.resolve(dir)}: ${await runStatus(dir)}`);
@@ -2261,12 +2868,12 @@ async function run(argv, io = {}) {
       return 0;
     } catch (err) {
       if (!(err instanceof StepError) && !(err instanceof RunDescriptorError)) throw err;
-      out.write([...(err.lines ?? []), `FAILED cleanup: ${err.message}`, `next: rerun review-run cleanup --run-dir ${path.resolve(args.runDir)} once that is fixed`, ''].join(String.fromCharCode(10)));
+      out.write([...(err.lines ?? []), `FAILED cleanup: ${err.message}`, `next: rerun review-run cleanup --run-dir ${cmdPath(path.resolve(args.runDir))} once that is fixed`, ''].join(String.fromCharCode(10)));
       return 1;
     }
   }
   const report = { lines: [], next: '', clock: args.local, acceptDrift: args.acceptDrift === true };
-  const rerun = `review-run ${args.command} --run-dir ${path.resolve(args.runDir)} --${args.half}`;
+  const rerun = `review-run ${args.command} --run-dir ${cmdPath(path.resolve(args.runDir))} --${args.half}`;
   let loadedDesc = null;
   try {
     const desc = await readRunDescriptor(args.runDir);
@@ -2280,6 +2887,8 @@ async function run(argv, io = {}) {
       await fs.writeFile(agentsFile, JSON.stringify(args.nativeAgents, null, 2) + String.fromCharCode(10), 'utf8');
     }
     if (desc.skill !== skillName) throw new StepError('run.json', `run.json was made for ${desc.skill}, but this is ${skillName}'s review-run`);
+    // A step that starts or prepares work, or waits on Phase 1, does not run over an unfinished switch-seat.
+    if (args.half === 'start' || args.half === 'prepare' || (args.command === 'phase1' && args.half === 'wait')) await assertNoPendingSwitch(desc, args.command);
     await HANDLERS[args.command][args.half](desc, args, report);
     print(report, out);
     return 0;
@@ -2306,7 +2915,7 @@ async function run(argv, io = {}) {
     // No run.json means the host preflight never wrote it (it refused, or was not run): rerunning that is the fix.
     const noDescriptor = err instanceof RunDescriptorError && !(await exists(path.join(path.resolve(args.runDir), 'run.json')));
     report.next = err.next ?? (noDescriptor
-      ? `run.json is written by the host preflight: run preflight.mjs --host <host> --cd <target> --run-dir ${path.resolve(args.runDir)} --seats <seats.json> (if it refused, fix what it reported first), then rerun: ${rerun}`
+      ? `run.json is written by the host preflight: run preflight.mjs --host <host> --cd <target> --run-dir ${cmdPath(path.resolve(args.runDir))} --seats <seats.json> (if it refused, fix what it reported first), then rerun: ${rerun}`
       : `fix "${step}" (every artifact is kept under ${path.resolve(args.runDir)}), then rerun: ${rerun}`);
     print(report, out);
     return 1;
