@@ -866,6 +866,7 @@ async function scanFile(state, file, year, size) {
     }
   }
   } catch (err) {
+    if (/^(?:E[A-Z]+)$/.test(String(err.code ?? '')) && !/^ERR_/.test(err.code)) throw new DigestError(`cannot read log file: ${file} (${err.code})`);
     if (!/^Z_|ERR_/.test(String(err.code ?? '')) && !/zlib|gzip|unexpected end/i.test(String(err.message))) throw err;
     fileStat.read_error = String(err.message).slice(0, 200);
   }
