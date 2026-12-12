@@ -1,0 +1,9 @@
+Mar  1 10:00:00 web app[12]: ERROR web request failed in /srv/web/app.py for web-client
+Mar  1 10:00:01 app app[13]: ERROR app crashed: java.lang.Error at com.app.Main
+Mar  1 10:00:02 localhost kernel: ERROR localhost disk error on db
+Mar  1 10:00:03 db postgres[1]: ERROR db error: connection to db lost
+Mar  1 10:00:04 zeta sshd[2]: ERROR failed for zeta
+Mar  1 10:00:05 alpha sshd[2]: ERROR failed for alpha
+Traceback (most recent call last):
+  File "/srv/web/app.py", line 3, in <module>
+ValueError: web
