@@ -767,6 +767,18 @@ async function* readLineBatches(file, ctx) {
   if (partial !== '' || cut) yield [finishLine()];
 }
 
+// `web_1    | ...` (docker compose) or `app[123]: ...` is removed when what follows is a recognisable log line.
+const CONTAINER_PREFIX_RE = /^(?:\S+\s+\|(?:\s|$)|\S+\[\d+\]:\s)/;
+
+function stripContainerPrefix(line) {
+  const m = CONTAINER_PREFIX_RE.exec(line);
+  if (!m) return line;
+  const body = line.slice(m[0].length);
+  const known = parseTimestamp(body, 2000) !== null || UNTIMED_LEVEL_RE.test(body) || TRACE_HEADER_RE.test(body) || EXC_START_RE.test(body) ||
+    isFrameLine(body) || CAUSED_BY_RE.test(body) || CHAIN_NOTE_RE.test(body) || GROUP_HEADER_RE.test(body) || body.startsWith('{');
+  return known ? body : line;
+}
+
 async function scanFile(state, file, year, size) {
   const cap = state.opts.maxSampleLines;
   const fileStat = {
@@ -789,8 +801,9 @@ async function scanFile(state, file, year, size) {
   const deps = { parseIso, detectLevel };
   try {
   for await (const batch of readLineBatches(file, ctx)) {
-    for (const line of batch) {
+    for (const rawLine of batch) {
       fileStat.lines += 1;
+      const line = stripContainerPrefix(rawLine);
       if (line.trim() === '') {
         if (cur) cur.blank = true;
         continue;

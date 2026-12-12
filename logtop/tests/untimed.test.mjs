@@ -55,3 +55,31 @@ test('an untimed line starts a record only when a level word opens the line', as
   assert.deepEqual(msgs, ['ERROR:plain untimed failure', 'ERROR:render failed', 'WARN:bracketed untimed warning']);
   assert.equal(d.logs[0].unparsed_lines >= 2, true);
 });
+
+test('docker compose and tag[pid] prefixes are stripped before time and level detection', async () => {
+  const text = [
+    'web_1    | 2025-03-01T10:00:00Z ERROR payment failed for order 7',
+    'web_1    | 2025-03-01T10:00:01Z INFO ok',
+    'worker_1 | ERROR: queue unreachable',
+    'app[123]: ERROR cache stampede',
+  ].join('\n');
+  const d = await digestOfText(`${text}\n`);
+  assert.equal(d.totals.records, 3, JSON.stringify(d.signatures.map((s) => s.message)));
+  assert.deepEqual(d.signatures.map((s) => s.message).sort(), ['cache stampede', 'payment failed for order <n>', 'queue unreachable']);
+  const timed = d.signatures.find((s) => s.message.startsWith('payment'));
+  assert.equal(timed.first_seen, '2025-03-01T10:00:00.000Z');
+});
+
+test('a prefixed stack trace stays with its record, and a plain "a | b" line is not rewritten', async () => {
+  const text = [
+    'web_1 | 2025-03-01T10:00:00Z ERROR render failed',
+    'web_1 | Traceback (most recent call last):',
+    'web_1 |   File "/srv/a.py", line 1, in f',
+    'web_1 | ValueError: x',
+    'status | ok',
+  ].join('\n');
+  const d = await digestOfText(`${text}\n`);
+  assert.equal(d.totals.records, 1);
+  assert.match(d.signatures[0].message, /ValueError/);
+  assert.equal(d.logs[0].unparsed_lines, 1);
+});

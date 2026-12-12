@@ -220,6 +220,7 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
   error record (ERROR, no timestamp) and its signature has `after_non_error: true`: it may be a trace the app logged at
   INFO, so check the line above it. Frame, "Caused by" and "..." lines right under such a line, with no exception line
   before them, belong to that line and are not counted as unparsed.
+- A container prefix (`web_1    | `, `app[123]: `) is removed from a line when the rest is a timestamp, a level, a trace line or JSON; samples show the line without it.
 - A line without a timestamp starts an error record only when a level word opens the line (`ERROR ...`, `[WARN] ...`,
   `FATAL: ...`, optionally in brackets). A level word later in the line (markdown such as `## S9 [FATAL]`) does not.
 
