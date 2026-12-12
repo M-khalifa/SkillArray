@@ -19,6 +19,13 @@ const BURST_GAP_BUCKETS = 2;
 const MAX_BURSTS = 20;
 const MAX_BURST_LIST = 10;
 const BURST_SIG_MIN = 3;
+const QUIET_MIN_LINES = 5;
+const QUIET_MIN_MS = 300000;
+const QUIET_RANGE_SHARE = 0.1;
+const MAX_QUIET_HOSTS = 20;
+const CLOCK_MIN_SHARED = 3;
+const CLOCK_MIN_MS = 1000;
+const WHOLE_HOUR_TOLERANCE_MS = 2000;
 const RARITY = { 'new-since-baseline': 0, anomaly: 1, intermittent: 2, unclassified: 2, baseline: 3 };
 
 function newBuckets() {
@@ -223,4 +230,43 @@ function analyzeSignatures(sigs, scan) {
   return { ctx, bursts };
 }
 
-export { SEVERITY, newBuckets, addToBuckets, analyzeSignatures, median, MAX_BUCKETS };
+// Hosts that logged a fair amount and then stopped well before the log ended.
+function quietHosts(scan) {
+  const { start, end } = scan.lineRange;
+  if (start === null) return [];
+  const gap = Math.max(QUIET_MIN_MS, QUIET_RANGE_SHARE * (end - start));
+  return [...scan.hostStats.entries()]
+    .filter(([, h]) => h.lines >= QUIET_MIN_LINES && end - h.last >= gap)
+    .sort((a, b) => b[1].lines - a[1].lines || (a[0] < b[0] ? -1 : 1))
+    .slice(0, MAX_QUIET_HOSTS)
+    .map(([host, h]) => ({ host, last_seen: new Date(h.last).toISOString(), lines: h.lines }));
+}
+
+// Compares first-seen times of ids that appear in more than one log file.
+function clockOffsets(files) {
+  const out = [];
+  for (let i = 0; i < files.length; i++) {
+    for (let j = i + 1; j < files.length; j++) {
+      const [small, big, flip] = files[i].ids.size <= files[j].ids.size ? [files[i], files[j], false] : [files[j], files[i], true];
+      const deltas = [];
+      for (const [id, t] of small.ids) {
+        const u = big.ids.get(id);
+        if (u !== undefined) deltas.push(flip ? t - u : u - t);
+      }
+      if (deltas.length < CLOCK_MIN_SHARED) continue;
+      const off = median(deltas);
+      if (Math.abs(off) < CLOCK_MIN_MS) continue;
+      const hours = Math.round(Math.abs(off) / 3600000);
+      const whole = hours >= 1 && Math.abs(Math.abs(off) - hours * 3600000) <= WHOLE_HOUR_TOLERANCE_MS;
+      out.push({
+        files: [files[i].file, files[j].file],
+        shared_ids: deltas.length,
+        offset_seconds: Math.round(off / 1000),
+        likely: whole ? 'time zone shift (whole hours)' : 'clock skew or pipeline delay',
+      });
+    }
+  }
+  return out;
+}
+
+export { quietHosts, clockOffsets, SEVERITY, newBuckets, addToBuckets, analyzeSignatures, median, MAX_BUCKETS };

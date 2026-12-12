@@ -33,6 +33,8 @@ Exit 0 ok, 1 runtime error (unreadable log, a directory as `--log`, not a git re
   (lower bound when the tracker is full), `dropped_occurrences`, `sample_lines_omitted`.
 - `bursts[]`: `id`, `start`, `end` (first and last record), `records`, `bucket_seconds`,
   `top_signatures`, `rose`/`fell_silent` (signature counts before vs during), `prior_window`.
+- `hosts`: `known`, `capped`, `quiet[]` (host, last_seen, lines). `clock_offsets[]`: files, shared_ids,
+  offset_seconds, likely.
 - `signatures[]` (ranked, see Ranking): `id` (S001 = rank 1), `rank`, `rank_reason`, `class`, `reasons[]`, `hosts_hit`, `level`, `message`
   (normalised), `count`, `first_seen`, `last_seen`, `no_timestamp_count`, `sample`,
   `sample_truncated_lines`, `frames[]` (file, line, function), `source_files`,
@@ -76,6 +78,17 @@ Parsed share: per log, `parsed_share` = lines with a time, a structured format o
 record continuation, over all non-blank lines. Below 95% (`parsed_share_ok: false`) the
 digest adds a `low-parsed-share` warning with up to 3 unparsed sample lines: treat the
 result as incomplete, the log probably has a format not listed here.
+
+## Hosts and clocks
+
+Hosts come from the syslog host field, RFC 5424 headers and JSON/key=value `host`,
+`hostname`, `node`, `pod`, `instance` or `server` keys (access and plain ISO lines have no host).
+Each signature lists the hosts it hit (up to 10, with counts). `hosts.quiet` lists
+hosts with 5+ lines that went silent at least max(5 minutes, 10% of the log range) before
+the log ended. With 2+ log files, ids such as `request_id=...`, `trace_id`, `session_id`,
+`job_id`, `user_id` found in both are compared by first-seen time: 3+ shared ids and a median
+difference of 1 s or more is reported as `clock_offsets` (a difference within 2 s of a whole
+number of hours is labelled a likely time zone shift). No shared ids, no check.
 
 ## Bursts
 
