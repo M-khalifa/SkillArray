@@ -12,7 +12,7 @@ import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { correlate, CorrelateError } from './correlate.mjs';
 import { parseStructured, MAX_JSON_CHARS } from './formats.mjs';
-import { newBuckets, addToBuckets, analyzeSignatures, quietHosts, clockOffsets } from './analyze.mjs';
+import { newBuckets, addToBuckets, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
 import { extractIds, normalizeIdValues } from './ids.mjs';
 
 const SCHEMA = 'logtop-digest/1';
@@ -455,6 +455,8 @@ function newState(opts) {
     dropped: new Set(),
     droppedCapped: false,
     droppedOccurrences: 0,
+    levelCounts: {},
+    droppedByLevel: {},
     sampleLinesTruncated: 0,
     logs: [],
     buckets: newBuckets(),
@@ -467,21 +469,48 @@ function newState(opts) {
   };
 }
 
+function noteDropped(state, key, level, n) {
+  state.droppedOccurrences += n;
+  state.droppedByLevel[level] = (state.droppedByLevel[level] ?? 0) + n;
+  if (!state.dropped.has(key)) {
+    if (state.dropped.size < MAX_DROPPED_TRACKED) state.dropped.add(key);
+    else state.droppedCapped = true;
+  }
+}
+
+// At the cap, a new signature may replace the least severe, least frequent kept one, but only if it is more severe.
+function evictionVictim(state, level) {
+  let victim = null;
+  for (const s of state.sigs.values()) {
+    if (SEVERITY[s.level] <= SEVERITY[level]) continue;
+    if (!victim || SEVERITY[s.level] > SEVERITY[victim.level] || (s.level === victim.level && (s.count < victim.count || (s.count === victim.count && s.key > victim.key)))) victim = s;
+  }
+  return victim;
+}
+
+function dropSignature(state, sig) {
+  state.sigs.delete(sig.key);
+  state.buckets.sigMaps.delete(sig.buckets);
+  noteDropped(state, sig.key, sig.level, sig.count);
+}
+
 function commitRecord(state, rec, fileStat) {
   fileStat.records += 1;
   if (rec.ts === null) fileStat.no_timestamp_records += 1;
   const sigText = signatureText(rec);
   const key = `${rec.level}|${sigText}`;
   let sig = state.sigs.get(key);
+  state.levelCounts[rec.level] = (state.levelCounts[rec.level] ?? 0) + 1;
   if (!sig) {
     if (state.sigs.size >= state.opts.maxSignatures) {
-      state.droppedOccurrences += 1;
-      if (!state.dropped.has(key)) {
-        if (state.dropped.size < MAX_DROPPED_TRACKED) state.dropped.add(key);
-        else state.droppedCapped = true;
+      const victim = evictionVictim(state, rec.level);
+      if (victim) dropSignature(state, victim);
+      else {
+        noteDropped(state, key, rec.level, 1);
+        return;
       }
-      return;
     }
+    state.dropped.delete(key);
     const frames = rec.frames.filter(usableFrame);
     state.sampleLinesTruncated += rec.omitted;
     sig = {
@@ -839,8 +868,6 @@ async function scanLogs(files, options = {}) {
   }
   const sigs = [...state.sigs.values()];
   const { bursts } = analyzeSignatures(sigs, state);
-  const byLevel = {};
-  for (const s of sigs) byLevel[s.level] = (byLevel[s.level] ?? 0) + s.count;
   return {
     opts,
     logs: state.logs,
@@ -857,7 +884,8 @@ async function scanLogs(files, options = {}) {
       lines: state.logs.reduce((n, l) => n + l.lines, 0),
       records: state.logs.reduce((n, l) => n + l.records, 0),
       signatures: sigs.length,
-      occurrences_by_level: byLevel,
+      occurrences_by_level: state.levelCounts,
+      dropped_by_level: state.droppedByLevel,
     },
     truncation: {
       max_signatures: opts.maxSignatures,

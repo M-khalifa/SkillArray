@@ -196,7 +196,7 @@ review the digest before sharing it. Fixtures are synthetic (`example.com`,
   The first file always gets its first read.
 - Caps, each reported as a warning when hit: 200 signatures, 20,000 hosts tracked, 200,000
   ids tracked, 2,000 occupied time buckets (the bucket width doubles).
-- Signatures keep the first 200 seen (configurable); later new ones are only counted.
+- Signatures: the first 200 seen are kept (configurable). When the cap is full, a new signature of higher severity replaces the least severe, least frequent kept one; otherwise it is only counted. `totals.occurrences_by_level` counts every record, dropped ones included; `totals.dropped_by_level` lists the records of dropped or replaced signatures.
 - Samples come from the first occurrence: first lines, an "omitted" marker, last 5 lines.
   Output lines are cut at 500 characters (after masking).
 - Timestamps must start the line. No zone means UTC; `CET` or a spaced `+0200` is
