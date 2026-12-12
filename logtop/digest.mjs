@@ -391,16 +391,17 @@ function newMaskCounts() {
 }
 
 const SECRET_RULES = [
-  [/\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+\/=-]{8,}/gi, '$1'],
+  [/\b((?:[Bb]earer|[Bb]asic|BEARER|BASIC)\s+)(?=[A-Za-z0-9._~+\/=-]*(?:[0-9=+\/]|[a-z][A-Z])|[A-Za-z0-9._~+\/=-]{16})[A-Za-z0-9._~+\/=-]{8,}/g, '$1'],
   [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, ''],
   [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, ''],
   [/(?<![A-Za-z0-9])(secret(?:[_ -]?(?:access[_ -]?)?key)?\s*[=: ]\s*["']?)[A-Za-z0-9\/+=]{40}(?![A-Za-z0-9\/+=])/gi, '$1'],
   [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, ''],
-  [/(?<![A-Za-z0-9])((?:password|passwd|pwd)\s*[=:]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi, '$1'],
+  [/(?<![A-Za-z0-9])((?:password|passwd)(?:\s*=\s*|:(?=\S)|\s*:\s*(?=["'])))(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi, '$1'],
+  [/(?<![A-Za-z0-9])(pwd(?:\s*=\s*|:(?=\S)|\s*:\s*(?=["'])))(?!\/|[A-Za-z]:[\\\/])(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi, '$1'],
   [/(?<![A-Za-z0-9])((?:token|secret|api[_-]?key|apikey|client[_-]?secret|access[_-]?key)\s*=\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi, '$1'],
   [/(\b[a-z][a-z0-9+.-]{1,15}:\/\/)[^\s\/@:]+:[^\s\/@]+@/g, '$1', '@'],
-  [/\b((?:Set-Cookie|Cookie|cookies?)\s*[=:]\s*)[^\s;]+(?:;[ \t]*[^\s;]+)*/gi, '$1'],
-  [/\b((?:sessionid|session_id|jsessionid|phpsessid|sid)\s*=\s*)[^\s;,&"']+/gi, '$1'],
+  [/\b((?:Set-Cookie|Cookie|cookies?)(?:\s*=\s*|\s*:\s*(?=[^\s;]*=|["'])))[^\s;]+(?:;[ \t]*[^\s;]+)*/gi, '$1'],
+  [/\b((?:sessionid|session_id|jsessionid|phpsessid)\s*=\s*)[^\s;,&"']+/gi, '$1'],
 ];
 // Signature text is built from digits-normalised text, so secrets must go before normalisation.
 function redactSecrets(text) {

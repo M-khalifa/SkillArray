@@ -185,10 +185,10 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
   first-seen order, the same name for the same host across the whole digest, so host counts and spread are kept.
   With `--no-mask` the real names stay. Host names written in free message text are masked by the hostname rule
   only when they look like an FQDN; a bare `web1` in text is not.
-- Secrets (`<masked:secret>`): `Bearer`/`Basic` tokens, JWTs (`eyJ...`), AWS access key ids (`AKIA`/`ASIA`) and
+- Secrets (`<masked:secret>`): `Bearer`/`Basic` tokens (a token shape: 16+ characters, or with a digit, `=`, `+`, `/` or inner capital; `Basic authentication` is text), JWTs (`eyJ...`), AWS access key ids (`AKIA`/`ASIA`) and
   secret keys after `secret`/`aws_secret_access_key`, `ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_` tokens,
-  `password=`/`passwd=`/`pwd=` values (`:` too), `token=`/`secret=`/`api_key=` values, `scheme://user:pass@` credentials,
-  cookie values (`Cookie:`, `Set-Cookie:`, `cookie=`, `sid=`, `sessionid=`) and query strings in request lines
+  `password=`/`passwd=`/`pwd=` values (`:` only with a quoted value or no space after it; a `PWD=/path` is a path), `token=`/`secret=`/`api_key=` values, `scheme://user:pass@` credentials,
+  cookie values (`Cookie: name=value`, `Set-Cookie:`, `cookie=`, `sessionid=`; `sid=` is not masked) and query strings in request lines
   (`GET /path?<masked:query>`, the path is kept). Signature messages redact the same secrets as `<secret>`.
 - A four-part dotted number is an IPv4 address unless an octet is above 255, a version word or operator sits right before
   it (`version`, `ver`, `v`, `release`, `build`, `rev`, `==`, `>=`; `ip_v=` is not a version cue), or a release tag
