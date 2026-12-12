@@ -110,6 +110,37 @@ the owner before starting it.
    and report the three counts apart; an unsettled finding is never counted as
    either.
 
+## Aggregating a run: `bench/aggregate.mjs`
+
+`node bench/aggregate.mjs --run <out dir> [--split eval|dev|all] [--baseline union|claude-alone|codex-alone] [--seed N] [--min-cases N] [--json]`
+reads a run folder from `run-comparison.mjs` (single case, or `--case` repeated / `--cases <dir>`
+writing `<out>/<case-id>/trial-<n>/<arm>/`). Per arm folder it uses `result.json` (it carries the case
+id, `kind` and `split`), the case's `ground-truth.json` (from `bench/cases/`, or `--cases <dir>`),
+an optional `mapping.json` and an optional `usage.cost_usd`; all are passed to `scoreRun`.
+
+Per arm it reports recall (defect-weighted over the split's defects, completed runs), recall with
+failed runs counted as misses, severity-weighted recall, false alarms per clean case (kept out of
+recall), total cost and cost per found defect, and counts of completed, failed, timed out and
+malformed runs. Token totals are not aggregated here.
+
+The decision rule is the one fixed in the planning contract before any paid run:
+
+- Unit of pairing is the case. Point estimate is defect-weighted: defects found by skillarray minus
+  defects found by the baseline, summed over the paired cases (per case the mean over trials in which
+  both arms completed), divided by the summed defects of those cases, in percentage points.
+- 95% interval: bootstrap over cases (resampled with replacement, the same defect-weighted difference
+  recomputed on each resample), 10,000 resamples, seeded PRNG (mulberry32, default seed 1).
+- Better: lower bound above 0 and point estimate at least +15 points. Worse: upper bound below 0.
+  No difference: whole interval within -10 to +10 points. Otherwise inconclusive.
+- Fewer than 5 paired cases (`--min-cases N`, default 5, recorded in the JSON) is inconclusive whatever
+  the interval; the text output says "too few paired cases (n < 5)".
+- Checked in that order (better, worse, no difference), so an interval wholly below 0 reads "worse"
+  even when it sits inside -10 to +10.
+- A trial where either arm did not complete (or whose mapping failed validation) is listed under
+  `excluded` and left out of the difference; a case with no such trial drops out entirely.
+- Planned size: eval split of at least 30 planted defects over at least 10 defect cases plus at least
+  4 clean cases. The dev split is for tuning and is never the reported result.
+
 ## What this isn't
 
 This document is design, not a result. No arm has actually run yet, so

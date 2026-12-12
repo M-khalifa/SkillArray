@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { parseFindingsBlock, renderBrief, mapClaudeCliResult, runArm, skillarrayUsage, SKILLARRAY_USAGE_DEVIATION } from '../adapters/live.mjs';
+import { parseFindingsBlock, renderBrief, mapClaudeCliResult, runArm, skillarrayUsage, buildSkillarraySystemPrompt, skillarrayFindingsPath, SKILLARRAY_USAGE_DEVIATION } from '../adapters/live.mjs';
 import { aggregateArms } from '../run-comparison.mjs';
 
 async function withTmpDir(t) {
@@ -212,4 +212,22 @@ test('skillarrayUsage: the orchestrator\'s usage is marked orchestrator-only, so
   assert.equal(agg['claude-alone'].new_tokens.mean, 2800);
   assert.match(SKILLARRAY_USAGE_DEVIATION, /orchestrator's own claude -p call only.*seats and the auditor .*not summed/);
   assert.deepEqual(skillarrayUsage('not json'), { source: 'unavailable' });
+});
+
+test('buildSkillarraySystemPrompt: no character Windows spawn refuses, also for a run directory with a space', () => {
+  for (const dir of ['C:\\runs\\trial-1', 'C:\\my runs\\trial 1', '/tmp/my runs/trial-1']) {
+    const text = buildSkillarraySystemPrompt(dir);
+    assert.ok(text.includes(dir), 'the run directory is in the text');
+    assert.doesNotMatch(text, /["%\r\n]|\\$/, `unsafe character in the prompt for ${dir}`);
+  }
+});
+
+test('skillarrayFindingsPath: phase3/findings.json when present, else the run root findings.json', async (t) => {
+  const a = await withTmpDir(t);
+  await mkdir(path.join(a, 'phase3'), { recursive: true });
+  await writeFile(path.join(a, 'phase3', 'findings.json'), '{"findings": []}', 'utf8');
+  assert.equal(skillarrayFindingsPath(a), path.join(a, 'phase3', 'findings.json'));
+  const b = await withTmpDir(t);
+  await writeFile(path.join(b, 'findings.json'), '{"findings": []}', 'utf8');
+  assert.equal(skillarrayFindingsPath(b), path.join(b, 'findings.json'));
 });

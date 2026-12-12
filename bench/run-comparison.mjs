@@ -16,12 +16,14 @@
 // dispatcher, an injected run-directory instruction) is recorded in
 // run metadata's "deviations" array, never silently absorbed.
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { scoreRun } from './score.mjs';
 
+// A relative case.json "target" is repository-relative (the parent of bench/), never cwd-relative.
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const KNOWN_ARMS = ['claude-alone', 'codex-alone', 'union', 'skillarray'];
 const KNOWN_STATUSES = ['completed', 'failed', 'timed_out', 'malformed'];
 
@@ -29,12 +31,15 @@ class RunComparisonError extends Error {}
 
 function printUsageAndExit(code) {
   process.stderr.write(
-    `Usage: node bench/run-comparison.mjs --case <dir> --out <dir> --adapter <fake|live>\n` +
+    `Usage: node bench/run-comparison.mjs (--case <dir> [--case <dir> ...] | --cases <dir>) --out <dir> --adapter <fake|live>\n` +
       `  [--arms claude-alone,codex-alone,union,skillarray] [--trials N]\n\n` +
       `--case <dir>: a case directory (see bench/cases/fixture-trivial-defect/ for the shape) --\n` +
       `  must contain case.json and ground-truth.json.\n` +
-      `--out <dir>: run output directory; created if missing. Each trial writes to\n` +
-      `  <out>/trial-<n>/<arm>/.\n` +
+      `--case may be repeated. --cases <dir> runs every case directory under <dir> that has a\n` +
+      `  case.json (cannot be combined with --case). A relative case.json "target" is resolved\n` +
+      `  against the repository root.\n` +
+      `--out <dir>: run output directory; created if missing. A single --case writes each trial to\n` +
+      `  <out>/trial-<n>/<arm>/; several cases write to <out>/<case-id>/trial-<n>/<arm>/.\n` +
       `--adapter <fake|live>: "fake" (bench/adapters/fake.mjs) never makes a real call, but has\n` +
       `  no CLI-injectable script -- it is wired programmatically from tests only, and running\n` +
       `  this CLI with --adapter fake refuses with a pointer to that. "live"\n` +
@@ -49,7 +54,7 @@ function printUsageAndExit(code) {
 }
 
 function parseArgs(argv) {
-  const args = { case: null, out: null, adapter: null, arms: [...KNOWN_ARMS], trials: 1 };
+  const args = { case: null, caseList: [], casesDir: null, out: null, adapter: null, arms: [...KNOWN_ARMS], trials: 1 };
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
     const takeValue = () => {
@@ -57,7 +62,8 @@ function parseArgs(argv) {
       if (v === undefined || v.startsWith('--')) throw new RunComparisonError(`${tok} requires a value`);
       return v;
     };
-    if (tok === '--case') args.case = takeValue();
+    if (tok === '--case') args.caseList.push(takeValue());
+    else if (tok === '--cases') args.casesDir = takeValue();
     else if (tok === '--out') args.out = takeValue();
     else if (tok === '--adapter') args.adapter = takeValue();
     else if (tok === '--arms') args.arms = takeValue().split(',').map((s) => s.trim()).filter(Boolean);
@@ -68,7 +74,9 @@ function parseArgs(argv) {
     } else if (tok === '-h' || tok === '--help') printUsageAndExit(0);
     else throw new RunComparisonError(`unrecognized argument: ${tok}`);
   }
-  if (!args.case) throw new RunComparisonError('--case <dir> is required');
+  if (args.caseList.length === 0 && !args.casesDir) throw new RunComparisonError('--case <dir> (or --cases <dir>) is required');
+  if (args.caseList.length > 0 && args.casesDir) throw new RunComparisonError('--case and --cases cannot be combined');
+  if (args.caseList.length === 1) args.case = args.caseList[0];
   if (!args.out) throw new RunComparisonError('--out <dir> is required');
   if (args.adapter !== 'fake' && args.adapter !== 'live') {
     throw new RunComparisonError('--adapter must be "fake" or "live"');
@@ -94,6 +102,9 @@ async function loadCase(caseDir) {
     groundTruth = JSON.parse(await readFile(groundTruthPath, 'utf8'));
   } catch (err) {
     throw new RunComparisonError(`failed to read/parse "${groundTruthPath}": ${err.message}`);
+  }
+  if (typeof caseJson.target === 'string' && caseJson.target.length > 0 && !path.isAbsolute(caseJson.target)) {
+    caseJson.target = path.resolve(REPO_ROOT, caseJson.target);
   }
   return { caseJson, groundTruth };
 }
@@ -124,7 +135,7 @@ function validateArmResult(result, arm) {
   return result;
 }
 
-async function runOneArmTrial({ runArm, arm, caseDir, packet, runDir, config, trialIndex, groundTruth }) {
+async function runOneArmTrial({ runArm, arm, caseDir, packet, runDir, config, trialIndex, groundTruth, caseMeta }) {
   const armDir = path.join(runDir, arm);
   await mkdir(armDir, { recursive: true });
 
@@ -144,6 +155,7 @@ async function runOneArmTrial({ runArm, arm, caseDir, packet, runDir, config, tr
     };
   }
   const durationMs = Date.now() - startedMs;
+  result = { ...result, ...caseMeta };
 
   await writeFile(path.join(armDir, 'result.json'), JSON.stringify(result, null, 2) + '\n', 'utf8');
 
@@ -161,6 +173,7 @@ async function runOneArmTrial({ runArm, arm, caseDir, packet, runDir, config, tr
 
   return {
     arm,
+    ...caseMeta,
     trialIndex,
     status: result.status,
     score,
@@ -212,6 +225,7 @@ async function run(args, { runArm }) {
   // arm; "arm" is already passed to runArm as its own parameter and must not
   // also be folded into the packet an adapter forwards to a provider.
   const packet = { case: caseJson };
+  const caseMeta = { case_id: summary.case, kind: caseJson.kind ?? null, split: caseJson.split ?? null };
 
   // Trial-major order: all arms on trial 1, then all arms on trial 2, ...
   // so provider-side drift (a model update, a rate-limit slowdown) affects
@@ -222,7 +236,7 @@ async function run(args, { runArm }) {
     for (const arm of args.arms) {
       const outcome = await runOneArmTrial({
         runArm, arm, caseDir: args.case, packet, runDir: trialDir,
-        config: {}, trialIndex, groundTruth,
+        config: {}, trialIndex, groundTruth, caseMeta,
       });
       trialResults.push(outcome);
     }
@@ -230,6 +244,45 @@ async function run(args, { runArm }) {
   }
   summary.aggregate = aggregateArms(summary.trials);
 
+  await writeFile(path.join(args.out, 'summary.json'), JSON.stringify(summary, null, 2) + '\n', 'utf8');
+  return summary;
+}
+
+// Case directories under a --cases root: every subdirectory holding a case.json.
+async function listCaseDirs(root) {
+  const entries = await readdir(root, { withFileTypes: true }).catch((err) => {
+    throw new RunComparisonError(`cannot read --cases directory "${root}": ${err.message}`);
+  });
+  const dirs = [];
+  for (const e of entries) {
+    const dir = path.join(root, e.name);
+    if (e.isDirectory() && (await readFile(path.join(dir, 'case.json')).then(() => true, () => false))) dirs.push(dir);
+  }
+  return dirs;
+}
+
+// Several cases: each runs exactly as a single case, into <out>/<case-id>/. Sorted by id so the order is fixed.
+async function runCases(args, deps) {
+  const dirs = args.casesDir ? await listCaseDirs(args.casesDir) : args.caseList;
+  const loaded = [];
+  for (const dir of dirs) {
+    const { caseJson } = await loadCase(dir);
+    const id = caseJson.id ?? path.basename(dir);
+    if (!/^[A-Za-z0-9._-]+$/.test(id) || id === '.' || id === '..') throw new RunComparisonError(`case id "${id}" is not a safe directory name`);
+    if (path.basename(dir) !== id) throw new RunComparisonError(`case folder "${path.basename(dir)}" does not match its case.json id "${id}" (ground truth is looked up by bench/cases/<id>/)`);
+    loaded.push({ id, dir });
+  }
+  if (loaded.length === 0) throw new RunComparisonError(`no case directories with a case.json under "${args.casesDir}"`);
+  loaded.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const seenIds = new Map();
+  for (const c of loaded) {
+    const key = c.id.toLowerCase();
+    if (seenIds.has(key)) throw new RunComparisonError(`duplicate case id "${c.id}" (ids are compared case-insensitively; output folders collide on Windows)${seenIds.get(key) === c.id ? '' : `: also "${seenIds.get(key)}"`}`);
+    seenIds.set(key, c.id);
+  }
+  await mkdir(args.out, { recursive: true });
+  const summary = { adapter: args.adapter, cases: [] };
+  for (const { id, dir } of loaded) summary.cases.push(await run({ ...args, case: dir, out: path.join(args.out, id) }, deps));
   await writeFile(path.join(args.out, 'summary.json'), JSON.stringify(summary, null, 2) + '\n', 'utf8');
   return summary;
 }
@@ -268,7 +321,8 @@ async function main() {
   }
 
   try {
-    const summary = await run(args, { runArm });
+    const multi = args.casesDir || args.caseList.length > 1;
+    const summary = await (multi ? runCases : run)(args, { runArm });
     process.stdout.write(`run-comparison.mjs: done. summary written to ${path.join(args.out, 'summary.json')}\n`);
     process.stdout.write(JSON.stringify(summary, null, 2) + '\n');
   } catch (err) {
@@ -287,4 +341,4 @@ if (isDirectRun) {
   });
 }
 
-export { parseArgs, loadCase, validateArmResult, run, RunComparisonError, KNOWN_ARMS, KNOWN_STATUSES };
+export { parseArgs, loadCase, validateArmResult, run, runCases, RunComparisonError, KNOWN_ARMS, KNOWN_STATUSES };
