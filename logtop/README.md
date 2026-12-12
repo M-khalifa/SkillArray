@@ -1,7 +1,7 @@
 # SkillArray Logtop (prototype)
 
 SkillArray Logtop reads log files and prints the errors that matter most, ranked, with
-the change that probably caused each one. It is deterministic: no model calls, no network,
+candidate commits for each one (not a verdict on the cause). It is deterministic: no model calls, no network,
 no dependencies (Node 22+). It is a script inside SkillArray, not a standalone tool: there is
 no `bin` entry, no npm or PyPI package and no separate repository. A later step hands the
 digest to a SkillArray review.
