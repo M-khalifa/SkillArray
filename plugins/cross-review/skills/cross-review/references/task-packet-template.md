@@ -19,7 +19,7 @@ host loads into every agent (the user's global instructions, memory) and is told
 ```markdown
 # Task packet: <what is reviewed, in a few words>
 
-Profile: <Code | Architecture | Document, or a combination: see review-profiles.md>. Target: <path or repository, branch, HEAD>.
+Profile: <Code | Architecture | Document, or a combination such as "Architecture + Code": profile names only, no notes; see review-profiles.md>. Target: <path or repository, branch, HEAD>.
 Read-only review: do not edit, create or delete any file in the target; do not commit.
 
 ## Scope

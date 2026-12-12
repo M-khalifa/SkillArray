@@ -2057,9 +2057,10 @@ export function packetProfile(text) {
   return m[1].split(/target:/i)[0].trim().replace(/[.\s]+$/, '') || null;
 }
 
-// null (no Profile line) reads as a code review.
+// A code review when a profile NAME is "code" (names split on + , / & and "and"); null (no Profile line) reads as code.
 export function isCodeProfile(profile) {
-  return profile === null || /\bcode\b/i.test(profile);
+  if (profile === null) return true;
+  return profile.split(/[+,/&]|\band\b/i).some((p) => p.trim().toLowerCase() === 'code');
 }
 
 // The bytes of a regular file; null when it is missing, unreadable, or a link, folder or other non-file (a link could point outside the repository).
