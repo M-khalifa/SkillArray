@@ -160,12 +160,24 @@ Error records are counted per minute (buckets double in size if more than 2000 a
 occupied; `bucket_seconds` says what was used). A bucket is a burst bucket when it holds
 at least max(5, 3x the median bucket of the observed time, empty buckets counting as zero); buckets up to one empty bucket apart merge
 into one window. Observed time = minutes with any timed line plus the gaps between lines that are no longer than the log's own typical gap
-times 3 (at least 61 minutes). A longer hole is not observed: one stray line a day after the rest does not make that day quiet.
+times 3 (at least 61 minutes). When the log has 4 or more runs of activity (lines with at most one empty minute between them), the typical gap
+between runs is used when it is longer, so a log that writes every few hours is observed between its lines even when one run is a dense incident.
+A longer hole is not observed: one stray line a day after the rest does not make that day quiet.
 The nominal span (first to last line) can be far longer than the observed time (`range-sparse` warns).
 A window is reported as a burst only when: at least 30 minutes of observed quiet time remain outside the windows; the windows together are
-at most 20% of observed time (a long error period is an outage, not a burst); and they are not 3 or more windows of similar length (within 2x) at regular spacing
-(within 1.5x), which is a schedule such as a nightly batch or an hourly job. If the quiet time is too short the digest adds an
-`insufficient-baseline` warning instead of a burst; a schedule adds `periodic-activity`. When a schedule and a spike share a log, a window with 3x the typical record count of the windows stays a burst and the rest are reported as `periodic-activity`. Limit: a spike under 3x the typical window is kept as part of the schedule check, and an irregular schedule is not recognised (its windows stay bursts). Each window is compared with the window of equal length just before it
+at most 20% of observed time (a long error period is an outage, not a burst); and they are not part of a schedule.
+Schedule check: error minutes with at most one empty minute between them form an episode. The episodes that hold a burst window give
+the period (the typical spacing of their starts, refined over the whole span) and the phase (where most of them start in the period). An
+episode that starts within 20% of a period of that phase is on schedule. It is a schedule when 3 or more episodes are on schedule and they
+fill at least 60% of the period slots in the log's time range. How long each run lasts and how many records it has do not matter, so a
+nightly batch that runs 10 to 60 minutes, an hourly job that skips one hour or runs long once, and a 4-hourly ETL whose minutes go
+up and down are one schedule each. Windows on schedule are not bursts, and the digest adds `periodic-activity`; a window on schedule whose peak minute has 3x the schedule's
+usual peak stays a burst, and a window that starts off the phase (an incident at 13:30 in an hourly :10 job) stays a burst. Three incidents
+2 hours apart in a 12-hour log fill only 3 of 6 slots and stay bursts. Exactly 2 windows of similar size (within 1.5x records, 2x length)
+20 hours or more apart are also reported as `periodic-activity` (a daily job seen twice) instead of bursts.
+If the quiet time is too short the digest adds an `insufficient-baseline` warning instead of a burst.
+Limits: an incident that starts on the schedule's phase with less than 3x its usual peak is hidden in the schedule; two genuine incidents of the same size about a day apart are reported as
+`periodic-activity`, not bursts; a schedule with fewer than 3 runs in the log (other than the 2-run case) is not recognised. Each window is compared with the window of equal length just before it
 (never before the log starts): `rose` = 3+ records and at least 3x the earlier count;
 `fell_silent` = 3+ records before and none during. A signature with 3+ records in a burst,
 and at least half of its records there, gets the `burst` reason. Up to 20 bursts, largest first

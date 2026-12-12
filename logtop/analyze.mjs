@@ -32,9 +32,13 @@ const COVER_GAP_FACTOR = 3;
 const BURST_MAX_SHARE = 0.2;
 const BURST_MIN_BASELINE_MS = 1800000;
 const PERIODIC_MIN_WINDOWS = 3;
-const PERIODIC_SPACING_RATIO = 1.5;
-const PERIODIC_DURATION_RATIO = 2;
+const PERIODIC_PHASE_TOLERANCE = 0.2;
+const PERIODIC_MIN_FILL = 0.6;
+const PAIR_MIN_GAP_MS = 20 * 3600000;
+const PAIR_SIZE_RATIO = 1.5;
+const PAIR_DURATION_RATIO = 2;
 const BURST_SPIKE_FACTOR = 3;
+const COVER_MIN_RUNS = 4;
 const SPARSE_RANGE_FACTOR = 4;
 const SPARSE_MIN_EXTRA_BUCKETS = 60;
 const MAX_IDS_LISTED = 150;
@@ -111,11 +115,18 @@ function medianWithZeros(vals, total) {
 // Buckets that count as observed time: occupied ones plus empty ones in gaps no longer than the
 // log's own typical gap (x3, at least COVER_GAP_BUCKETS). A longer hole is not observed time: a lone
 // line a day after the rest does not make that day quiet.
+// With COVER_MIN_RUNS or more runs of activity, the typical gap between runs counts too, so the minutes inside one
+// dense incident do not make a log that writes every few hours look unobserved between its lines.
 function coveredBuckets(keys) {
   if (keys.length === 0) return 0;
   const gaps = [];
-  for (let i = 1; i < keys.length; i++) gaps.push(keys[i] - keys[i - 1]);
-  const limit = Math.max(COVER_GAP_BUCKETS + 1, COVER_GAP_FACTOR * median(gaps));
+  const runGaps = [];
+  for (let i = 1; i < keys.length; i++) {
+    gaps.push(keys[i] - keys[i - 1]);
+    if (keys[i] - keys[i - 1] > BURST_GAP_BUCKETS) runGaps.push(keys[i] - keys[i - 1]);
+  }
+  const typical = runGaps.length + 1 >= COVER_MIN_RUNS ? Math.max(median(gaps), median(runGaps)) : median(gaps);
+  const limit = Math.max(COVER_GAP_BUCKETS + 1, COVER_GAP_FACTOR * typical);
   let total = 1;
   for (const gap of gaps) total += gap <= limit ? gap : 1;
   return total;
@@ -144,39 +155,83 @@ function sumKeys(map, from, to) {
   return n;
 }
 
-// Three or more windows of similar length at regular spacing are a schedule (a nightly batch, an hourly job).
-function isPeriodic(windows) {
-  if (windows.length < PERIODIC_MIN_WINDOWS) return false;
-  const gaps = windows.slice(1).map((w, i) => w.from - windows[i].from);
-  const lens = windows.map((w) => w.to - w.from + 1);
-  const ratio = (xs) => Math.max(...xs) / Math.max(1, Math.min(...xs));
-  return ratio(gaps) <= PERIODIC_SPACING_RATIO && ratio(lens) <= PERIODIC_DURATION_RATIO;
+// Error episodes: buckets with error records, merged across gaps of at most BURST_GAP_BUCKETS.
+function errorEpisodes(global) {
+  const keys = [...global.keys()].sort((x, y) => x - y);
+  const eps = [];
+  for (const k of keys) {
+    const n = global.get(k).n;
+    const e = eps[eps.length - 1];
+    if (e && k - e.to <= BURST_GAP_BUCKETS) {
+      e.to = k;
+      e.records += n;
+      e.peak = Math.max(e.peak, n);
+    } else eps.push({ from: k, to: k, records: n, peak: n });
+  }
+  return eps;
+}
+
+// A schedule: episodes that start at the same phase of one period (the median spacing of the episodes holding burst
+// candidates), at least PERIODIC_MIN_WINDOWS of them, filling at least PERIODIC_MIN_FILL of the slots in the log range.
+// Run length and record count do not matter, so a run that skips a slot or runs long stays part of the schedule.
+function findSchedule(eps, startKey, endKey) {
+  if (eps.length < PERIODIC_MIN_WINDOWS) return null;
+  // the median start gap, refined over the whole span (each gap counted as a whole number of periods) so start jitter does not drift the phase
+  const gaps = eps.slice(1).map((e, i) => e.from - eps[i].from);
+  const rough = median(gaps);
+  const slotsSpanned = gaps.reduce((n, g) => n + Math.round(g / Math.max(1, rough)), 0);
+  if (rough < 1 || slotsSpanned < 1) return null;
+  const period = (eps[eps.length - 1].from - eps[0].from) / slotsSpanned;
+  const tol = PERIODIC_PHASE_TOLERANCE * period;
+  const dist = (a, b) => {
+    const d = (((a - b) % period) + period) % period;
+    return Math.min(d, period - d);
+  };
+  let members = [];
+  for (const e of eps) {
+    const near = eps.filter((x) => dist(x.from, e.from) <= tol);
+    if (near.length > members.length) members = near;
+  }
+  if (members.length < PERIODIC_MIN_WINDOWS) return null;
+  const phase = members[members.length >> 1].from;
+  let slots = 0;
+  for (let k = phase - Math.floor((phase - startKey + tol) / period) * period; k <= endKey + tol; k += period) slots += 1;
+  return members.length >= PERIODIC_MIN_FILL * slots ? { members, period } : null;
 }
 
 // A window is a burst only against enough observed quiet time: at least BURST_MIN_BASELINE_MS outside
-// the windows, the windows no more than BURST_MAX_SHARE of observed time, and not a repeating schedule.
+// the windows, the windows no more than BURST_MAX_SHARE of observed time, and not part of a schedule.
 function vetWindows(scan, windows) {
   if (windows.length === 0) return windows;
   const b = scan.buckets;
   const allBuckets = windows.reduce((n, w) => n + w.to - w.from + 1, 0);
   const minBase = Math.max(2, Math.ceil(BURST_MIN_BASELINE_MS / b.ms));
   const seconds = (n) => Math.round((n * b.ms) / 1000);
-  const records = (w) => {
-    let n = 0;
-    for (let k = w.from; k <= w.to; k++) n += b.global.get(k)?.n ?? 0;
-    return n;
-  };
-  // A schedule is set aside; a window with BURST_SPIKE_FACTOR times the typical record count stays a candidate.
-  const typical = median(windows.map(records));
-  const spikes = windows.filter((w) => records(w) >= BURST_SPIKE_FACTOR * typical);
-  const series = windows.filter((w) => !spikes.includes(w));
-  const schedule = isPeriodic(windows) ? windows : isPeriodic(series) ? series : null;
+  const eps = errorEpisodes(b.global);
+  const episodeOf = (w) => eps.find((e) => e.from <= w.from && w.to <= e.to);
+  const held = [...new Set(windows.map(episodeOf))];
+  const startKey = Math.floor(scan.lineRange.start / b.ms);
+  const endKey = Math.floor(scan.lineRange.end / b.ms);
+  const schedule = findSchedule(held, startKey, endKey);
   if (schedule) {
-    const gaps = schedule.slice(1).map((w, i) => w.from - schedule[i].from);
-    scan.burstSuppressed = { type: 'periodic-activity', windows: schedule.length, period_seconds: seconds(median(gaps)) };
-    windows = schedule === windows ? [] : spikes;
-    if (windows.length === 0) return [];
+    // an on-schedule window stays a candidate only with BURST_SPIKE_FACTOR times the schedule's usual peak
+    const usualPeak = median(schedule.members.map((e) => e.peak));
+    const kept = windows.filter((w) => {
+      const e = episodeOf(w);
+      return !schedule.members.includes(e) || e.peak >= BURST_SPIKE_FACTOR * usualPeak;
+    });
+    if (kept.length < windows.length) scan.burstSuppressed = { type: 'periodic-activity', windows: schedule.members.length, period_seconds: seconds(schedule.period) };
+    windows = kept;
+  } else if (held.length === 2) {
+    // two runs of the same size a day apart: probably a daily job seen twice, too few to call it a schedule
+    const [x, y] = held;
+    const ratio = (p, q) => Math.max(p, q) / Math.max(1, Math.min(p, q));
+    if ((y.from - x.from) * b.ms >= PAIR_MIN_GAP_MS && ratio(x.records, y.records) <= PAIR_SIZE_RATIO && ratio(x.to - x.from + 1, y.to - y.from + 1) <= PAIR_DURATION_RATIO) {
+      scan.burstSuppressed = { type: 'periodic-activity', windows: 2, period_seconds: seconds(y.from - x.from) };
+      return [];
+    }
   }
+  if (windows.length === 0) return [];
   const winBuckets = windows.reduce((n, w) => n + w.to - w.from + 1, 0);
   const baseline = scan.covered - allBuckets;
   if (baseline < minBase) {
