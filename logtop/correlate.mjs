@@ -13,7 +13,7 @@ const FIELD = '\x1f';
 const IGNORED_FRAME_PARTS = ['/site-packages/', '/dist-packages/', '/node_modules/', '/lib/python'];
 
 function runGit(repo, args) {
-  const res = spawnSync('git', ['--no-optional-locks', '-C', repo, ...args], {
+  const res = spawnSync('git', ['--no-optional-locks', '-c', 'log.showSignature=false', '-C', repo, ...args], {
     encoding: 'utf8',
     maxBuffer: 256 * 1024 * 1024,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
@@ -46,6 +46,11 @@ function resolveSince(repo, since) {
   }
   const iso = FULL_ISO_RE.exec(since);
   if (iso || DATE_ONLY_RE.test(since)) {
+    const [y, mo, d, h = 0, mi = 0, sec = 0] = (/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(since) ?? []).slice(1).map(Number);
+    const day = new Date(Date.UTC(y, mo - 1, d));
+    if (mo < 1 || mo > 12 || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d || h > 23 || mi > 59 || sec > 59) {
+      throw new CorrelateError(`--since is not a valid time: ${since}`);
+    }
     let text = since.replace(' ', 'T');
     if (!iso) text += 'T00:00:00Z';
     else if (!iso[1]) text += 'Z';
@@ -87,7 +92,7 @@ function parseCommits(stdout, marker) {
 function readCommits(repo, { sinceMs = null, untilMs = null } = {}) {
   assertGitRepo(repo);
   const marker = `@@${randomUUID()}@@`;
-  const args = ['-c', 'core.quotepath=off', 'log', '--no-merges', '--name-only', `--format=${marker}%H${FIELD}%at${FIELD}%ct${FIELD}%s`];
+  const args = ['-c', 'core.quotepath=off', '-c', 'log.showSignature=false', 'log', '--no-merges', '--name-only', `--format=${marker}%H${FIELD}%at${FIELD}%ct${FIELD}%s`];
   if (sinceMs !== null) args.push(`--since=${toIso(sinceMs)}`);
   if (untilMs !== null) args.push(`--until=${toIso(untilMs)}`);
   if (sinceMs === null && untilMs === null) args.push(`-n${NO_TIME_COMMIT_CAP}`);

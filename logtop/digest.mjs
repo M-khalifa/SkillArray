@@ -7,15 +7,17 @@ import { createReadStream } from 'node:fs';
 import { stat, writeFile, mkdir, readFile, open } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { createGunzip } from 'node:zlib';
+import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { correlate, CorrelateError } from './correlate.mjs';
 import { parseStructured, MAX_JSON_CHARS } from './formats.mjs';
-import { newBuckets, addToBuckets, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
+import { newBuckets, addToBuckets, removeFromBuckets, noteLineBucket, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
 import { extractIds, normalizeIdValues } from './ids.mjs';
 
 const SCHEMA = 'logtop-digest/1';
+const MAX_SEVERITY = Math.max(...Object.values(SEVERITY));
 const DEFAULT_MAX_SIGNATURES = 200;
 const DEFAULT_MAX_SAMPLE_LINES = 20;
 const MAX_LINE_CHARS = 500;
@@ -104,6 +106,8 @@ const LEVEL_WORDS = new Set(['FATAL', 'CRITICAL', 'CRIT', 'SEVERE', 'ERROR', 'WA
 const ISO_RE = /^\s*[[(<]?\s*(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(Z|[+-]\d{2}(?::?\d{2})?)?(?!\d)/;
 const SYSLOG_RE = /^\s*(?:<\d+>)?([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})(?!\d)/;
 const APACHE_TS_RE = /^\[[A-Z][a-z]{2} ([A-Z][a-z]{2}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))? (\d{4})\]/;
+const YEAR_WRAP_MONTHS = 6;
+const ANCHOR_SCAN_LINES = 5000;
 const SYSLOG_START_RE = /^\s*(?:<\d+>)?[A-Z][a-z]{2}\s/;
 
 function zoneOffsetMs(z) {
@@ -157,16 +161,34 @@ function syslogYear(yearArg, mon, day) {
   if (typeof yearArg === 'number') return { year: yearArg };
   const c = yearArg;
   if (c.prevMonth === null) {
+    if (c.anchorMs !== null) {
+      let best = c.year;
+      const candidates = c.lineNo > c.anchorLine ? [c.year + 1] : [c.year - 1, c.year + 1];
+      for (const y of candidates) {
+        if (Math.abs(Date.UTC(y, mon, day, 12) - c.anchorMs) < Math.abs(Date.UTC(best, mon, day, 12) - c.anchorMs)) best = y;
+      }
+      return { year: best, first: true };
+    }
+    if (c.tail) {
+      const later = mon > c.tail.mon || (mon === c.tail.mon && day > c.tail.day);
+      return { year: later ? c.tail.year - 1 : c.tail.year, first: true };
+    }
     if (c.mtimeMs !== null && Date.UTC(c.year, mon, day) > c.mtimeMs + 86400000) return { year: c.year - 1, first: true };
     return { year: c.year };
   }
-  if (c.prevMonth >= 10 && mon <= 1) return { year: c.year + 1, rolled: true };
-  if (c.rolled && c.prevMonth <= 1 && mon >= 10) return { year: c.year - 1, late: true };
+  if (c.prevMonth - mon > YEAR_WRAP_MONTHS) return { year: c.year + 1, rolled: true };
+  if (c.rolled && mon - c.prevMonth > YEAR_WRAP_MONTHS) return { year: c.year - 1, late: true };
   return { year: c.year };
 }
 
+function isLeap(y) {
+  return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+}
+
 function acceptSyslog(c, ts) {
-  if (typeof c === 'number' || ts.kind !== 'syslog') return;
+  if (typeof c === 'number' || ts.kind !== 'syslog' || ts.invalid) return;
+  c.years.add(ts.year);
+  c.lastYear = ts.year;
   if (ts.first || ts.rolled) c.year = ts.year;
   if (ts.rolled) c.rolled = true;
   if (!ts.late) c.prevMonth = ts.mon;
@@ -177,7 +199,17 @@ function parseSyslog(head, yearArg) {
   if (!m) return null;
   const mon = MONTHS[m[1].toLowerCase()];
   if (mon === undefined) return null;
-  const y = syslogYear(yearArg, mon, +m[2]);
+  let y = syslogYear(yearArg, mon, +m[2]);
+  if (mon === 1 && +m[2] === 29 && !isLeap(y.year)) {
+    let ly = y.year - 1;
+    while (!isLeap(ly)) ly -= 1;
+    const c = yearArg;
+    // Re-anchor to the leap year only when nothing earlier in the file contradicts it.
+    if (typeof c !== 'number' && c.prevMonth !== null && c.lastYear !== ly) {
+      return { ms: null, text: m[0].trimStart(), kind: 'syslog', unknownZone: null, invalid: true };
+    }
+    y = { year: ly, first: true };
+  }
   if (!validParts(y.year, mon + 1, +m[2], +m[3], +m[4], +m[5])) return null;
   return { ms: Date.UTC(y.year, mon, +m[2], +m[3], +m[4], +m[5]), text: m[0].trimStart(), kind: 'syslog', unknownZone: null, mon, ...y };
 }
@@ -211,6 +243,8 @@ function parseTimestamp(line, year = new Date().getUTCFullYear()) {
 const WORD_LEVEL_RE = /(?<![A-Za-z0-9_])(FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)(?![A-Za-z0-9_])/;
 const BRACKET_LEVEL_RE = /\[(?:\w+:)?(fatal|crit|critical|error|warn|warning|info|debug|notice|emerg|alert)\]/i;
 const LEVEL_START_RE = /^\s*\[?(?:FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)\]?[:\s]/;
+// An untimed line is a record start only when a level word opens it (after optional brackets).
+const UNTIMED_LEVEL_RE = /^\s*[[(<]?\s*(?:FATAL|CRITICAL|CRIT|SEVERE|ERROR|WARN(?:ING)?|EMERG|ALERT)\s*[\])>]?(?::|\s|$)|^\s*\[(?:fatal|crit|critical|error|warn|warning|emerg|alert)\]/i;
 const EXC_START_RE = /^(?:Exception in thread "[^"]*" )?(?:[\w$]+\.)*(?:[A-Z][\w$]*)?(?:Error|Exception|ExceptionGroup)(?:: |:$|$)/;
 const TRACE_HEADER_RE = /^Traceback \(most recent call last\):/;
 const GROUP_HEADER_RE = /^\s*\+\s+Exception Group Traceback \(most recent call last\):/;
@@ -280,15 +314,23 @@ const MAC_RE = /(?<![0-9A-Fa-f:-])[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}(?![0-9
 const MAC_DOT_RE = /(?<![0-9A-Fa-f.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![0-9A-Fa-f.])/g;
 const MAC_KEYED_RE = /(?<![A-Za-z0-9_])((?:mac(?:addr(?:ess)?)?|hwaddr|ether)(?:\s*[=:]\s*|\s+))[0-9A-Fa-f]{12}(?![0-9A-Fa-f])/gi;
 const IPV6_RE = /(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})(?:(?![\w:])|(?=:\d{1,5}(?![\w:])))/g;
+const IP_DASH_RE = /(?<![A-Za-z0-9])ip-\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}(?![0-9])/gi;
 const IPV4_RE = /(?<![0-9]|[0-9]\.)(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.[0-9])/g;
-const HOST_RE = /(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.)+(?:[a-z]{2,24}|[A-Z]{2,24})(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_])(?!\()/g;
+const HOST_RE = /(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,24}(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_])(?!\()/g;
+const URL_HOST_RE = /(?<=\b[a-z][a-z0-9+.-]{1,15}:\/\/(?:[^\s\/@]*@)?)(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,24}(?=[:\/?#\s"')\]]|$)/g;
+const LOCALHOST_EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@localhost(?![A-Za-z0-9_.-])/g;
 
-const FILE_EXTENSIONS = new Set(('java json log txt cfg conf yaml yml md xml html htm bash mjs cjs js jsx ts tsx go rb php cpp hpp ' +
+const FILE_EXTENSIONS = new Set(('java json log txt cfg conf yaml yml xml html htm bash mjs cjs js jsx ts tsx go rb php cpp hpp ' +
   'class jar sql ini lock pid csv tsv toml gz tar png jpg jpeg svg css kt scala war ear dll exe bat ps1 tmp bak out err sock').split(' '));
 const AMBIGUOUS_EXTENSIONS = new Set(['py', 'sh', 'rs', 'md', 'pl', 'ps', 'cs', 'cc', 'so', 'zip', 'mov']);
+// A dotted host name directly followed by a file extension (db01.corp.example.com.conf).
+const HOST_FILE_EXTENSIONS = [...new Set([...FILE_EXTENSIONS, 'jsn', 'zip', 'tgz'])];
+const HOST_FILE_RE = new RegExp(String.raw`(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.){2,}[A-Za-z]{2,24}(?=\.(?:${HOST_FILE_EXTENSIONS.join('|')})(?![A-Za-z0-9_]))`, 'g');
 const METHOD_WORDS = new Set(('get set put exec call send read write open close start stop init main load save push pop add remove ' +
   'update create emit then catch finally map filter apply bind connect fetch parse join split keys values length size count text ' +
   'data body done next end log debug warn error trace fatal').split(' '));
+const KNOWN_TLDS = new Set(('com net org io co edu gov mil int info biz dev app ai cloud local internal corp lan home xyz online site tech me us uk de fr nl in cn jp ru br au ca md').split(' '));
+const STRONG_TLDS = new Set(['com', 'edu', 'gov', 'mil', 'biz', 'local', 'internal', 'corp', 'lan']);
 const PACKAGE_ROOTS = new Set(['com', 'org', 'net', 'io', 'java', 'javax', 'jakarta', 'sun', 'jdk', 'android', 'kotlin', 'scala']);
 
 // Decides whether a dotted match is a hostname rather than a file, member call, class or package name.
@@ -298,20 +340,26 @@ function hostLike(m) {
   const lower = last.toLowerCase();
   if (FILE_EXTENSIONS.has(lower) || METHOD_WORDS.has(lower)) return false;
   if (parts.length === 2 && AMBIGUOUS_EXTENSIONS.has(lower)) return false;
-  if (parts.length >= 3 && PACKAGE_ROOTS.has(parts[0])) return false;
-  if (parts.length === 2 && /^[A-Z][a-z]+(?:[A-Z][a-z]+)*$/.test(parts[0])) return false;
+  if (last !== lower && last !== last.toUpperCase() && !KNOWN_TLDS.has(lower)) return false;
+  if (parts.length >= 3 && PACKAGE_ROOTS.has(parts[0]) && !STRONG_TLDS.has(lower)) return false;
+  if (parts.length === 2 && /^[A-Z][a-z]+(?:[A-Z][a-z]+)*$/.test(parts[0]) && !STRONG_TLDS.has(lower)) return false;
   return true;
 }
 
-const VERSION_CUE_RE = /(?<![A-Za-z0-9])(?:v|ver|version|release|rel|build|rev|revision)\s*[:=]?\s*$|[=<>~!]=\s*$/i;
-const VERSION_SUFFIX_RE = /^(?:-[A-Za-z]|\+[A-Za-z0-9])/;
+function hostFileLike(m) {
+  const dot = m.lastIndexOf('.');
+  return hostLike(m) && (KNOWN_TLDS.has(m.slice(dot + 1).toLowerCase()) || m.length - dot === 3);
+}
+
+const VERSION_CUE_RE = /(?<![A-Za-z0-9_])(?:v|ver|version|release|build|rev|revision)\s*[:=]?\s*$|[=<>~!]=\s*$/i;
+const VERSION_SUFFIX_RE = /^(?:-(?:rc|alpha|beta|snapshot|final|release|pre|ga|dev|m)(?![A-Za-z])|\+[A-Za-z0-9])/i;
 
 // A four-part dotted number is an IPv4 address unless an octet is above 255, a version word or
 // operator comes right before it (version, v, build, ==, >=), or a -tag / +build suffix follows it.
 function isIpv4(m, offset, whole) {
   if (m.split('.').some((o) => Number(o) > 255)) return false;
   if (VERSION_CUE_RE.test(whole.slice(Math.max(0, offset - 16), offset))) return false;
-  return !VERSION_SUFFIX_RE.test(whole.slice(offset + m.length, offset + m.length + 2));
+  return !VERSION_SUFFIX_RE.test(whole.slice(offset + m.length, offset + m.length + 12));
 }
 
 function isIpv6(s) {
@@ -334,6 +382,8 @@ const NORMALISERS = [
   [MAC_DOT_RE, '<mac>'],
   [IPV6_RE, (m) => (isIpv6(m) ? '<ip>' : m)],
   [IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? '<ip>' : m)],
+  [HOST_FILE_RE, (m) => (hostFileLike(m) ? '<host>' : m)],
+  [URL_HOST_RE, (m) => (hostLike(m) ? '<host>' : m)],
   [HOST_RE, (m) => (hostLike(m) ? '<host>' : m)],
   [/(?<![0-9A-Za-z])0x[0-9a-fA-F]+(?![0-9A-Za-z])|(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{8,}(?![0-9A-Za-z])/gi, '<hex>'],
   [/(?:[A-Za-z]:)?(?:[\\/][\w.@+~-]+){3,}/g, (m) => {
@@ -343,10 +393,12 @@ const NORMALISERS = [
     return `${lead}${parts.slice(0, 2).join(sep)}${sep}<path>`;
   }],
   [/\d+(?:\.\d+)?/g, '<n>'],
+  [/\bsub-exceptions?\b/g, 'sub-exceptions'],
 ];
 
 function normalizeMessage(text) {
-  let s = normalizeIdValues(String(text).slice(0, MAX_MESSAGE_CHARS));
+  let s = redactSecrets(String(text).slice(0, MAX_MESSAGE_CHARS));
+  s = normalizeIdValues(s);
   for (const [re, rep] of NORMALISERS) s = s.replace(re, rep);
   s = s.replace(/\s+/g, ' ').trim();
   return s.length > 300 ? `${s.slice(0, 300)}...` : s;
@@ -355,8 +407,30 @@ function normalizeMessage(text) {
 // ---------- masking ----------
 
 function newMaskCounts() {
-  return { email: 0, mac: 0, ipv6: 0, ipv4: 0, hostname: 0 };
+  return { email: 0, mac: 0, ipv6: 0, ipv4: 0, hostname: 0, secret: 0, query: 0 };
 }
+
+const SECRET_RULES = [
+  [/\b((?:[Bb]earer|[Bb]asic|BEARER|BASIC)\s+)(?=[A-Za-z0-9._~+\/=-]*(?:[0-9=+\/]|[a-z][A-Z])|[A-Za-z0-9._~+\/=-]{16})[A-Za-z0-9._~+\/=-]{8,}/g, '$1'],
+  [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, ''],
+  [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, ''],
+  [/(?<![A-Za-z0-9])(secret(?:[_ -]?(?:access[_ -]?)?key)?\s*[=: ]\s*["']?)[A-Za-z0-9\/+=]{40}(?![A-Za-z0-9\/+=])/gi, '$1'],
+  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, ''],
+  [/(?<![A-Za-z0-9])((?:password|passwd)(?:\s*=\s*|:(?=\S)|\s*:\s*(?=["'])))(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi, '$1'],
+  [/(?<![A-Za-z0-9])(pwd(?:\s*=\s*|:(?=\S)|\s*:\s*(?=["'])))(?!\/|[A-Za-z]:[\\\/])(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi, '$1'],
+  [/(?<![A-Za-z0-9])((?:token|secret|api[_-]?key|apikey|client[_-]?secret|access[_-]?key)\s*=\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)/gi, '$1'],
+  [/(\b[a-z][a-z0-9+.-]{1,15}:\/\/)[^\s\/@:]+:[^\s\/@]+@/g, '$1', '@'],
+  [/\b((?:Set-Cookie|Cookie|cookies?)(?:\s*=\s*|\s*:\s*(?=[^\s;]*=|["'])))[^\s;]+(?:;[ \t]*[^\s;]+)*/gi, '$1'],
+  [/\b((?:sessionid|session_id|jsessionid|phpsessid)\s*=\s*)[^\s;,&"']+/gi, '$1'],
+];
+// Signature text is built from digits-normalised text, so secrets must go before normalisation.
+function redactSecrets(text) {
+  let s = text;
+  for (const [re, keep, tail = ''] of SECRET_RULES) s = s.replace(re, (m, g1) => `${keep === '' ? '' : g1}<secret>${tail}`);
+  return s;
+}
+
+const QUERY_RE = /\b((?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+[^\s?"]*)\?[^\s"]*/g;
 
 // `hosts: false` is for code identifiers (frames, function names, file paths), where dotted names are not hosts.
 function maskText(text, counts, { hosts = true } = {}) {
@@ -365,6 +439,18 @@ function maskText(text, counts, { hosts = true } = {}) {
     return `<masked:${kind}>`;
   };
   let s = String(text);
+  for (const [re, keep, tail = ''] of SECRET_RULES) {
+    s = s.replace(re, (m, g1) => {
+      counts.secret += 1;
+      return `${keep === '' ? '' : g1}<masked:secret>${tail}`;
+    });
+  }
+  s = s.replace(QUERY_RE, (m, head) => {
+    counts.query += 1;
+    return `${head}?<masked:query>`;
+  });
+  s = s.replace(IP_DASH_RE, hit('ipv4'));
+  s = s.replace(LOCALHOST_EMAIL_RE, hit('email'));
   s = s.replace(EMAIL_BRACKET_RE, hit('email')).replace(EMAIL_RE, hit('email'));
   s = s.replace(MAC_KEYED_RE, (m, key) => {
     counts.mac += 1;
@@ -373,7 +459,11 @@ function maskText(text, counts, { hosts = true } = {}) {
   s = s.replace(MAC_RE, hit('mac')).replace(MAC_DOT_RE, hit('mac'));
   s = s.replace(IPV6_RE, (m) => (isIpv6(m) ? hit('ipv6')() : m));
   s = s.replace(IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? hit('ipv4')() : m));
-  if (hosts) s = s.replace(HOST_RE, (m) => (hostLike(m) ? hit('hostname')() : m));
+  s = s.replace(URL_HOST_RE, hit('hostname'));
+  if (hosts) {
+    s = s.replace(HOST_FILE_RE, (m) => (hostFileLike(m) ? hit('hostname')() : m));
+    s = s.replace(HOST_RE, (m) => (hostLike(m) ? hit('hostname')() : m));
+  }
   return s;
 }
 
@@ -480,6 +570,7 @@ function noteDropped(state, key, level, n) {
 
 // At the cap, a new signature may replace the least severe, least frequent kept one, but only if it is more severe.
 function evictionVictim(state, level) {
+  if (SEVERITY[level] >= MAX_SEVERITY) return null;
   let victim = null;
   for (const s of state.sigs.values()) {
     if (SEVERITY[s.level] <= SEVERITY[level]) continue;
@@ -491,6 +582,7 @@ function evictionVictim(state, level) {
 function dropSignature(state, sig) {
   state.sigs.delete(sig.key);
   state.buckets.sigMaps.delete(sig.buckets);
+  removeFromBuckets(state.buckets, sig.buckets);
   noteDropped(state, sig.key, sig.level, sig.count);
 }
 
@@ -515,7 +607,7 @@ function commitRecord(state, rec, fileStat) {
     state.sampleLinesTruncated += rec.omitted;
     sig = {
       key, hash: createHash('sha1').update(key).digest('hex').slice(0, 12), level: rec.level, message: sigText, count: 0, first_seen_ms: null, last_seen_ms: null,
-      no_timestamp_count: 0, sample: recordSample(rec), sample_truncated_lines: rec.omitted,
+      no_timestamp_count: 0, after_non_error_count: 0, sample: recordSample(rec), sample_truncated_lines: rec.omitted,
       frames: frames.slice(0, MAX_LIST), source_files: [], functions: [], logs: [],
       buckets: new Map(), hosts: new Map(), idRecs: [], idRecsDropped: 0,
       match_text: [rec.headline, rec.exc, rec.rootCause].filter(Boolean).join('\n'),
@@ -524,6 +616,7 @@ function commitRecord(state, rec, fileStat) {
     state.buckets.sigMaps.add(sig.buckets);
   }
   sig.count += 1;
+  if (rec.afterNonError) sig.after_non_error_count += 1;
   if (rec.ts !== null) {
     const ids = extractIds(rec.head.join('\n'));
     if (ids.length) {
@@ -581,6 +674,7 @@ function noteLine(state, ms, host) {
   const r = state.lineRange;
   if (r.start === null || ms < r.start) r.start = ms;
   if (r.end === null || ms > r.end) r.end = ms;
+  noteLineBucket(state.buckets, ms);
   if (!host) return;
   const h = state.hostStats.get(host);
   if (h) {
@@ -605,6 +699,7 @@ async function* openContent(file, ctx) {
     const magic = Buffer.alloc(2);
     const { bytesRead } = await fh.read(magic, 0, 2, 0);
     gz = bytesRead === 2 && magic[0] === 0x1f && magic[1] === 0x8b;
+    ctx.gz = gz;
   } finally {
     await fh.close();
   }
@@ -651,20 +746,51 @@ async function* readLineBatches(file, ctx) {
     cut = false;
     return line;
   };
-  const split = (text) => {
+  // CR LF and CR CR LF are one line end; a lone CR is one. A run of CRs at the end of a chunk
+  // waits for the next chunk: `crPending` is the number of its CRs that are not yet line ends.
+  let crPending = -1;
+  const settleCr = (text) => {
     const out = [];
-    let start = 0;
+    if (crPending < 0) return { out, start: 0, waiting: false };
+    let i = 0;
+    while (text.charCodeAt(i) === 13) i += 1;
+    if (i === text.length) {
+      crPending += i;
+      return { out, start: i, waiting: true };
+    }
+    const joined = text.charCodeAt(i) === 10;
+    if (!joined) for (let k = 0; k < crPending; k++) out.push('');
+    crPending = -1;
+    return { out, start: joined ? i + 1 : 0, waiting: false };
+  };
+  const split = (text) => {
+    const settled = settleCr(text);
+    const out = settled.out;
+    if (settled.waiting) return out;
+    let start = settled.start;
+    const re = /\r+\n|\r|\n/g;
+    re.lastIndex = start;
     for (;;) {
-      const nl = text.indexOf('\n', start);
-      if (nl === -1) {
+      const m = re.exec(text);
+      if (!m) {
         append(text.slice(start));
         return out;
       }
-      append(text.slice(start, nl));
+      append(text.slice(start, m.index));
       out.push(finishLine());
-      start = nl + 1;
+      if (m[0] === '\r') {
+        let end = m.index;
+        while (text.charCodeAt(end) === 13) end += 1;
+        if (end === text.length) {
+          crPending = end - m.index - 1;
+          return out;
+        }
+      }
+      start = m.index + m[0].length;
+      re.lastIndex = start;
     }
   };
+  const flushCr = () => (crPending > 0 ? Array.from({ length: crPending }, () => '') : []);
   for await (const chunk of openContent(file, ctx)) {
     let buf = chunk;
     if (!decoder) {
@@ -679,8 +805,22 @@ async function* readLineBatches(file, ctx) {
   }
   if (!decoder) decoder = new TextDecoder(detectEncoding(head));
   const rest = split(decoder.decode(head && head.length ? head : undefined));
+  rest.push(...flushCr());
   if (rest.length) yield rest;
   if (partial !== '' || cut) yield [finishLine()];
+}
+
+// `web_1    | ...` (docker compose) or `app[123]: ...` is removed when what follows is a recognisable log line.
+const CONTAINER_PREFIX_RE = /^(?:\S+\s+\|(?:\s|$)|\S+\[\d+\]:\s)/;
+
+function stripContainerPrefix(line) {
+  if (line.indexOf('|') < 0 && line.indexOf('[') < 0) return line;
+  const m = CONTAINER_PREFIX_RE.exec(line.length > 200 ? line.slice(0, 200) : line);
+  if (!m) return line;
+  const body = line.slice(m[0].length);
+  const known = parseTimestamp(body, 2000) !== null || UNTIMED_LEVEL_RE.test(body) || TRACE_HEADER_RE.test(body) || EXC_START_RE.test(body) ||
+    isFrameLine(body) || CAUSED_BY_RE.test(body) || CHAIN_NOTE_RE.test(body) || GROUP_HEADER_RE.test(body) || body.startsWith('{');
+  return known ? body : line;
 }
 
 async function scanFile(state, file, year, size) {
@@ -688,7 +828,7 @@ async function scanFile(state, file, year, size) {
   const fileStat = {
     file, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0, unknown_zones: [],
     parsed_lines: 0, unparsed_lines: 0, unparsed_samples: [], read_error: null, ids: new Map(),
-    budget_stop: null, skipped: null,
+    budget_stop: null, skipped: null, year_inferred: null, invalid_dates: 0,
   };
   state.logs.push(fileStat);
   if (state.logs.length > 1 && Date.now() >= state.deadline) {
@@ -697,15 +837,18 @@ async function scanFile(state, file, year, size) {
   }
   const ctx = { truncatedLines: 0 };
   let cur = null;
+  let afterNonError = false;
   const flush = () => {
-    if (cur) commitRecord(state, cur, fileStat);
+    if (cur && !cur.ignore) commitRecord(state, cur, fileStat);
     cur = null;
   };
   const deps = { parseIso, detectLevel };
   try {
   for await (const batch of readLineBatches(file, ctx)) {
-    for (const line of batch) {
+    for (const rawLine of batch) {
       fileStat.lines += 1;
+      const line = stripContainerPrefix(rawLine);
+      if (typeof year !== 'number') year.lineNo = fileStat.lines;
       if (line.trim() === '') {
         if (cur) cur.blank = true;
         continue;
@@ -715,10 +858,14 @@ async function scanFile(state, file, year, size) {
         const isChain = CHAIN_NOTE_RE.test(line);
         const isFrame = isFrameLine(line);
         const isCausedBy = CAUSED_BY_RE.test(line);
+        const isGroupHeader = GROUP_HEADER_RE.test(line);
         let consumed = false;
-        if (cur.blank && !(isHeader || isChain || isFrame || isCausedBy)) {
+        const startsTrace = cur.ignore && (isHeader || isGroupHeader || (EXC_START_RE.test(line) && !detectLevel(line)));
+        if (cur.ignore && (cur.blank || startsTrace)) {
           consumed = false;
-        } else if (GROUP_HEADER_RE.test(line) || (cur.inGroup && GROUP_LINE_RE.test(line))) {
+        } else if (cur.blank && !(isHeader || isChain || isFrame || isCausedBy || (isGroupHeader && cur.chainPending))) {
+          consumed = false;
+        } else if (isGroupHeader || (cur.inGroup && GROUP_LINE_RE.test(line))) {
           consumed = true;
           cur.inGroup = true;
           absorbGroupLine(cur, line);
@@ -755,10 +902,12 @@ async function scanFile(state, file, year, size) {
           addLine(cur, line, cap);
           continue;
         }
+        afterNonError = Boolean(cur.ignore);
         flush();
       }
       const st = parseStructured(line, deps);
       if (st) {
+        afterNonError = false;
         fileStat.parsed_lines += 1;
         if (st.ts !== null) noteLine(state, st.ts, st.host);
         trackIds(state, fileStat, line, st.ts);
@@ -767,54 +916,141 @@ async function scanFile(state, file, year, size) {
       }
       const ts = parseTimestamp(line, year);
       if (ts) acceptSyslog(year, ts);
-      trackIds(state, fileStat, line, ts ? ts.ms : null);
-      if (ts) fileStat.parsed_lines += 1;
+      if (ts && ts.invalid) fileStat.invalid_dates += 1;
+      const tsMs = ts && !ts.invalid ? ts.ms : null;
+      trackIds(state, fileStat, line, tsMs);
+      const found = detectLevel(line);
+      const lv = found && (ts || UNTIMED_LEVEL_RE.test(line)) ? found : null;
+      const header = TRACE_HEADER_RE.test(line);
+      const bareExc = !lv && EXC_START_RE.test(line);
+      const groupHead = !lv && GROUP_HEADER_RE.test(line);
+      const afterNon = afterNonError && !ts && !lv && (header || bareExc || groupHead);
+      afterNonError = false;
+      if (ts || afterNon) fileStat.parsed_lines += 1;
       else {
         fileStat.unparsed_lines += 1;
         if (fileStat.unparsed_samples.length < MAX_UNPARSED_SAMPLES) fileStat.unparsed_samples.push(line.slice(0, MAX_UNPARSED_CHARS));
       }
       const host = ts ? hostOf(line, ts) : null;
-      if (ts) noteLine(state, ts.ms, host);
-      const lv = detectLevel(line);
-      const header = TRACE_HEADER_RE.test(line);
-      const bareExc = !lv && EXC_START_RE.test(line);
-      const groupHead = !lv && GROUP_HEADER_RE.test(line);
+      if (tsMs !== null) noteLine(state, tsMs, host);
       if (lv || header || bareExc || groupHead) {
         if (ts && ts.unknownZone) {
           fileStat.unknown_zone_records += 1;
           if (!fileStat.unknown_zones.includes(ts.unknownZone) && fileStat.unknown_zones.length < 5) fileStat.unknown_zones.push(ts.unknownZone);
         }
-        cur = newRecord(lv ? lv.level : 'ERROR', ts ? ts.ms : null, headlineOf(line, ts, lv), !lv, line, file, host);
+        cur = newRecord(lv ? lv.level : 'ERROR', tsMs, headlineOf(line, ts, lv), !lv, line, file, host);
+        cur.afterNonError = afterNon;
         if (header) {
           cur.pyTrace = true;
           cur.hadTrace = true;
         } else if (groupHead) cur.inGroup = true;
         else if (bareExc) cur.exc = line.trim();
+      } else if (ts) {
+        cur = newRecord(null, tsMs, '', true, line, file, host);
+        cur.ignore = true;
       }
     }
-    if (Date.now() >= state.deadline && ctx.bytesRead < size) {
-      fileStat.budget_stop = { lines_read: fileStat.lines, bytes_read: ctx.bytesRead, bytes_total: size };
+    if (Date.now() >= state.deadline && (ctx.gz || ctx.bytesRead < size)) {
+      fileStat.budget_stop = { lines_read: fileStat.lines, bytes_read: ctx.bytesRead, bytes_total: size, compressed: Boolean(ctx.gz) };
       break;
     }
   }
   } catch (err) {
+    if (/^(?:E[A-Z]+)$/.test(String(err.code ?? '')) && !/^ERR_/.test(err.code)) throw new DigestError(`cannot read log file: ${file} (${err.code})`);
     if (!/^Z_|ERR_/.test(String(err.code ?? '')) && !/zlib|gzip|unexpected end/i.test(String(err.message))) throw err;
     fileStat.read_error = String(err.message).slice(0, 200);
   }
   flush();
   fileStat.truncated_lines = ctx.truncatedLines;
+  if (typeof year !== 'number' && year.source !== 'option' && year.years.size) {
+    fileStat.year_inferred = { years: [...year.years].sort(), source: year.source };
+  }
 }
 
-// Per-file syslog year context: --year is the year of the file's first syslog line; without it the
-// modified time gives the year of the last line and the first line is placed before it.
-async function yearFor(file, explicit) {
-  if (explicit) return { year: explicit, prevMonth: null, rolled: false, mtimeMs: null };
+// Per-file syslog year context: --year is the year of the file's first syslog line; without it an
+// explicit date in the first ANCHOR_SCAN_LINES lines anchors it; else the modified time gives the year
+// of the last line, and the first line is placed before it.
+// Anchor: the first line with the most common explicit year, so one stray date (a build stamp) does not
+// win over the rest. Explicit dates after line ANCHOR_SCAN_LINES are not looked at.
+async function findAnchor(file, deadline) {
+  const deps = { parseIso, detectLevel };
+  const ctx = { truncatedLines: 0 };
+  const found = [];
+  let seen = 0;
   try {
-    const mtimeMs = (await stat(file)).mtimeMs;
-    return { year: new Date(mtimeMs).getUTCFullYear(), prevMonth: null, rolled: false, mtimeMs };
+    scan: for await (const batch of readLineBatches(file, ctx)) {
+      for (const raw of batch) {
+        seen += 1;
+        const line = stripContainerPrefix(raw);
+        const t = parseTimestamp(line, 2000);
+        if (t && t.kind !== 'syslog') found.push({ ms: t.ms, line: seen });
+        else if (!t) {
+          const st = parseStructured(line, deps);
+          if (st && st.ts !== null) found.push({ ms: st.ts, line: seen });
+        }
+        if (seen >= ANCHOR_SCAN_LINES) break scan;
+      }
+      if (Date.now() >= deadline) break;
+    }
   } catch {
-    return { year: new Date().getUTCFullYear(), prevMonth: null, rolled: false, mtimeMs: null };
+    return null;
   }
+  if (found.length === 0) return null;
+  const counts = new Map();
+  for (const f of found) counts.set(new Date(f.ms).getUTCFullYear(), (counts.get(new Date(f.ms).getUTCFullYear()) ?? 0) + 1);
+  const top = Math.max(...counts.values());
+  const pick = found.find((f) => counts.get(new Date(f.ms).getUTCFullYear()) === top);
+  return pick;
+}
+
+const TAIL_BYTES = 65536;
+
+// Month, day and time of the last syslog line in the file's last 64 KB (plain files only), else null.
+async function readTailSyslog(file) {
+  let fh = null;
+  try {
+    fh = await open(file, 'r');
+    const { size } = await fh.stat();
+    const len = Math.min(size, TAIL_BYTES);
+    const buf = Buffer.alloc(len);
+    await fh.read(buf, 0, len, size - len);
+    if ((buf[0] === 0x1f && buf[1] === 0x8b && size === len) || buf.includes(0)) return null;
+    let lines = buf.toString('utf8').split(/\r\n|\r|\n/);
+    if (size > len) lines = lines.slice(1);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const m = SYSLOG_RE.exec(stripContainerPrefix(lines[i]));
+      const mon = m ? MONTHS[m[1].toLowerCase()] : undefined;
+      if (mon !== undefined) return { mon, day: +m[2], h: +m[3], mi: +m[4], s: +m[5] };
+    }
+  } catch {
+    return null;
+  } finally {
+    if (fh) await fh.close();
+  }
+  return null;
+}
+
+async function yearFor(file, explicit, deadline) {
+  const base = { prevMonth: null, rolled: false, mtimeMs: null, anchorMs: null, anchorLine: 0, lineNo: 0, years: new Set(), lastYear: null, tail: null, source: 'option' };
+  if (explicit) return { ...base, year: explicit };
+  let mtimeMs = null;
+  try {
+    mtimeMs = (await stat(file)).mtimeMs;
+  } catch {
+    mtimeMs = null;
+  }
+  const anchor = await findAnchor(file, deadline);
+  if (anchor !== null) return { ...base, year: new Date(anchor.ms).getUTCFullYear(), anchorMs: anchor.ms, anchorLine: anchor.line, source: 'file-dates' };
+  if (mtimeMs === null) return { ...base, year: new Date().getUTCFullYear(), source: 'clock' };
+  const mtimeYear = new Date(mtimeMs).getUTCFullYear();
+  const last = await readTailSyslog(file);
+  let tail = null;
+  if (last) {
+    let year = mtimeYear;
+    if (Date.UTC(year, last.mon, last.day, last.h, last.mi, last.s) > mtimeMs + 86400000) year -= 1;
+    tail = { mon: last.mon, day: last.day, year };
+  }
+  return { ...base, year: mtimeYear, mtimeMs, tail, source: 'mtime' };
 }
 
 async function loadBaseline(file) {
@@ -864,14 +1100,16 @@ async function scanLogs(files, options = {}) {
       throw new DigestError(`cannot read log file: ${file}`);
     }
     if (st.isDirectory()) throw new DigestError(`--log needs a file, not a directory: ${file}`);
-    await scanFile(state, file, await yearFor(file, opts.year), st.size);
+    await scanFile(state, file, await yearFor(file, opts.year, state.deadline), st.size);
   }
   const sigs = [...state.sigs.values()];
-  const { bursts } = analyzeSignatures(sigs, state);
+  const { bursts, sparse } = analyzeSignatures(sigs, state);
   return {
     opts,
     logs: state.logs,
     bursts,
+    sparse,
+    hostOrder: [...state.hostStats.keys()],
     hosts: { known: state.hostStats.size, capped: state.hostsCapped, quiet: quietHosts(state) },
     baseline: state.baseline,
     knownIds: state.allIds.size,
@@ -917,12 +1155,46 @@ function baselineStatus(sig, raw) {
   return { status, previous_count: prev.count };
 }
 
+const MAX_VIEW_IDS = 20;
+
+// Extra orderings of the same signatures; the main rank order (severity first) is unchanged.
+function buildViews(signatures, withBaseline) {
+  const byImpact = (a, b) => b.hosts_hit - a.hosts_hit || b.count - a.count || a.rank - b.rank;
+  const ids = (list) => list.sort(byImpact).slice(0, MAX_VIEW_IDS).map((s) => s.id);
+  const views = { widest_impact: ids([...signatures]) };
+  if (withBaseline) views.new_since_baseline = ids(signatures.filter((s) => s.vs_baseline && s.vs_baseline.status === 'new'));
+  return views;
+}
+
+// Relative to the working folder when inside it, with ~ for the home folder, else <path>/name.
+function displayRepo(repo) {
+  const abs = path.resolve(repo);
+  const rel = path.relative(process.cwd(), abs);
+  if (!rel.startsWith('..') && !path.isAbsolute(rel)) return rel === '' ? '.' : rel.split(path.sep).join('/');
+  const home = os.homedir();
+  const fromHome = path.relative(home, abs);
+  if (!fromHome.startsWith('..') && !path.isAbsolute(fromHome)) return `~${fromHome === '' ? '' : `/${fromHome.split(path.sep).join('/')}`}`;
+  return `<path>/${path.basename(abs)}`;
+}
+
 function finalizeDigest(raw, correlation = null) {
   const counts = newMaskCounts();
   const on = raw.opts.mask;
   const m = on ? (s) => maskText(s, counts) : (s) => s;
+  const pseudonyms = new Map();
+  const host = (h) => {
+    if (!on || h === null || h === undefined) return h;
+    if (!pseudonyms.has(h)) pseudonyms.set(h, `HOST-${String(pseudonyms.size + 1).padStart(2, '0')}`);
+    return pseudonyms.get(h);
+  };
+  const knownHosts = new Set(raw.hostOrder);
+  for (const h of [...knownHosts].sort()) host(h);
+  const hostTokens = (s) => (on && knownHosts.size ? s.replace(/(?<![\w.-])[A-Za-z0-9][\w.-]*/g, (tok) => {
+    const core = tok.replace(/[.-]+$/, '');
+    return knownHosts.has(core) ? host(core) + tok.slice(core.length) : tok;
+  }) : s);
   const code = on ? (s) => maskText(s, counts, { hosts: false }) : (s) => s;
-  const line = (s) => clip(on ? maskText(s, counts, { hosts: !isFrameLine(s) }) : s);
+  const line = (s) => clip(on ? maskText(hostTokens(s), counts, { hosts: !isFrameLine(s) }) : s);
   const logName = (file) => (on ? maskText(path.basename(file), counts) : file);
   const idWarnings = [];
   const signatures = raw.signatures.map((s) => {
@@ -939,12 +1211,13 @@ function finalizeDigest(raw, correlation = null) {
       hosts: [...s.hosts.entries()]
         .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
         .slice(0, MAX_SIG_HOSTS_LISTED)
-        .map(([host, count]) => ({ host: m(host), count })),
+        .map(([name, count]) => ({ host: host(name), count })),
       message: m(s.message),
       count: s.count,
       first_seen: isoOrNull(s.first_seen_ms),
       last_seen: isoOrNull(s.last_seen_ms),
       no_timestamp_count: s.no_timestamp_count,
+      after_non_error: s.after_non_error_count === s.count,
       sample: s.sample.map(line),
       sample_truncated_lines: s.sample_truncated_lines,
       frames: s.frames.map((f) => ({ file: code(f.file), line: f.line, function: f.function === null ? null : code(f.function) })),
@@ -955,7 +1228,7 @@ function finalizeDigest(raw, correlation = null) {
     if (raw.baseline) out.vs_baseline = baselineStatus(s, raw);
     if (correlation) {
       out.candidates = (correlation.candidates[s.id] ?? []).map((c) => ({
-        ...c, subject: m(c.subject), matched_files: c.matched_files.map(code),
+        ...c, subject: m(c.subject), matched_files: c.matched_files.map(m),
       }));
     }
     if (s.affected_ids && s.affected_ids.implausible) idWarnings.push({ type: 'id-list-large', signature: s.id, total: s.affected_ids.total, known_ids: raw.knownIds });
@@ -971,7 +1244,9 @@ function finalizeDigest(raw, correlation = null) {
     const shareOk = share === null || share >= PARSED_SHARE_MIN;
     if (!shareOk) warnings.push({ type: 'low-parsed-share', file, parsed_share: share, unparsed_lines: l.unparsed_lines, min: PARSED_SHARE_MIN });
     if (l.skipped) warnings.push({ type: 'file-skipped', file, reason: l.skipped });
-    if (l.budget_stop) warnings.push({ type: 'time-budget', file, ...l.budget_stop, unread_bytes: l.budget_stop.bytes_total - l.budget_stop.bytes_read });
+    if (l.budget_stop) warnings.push({ type: 'time-budget', file, ...l.budget_stop, unread_bytes: l.budget_stop.compressed ? null : l.budget_stop.bytes_total - l.budget_stop.bytes_read });
+    if (l.invalid_dates) warnings.push({ type: 'invalid-date', file, count: l.invalid_dates });
+    if (l.year_inferred) warnings.push({ type: 'syslog-year-inferred', file, year: l.year_inferred.years[0], years: l.year_inferred.years, source: l.year_inferred.source });
     if (l.read_error) warnings.push({ type: 'read-error', file, message: l.read_error });
     return {
       file, lines: l.lines, records: l.records, no_timestamp_records: l.no_timestamp_records,
@@ -994,14 +1269,16 @@ function finalizeDigest(raw, correlation = null) {
     warnings,
     masking: { enabled: raw.opts.mask, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) },
     bursts: raw.bursts,
-    hosts: { ...raw.hosts, quiet: raw.hosts.quiet.map((h) => ({ ...h, host: m(h.host) })) },
+    hosts: { ...raw.hosts, quiet: raw.hosts.quiet.map((h) => ({ ...h, host: host(h.host) })) },
     clock_offsets: raw.clockOffsets.map((c) => ({ ...c, files: c.files.map(logName) })),
     signatures,
   };
+  digest.views = buildViews(signatures, Boolean(raw.baseline));
   const t = raw.truncation;
   if (t.dropped_occurrences > 0) {
     warnings.push({ type: 'signatures-capped', max_signatures: t.max_signatures, dropped_signatures: t.dropped_signatures, dropped_signatures_is_lower_bound: t.dropped_signatures_is_lower_bound, dropped_occurrences: t.dropped_occurrences });
   }
+  if (raw.sparse) warnings.push({ type: 'range-sparse', ...raw.sparse });
   if (raw.hosts.capped) warnings.push({ type: 'hosts-capped', max_hosts: raw.opts.maxHosts });
   if (raw.idsCapped) warnings.push({ type: 'ids-capped', max_ids: raw.opts.maxIds });
   if (raw.bucketCoarsened > 0) warnings.push({ type: 'bucket-coarsened', bucket_seconds: raw.bucketSeconds });
@@ -1020,7 +1297,7 @@ function finalizeDigest(raw, correlation = null) {
       resolved_total: resolved.length,
     };
   }
-  if (correlation) digest.correlation = correlation.info;
+  if (correlation) digest.correlation = { ...correlation.info, repo: on ? m(displayRepo(correlation.info.repo)) : correlation.info.repo };
   return digest;
 }
 
@@ -1039,6 +1316,30 @@ async function buildDigest(files, options = {}) {
   return finalizeDigest(raw, correlation);
 }
 
+const pct = (x) => `${Math.round(x * 1000) / 10}%`;
+
+// One readable sentence per warning kind; an unknown kind prints its fields as key=value.
+function describeWarning(w) {
+  switch (w.type) {
+    case 'id-list-large': return `${w.signature} lists ${w.total} ids of ${w.known_ids} seen; it probably hit everything`;
+    case 'line-truncated': return `${w.file}: ${w.count} lines cut at ${w.max_chars} characters`;
+    case 'unknown-zone': return `${w.file}: ${w.count} records with an unknown time zone (${w.zones.join(', ')}), read as UTC`;
+    case 'low-parsed-share': return `${w.file}: only ${pct(w.parsed_share)} of lines parsed (min ${pct(w.min)}), ${w.unparsed_lines} unparsed; the format is probably not supported`;
+    case 'file-skipped': return `${w.file}: skipped (${w.reason})`;
+    case 'time-budget': return w.unread_bytes === null ? `${w.file}: stopped after ${w.lines_read} lines; unread size unknown (gzip, ${w.bytes_total} compressed bytes)` : `${w.file}: stopped after ${w.lines_read} lines; ${w.unread_bytes} of ${w.bytes_total} bytes unread`;
+    case 'invalid-date': return `${w.file}: ${w.count} lines have a date that does not exist in the inferred year (Feb 29); read without a timestamp`;
+    case 'read-error': return `${w.file}: ${w.message}`;
+    case 'syslog-year-inferred': return `${w.file}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;
+    case 'range-sparse': return `time range is ${w.range_seconds} s but lines cover only ${w.covered_seconds} s`;
+    case 'signatures-capped': return `cap ${w.max_signatures}; ${w.dropped_signatures}${w.dropped_signatures_is_lower_bound ? '+' : ''} signatures dropped (${w.dropped_occurrences} occurrences)`;
+    case 'hosts-capped': return `host tracking stopped at ${w.max_hosts}`;
+    case 'ids-capped': return `id tracking stopped at ${w.max_ids}`;
+    case 'bucket-coarsened': return `time buckets widened to ${w.bucket_seconds} s`;
+    case 'baseline-incomplete': return `baseline ${w.file} hit the signature cap; new may be wrong`;
+    default: return Object.entries(w).filter(([k]) => k !== 'type').map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
+  }
+}
+
 function renderMarkdown(d) {
   const out = [];
   out.push('# Log digest', '');
@@ -1046,7 +1347,7 @@ function renderMarkdown(d) {
   out.push(`- Signatures: ${d.totals.signatures} from ${d.totals.records} error/warning records`);
   const t = d.truncation;
   out.push(`- Truncated: ${t.dropped_signatures}${t.dropped_signatures_is_lower_bound ? '+' : ''} signatures dropped (${t.dropped_occurrences} occurrences, cap ${t.max_signatures}); ${t.sample_lines_omitted} sample lines omitted`);
-  for (const w of d.warnings) out.push(`- Warning: ${w.type} in ${w.file} (${w.count})${w.zones ? ` zones ${w.zones.join(', ')}` : ''}`);
+  for (const w of d.warnings) out.push(`- Warning: ${w.type}: ${describeWarning(w)}`);
   out.push(`- Masking: ${d.masking.enabled ? `on, ${d.masking.total} items masked` : 'OFF'}`);
   if (d.correlation) {
     const c = d.correlation;
@@ -1070,6 +1371,12 @@ function renderMarkdown(d) {
     }
     out.push('');
   }
+  const viewLine = (id) => {
+    const s = d.signatures.find((x) => x.id === id);
+    return `- ${s.id} [${s.level}] ${s.message} (${s.hosts_hit} hosts, ${s.count} records)`;
+  };
+  if (d.views && d.views.widest_impact.length) out.push('## Widest impact', '', ...d.views.widest_impact.slice(0, 5).map(viewLine), '');
+  if (d.views && d.views.new_since_baseline && d.views.new_since_baseline.length) out.push('## New since baseline', '', ...d.views.new_since_baseline.slice(0, 5).map(viewLine), '');
   for (const s of d.signatures) {
     out.push(`## ${s.id} [${s.level}] ${s.message}`, '');
     out.push(`- Rank ${s.rank}: ${s.rank_reason}${s.vs_baseline ? `; vs baseline: ${s.vs_baseline.status} (was ${s.vs_baseline.previous_count})` : ''}`);
@@ -1130,5 +1437,5 @@ if (isDirectRun) {
 
 export {
   parseArgs, parseTimestamp, detectLevel, parseFrame, normalizeMessage, maskText, newMaskCounts,
-  scanLogs, finalizeDigest, buildDigest, renderMarkdown, DigestError, SCHEMA,
+  scanLogs, finalizeDigest, buildDigest, evictionVictim, renderMarkdown, DigestError, SCHEMA,
 };

@@ -53,3 +53,35 @@ test('the sample keeps the group lines and the record ends at the next log line'
   assert.ok(g.sample.some((l) => l.includes('ValueError: bad')));
   assert.ok(!g.sample.some((l) => l.includes('second')));
 });
+
+const CHAINED = [
+  '2025-03-10 10:00:00,000 ERROR chained group failed',
+  'Traceback (most recent call last):',
+  '  File "/srv/app/main.py", line 14, in chained',
+  '    raise RuntimeError(\'root cause\')',
+  'RuntimeError: root cause',
+  '',
+  'The above exception was the direct cause of the following exception:',
+  '',
+  '  + Exception Group Traceback (most recent call last):',
+  '  |   File "/srv/app/main.py", line 15, in chained',
+  '  | ExceptionGroup: wrapped (1 sub-exception)',
+  '  +-+---------------- 1 ----------------',
+  '    | ValueError: w',
+  '    +------------------------------------',
+];
+
+test('an ExceptionGroup after a chain note stays in the same record', async () => {
+  const d = await digestOfText(`${CHAINED.join('\n')}\n2025-03-10 10:00:05,000 INFO next\n`);
+  assert.equal(d.totals.records, 1);
+  assert.equal(d.signatures.length, 1, JSON.stringify(d.signatures.map((s) => s.message)));
+  assert.equal(d.logs[0].unparsed_lines, 0);
+});
+
+test('1 sub-exception and 2 sub-exceptions group together', async () => {
+  const one = CHAINED.join('\n');
+  const two = one.replace('1 sub-exception', '2 sub-exceptions').replace('10:00:00', '10:01:00');
+  const d = await digestOfText(`${one}\n${two}\n`);
+  assert.equal(d.signatures.length, 1, JSON.stringify(d.signatures.map((s) => s.message)));
+  assert.equal(d.signatures[0].count, 2);
+});
