@@ -508,6 +508,12 @@ test('packetProfile and isCodeProfile: bold and bullet lines, text before Target
   assert.equal(isCodeProfile('Document'), false);
   assert.equal(isCodeProfile('Architecture + code'), true);
   assert.equal(isCodeProfile(null), true);
+  assert.equal(isCodeProfile('Code'), true);
+  assert.equal(isCodeProfile('Architecture + Code'), true);
+  assert.equal(isCodeProfile('Code, Document'), true);
+  assert.equal(isCodeProfile('Document and Code'), true);
+  assert.equal(isCodeProfile('Infrastructure-as-code'), false);
+  assert.equal(isCodeProfile('Document (code comments)'), false);
 });
 
 test('early warnings: a nested untracked REVIEW.md is not offered the top-level-only approve command', async (t) => {
