@@ -17,6 +17,7 @@ import { newBuckets, addToBuckets, removeFromBuckets, noteLineBucket, analyzeSig
 import { extractIds, normalizeIdValues } from './ids.mjs';
 
 const SCHEMA = 'logtop-digest/1';
+const MAX_SEVERITY = Math.max(...Object.values(SEVERITY));
 const DEFAULT_MAX_SIGNATURES = 200;
 const DEFAULT_MAX_SAMPLE_LINES = 20;
 const MAX_LINE_CHARS = 500;
@@ -564,6 +565,7 @@ function noteDropped(state, key, level, n) {
 
 // At the cap, a new signature may replace the least severe, least frequent kept one, but only if it is more severe.
 function evictionVictim(state, level) {
+  if (SEVERITY[level] >= MAX_SEVERITY) return null;
   let victim = null;
   for (const s of state.sigs.values()) {
     if (SEVERITY[s.level] <= SEVERITY[level]) continue;
@@ -786,7 +788,8 @@ async function* readLineBatches(file, ctx) {
 const CONTAINER_PREFIX_RE = /^(?:\S+\s+\|(?:\s|$)|\S+\[\d+\]:\s)/;
 
 function stripContainerPrefix(line) {
-  const m = CONTAINER_PREFIX_RE.exec(line);
+  if (line.indexOf('|') < 0 && line.indexOf('[') < 0) return line;
+  const m = CONTAINER_PREFIX_RE.exec(line.length > 200 ? line.slice(0, 200) : line);
   if (!m) return line;
   const body = line.slice(m[0].length);
   const known = parseTimestamp(body, 2000) !== null || UNTIMED_LEVEL_RE.test(body) || TRACE_HEADER_RE.test(body) || EXC_START_RE.test(body) ||
@@ -830,7 +833,7 @@ async function scanFile(state, file, year, size) {
         const isCausedBy = CAUSED_BY_RE.test(line);
         const isGroupHeader = GROUP_HEADER_RE.test(line);
         let consumed = false;
-        const startsTrace = isHeader || isGroupHeader || (EXC_START_RE.test(line) && !detectLevel(line));
+        const startsTrace = cur.ignore && (isHeader || isGroupHeader || (EXC_START_RE.test(line) && !detectLevel(line)));
         if (cur.ignore && (cur.blank || startsTrace)) {
           consumed = false;
         } else if (cur.blank && !(isHeader || isChain || isFrame || isCausedBy || (isGroupHeader && cur.chainPending))) {
@@ -1354,5 +1357,5 @@ if (isDirectRun) {
 
 export {
   parseArgs, parseTimestamp, detectLevel, parseFrame, normalizeMessage, maskText, newMaskCounts,
-  scanLogs, finalizeDigest, buildDigest, renderMarkdown, DigestError, SCHEMA,
+  scanLogs, finalizeDigest, buildDigest, evictionVictim, renderMarkdown, DigestError, SCHEMA,
 };
