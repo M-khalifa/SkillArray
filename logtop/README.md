@@ -168,8 +168,9 @@ review the digest before sharing it. Fixtures are synthetic (`example.com`,
 - Samples come from the first occurrence: first lines, an "omitted" marker, last 5 lines.
   Output lines are cut at 500 characters (after masking).
 - Timestamps must start the line. No zone means UTC; `CET` or a spaced `+0200` is
-  read as UTC and reported as `unknown-zone`. Syslog lines have no year: `--year`
-  or the file's modified year is used.
+  read as UTC and reported as `unknown-zone`. Syslog lines have no year: `--year` is the year of the file's first syslog
+  line, else the file's modified time gives the year of the last line. A drop from Nov/Dec to Jan/Feb
+  rolls the year forward; a December line after that stays in the old year. Logs longer than a year are not handled.
 - A bare exception line with no blank line before it joins the previous record.
 
 ## Feeding a SkillArray review (later step)

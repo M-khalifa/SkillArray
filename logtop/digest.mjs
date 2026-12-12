@@ -151,12 +151,35 @@ function parseIso(head) {
   return { ms, text: head.slice(0, end), kind: 'iso', unknownZone };
 }
 
-function parseSyslog(head, year) {
+// `yearArg` is a number, or a per-file context { year, prevMonth, rolled, mtimeMs } that follows
+// December to January rollovers (syslog lines carry no year).
+function syslogYear(yearArg, mon, day) {
+  if (typeof yearArg === 'number') return { year: yearArg };
+  const c = yearArg;
+  if (c.prevMonth === null) {
+    if (c.mtimeMs !== null && Date.UTC(c.year, mon, day) > c.mtimeMs + 86400000) return { year: c.year - 1, first: true };
+    return { year: c.year };
+  }
+  if (c.prevMonth >= 10 && mon <= 1) return { year: c.year + 1, rolled: true };
+  if (c.rolled && c.prevMonth <= 1 && mon >= 10) return { year: c.year - 1, late: true };
+  return { year: c.year };
+}
+
+function acceptSyslog(c, ts) {
+  if (typeof c === 'number' || ts.kind !== 'syslog') return;
+  if (ts.first || ts.rolled) c.year = ts.year;
+  if (ts.rolled) c.rolled = true;
+  if (!ts.late) c.prevMonth = ts.mon;
+}
+
+function parseSyslog(head, yearArg) {
   const m = SYSLOG_RE.exec(head);
   if (!m) return null;
   const mon = MONTHS[m[1].toLowerCase()];
-  if (mon === undefined || !validParts(year, mon + 1, +m[2], +m[3], +m[4], +m[5])) return null;
-  return { ms: Date.UTC(year, mon, +m[2], +m[3], +m[4], +m[5]), text: m[0].trimStart(), kind: 'syslog', unknownZone: null };
+  if (mon === undefined) return null;
+  const y = syslogYear(yearArg, mon, +m[2]);
+  if (!validParts(y.year, mon + 1, +m[2], +m[3], +m[4], +m[5])) return null;
+  return { ms: Date.UTC(y.year, mon, +m[2], +m[3], +m[4], +m[5]), text: m[0].trimStart(), kind: 'syslog', unknownZone: null, mon, ...y };
 }
 
 function parseApacheTs(head) {
@@ -686,6 +709,7 @@ async function scanFile(state, file, year, size) {
         continue;
       }
       const ts = parseTimestamp(line, year);
+      if (ts) acceptSyslog(year, ts);
       trackIds(state, fileStat, line, ts ? ts.ms : null);
       if (ts) fileStat.parsed_lines += 1;
       else {
@@ -722,12 +746,15 @@ async function scanFile(state, file, year, size) {
   fileStat.truncated_lines = ctx.truncatedLines;
 }
 
+// Per-file syslog year context: --year is the year of the file's first syslog line; without it the
+// modified time gives the year of the last line and the first line is placed before it.
 async function yearFor(file, explicit) {
-  if (explicit) return explicit;
+  if (explicit) return { year: explicit, prevMonth: null, rolled: false, mtimeMs: null };
   try {
-    return new Date((await stat(file)).mtimeMs).getUTCFullYear();
+    const mtimeMs = (await stat(file)).mtimeMs;
+    return { year: new Date(mtimeMs).getUTCFullYear(), prevMonth: null, rolled: false, mtimeMs };
   } catch {
-    return new Date().getUTCFullYear();
+    return { year: new Date().getUTCFullYear(), prevMonth: null, rolled: false, mtimeMs: null };
   }
 }
 
