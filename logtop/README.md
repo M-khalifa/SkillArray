@@ -69,7 +69,7 @@ still works. Removing or retyping a field would make it `/2`.
   `{skipped}` for baseline/intermittent noise, or `null` when no ids were seen.
 - `views`: extra orderings of the same signature ids (the rank order is unchanged): `widest_impact` (hosts hit, then count; top 20) and, with `--baseline`, `new_since_baseline` (new signatures, same order). The Markdown shows the top 5 of each. A lone ERROR still ranks above many WARNs; read these lists to see the widest problems.
 - `signatures[]` (ranked, see Ranking): `id` (S001 = rank 1), `rank`, `rank_reason`, `class`, `reasons[]`, `hosts_hit`, `level`, `message`
-  (normalised), `count`, `first_seen`, `last_seen`, `no_timestamp_count`, `sample`,
+  (normalised), `count`, `first_seen`, `last_seen`, `no_timestamp_count`, `after_non_error`, `sample`,
   `sample_truncated_lines`, `frames[]` (file, line, function), `source_files`,
   `functions`, `logs`, and with `--repo` `candidates[]`.
 - `candidate`: `sha`, `author_time`, `subject`, `matched_files`, `reason`.
@@ -216,9 +216,10 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
   line; else a time with an explicit year in the first 5000 lines of the same file anchors it (the year closest to that time); else the file's modified time gives the year of the last line. A drop of more than 6 months in the month number (Nov to Mar, Dec to Jan)
   rolls the year forward; Feb 29 in a non-leap year is read in the nearest earlier leap year; a December line after that stays in the old year. Logs longer than a year are not handled.
 - A bare exception line with no blank line before it joins the previous record.
-- A stack trace or exception line directly under a timed line that is not an error (INFO, DEBUG, no level) with no blank line
-  between is read as part of that line, so it is not counted as an error: a crash trace printed raw right after an INFO line is
-  lost this way (a blank line before the trace keeps it as an error record).
+- A stack trace or exception line directly under a timed line that is not an error (INFO, DEBUG, no level) is still an
+  error record (ERROR, no timestamp) and its signature has `after_non_error: true`: it may be a trace the app logged at
+  INFO, so check the line above it. Frame, "Caused by" and "..." lines right under such a line, with no exception line
+  before them, belong to that line and are not counted as unparsed.
 - A line without a timestamp starts an error record only when a level word opens the line (`ERROR ...`, `[WARN] ...`,
   `FATAL: ...`, optionally in brackets). A level word later in the line (markdown such as `## S9 [FATAL]`) does not.
 

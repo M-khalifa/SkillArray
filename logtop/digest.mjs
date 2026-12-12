@@ -583,7 +583,7 @@ function commitRecord(state, rec, fileStat) {
     state.sampleLinesTruncated += rec.omitted;
     sig = {
       key, hash: createHash('sha1').update(key).digest('hex').slice(0, 12), level: rec.level, message: sigText, count: 0, first_seen_ms: null, last_seen_ms: null,
-      no_timestamp_count: 0, sample: recordSample(rec), sample_truncated_lines: rec.omitted,
+      no_timestamp_count: 0, after_non_error_count: 0, sample: recordSample(rec), sample_truncated_lines: rec.omitted,
       frames: frames.slice(0, MAX_LIST), source_files: [], functions: [], logs: [],
       buckets: new Map(), hosts: new Map(), idRecs: [], idRecsDropped: 0,
       match_text: [rec.headline, rec.exc, rec.rootCause].filter(Boolean).join('\n'),
@@ -592,6 +592,7 @@ function commitRecord(state, rec, fileStat) {
     state.buckets.sigMaps.add(sig.buckets);
   }
   sig.count += 1;
+  if (rec.afterNonError) sig.after_non_error_count += 1;
   if (rec.ts !== null) {
     const ids = extractIds(rec.head.join('\n'));
     if (ids.length) {
@@ -778,6 +779,7 @@ async function scanFile(state, file, year, size) {
   }
   const ctx = { truncatedLines: 0 };
   let cur = null;
+  let afterNonError = false;
   const flush = () => {
     if (cur && !cur.ignore) commitRecord(state, cur, fileStat);
     cur = null;
@@ -798,7 +800,8 @@ async function scanFile(state, file, year, size) {
         const isCausedBy = CAUSED_BY_RE.test(line);
         const isGroupHeader = GROUP_HEADER_RE.test(line);
         let consumed = false;
-        if (cur.ignore && cur.blank) {
+        const startsTrace = isHeader || isGroupHeader || (EXC_START_RE.test(line) && !detectLevel(line));
+        if (cur.ignore && (cur.blank || startsTrace)) {
           consumed = false;
         } else if (cur.blank && !(isHeader || isChain || isFrame || isCausedBy || (isGroupHeader && cur.chainPending))) {
           consumed = false;
@@ -839,10 +842,12 @@ async function scanFile(state, file, year, size) {
           addLine(cur, line, cap);
           continue;
         }
+        afterNonError = Boolean(cur.ignore);
         flush();
       }
       const st = parseStructured(line, deps);
       if (st) {
+        afterNonError = false;
         fileStat.parsed_lines += 1;
         if (st.ts !== null) noteLine(state, st.ts, st.host);
         trackIds(state, fileStat, line, st.ts);
@@ -852,24 +857,27 @@ async function scanFile(state, file, year, size) {
       const ts = parseTimestamp(line, year);
       if (ts) acceptSyslog(year, ts);
       trackIds(state, fileStat, line, ts ? ts.ms : null);
-      if (ts) fileStat.parsed_lines += 1;
+      const found = detectLevel(line);
+      const lv = found && (ts || UNTIMED_LEVEL_RE.test(line)) ? found : null;
+      const header = TRACE_HEADER_RE.test(line);
+      const bareExc = !lv && EXC_START_RE.test(line);
+      const groupHead = !lv && GROUP_HEADER_RE.test(line);
+      const afterNon = afterNonError && !ts && !lv && (header || bareExc || groupHead);
+      afterNonError = false;
+      if (ts || afterNon) fileStat.parsed_lines += 1;
       else {
         fileStat.unparsed_lines += 1;
         if (fileStat.unparsed_samples.length < MAX_UNPARSED_SAMPLES) fileStat.unparsed_samples.push(line.slice(0, MAX_UNPARSED_CHARS));
       }
       const host = ts ? hostOf(line, ts) : null;
       if (ts) noteLine(state, ts.ms, host);
-      const found = detectLevel(line);
-      const lv = found && (ts || UNTIMED_LEVEL_RE.test(line)) ? found : null;
-      const header = TRACE_HEADER_RE.test(line);
-      const bareExc = !lv && EXC_START_RE.test(line);
-      const groupHead = !lv && GROUP_HEADER_RE.test(line);
       if (lv || header || bareExc || groupHead) {
         if (ts && ts.unknownZone) {
           fileStat.unknown_zone_records += 1;
           if (!fileStat.unknown_zones.includes(ts.unknownZone) && fileStat.unknown_zones.length < 5) fileStat.unknown_zones.push(ts.unknownZone);
         }
         cur = newRecord(lv ? lv.level : 'ERROR', ts ? ts.ms : null, headlineOf(line, ts, lv), !lv, line, file, host);
+        cur.afterNonError = afterNon;
         if (header) {
           cur.pyTrace = true;
           cur.hadTrace = true;
@@ -1094,6 +1102,7 @@ function finalizeDigest(raw, correlation = null) {
       first_seen: isoOrNull(s.first_seen_ms),
       last_seen: isoOrNull(s.last_seen_ms),
       no_timestamp_count: s.no_timestamp_count,
+      after_non_error: s.after_non_error_count === s.count,
       sample: s.sample.map(line),
       sample_truncated_lines: s.sample_truncated_lines,
       frames: s.frames.map((f) => ({ file: code(f.file), line: f.line, function: f.function === null ? null : code(f.function) })),

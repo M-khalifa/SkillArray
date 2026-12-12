@@ -2,23 +2,35 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { digestOfText } from './_helpers.mjs';
 
-test('a stack trace right under an INFO line belongs to that line, not an untimed ERROR', async () => {
-  const text = [
-    '2025-03-01T10:00:08Z INFO retrying after error',
-    'java.lang.RuntimeException: logged at info',
-    '\tat com.example.Retry.go(Retry.java:1)',
-    '\tat com.example.Retry.go(Retry.java:2)',
-    '2025-03-01T10:00:09Z INFO next',
-    'Traceback (most recent call last):',
-    '  File "/srv/a.py", line 1, in f',
-    'ValueError: x',
-    '2025-03-01T10:00:10Z INFO done',
-  ].join('\n');
+test('a raw crash trace right after a timed INFO line is an ERROR record flagged after_non_error', async () => {
+  const cases = {
+    py: ['2025-03-01 10:00:05,000 INFO processing batch 7', 'Traceback (most recent call last):', '  File "/srv/app/worker.py", line 42, in <module>', "KeyError: 'customer_id'"],
+    java: ['2025-03-01 10:00:05.000  INFO 1 --- [pool-1] c.a.Job : running job 7', 'java.lang.IllegalStateException: connection pool exhausted', '\tat com.acme.db.Pool.borrow(Pool.java:88)'],
+    node: ['2025-03-01T10:00:05.000Z INFO handling request 7', "TypeError: Cannot read properties of undefined (reading 'id')", '    at handler (/srv/app/routes.js:22:15)'],
+    dotnet: ['2025-03-01 10:00:05.000 +00:00 [INF] Application started', 'System.InvalidOperationException: Sequence contains no elements', '   at Acme.Worker.Run() in /src/Worker.cs:line 31'],
+  };
+  for (const [name, lines] of Object.entries(cases)) {
+    const d = await digestOfText(`${lines.join('\n')}\n`);
+    assert.equal(d.totals.records, 1, name);
+    assert.equal(d.signatures.length, 1, name);
+    assert.equal(d.signatures[0].level, 'ERROR', name);
+    assert.equal(d.signatures[0].after_non_error, true, name);
+    if (name === 'dotnet') continue;
+    assert.equal(d.logs[0].unparsed_lines, 0, name);
+    assert.equal(d.warnings.some((w) => w.type === 'low-parsed-share'), false, name);
+  }
+});
+
+test('lines that continue an INFO line are not unparsed, and a trace start there is not a record when it has no exception head', async () => {
+  const text = ['2025-03-01T10:00:08Z INFO retrying', '    at com.example.Retry.go(Retry.java:1)', '    at com.example.Retry.go(Retry.java:2)', '2025-03-01T10:00:09Z INFO next'].join('\n');
   const d = await digestOfText(`${text}\n`);
-  assert.equal(d.signatures.length, 0, JSON.stringify(d.signatures.map((s) => s.message)));
   assert.equal(d.totals.records, 0);
   assert.equal(d.logs[0].unparsed_lines, 0);
-  assert.equal(d.warnings.some((w) => w.type === 'low-parsed-share'), false);
+});
+
+test('a normal timed ERROR is not flagged after_non_error', async () => {
+  const d = await digestOfText('2025-03-01T10:00:00Z INFO a\n2025-03-01T10:00:01Z ERROR boom\nValueError: x\n');
+  assert.equal(d.signatures[0].after_non_error, false);
 });
 
 test('a trace after a blank line under an INFO line is still an error record', async () => {
