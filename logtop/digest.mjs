@@ -1241,6 +1241,13 @@ async function scanLogs(files, options = {}) {
 
 // ---------- output ----------
 
+const COMMON_HOST_WORDS = new Set(('web app db api www mail smtp proxy cache queue worker server host node master primary replica backup main default ' +
+  'localhost test dev prod staging admin gateway lb nginx redis postgres mysql mongo kafka cron batch job jobs auth login store files data').split(' '));
+const HOST_TOKEN_RE = /(?<![\w.\/\\<>-])[A-Za-z0-9][\w.<>-]*(?![\w.<>\/\\-])/g;
+const SYSLOG_HOST_FIELD_RE = /^(\s*(?:<\d+>)?[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+)([A-Za-z0-9][\w.-]*)(?=\s)/;
+const RFC5424_HOST_FIELD_RE = /^(<\d{1,3}>1 \S+ )(\S+)/;
+const KEYED_HOST_RE = /((?:"|\b)(?:host|hostname|host\.name|node|pod|instance|server)"?\s*[:=]\s*"?)([A-Za-z0-9][\w.-]*)/gi;
+
 function isoOrNull(ms) {
   return typeof ms === 'number' ? new Date(ms).toISOString() : null;
 }
@@ -1292,12 +1299,29 @@ function finalizeDigest(raw, correlation = null) {
   };
   const knownHosts = new Set(raw.hostOrder);
   for (const h of [...knownHosts].sort()) host(h);
-  const hostTokens = (s) => (on && knownHosts.size ? s.replace(/(?<![\w.-])[A-Za-z0-9][\w.-]*/g, (tok) => {
+  // A host name that is also an ordinary word (web, app, db) is replaced only in the host field, never in text.
+  const textHosts = new Set([...knownHosts].filter((h) => !COMMON_HOST_WORDS.has(h.toLowerCase())));
+  const textHostsNorm = new Set([...textHosts].map((h) => h.replace(/\d+(?:\.\d+)?/g, '<n>')));
+  const swapTokens = (s, test, to) => s.replace(HOST_TOKEN_RE, (tok) => {
     const core = tok.replace(/[.-]+$/, '');
-    return knownHosts.has(core) ? host(core) + tok.slice(core.length) : tok;
-  }) : s);
+    return test(core) ? to(core) + tok.slice(core.length) : tok;
+  });
+  const swapField = (s) => {
+    for (const re of [SYSLOG_HOST_FIELD_RE, RFC5424_HOST_FIELD_RE]) {
+      const m = re.exec(s);
+      if (m) return knownHosts.has(m[2]) ? m[1] + host(m[2]) + s.slice(m[0].length) : s;
+    }
+    return s.replace(KEYED_HOST_RE, (m, head, value) => (knownHosts.has(value) ? head + host(value) : m));
+  };
+  const messageHosts = (s) => (on && textHostsNorm.size ? swapTokens(s, (c) => textHostsNorm.has(c), () => '<host>') : s);
+  const sampleHosts = (s) => {
+    if (!on || !knownHosts.size) return s;
+    const body = stripContainerPrefix(s);
+    const field = swapField(body);
+    return s.slice(0, s.length - body.length) + (isFrameLine(body) ? field : swapTokens(field, (c) => textHosts.has(c), host));
+  };
   const code = on ? (s) => maskText(s, counts, { hosts: false }) : (s) => s;
-  const line = (s) => clip(on ? maskText(hostTokens(s), counts, { hosts: !isFrameLine(stripContainerPrefix(s)) }) : s);
+  const line = (s) => clip(on ? maskText(sampleHosts(s), counts, { hosts: !isFrameLine(stripContainerPrefix(s)) }) : s);
   const logName = (file) => (on ? maskText(path.basename(file), counts) : file);
   const idWarnings = [];
   const signatures = raw.signatures.map((s) => {
@@ -1315,7 +1339,7 @@ function finalizeDigest(raw, correlation = null) {
         .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
         .slice(0, MAX_SIG_HOSTS_LISTED)
         .map(([name, count]) => ({ host: host(name), count })),
-      message: m(s.message),
+      message: m(messageHosts(s.message)),
       count: s.count,
       first_seen: isoOrNull(s.first_seen_ms),
       last_seen: isoOrNull(s.last_seen_ms),

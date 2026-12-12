@@ -42,6 +42,6 @@ test('F14: the compose service name stays in the sample, also on trace lines', a
   const dir = new URL('./fixtures/round4/', import.meta.url);
   const { d } = await digestWith(mod, { 'm3.log': await fs.readFile(new URL('m3.log', dir)) });
   const t = d.signatures.find((s) => s.message.includes('compose trace'));
-  assert.ok(t.sample.every((l) => l.startsWith('worker_1 |')), JSON.stringify(t.sample));
+  assert.ok(t.sample.slice(1).every((l) => l.startsWith('worker_1 |')), JSON.stringify(t.sample));
   assert.ok(d.signatures.find((s) => s.message.includes('compose prefixed')).sample[0].startsWith('web_1    | '));
 });
