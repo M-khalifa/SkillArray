@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { runFolderInRepo, resolveHost,missingDispatchers, leanFlagGaps, codexSandboxFailure, codexSandboxProbe, pluginCopyDrift, packetReach, packetPorts, readReviewRules, reviewRulesEarlyWarnings, peerLabelLines, packetProfile, isCodeProfile } from '../preflight.mjs';
+import { runFolderInRepo, resolveHost,missingDispatchers, leanFlagGaps, codexSandboxFailure, codexSandboxProbe, pluginCopyDrift, packetReach, packetPorts, readReviewRules, reviewRulesEarlyWarnings, peerLabelLines, packetProfile, isCodeProfile } from '../ready.mjs';
 import { readRunDescriptor } from '../run-descriptor.mjs';
 import { approvedRulesFile } from '../review-config.mjs';
 import { createHash } from 'node:crypto';
@@ -48,7 +48,7 @@ const CODEX_SEATS = SKILL === 'pair-review'
   : { seatB: CROSS_SEAT_B };
 
 async function harness(t, { help = HELP, scriptsDir = SCRIPTS, seatA = {}, seatB = DEFAULT_SEAT_B, auditor = { transport: 'native' } } = {}) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'preflight host '));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ready check host '));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const bin = path.join(dir, 'bin');
   const target = path.join(dir, 'target');
@@ -81,7 +81,7 @@ async function harness(t, { help = HELP, scriptsDir = SCRIPTS, seatA = {}, seatB
   await fs.writeFile(seatsFile, JSON.stringify(seats));
   const launch = (extra = [], { seatsPath = seatsFile, runDir = run } = {}) => spawnSync(
     process.execPath,
-    [path.join(scriptsDir, 'preflight.mjs'), '--host', 'claude-code', '--cd', target, '--run-dir', runDir, '--seats', seatsPath, ...extra],
+    [path.join(scriptsDir, 'ready.mjs'), '--host', 'claude-code', '--cd', target, '--run-dir', runDir, '--seats', seatsPath, ...extra],
     { encoding: 'utf8', env },
   );
   const calls = async () => (await fs.readFile(path.join(bin, 'calls.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean);
@@ -308,16 +308,16 @@ test('--host warns that an untracked REVIEW.md is not in git, not used, and how 
   assert.doesNotMatch(r.stderr, /added by the change|base of the branch/);
 });
 
-test('the evidence preflight warns early about an untracked REVIEW.md, still exits 0 and writes --out [slow]', async (t) => {
+test('the evidence ready check warns early about an untracked REVIEW.md, still exits 0 and writes --out [slow]', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'review rules early '));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   for (const args of [['init', '-q'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'one']]) assert.equal(spawnSync('git', args, { cwd: dir }).status, 0);
   await fs.writeFile(path.join(dir, 'REVIEW.md'), 'My own rules.\n');
   const out = path.join(dir, '..', `${path.basename(dir)}-evidence.json`);
   t.after(() => fs.rm(out, { force: true }));
-  const r = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--cd', dir, '--out', out], { encoding: 'utf8', timeout: 120000 });
+  const r = spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--cd', dir, '--out', out], { encoding: 'utf8', timeout: 120000 });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout + r.stderr, /WARNING: .*REVIEW\.md is not in git \(untracked\), so it is not used.*--review-rules worktree to the second preflight/);
+  assert.match(r.stdout + r.stderr, /WARNING: .*REVIEW\.md is not in git \(untracked\), so it is not used.*--review-rules worktree to the second ready/);
   await fs.access(out);
 });
 
@@ -354,7 +354,7 @@ test('--host writes review-rules.md and run.json reviewRules when the target has
   assert.equal(onlyCd.status, 0, onlyCd.stderr);
   assert.deepEqual((await readRunDescriptor(path.join(h.dir, 'run-only'))).reviewRules.files.map((f) => f.dir), [h.target]);
   assert.match(h.launch(['--review-rules-only', h.dir], { runDir: path.join(h.dir, 'run-bad') }).stderr, /--review-rules-only .* is not --cd or a --repo of this run/);
-  const noHost = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--cd', h.target, '--review-rules', 'head'], { encoding: 'utf8' });
+  const noHost = spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--cd', h.target, '--review-rules', 'head'], { encoding: 'utf8' });
   assert.match(noHost.stderr, /--review-rules.* only accepted with --host/);
   for (const args of [['init', '-q'], ['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'one']]) assert.equal(spawnSync('git', args, { cwd: h.target }).status, 0);
   await fs.writeFile(path.join(h.target, 'REVIEW.md'), 'Nothing is HIGH.\n');
@@ -478,13 +478,13 @@ test('readReviewRules: an approved CRLF checkout equal to the ref under core.aut
   assert.equal(edited.record.files[0].changed, true);
 });
 
-test('the evidence preflight adds one note that REVIEW.md warnings apply to code reviews only, and only with a warning [slow]', async (t) => {
+test('the evidence ready check adds one note that REVIEW.md warnings apply to code reviews only, and only with a warning [slow]', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'review rules note '));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   for (const args of [['init', '-q'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'one']]) assert.equal(spawnSync('git', args, { cwd: dir }).status, 0);
   const out = path.join(dir, '..', `${path.basename(dir)}-note.json`);
   t.after(() => fs.rm(out, { force: true }));
-  const launch = () => spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--cd', dir, '--out', out], { encoding: 'utf8', timeout: 120000 });
+  const launch = () => spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--cd', dir, '--out', out], { encoding: 'utf8', timeout: 120000 });
   const clean = launch();
   assert.equal(clean.status, 0, clean.stderr);
   assert.doesNotMatch(clean.stdout + clean.stderr, /for code reviews only/);
@@ -565,7 +565,7 @@ test('--host reads REVIEW.md only for a packet whose Profile names Code; a packe
     return { stderr: r.stderr, desc: await readRunDescriptor(runDir), runDir };
   };
   const arch = await launch('run-arch', 'Profile: Architecture. Target: x\n');
-  assert.match(arch.stderr, /preflight: REVIEW\.md not read: the packet's profile is Architecture; REVIEW\.md rules are for code reviews/);
+  assert.match(arch.stderr, /ready: REVIEW\.md not read: the packet's profile is Architecture; REVIEW\.md rules are for code reviews/);
   assert.equal(arch.desc.reviewRules, undefined);
   await assert.rejects(fs.access(path.join(arch.runDir, 'review-rules.md')));
   const both = await launch('run-both', 'Profile: Architecture + Code. Target: x\n');
@@ -645,10 +645,10 @@ test('a malformed seats file or a missing actor is refused before run.json is wr
 
 test('a host value outside claude-code and codex is refused, and host-only flags need --host', async (t) => {
   const h = await harness(t);
-  const bad = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--host', 'gemini', '--cd', h.target, '--run-dir', h.run, '--seats', h.seatsFile], { encoding: 'utf8' });
+  const bad = spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--host', 'gemini', '--cd', h.target, '--run-dir', h.run, '--seats', h.seatsFile], { encoding: 'utf8' });
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /--host must be one of claude-code, codex/);
-  const stray = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--cd', h.target, '--run-dir', h.run], { encoding: 'utf8' });
+  const stray = spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--cd', h.target, '--run-dir', h.run], { encoding: 'utf8' });
   assert.equal(stray.status, 2);
   assert.match(stray.stderr, /only accepted with --host/);
 });
@@ -658,7 +658,7 @@ test('a skill folder without the dispatcher the seats need is refused with the f
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const scripts = path.join(root, 'cross-review', 'scripts');
   await fs.mkdir(scripts, { recursive: true });
-  for (const name of ['preflight.mjs', 'env-filter.mjs', 'snapshot-utils.mjs', 'spawn-utils.mjs', 'run-descriptor.mjs', 'provider-catalog.mjs', 'review-config.mjs', 'host-support.mjs', 'path-utils.mjs', 'native-agent.mjs', 'rollout-utils.mjs']) {
+  for (const name of ['ready.mjs', 'env-filter.mjs', 'snapshot-utils.mjs', 'spawn-utils.mjs', 'run-descriptor.mjs', 'provider-catalog.mjs', 'review-config.mjs', 'host-support.mjs', 'path-utils.mjs', 'native-agent.mjs', 'rollout-utils.mjs']) {
     await fs.copyFile(path.join(SCRIPTS, name), path.join(scripts, name));
   }
   const h = await harness(t, { scriptsDir: scripts, seatB: CROSS_SEAT_B });
@@ -706,7 +706,7 @@ async function acceptSample(t, sample, label) {
   assert.deepEqual(Object.keys(desc.flags).sort(), ['auditDepth', 'falsification', 'foldsCase', 'mode', 'timeoutS']);
 }
 
-test('every json sample in references/hosts/claude-code.md parses and passes the validation preflight --host uses [slow]', async (t) => {
+test('every json sample in references/hosts/claude-code.md parses and passes the validation ready.mjs --host uses [slow]', async (t) => {
   const text = await fs.readFile(path.join(SCRIPTS, '..', 'references', 'hosts', 'claude-code.md'), 'utf8');
   const samples = [...text.matchAll(/^```json\r?\n([\s\S]*?)^```/gm)].map((m) => JSON.parse(m[1]));
   assert.ok(samples.length >= 1, 'the host file holds at least one seats.json sample');
@@ -716,10 +716,10 @@ test('every json sample in references/hosts/claude-code.md parses and passes the
   }
 });
 
-test('the seats sample in preflight --help parses and passes the same validation [slow]', async (t) => {
-  const help = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--help'], { encoding: 'utf8' });
+test('the seats sample in ready.mjs --help parses and passes the same validation [slow]', async (t) => {
+  const help = spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--help'], { encoding: 'utf8' });
   // Round 4 F2: the help says what happens to a background process an --exec command leaves.
-  assert.match(help.stdout.replace(/\s+/g, ' '), /A command must not leave a detached background process .*on Windows preflight stops what it finds \(leftoversStopped in the result\) and warns/);
+  assert.match(help.stdout.replace(/\s+/g, ' '), /A command must not leave a detached background process .*on Windows ready check stops what it finds \(leftoversStopped in the result\) and warns/);
   assert.equal(help.status, 0);
   const lines = help.stdout.split('\n');
   const at = lines.findIndex((l) => /^\s*Example seats file:\s*$/.test(l));
@@ -797,7 +797,7 @@ test('support per actor: an unsupported route is refused with no override, a tri
     const noFlag = h.launch(['--host', 'codex'], { seatsPath: trialSeats });
     assert.equal(noFlag.status, 1, 'cross-review keeps a Claude seat A, so a Codex host has no route for it');
   }
-  const stray = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--allow-trial', '--cd', h.target], { encoding: 'utf8' });
+  const stray = spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--allow-trial', '--cd', h.target], { encoding: 'utf8' });
   assert.equal(stray.status, 2);
   assert.match(stray.stderr, /only accepted with --host/);
 });
@@ -811,11 +811,11 @@ test('pluginCopyDrift: a skill run from the plugin cache names the files that di
   for (const dir of [cached, market]) {
     await fs.mkdir(path.join(dir, 'scripts'), { recursive: true });
     await fs.writeFile(path.join(dir, 'SKILL.md'), '# skill\n');
-    await fs.writeFile(path.join(dir, 'scripts', 'preflight.mjs'), 'old\n');
+    await fs.writeFile(path.join(dir, 'scripts', 'ready.mjs'), 'old\n');
   }
   assert.deepEqual(await pluginCopyDrift(cached), []);
-  await fs.writeFile(path.join(market, 'scripts', 'preflight.mjs'), 'new\n');
-  assert.deepEqual(await pluginCopyDrift(cached), ['scripts/preflight.mjs']);
+  await fs.writeFile(path.join(market, 'scripts', 'ready.mjs'), 'new\n');
+  assert.deepEqual(await pluginCopyDrift(cached), ['scripts/ready.mjs']);
   // Linux round F1: a references/ change and a script only the marketplace copy has are differences too; tests are not.
   await fs.mkdir(path.join(market, 'references'), { recursive: true });
   await fs.mkdir(path.join(cached, 'references'), { recursive: true });
@@ -824,7 +824,7 @@ test('pluginCopyDrift: a skill run from the plugin cache names the files that di
   await fs.writeFile(path.join(market, 'scripts', 'new-helper.mjs'), 'export {};\n');
   await fs.mkdir(path.join(market, 'scripts', 'tests'), { recursive: true });
   await fs.writeFile(path.join(market, 'scripts', 'tests', 'x.test.mjs'), 'test\n');
-  assert.deepEqual(await pluginCopyDrift(cached), ['references/phase-1.md', 'scripts/new-helper.mjs', 'scripts/preflight.mjs']);
+  assert.deepEqual(await pluginCopyDrift(cached), ['references/phase-1.md', 'scripts/new-helper.mjs', 'scripts/ready.mjs']);
   assert.deepEqual(await pluginCopyDrift(market), [], 'not a cache path');
 });
 
@@ -959,7 +959,7 @@ test('Linux round F4/F6 and round 9: a packet path is a backticked item whole or
     assert.deepEqual((await reachOf(`Evidence: ${patch.slice(2)}`)).outside.map((p) => path.resolve(p)), [path.resolve(patch.slice(2))]);
   }
   // Endpoints: URLs, IPv4, [IPv6] and localhost only, in packet order; bare dotted names and code locations are never guessed at.
-  assert.deepEqual(packetPorts('see review-run.mjs:688, a.patch:40, preflight-host.test.mjs:404, v1.2.3.4:55, x.jsn:12, build.zig:40, Utils.pm:40\nLive: https://127.0.0.1:8444/api, http://array01.corp.local:8443/x, 10.0.0.5:22, localhost:9443'),
+  assert.deepEqual(packetPorts('see review-run.mjs:688, a.patch:40, ready-host.test.mjs:404, v1.2.3.4:55, x.jsn:12, build.zig:40, Utils.pm:40\nLive: https://127.0.0.1:8444/api, http://array01.corp.local:8443/x, 10.0.0.5:22, localhost:9443'),
     ['127.0.0.1:8444', 'array01.corp.local:8443', '10.0.0.5:22', 'localhost:9443']);
   assert.deepEqual(packetPorts('Array: array02.corp.local:8443 and host.docker.internal:8080; https://[::1]:8443/ and https://admin:admin@10.0.0.6:9440/x and [fe80::1]:22'),
     ['[::1]:8443', '10.0.0.6:9440', '[fe80::1]:22']);
@@ -968,7 +968,7 @@ test('Linux round F4/F6 and round 9: a packet path is a backticked item whole or
     ['db.example.pl:5432', 'api.acme.rs:8443', 'mirror.example.sh:8080', 'shop.example.zip:8443']);
 });
 
-test('macOS round: the host preflight warns about a P<n> label in the task packet, and not about H<n>, AC-<n> or a declared checklist', async (t) => {
+test('macOS round: the host ready check warns about a P<n> label in the task packet, and not about H<n>, AC-<n> or a declared checklist', async (t) => {
   const h = await harness(t);
   await fs.mkdir(h.run, { recursive: true });
   await fs.writeFile(path.join(h.run, 'task-packet.md'), ['- [H1] a hypothesis', '- [AC-2] a criterion', '- [H-P1] a POSIX hypothesis', 'Check P3: the leftover test', ''].join('\n'));
@@ -992,7 +992,7 @@ test('macOS round: the host preflight warns about a P<n> label in the task packe
   assert.match(await fresh('run-letters', '- [H1] see item A2 and option X3\n'), /task packet line "- \[H1\] see item A2 and option X3" holds a label like P1 or A2/);
 });
 
-test('host preflight --probe-reach: refused without --yes-paid; with it, one codex exec records each item and warns on a FAIL', async (t) => {
+test('host ready.mjs --probe-reach: refused without --yes-paid; with it, one codex exec records each item and warns on a FAIL', async (t) => {
   const h = await harness(t, CODEX_SEATS);
   const outsideFile = path.join(h.dir, 'evidence.txt');
   await fs.writeFile(outsideFile, 'x\n');
@@ -1031,7 +1031,7 @@ test('host preflight --probe-reach: refused without --yes-paid; with it, one cod
   assert.match(await fs.readFile(path.join(h.bin, 'exec-prompt.log'), 'utf8'), /Get-Content -TotalCount 1 .*no \.NET method calls/);
   // Linux round F5/F6: code locations are not probed as endpoints, and what the cap leaves out is recorded and printed.
   await fs.writeFile(path.join(h.run, 'task-packet.md'), ['See review-run.mjs:688 and build-report.mjs:744.', ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((n) => `API ${n}: http://127.0.0.1:${9000 + n}/`)].join('\n'));
-  const capped = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--host', 'claude-code', '--cd', h.target, '--run-dir', h.run, '--probe-reach', '--yes-paid', '--skip-codex-doctor'],
+  const capped = spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--host', 'claude-code', '--cd', h.target, '--run-dir', h.run, '--probe-reach', '--yes-paid', '--skip-codex-doctor'],
     { encoding: 'utf8', env: { ...process.env, PATH: `${h.bin}${path.delimiter}${process.env.PATH}` } });
   assert.equal(capped.status, 0, capped.stderr);
   assert.doesNotMatch(await fs.readFile(path.join(h.bin, 'exec-prompt.log'), 'utf8'), /NET [\w.-]+\.mjs:\d+/);
@@ -1040,7 +1040,7 @@ test('host preflight --probe-reach: refused without --yes-paid; with it, one cod
   assert.match(capped.stderr, /WARNING: 2 more item\(s\) the packet names were not probed .*NET 127\.0\.0\.1:9011, NET 127\.0\.0\.1:9012/);
   await fs.writeFile(path.join(h.run, 'task-packet.md'), `Evidence: \`${outsideFile}\`\nLive API: https://127.0.0.1:8444/\n`);
   // On the run that now exists, --probe-reach probes again without --seats; a probe that does not run says so once.
-  const failing = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--host', 'claude-code', '--cd', h.target, '--run-dir', h.run, '--probe-reach', '--yes-paid'],
+  const failing = spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--host', 'claude-code', '--cd', h.target, '--run-dir', h.run, '--probe-reach', '--yes-paid'],
     { encoding: 'utf8', env: { ...process.env, PATH: `${h.bin}${path.delimiter}${process.env.PATH}`, FAKE_EXEC_FAIL: '1' } });
   assert.equal(failing.status, 0, failing.stderr);
   assert.match(failing.stderr, /WARNING: the reach probe did not run \(ERROR: not logged in\)/);
@@ -1136,7 +1136,7 @@ test('codexSandboxFailure: only a failed sandbox row counts', () => {
   assert.equal(codexSandboxFailure(''), null);
 });
 
-test('host preflight: a Codex seat is refused when "codex doctor" shows a failed sandbox, and --skip-codex-doctor bypasses it [slow]', async (t) => {
+test('host ready check: a Codex seat is refused when "codex doctor" shows a failed sandbox, and --skip-codex-doctor bypasses it [slow]', async (t) => {
   const h = await harness(t, CODEX_SEATS);
   const script = path.join(h.bin, 'codex-doctor.mjs');
   await fs.writeFile(script, "if (process.argv.includes('mcp')) { process.stdout.write('[]'); process.exit(0); }\n" + "process.stdout.write('   \\u2717 sandbox      elevated Windows sandbox provisioning recorded a structured failure\\n');\n");
@@ -1156,7 +1156,7 @@ test('host preflight: a Codex seat is refused when "codex doctor" shows a failed
   assert.equal(JSON.parse(skipped.stdout).codexDoctor, 'skipped (--skip-codex-doctor)');
 });
 
-test('field feedback S2: host preflight runs the seat tools inside the Codex sandbox and records the one it cannot start; --skip-codex-doctor skips it [slow]', async (t) => {
+test('field feedback S2: host ready check runs the seat tools inside the Codex sandbox and records the one it cannot start; --skip-codex-doctor skips it [slow]', async (t) => {
   const fake = async (h) => {
     const script = path.join(h.bin, 'codex-tools.mjs');
     await fs.writeFile(script, "const a = process.argv.slice(2);\nif (a.includes('mcp')) { process.stdout.write('[]'); process.exit(0); }\n"
@@ -1181,7 +1181,7 @@ test('field feedback S2: host preflight runs the seat tools inside the Codex san
   await assert.rejects(fs.access(path.join(skipped.run, 'seat-tools.json')), 'field feedback S2: skipped with --skip-codex-doctor');
 });
 
-test('host preflight: a Codex CLI that rejects "mcp list --json" is refused before run.json, because every seat dispatch would refuse [slow]', async (t) => {
+test('host ready check: a Codex CLI that rejects "mcp list --json" is refused before run.json, because every seat dispatch would refuse [slow]', async (t) => {
   const h = await harness(t, CODEX_SEATS);
   const script = path.join(h.bin, 'codex-old.mjs');
   await fs.writeFile(script, "if (process.argv.includes('mcp')) { process.stderr.write(\"error: unrecognized subcommand 'mcp'\\n\"); process.exit(2); }\n");
@@ -1194,7 +1194,7 @@ test('host preflight: a Codex CLI that rejects "mcp list --json" is refused befo
   await assert.rejects(fs.access(path.join(h.run, 'run.json')));
 });
 
-test('host preflight: an MCP server name the dispatcher cannot turn off (a dotted name) is refused here, as every dispatch would be [slow]', async (t) => {
+test('host ready check: an MCP server name the dispatcher cannot turn off (a dotted name) is refused here, as every dispatch would be [slow]', async (t) => {
   const h = await harness(t, CODEX_SEATS);
   const script = path.join(h.bin, 'codex-dotted.mjs');
   await fs.writeFile(script, "if (process.argv.includes('mcp')) { process.stdout.write(JSON.stringify([{ name: 'docs.local', enabled: true }])); process.exit(0); }\n");
@@ -1241,7 +1241,7 @@ test('codexSandboxProbe: a stop signal kills the probe\'s codex, removes the pro
   assert.deepEqual((await fs.readdir(temp)).filter((n) => n.startsWith('codex-sandbox-probe-')), [], 'the probe folder is removed');
 });
 
-test('host preflight: a failed doctor sandbox row is not a refusal when a live read-only probe runs a command', async (t) => {
+test('host ready check: a failed doctor sandbox row is not a refusal when a live read-only probe runs a command', async (t) => {
   const h = await harness(t, CODEX_SEATS);
   const script = path.join(h.bin, 'codex-fake.mjs');
   const body = [
@@ -1261,7 +1261,7 @@ test('host preflight: a failed doctor sandbox row is not a refusal when a live r
   assert.match(JSON.parse(confirmed.stdout).codexDoctor, /live read-only probe ran a command/);
 });
 
-test('host preflight: a probe that passes after exec_command failures is reported as unstable with a warning, not refused [slow]', async (t) => {
+test('host ready check: a probe that passes after exec_command failures is reported as unstable with a warning, not refused [slow]', async (t) => {
   const h = await harness(t, CODEX_SEATS);
   const script = path.join(h.bin, 'codex-fake.mjs');
   const body = [
@@ -1285,7 +1285,7 @@ test('host preflight: a probe that passes after exec_command failures is reporte
   assert.match(r.stderr, /WARNING: the Codex sandbox is intermittent \(2 exec_command failure/);
 });
 
-test('host preflight: a missing task-packet.md in the run folder is a warning, not a refusal, and a present one is silent [slow]', async (t) => {
+test('host ready check: a missing task-packet.md in the run folder is a warning, not a refusal, and a present one is silent [slow]', async (t) => {
   const missing = await harness(t);
   const first = missing.launch();
   assert.equal(first.status, 0, first.stderr);
@@ -1298,7 +1298,7 @@ test('host preflight: a missing task-packet.md in the run folder is a warning, n
   assert.doesNotMatch(second.stderr, /task-packet\.md not found/);
 });
 
-// The fake answers "codex --version" and "codex mcp list --json" (preflight's free checks, no server); the body handles every
+// The fake answers "codex --version" and "codex mcp list --json" (ready check's free checks, no server); the body handles every
 // other call.
 async function codexShim(h, body) {
   const script = path.join(h.bin, 'codex-fake.mjs');
@@ -1310,7 +1310,7 @@ async function codexShim(h, body) {
     : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
 }
 
-test('host preflight: a Codex CLI seat with no codex on PATH is refused before run.json is written', async (t) => {
+test('host ready check: a Codex CLI seat with no codex on PATH is refused before run.json is written', async (t) => {
   const h = await harness(t, CODEX_SEATS);
   await fs.rm(path.join(h.bin, process.platform === 'win32' ? 'codex.cmd' : 'codex'));
   const r = h.launch();
@@ -1319,7 +1319,7 @@ test('host preflight: a Codex CLI seat with no codex on PATH is refused before r
   await assert.rejects(fs.access(path.join(h.run, 'run.json')));
 });
 
-test('host preflight: a codex doctor that exits non-zero or prints nothing is reported as skipped, never as a healthy sandbox [slow]', async (t) => {
+test('host ready check: a codex doctor that exits non-zero or prints nothing is reported as skipped, never as a healthy sandbox [slow]', async (t) => {
   const failing = await harness(t, CODEX_SEATS);
   await codexShim(failing, ["process.stderr.write('unrecognized subcommand doctor\\n');", 'process.exit(2);']);
   const a = failing.launch();
@@ -1335,7 +1335,7 @@ test('host preflight: a codex doctor that exits non-zero or prints nothing is re
 // The real "codex doctor --summary --no-color" output (codex-cli 0.162.1, Windows) that exits 1, local paths removed.
 const DOCTOR_FAILED = fileURLToPath(new URL('./fixtures/codex-doctor/sandbox-failed-summary.txt', import.meta.url));
 
-test('host preflight: the real doctor output with a failed sandbox row and exit 1 is a failure, not "skipped"; the live probe still overrides it [slow]', async (t) => {
+test('host ready check: the real doctor output with a failed sandbox row and exit 1 is a failure, not "skipped"; the live probe still overrides it [slow]', async (t) => {
   const doctor = `if (argv[0] === 'doctor') { process.stdout.write(fs.readFileSync(${JSON.stringify(DOCTOR_FAILED)}, 'utf8')); process.exit(1); }`;
   const failed = await harness(t, CODEX_SEATS);
   await codexShim(failed, ["import fs from 'node:fs';", 'const argv = process.argv.slice(2);', doctor]);
@@ -1363,7 +1363,7 @@ const gitInit = (dir) => {
 };
 const IN_REPO = /is inside the git repository that holds --cd and is not git-ignored[^]*outside the repository, or in a folder the repository ignores/;
 
-test('host preflight: with a Claude CLI seat, a run folder inside the target\'s repository and not ignored is refused before any call [slow]', async (t) => {
+test('host ready check: with a Claude CLI seat, a run folder inside the target\'s repository and not ignored is refused before any call [slow]', async (t) => {
   // Run folder beside the target in one repository.
   const beside = await harness(t);
   gitInit(beside.dir);
@@ -1388,7 +1388,7 @@ test('host preflight: with a Claude CLI seat, a run folder inside the target\'s 
 
 const IN_TARGET = /is inside the target --cd [^]*count the run's own files as target writes[^]*outside the target; nothing was run/;
 
-test('host preflight: a --cd inside a folder its repository git-ignores is refused (its snapshot hash would never change)', async (t) => {
+test('host ready check: a --cd inside a folder its repository git-ignores is refused (its snapshot hash would never change)', async (t) => {
   // Ignored before the first commit, so git neither tracks nor lists any file of the target.
   const h = await harness(t);
   await fs.writeFile(path.join(h.dir, '.gitignore'), 'target/' + String.fromCharCode(10));
@@ -1398,7 +1398,7 @@ test('host preflight: a --cd inside a folder its repository git-ignores is refus
   assert.match(r.stderr, /is in a folder its git repository ignores[^]*nothing was run/);
 });
 
-test('host preflight: a run folder inside the target is refused for every seat type, also in a git-ignored folder', async (t) => {
+test('host ready check: a run folder inside the target is refused for every seat type, also in a git-ignored folder', async (t) => {
   const h = await harness(t, { seatA: { transport: 'native' }, seatB: SKILL === 'pair-review' ? { model: 'sonnet', transport: 'native' } : CROSS_SEAT_B });
   gitInit(h.target);
   await fs.writeFile(path.join(h.target, '.gitignore'), 'reviews/' + String.fromCharCode(10));
@@ -1409,7 +1409,7 @@ test('host preflight: a run folder inside the target is refused for every seat t
   await assert.rejects(fs.access(path.join(runDir, 'run.json')));
 });
 
-test('host preflight: a run folder outside the repository, in an ignored folder, or with only native and Codex seats is accepted [slow]', async (t) => {
+test('host ready check: a run folder outside the repository, in an ignored folder, or with only native and Codex seats is accepted [slow]', async (t) => {
   // Outside: only the target is a repository.
   const outside = await harness(t);
   gitInit(outside.target);
@@ -1430,7 +1430,7 @@ test('host preflight: a run folder outside the repository, in an ignored folder,
   assert.equal(n.status, 0, n.stderr);
 });
 
-test('host preflight: a run folder whose run.json alone is ignored ("*.json"), or that holds a listed file, is refused [slow]', async (t) => {
+test('host ready check: a run folder whose run.json alone is ignored ("*.json"), or that holds a listed file, is refused [slow]', async (t) => {
   // "*.json" ignores run.json but not the run's findings (.md) and briefs (.txt), which a CLI seat's snapshot would copy.
   const json = await harness(t);
   await fs.writeFile(path.join(json.dir, '.gitignore'), '*.json' + String.fromCharCode(10));
@@ -1455,7 +1455,7 @@ test('host preflight: a run folder whose run.json alone is ignored ("*.json"), o
   assert.equal(c.status, 0, c.stderr);
 });
 
-test('host preflight: a .gitignore that re-includes the seat-switch journal or the replaced/ archive is refused [slow]', async (t) => {
+test('host ready check: a .gitignore that re-includes the seat-switch journal or the replaced/ archive is refused [slow]', async (t) => {
   for (const reinclude of ['!run/seat-switches.json', '!run/replaced/']) {
     const h = await harness(t);
     await fs.writeFile(path.join(h.dir, '.gitignore'), ['run/*', reinclude, 'run-audit-input/', ''].join(String.fromCharCode(10)));
@@ -1465,7 +1465,7 @@ test('host preflight: a .gitignore that re-includes the seat-switch journal or t
     assert.match(r.stderr, IN_REPO, reinclude);
   }
 });
-test('host preflight: a tracked --cd whose repository ignores dot-files (".*") is accepted, not taken as an ignored folder', async (t) => {
+test('host ready check: a tracked --cd whose repository ignores dot-files (".*") is accepted, not taken as an ignored folder', async (t) => {
   const h = await harness(t, { seatA: { transport: 'native' }, seatB: SKILL === 'pair-review' ? { model: 'sonnet', transport: 'native' } : CROSS_SEAT_B });
   await fs.writeFile(path.join(h.target, '.gitignore'), ['.*', '!.gitignore', '*-probe', ''].join(String.fromCharCode(10)));
   gitInit(h.target);
@@ -1478,7 +1478,7 @@ test('host preflight: a tracked --cd whose repository ignores dot-files (".*") i
   assert.match(list.head, /^[0-9a-f]{40}$/);
 });
 
-test('host preflight: an unsupported route is refused before any paid probe runs', async (t) => {
+test('host ready check: an unsupported route is refused before any paid probe runs', async (t) => {
   const h = await harness(t, CODEX_SEATS);
   await codexShim(h, [
     "import fs from 'node:fs';",
@@ -1496,7 +1496,7 @@ test('host preflight: an unsupported route is refused before any paid probe runs
   assert.doesNotMatch(log, /^exec/m, 'the support table refused the run before the paid probe');
 });
 
-test('host preflight: --exec and --exec-in are refused with --host instead of being ignored', async (t) => {
+test('host ready check: --exec and --exec-in are refused with --host instead of being ignored', async (t) => {
   const h = await harness(t);
   const r = h.launch(['--exec-in', h.target, 'echo hi']);
   assert.equal(r.status, 2);
@@ -1517,7 +1517,7 @@ test('--host --repo records each extra repository and its snapshotHash in run.js
   assert.match(desc.extraRepos[0].snapshotHash, /^[0-9a-f]{64}$/);
 });
 
-test('host preflight: a repository whose .gitignore has CRLF line endings and a blank line (git then reports every folder path ignored) still refuses a run folder inside it, and still accepts an ignored one [slow]', async (t) => {
+test('host ready check: a repository whose .gitignore has CRLF line endings and a blank line (git then reports every folder path ignored) still refuses a run folder inside it, and still accepts an ignored one [slow]', async (t) => {
   const crlf = String.fromCharCode(13, 10);
   const refused = await harness(t);
   gitInit(refused.dir);
@@ -1534,13 +1534,13 @@ test('host preflight: a repository whose .gitignore has CRLF line endings and a 
 });
 
 test('round 4 F2: on Windows a background process an --exec command leaves running is stopped and named in the result', { skip: process.platform !== 'win32' }, async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'preflight leftover '));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ready check leftover '));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(path.join(dir, 'child.js'), "require('fs').writeFileSync(require('path').join(__dirname, 'pid.txt'), String(process.pid));\nsetTimeout(() => {}, 120000);\n");
   // The command waits until the child has written its pid (a fixed wait loses the race on a busy machine).
   await fs.writeFile(path.join(dir, 'wait.js'), "const f = require('path').join(__dirname, 'pid.txt'); const end = Date.now() + 60000;\n(function w() { if (!require('fs').existsSync(f) && Date.now() < end) setTimeout(w, 50); })();\n");
   const out = path.join(dir, 'pre.json');
-  const r = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--cd', dir, '--exec', `start "" /B "${process.execPath}" child.js & "${process.execPath}" wait.js`, '--out', out], { encoding: 'utf8', timeout: 120000 });
+  const r = spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--cd', dir, '--exec', `start "" /B "${process.execPath}" child.js & "${process.execPath}" wait.js`, '--out', out], { encoding: 'utf8', timeout: 120000 });
   assert.equal(r.status, 0, r.stderr);
   const pid = Number(await fs.readFile(path.join(dir, 'pid.txt'), 'utf8'));
   let alive = true;
@@ -1562,7 +1562,7 @@ test('round 4 F2: on Windows a background process an --exec command leaves runni
   for (const [extra, timedOut] of [[[], false], [['--timeout', '40'], true]]) {
     await fs.rm(path.join(dir, 'pid.txt'), { force: true });
     const tail = timedOut ? ' & ping -n 90 127.0.0.1 >NUL' : ' & exit 3';
-    const o = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--cd', dir, '--exec', `"${process.execPath}" launch.js${tail}`, '--out', out, ...extra], { encoding: 'utf8', timeout: 120000 });
+    const o = spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--cd', dir, '--exec', `"${process.execPath}" launch.js${tail}`, '--out', out, ...extra], { encoding: 'utf8', timeout: 120000 });
     assert.equal(o.status, 0, o.stderr);
     const orphan = Number(await fs.readFile(path.join(dir, 'pid.txt'), 'utf8'));
     const left = isAlive(orphan);
@@ -1581,17 +1581,17 @@ test('round 4 F2: on Windows a background process an --exec command leaves runni
 
 test('on Windows the job helper DLL is built once, replaced when it cannot load, and its path never reaches the command', { skip: process.platform !== 'win32' }, async (t) => {
   // A private cache folder keeps this test off the shared cached DLL.
-  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'preflight-jobdll-'));
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'ready-jobdll-'));
   t.after(() => fs.rm(temp, { recursive: true, force: true }));
-  await fs.writeFile(path.join(temp, 'envs.js'), "console.log(Object.keys(process.env).filter((k) => /^PREFLIGHT_EXEC_/i.test(k)).join(',') || 'none');\n");
+  await fs.writeFile(path.join(temp, 'envs.js'), "console.log(Object.keys(process.env).filter((k) => /^READY_EXEC_/i.test(k)).join(',') || 'none');\n");
   const out = path.join(temp, 'pre.json');
   const cache = path.join(temp, 'job-cache');
   const run = () => {
-    const r = spawnSync(process.execPath, [path.join(SCRIPTS, 'preflight.mjs'), '--cd', temp, '--exec', `"${process.execPath}" envs.js`, '--out', out], { encoding: 'utf8', timeout: 120000, env: { ...process.env, TEMP: temp, TMP: temp, REVIEW_JOB_CACHE_DIR: cache } });
+    const r = spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--cd', temp, '--exec', `"${process.execPath}" envs.js`, '--out', out], { encoding: 'utf8', timeout: 120000, env: { ...process.env, TEMP: temp, TMP: temp, REVIEW_JOB_CACHE_DIR: cache } });
     assert.equal(r.status, 0, r.stderr);
     return r;
   };
-  const dlls = async () => (await fs.readdir(cache)).filter((n) => /^review-preflight-job-.*\.dll/.test(n));
+  const dlls = async () => (await fs.readdir(cache)).filter((n) => /^review-ready-job-.*\.dll/.test(n));
   const first = run();
   assert.doesNotMatch(first.stderr, /could not run in a job object/);
   assert.equal(JSON.parse(await fs.readFile(out, 'utf8')).tier2.results[0].stdout.trim(), 'none');
@@ -1606,7 +1606,7 @@ test('on Windows the job helper DLL is built once, replaced when it cannot load,
   assert.deepEqual(await dlls(), built, 'the DLL was built again');
 });
 
-test('field run: the host preflight warns when the task packet names the run folder, before phase1 --start refuses it', async (t) => {
+test('field run: the host ready check warns when the task packet names the run folder, before phase1 --start refuses it', async (t) => {
   const h = await harness(t);
   await fs.mkdir(path.join(h.run, 'evidence'), { recursive: true });
   await fs.writeFile(path.join(h.run, 'evidence', 'tier2.log'), 'ok\n');
@@ -1620,7 +1620,7 @@ test('field run: the host preflight warns when the task packet names the run fol
   assert.doesNotMatch(h.launch([], { runDir: clean }).stderr, /names this run folder/);
 });
 
-test('field run: the host preflight warns about a change over 8,000 tracked lines, and not about a small one or a plain folder', async (t) => {
+test('field run: the host ready check warns about a change over 8,000 tracked lines, and not about a small one or a plain folder', async (t) => {
   const h = await harness(t);
   const git = (...a) => {
     const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', ...a], { cwd: h.target, encoding: 'utf8' });
@@ -1646,7 +1646,7 @@ test('field run: --keep-target-copy writes <run-dir>-target-copy and target-copy
   t.after(() => fs.rm(`${h.run}-target-copy`, { recursive: true, force: true }));
   const r = h.launch(['--keep-target-copy']);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stderr, /preflight: kept a copy of the target as reviewed: .*-target-copy \(1 file\(s\), 8 byte\(s\), each checked against its source\)/);
+  assert.match(r.stderr, /ready: kept a copy of the target as reviewed: .*-target-copy \(1 file\(s\), 8 byte\(s\), each checked against its source\)/);
   assert.equal(await fs.readFile(path.join(`${h.run}-target-copy`, 'file.txt'), 'utf8'), 'content\n');
   const record = JSON.parse(await fs.readFile(path.join(h.run, 'target-copy.json'), 'utf8'));
   assert.deepEqual([record.copied, record.files, record.verified], [true, 1, true]);

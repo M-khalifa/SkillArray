@@ -1,4 +1,4 @@
-// Shared child-process environment filtering for the dispatchers and preflight. Base OS environment a child process needs to function at all --
+// Shared child-process environment filtering for the dispatchers and ready check. Base OS environment a child process needs to function at all --
 // not specific to either CLI's own auth. The threat this filter addresses is
 // the REVIEWED REPOSITORY's own code (running inside a review CLI's
 // sandbox, or via command execution the sandbox allows) reading unrelated

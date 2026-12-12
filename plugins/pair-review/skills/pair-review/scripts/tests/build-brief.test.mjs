@@ -167,7 +167,7 @@ test('build auditor: refuses when the task packet names the run directory in any
   const audit = await tmp(t);
   const packet = path.join(audit, 'task-packet.md');
   await fs.writeFile(path.join(audit, 'X-findings.md'), 'x');
-  const fwd = path.join(run, 'preflight.json.logs').split(path.sep).join('/');
+  const fwd = path.join(run, 'ready.json.logs').split(path.sep).join('/');
   await fs.writeFile(packet, `Pre-flight logs: ${fwd.toUpperCase()}\n`);
   const { foldsCase } = await import('../build-brief.mjs');
   const attempt = build({ mode: 'auditor', packet, auditDir: audit, targetDir: audit, runDir: run, out: path.join(await tmp(t), 'a.txt') });
@@ -281,7 +281,7 @@ test('build auditor: a sibling folder named "<run-dir>-evidence2" is not the run
   await fs.writeFile(path.join(audit, 'X-findings.md'), 'x');
   const packet = path.join(audit, 'task-packet.md');
   const base = { mode: 'auditor', packet, auditDir: audit, targetDir: audit, runDir: run };
-  await fs.writeFile(packet, `Logs: ${run}-evidence2${path.sep}preflight.json\n`);
+  await fs.writeFile(packet, `Logs: ${run}-evidence2${path.sep}ready.json\n`);
   const brief = path.join(audit, 'auditor-brief.txt');
   const text = await build({ ...base, out: brief });
   assert.doesNotMatch(text, /auditor-brief\.txt/, 'the brief does not list itself as an input file');
@@ -307,12 +307,12 @@ test('build auditor: a JSON-escaped run-dir path (doubled backslashes) is refuse
   const escaped = JSON.stringify(path.join(run, 'phase1', 'A-findings.md'));
   await fs.writeFile(packet, `"log": ${escaped}\n`);
   if (path.sep === '\\') await assert.rejects(build(base), /task packet .*names the run directory/, 'doubled backslashes');
-  await fs.writeFile(packet, `Evidence: ${run}-evidence${path.sep}preflight.json\n`);
+  await fs.writeFile(packet, `Evidence: ${run}-evidence${path.sep}ready.json\n`);
   const text = await build(base);
   assert.match(text, /already reproduced below; open those two files only if a section you need is missing/);
   await fs.mkdir(`${run} 2`);
   for (const mention of [
-    `Evidence: ${run} 2${path.sep}preflight.json`,
+    `Evidence: ${run} 2${path.sep}ready.json`,
     `Sibling folder: ${run} 2`,
     `The run dir ${run} is private${path.sep}x`,
     `Walks back: ${run} 2${path.sep}..${path.sep}run${path.sep}phase1${path.sep}A-findings.md`,
@@ -458,10 +458,10 @@ test('build auditor: a task packet that names the run directory through a link i
   await fs.writeFile(path.join(audit, 'X-findings.md'), 'x');
   const base = { mode: 'auditor', packet, auditDir: audit, targetDir: audit, runDir: run, out: path.join(outDir, 'a.txt') };
   // --run-dir is the real path, the packet says it through the link (/tmp/x for /private/tmp/x on macOS)
-  await fs.writeFile(packet, `Logs: ${path.join(linked, 'preflight.json.logs')}\n`);
+  await fs.writeFile(packet, `Logs: ${path.join(linked, 'ready.json.logs')}\n`);
   await assert.rejects(build(base), /task packet .*names the run directory .*resolves into it/);
   // --run-dir is the link, the packet says the real path
-  await fs.writeFile(packet, `Logs: ${path.join(run, 'preflight.json.logs')}\n`);
+  await fs.writeFile(packet, `Logs: ${path.join(run, 'ready.json.logs')}\n`);
   await assert.rejects(build({ ...base, runDir: linked }), /task packet .*names the run directory/);
   // a path elsewhere, and prose that merely contains a slash, are fine
   await fs.writeFile(packet, `Logs: ${path.join(audit, 'logs')}\nSee and/or the docs.\n`);
@@ -483,7 +483,7 @@ test('Mac round 4 F8: a packet citing the run folder as ~/... or ../... (from th
   const packet = path.join(audit, 'task-packet.md');
   const auditor = { mode: 'auditor', packet, auditDir: audit, targetDir: target, runDir: run, out: path.join(outDir, 'a.txt') };
   const phase1 = { mode: 'phase1', packet, seat: 'A', targetDir: target, runDir: run, out: path.join(outDir, 'p.txt'), outputPath: null, channel: 'final-message' };
-  for (const cite of ['~/reviews/run1/phase1/B-findings.md', '../reviews/run1/preflight.json.logs']) {
+  for (const cite of ['~/reviews/run1/phase1/B-findings.md', '../reviews/run1/ready.json.logs']) {
     await fs.writeFile(packet, `Pre-flight log: ${cite}\n`);
     await assert.rejects(build(auditor), /task packet .*names the run directory .*resolves into it/, `auditor ${cite}`);
     await assert.rejects(build(phase1), /task packet .*names the run directory .*resolves into it/, `phase1 ${cite}`);
@@ -493,7 +493,7 @@ test('Mac round 4 F8: a packet citing the run folder as ~/... or ../... (from th
   // Closing round 4 F8: a relative path that starts with a folder name and walks up through "..". Linux round linux-r1
   // F2: the reader's working folder written as $PWD, ${PWD} or /proc/self/cwd, and a named user's home.
   const me = os.userInfo().username;
-  for (const cite of ['docs/../../reviews/run1/preflight.json.logs', 'src\\a\\..\\..\\..\\reviews\\run1\\since.diff', '(docs/x/../../../reviews/run1/phase1)', '$PWD/../reviews/run1/phase1/B-findings.md', '${PWD}/../reviews/run1/since.diff', '/proc/self/cwd/../reviews/run1/phase1', '/proc/thread-self/cwd/../reviews/run1/x.md', `~${me}/reviews/run1/phase1/B-findings.md`]) {
+  for (const cite of ['docs/../../reviews/run1/ready.json.logs', 'src\\a\\..\\..\\..\\reviews\\run1\\since.diff', '(docs/x/../../../reviews/run1/phase1)', '$PWD/../reviews/run1/phase1/B-findings.md', '${PWD}/../reviews/run1/since.diff', '/proc/self/cwd/../reviews/run1/phase1', '/proc/thread-self/cwd/../reviews/run1/x.md', `~${me}/reviews/run1/phase1/B-findings.md`]) {
     await fs.writeFile(packet, `Pre-flight log: ${cite}\n`);
     await assert.rejects(build(auditor), /task packet .*names the run directory .*resolves into it/, `auditor ${cite}`);
     await assert.rejects(build(phase1), /task packet .*names the run directory .*resolves into it/, `phase1 ${cite}`);
@@ -513,7 +513,7 @@ test('Mac round 4 F8: a packet citing the run folder as ~/... or ../... (from th
   process.env.TMPDIR = home;
   process.env.TEMP = home;
   t.after(() => { for (const [k, v] of Object.entries(savedTemp)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
-  for (const cite of ['$HOME/reviews/run1/phase1/B-findings.md', '${TMPDIR}/reviews/run1/preflight.json.logs', '%TEMP%\\reviews\\run1\\since.diff', '$env:TEMP\\reviews\\run1\\since.diff']) {
+  for (const cite of ['$HOME/reviews/run1/phase1/B-findings.md', '${TMPDIR}/reviews/run1/ready.json.logs', '%TEMP%\\reviews\\run1\\since.diff', '$env:TEMP\\reviews\\run1\\since.diff']) {
     await fs.writeFile(packet, `Pre-flight log: ${cite}\n`);
     await assert.rejects(build(auditor), /task packet .*names the run directory .*resolves into it/, `auditor ${cite}`);
   }

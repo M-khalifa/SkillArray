@@ -67,7 +67,7 @@ Subagents may finish and later resume; do not require them to wait indefinitely
 for messages. A completed no-findings pass explicitly states scope and checks.
 An empty or missing result is not a no-findings verdict.
 
-Pre-flight evidence, repository freshness, replacing a stalled seat, a
+Ready-check evidence, repository freshness, replacing a stalled seat, a
 provider that becomes unavailable during Phase 1, shared heavy evidence, large
 targets and the Context Builder are orchestrator steps, in each skill's
 phase-1-independent-passes.md.
@@ -246,7 +246,7 @@ copies this section into briefs verbatim, never a paraphrase.
 - You are the only reviewer in this seat. Do not start sub-agents, other reviewers, or a
   second pass by another agent, and do not load a skill or plugin to do the review for you.
 - If a command cannot run in your environment (a missing interpreter, package or
-  service), do not keep trying other ways to run it: use the pre-flight logs the packet
+  service), do not keep trying other ways to run it: use the ready check logs the packet
   names as the executed evidence, and say once under `## Checks performed` what could
   not run.
 - The file's structure is checked mechanically: each claim under `## <your seat letter><n> ...`, then exactly
@@ -257,7 +257,7 @@ copies this section into briefs verbatim, never a paraphrase.
   to skip (out of scope, paid, no live system) is not blocked. `Blocked:` is only for a check one of your verdicts depends on:
   an optional side step that failed (git in another repository, importing a module to try it) is not blocked when your
   verdicts stand without it. Nor is a command whose result the packet already gives
-  (pre-flight result lines: cite them), a command your brief forbids (with no scratch folder, anything that writes a file),
+  (ready check result lines: cite them), a command your brief forbids (with no scratch folder, anything that writes a file),
   or a tool that failed when another way got the same result (a PowerShell search after `rg` failed): name each once
   in that section with what you used instead. Write no other text with "blocked:" in that section, and
   quote any other `Blocked:` text (from the target, a test, another file) inside a code fence (in a claim, inline code
@@ -338,7 +338,7 @@ qualifies exactly the same way. Say "repo-only review" in the task text to
 disable web verification entirely for a run — this is the ONLY gate that
 turns it off; there is no per-profile default and no separate opt-in phrase.
 
-**Repo first, web last.** Check the target and any pre-flight evidence before
+**Repo first, web last.** Check the target and any ready check evidence before
 reaching for a fetch. A claim the repo already settles never needs one.
 
 **Cap: 5 fetches per seat per phase**, unless the task packet states another

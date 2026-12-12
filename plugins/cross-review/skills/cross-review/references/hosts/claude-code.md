@@ -7,7 +7,7 @@ phase file.
 ## Recognise the host
 
 You are on `claude-code` when you have an agent-spawn tool and `SendMessage`. Pass
-`--host claude-code` to `preflight.mjs --host`; it writes `run.json` with the host and the
+`--host claude-code` to `ready.mjs --host`; it writes `run.json` with the host and the
 tools you matched (`--matched-tools`). `CLAUDECODE=1` in the environment is a hint only:
 Codex started from a Claude Code session inherits it.
 
@@ -19,14 +19,14 @@ Codex started from a Claude Code session inherits it.
 | Seat B | `codex-dispatch` | none |
 | Auditor, verifiers | same transport as seat A, on seat A's model | none |
 
-A Codex seat runs read-only and its brief names no scratch folder, so it writes no file and a test suite that needs temporary files fails there: run the target's tests in preflight Tier 2 (`--exec`, `--compact`) and cite those logs in the packet.
+A Codex seat runs read-only and its brief names no scratch folder, so it writes no file and a test suite that needs temporary files fails there: run the target's tests in ready check Tier 2 (`--exec`, `--compact`) and cite those logs in the packet.
 
 The transport is per run, never saved. `review-run.mjs` starts and waits for the CLI seats;
 you spawn the native ones with your agent tool and its brief path.
 
 ## The seats file
 
-`preflight.mjs --host claude-code --cd <target> --run-dir <run-dir> --seats seats.json` reads
+`ready.mjs --host claude-code --cd <target> --run-dir <run-dir> --seats seats.json` reads
 this file and writes `run.json`. A complete example: seat A on Claude (native), seat B on
 Codex (CLI), the auditor on Claude (native):
 
@@ -43,7 +43,7 @@ The model ids and the effort in the example are placeholders: use the models you
 `review-config.mjs show`) and set `effort` only if you chose one. Every actor needs `provider`,
 `runtime`, `model` and `transport` (`native` or `cli`). `effort`
 may be `null` or left out. `role`, `sessionId`, `resultPath`, `worktreePath` and `outputDir`
-are filled in by preflight; leave them out. For a CLI seat A or auditor set `"transport":
+are filled in by ready check; leave them out. For a CLI seat A or auditor set `"transport":
 "cli"`. `flags` may be left out, or hold any of
 `falsification`, `mode`, `timeoutS` (whole seconds; absent means 3600, which applies to every CLI seat, the
 auditor, every resume and every verifier; 0 means no limit; set a smaller bound such as 600 for a smoke test), `repoOnly` (`true` when the task packet says web verification is off: a CLI seat then gets no `--web`; `review-config seats --repo-only` sets it, and it cannot be added once run.json exists) and `checklists` (outside checklist names such as `TARGET`, passed as
@@ -155,7 +155,7 @@ the session has no effect). Tell the user; never change their environment yourse
 ## Auto mode
 
 In Claude Code's auto mode, the permission classifier has sometimes refused `review-run phase1 --start` (and once the host
-`preflight`) as data exfiltration, because the command sends target content to the Codex seat; it has also run fine. Run it directly. If it is refused, that is the
+`ready.mjs`) as data exfiltration, because the command sends target content to the Codex seat; it has also run fine. Run it directly. If it is refused, that is the
 review working as designed, not a fault. Do not reword the command to get past the check: ask the user to run it
 themselves by typing `! <the command>` in the prompt, then continue with `--wait`. The `!` must be in the first column, with no leading space, or the line arrives as chat text and does not run.
 

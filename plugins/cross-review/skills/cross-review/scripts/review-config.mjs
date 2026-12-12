@@ -190,7 +190,7 @@ export function resolveConfig(saved, skill, options = {}) {
 
 const NATIVE_RUNTIME_OF_HOST = { 'claude-code': 'claude', codex: 'codex' };
 
-// The seats file preflight --host reads, built from a resolved configuration: an actor whose runtime is the host's own
+// The seats file ready.mjs --host reads, built from a resolved configuration: an actor whose runtime is the host's own
 // is a native agent unless transport says cli; every other runtime runs through its CLI. The auditor repeats seat A unless --auditor names another model of the same provider.
 // --env ROLE=NAME,NAME, --env-mode ROLE=filtered|inherit and --use-api-key ROLE (each once per role) as run.json env settings.
 export function seatEnv(options = {}) {
@@ -309,7 +309,7 @@ async function main() {
   if (command === '--help') {
     process.stdout.write('review-config.mjs show|catalog|setup|resolve|seats|checklists|reset\n' +
       'checklists [--name NAME]: lists your own bug checklists (<config dir>/checklists/NAME.md, one "- item" per line, never in the repository), or prints one so its items can go into the task packet as hypotheses.\n' +
-      'seats: --host claude-code|codex [--transport native|cli] [--repo-only] [--falsification] [--auditor MODEL [--auditor-effort LEVEL]] [--env ROLE=NAME,NAME] [--env-mode ROLE=filtered|inherit] [--use-api-key ROLE] [--out FILE [--replace]] [--a MODEL --b MODEL --a-effort LEVEL --b-effort LEVEL --mode MODE, and the other resolve overrides, for this run only]: prints (or writes) the seats file preflight --host reads, built from the saved choices.\n' +
+      'seats: --host claude-code|codex [--transport native|cli] [--repo-only] [--falsification] [--auditor MODEL [--auditor-effort LEVEL]] [--env ROLE=NAME,NAME] [--env-mode ROLE=filtered|inherit] [--use-api-key ROLE] [--out FILE [--replace]] [--a MODEL --b MODEL --a-effort LEVEL --b-effort LEVEL --mode MODE, and the other resolve overrides, for this run only]: prints (or writes) the seats file ready.mjs --host reads, built from the saved choices.\n' +
       'setup/resolve: --a-provider PROVIDER --a-runtime RUNTIME --a MODEL [--a-effort LEVEL] (same for B) [--mode MODE]\n' +
       'setup saves; resolve overrides for one run without saving; reset removes only this skill config.\n');
     return;
@@ -359,7 +359,7 @@ async function main() {
     if (native.length > 0) process.stderr.write(`review-config: note: ${native.join(', ')} ${native.length === 1 ? 'runs as a native agent and also sees' : 'run as native agents and also see'} the host's own instructions and memory (told to treat them as unchecked context); use --transport cli where that matters\n`);
     if (options.out) {
       try {
-        // --replace: switching a seat's transport before preflight; run.json keeps its own copy, so a run already started is unchanged.
+        // --replace: switching a seat's transport before ready check; run.json keeps its own copy, so a run already started is unchanged.
         await fs.mkdir(path.dirname(path.resolve(options.out)), { recursive: true });
         await fs.writeFile(path.resolve(options.out), text, { flag: options.replace === true ? 'w' : 'wx' });
       } catch (err) {

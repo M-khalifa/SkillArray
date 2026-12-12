@@ -136,7 +136,7 @@ Built and tested (fake-dispatcher tests in both skills; live run from Claude Cod
 - `codex-dispatch.mjs` ships in pair-review (parity file) and writes `modelResolved` from the rollout.
 - `review-run.mjs`: a Codex auditor is dispatched through `codex-dispatch` (final message saved as
   `findings.audit.json`); `run-descriptor.mjs` `channelFor` returns final-message for a Codex auditor.
-- `preflight.mjs --host`: dispatchers are checked per runtime in use; the Claude CLI check runs only
+- `ready.mjs --host`: dispatchers are checked per runtime in use; the Claude CLI check runs only
   when an actor uses Claude.
 - Live proof, 2026-10-06, Claude Code host, two Codex seats (`gpt-5.6-luna`, `gpt-5.6-terra`) and a
   Codex auditor on a seeded off-by-one: both seats found it, both models recorded as resolved from the

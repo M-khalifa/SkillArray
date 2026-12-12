@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.5 - Unreleased
+
+- The setup check is now `ready.mjs` (messages say `ready:`); `preflight.mjs` still works for one release.
+
 ## 1.2.4 - 2026-12-11
 
 - New `review-run switch-seat` moves a seat to another model when its provider hits a limit; new `--limit-passed` tells a waiting run the limit is over.

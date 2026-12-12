@@ -1,5 +1,5 @@
 // Content-hash inventory of a plain directory, for targets that are not git repositories.
-// Gives preflight a snapshotHash and the dispatchers a touchedFiles list when git status cannot.
+// Gives ready check a snapshotHash and the dispatchers a touchedFiles list when git status cannot.
 import { createHash } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import path from 'node:path';

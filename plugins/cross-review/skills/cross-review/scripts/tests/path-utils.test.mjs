@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { gitConfigNoFsmonitor, comparablePath, copyEntry, decodeFileUrls, expandPathVars, expandWorkingFolderForms, probeFoldsCase, setFoldsCase, isInsidePath, realPath, entrySha256, entryKey, entryPath, gitNames, gitRepoFromProbe, linkSpellingOf, nameBytes, pathSpellingsOf, scrubDir, foldsCase, continuesName } from '../path-utils.mjs';
 import { buildClaudeArgs } from '../claude-dispatch.mjs';
 import { scanText } from '../blind-relabel.mjs';
-import { computeSnapshotHash, runTier1, runTier2, runWithTimeout } from '../preflight.mjs';
+import { computeSnapshotHash, runTier1, runTier2, runWithTimeout } from '../ready.mjs';
 import { setupIsolatedWorktree } from '../worktree-utils.mjs';
 import { diffInventories, hashInventory } from '../snapshot-utils.mjs';
 
@@ -98,7 +98,7 @@ test('gitRepoFromProbe: exit 0 is a repository unless git says "false", "not a g
     /\(exit 128\): fatal: detected dubious ownership/);
 });
 
-test('a repository git refuses to open (here a newer format version) fails preflight and the identity scan instead of being read as a plain folder [slow]', async (t) => {
+test('a repository git refuses to open (here a newer format version) fails ready check and the identity scan instead of being read as a plain folder [slow]', async (t) => {
   const repo = await repository(t);
   git(repo, 'config', 'core.repositoryformatversion', '99');
   await assert.rejects(computeSnapshotHash(repo).then(() => runTier1(repo)), /git cannot open the repository/);
@@ -285,7 +285,7 @@ test('worktree setup accepts a repository root given through a link [slow]', asy
   assert.equal(setup.ok, true, setup.reason);
 });
 
-test('preflight tier 1 lists a changed file with a non-ASCII name as written', async (t) => {
+test('ready check tier 1 lists a changed file with a non-ASCII name as written', async (t) => {
   const repo = await repository(t);
   await fs.writeFile(path.join(repo, 'café.txt'), 'x\n');
   git(repo, 'add', '.');
@@ -296,7 +296,7 @@ test('preflight tier 1 lists a changed file with a non-ASCII name as written', a
   assert.deepEqual([...tier1.changedFiles].sort(), ['café.txt', 'naïve.txt']);
 });
 
-test('preflight --exec: a stop signal to preflight kills the command and exits with 128 + n [slow]', { timeout: 30000 }, async () => {
+test('ready.mjs --exec: a stop signal to ready check kills the command and exits with 128 + n [slow]', { timeout: 30000 }, async () => {
   const proc = new EventEmitter();
   let exited;
   const done = new Promise((resolve) => { exited = resolve; });
@@ -309,7 +309,7 @@ test('preflight --exec: a stop signal to preflight kills the command and exits w
   assert.equal(proc.listenerCount('SIGINT'), 0, 'the handlers are removed once the command ended');
 });
 
-test('preflight --exec: a command that closes while a stop signal is being handled does not settle as finished', async () => {
+test('ready.mjs --exec: a command that closes while a stop signal is being handled does not settle as finished', async () => {
   const proc = new EventEmitter();
   const child = Object.assign(new EventEmitter(), { pid: 4194301, stdout: new EventEmitter(), stderr: new EventEmitter(), exitCode: null, signalCode: null });
   const exits = [];
@@ -321,7 +321,7 @@ test('preflight --exec: a command that closes while a stop signal is being handl
   assert.equal(result.interrupted, true, 'settled by the stop, not by the close');
 });
 
-test('macOS round: preflight --exec does not wait for output a process outside the group holds open, and reports a stopped group', async (t) => {
+test('macOS round: ready.mjs --exec does not wait for output a process outside the group holds open, and reports a stopped group', async (t) => {
   process.env.REVIEW_CLOSE_GRACE_MS = '200';
   t.after(() => { delete process.env.REVIEW_CLOSE_GRACE_MS; });
   const fake = () => {
@@ -365,7 +365,7 @@ test('macOS round: preflight --exec does not wait for output a process outside t
   }
 });
 
-test('preflight --exec: Ctrl-C pressed again during the kill is caught and ignored, so preflight still waits for the kill', async () => {
+test('ready.mjs --exec: Ctrl-C pressed again during the kill is caught and ignored, so ready check still waits for the kill', async () => {
   const proc = new EventEmitter();
   const child = Object.assign(new EventEmitter(), { pid: 4194301, stdout: new EventEmitter(), stderr: new EventEmitter(), exitCode: null, signalCode: null });
   const exits = [];
@@ -375,10 +375,10 @@ test('preflight --exec: Ctrl-C pressed again during the kill is caught and ignor
   proc.emit('SIGINT');
   await run;
   assert.deepEqual(exits, [130]);
-  assert.equal(proc.listenerCount('SIGINT'), 0, 'removed once preflight exits');
+  assert.equal(proc.listenerCount('SIGINT'), 0, 'removed once ready check exits');
 });
 
-test('preflight --exec: after a stop signal no further --exec command starts before preflight exits [slow]', { timeout: 30000 }, async (t) => {
+test('ready.mjs --exec: after a stop signal no further --exec command starts before ready check exits [slow]', { timeout: 30000 }, async (t) => {
   const cd = await fs.mkdtemp(path.join(os.tmpdir(), 'tier2-stop-'));
   t.after(() => fs.rm(cd, { recursive: true, force: true }));
   const proc = new EventEmitter();
@@ -521,7 +521,7 @@ test('Linux round linux-r1 F2 (linux-r2 F3: another process\'s /proc/<pid>/cwd i
   assert.equal(expandWorkingFolderForms('$PWD/../run ~root/x', null, { homeOf }), '$PWD/../run /root/x', 'no reader folder: the working-folder forms stay');
 });
 
-test('Linux round linux-r1 F3: the run folder\'s own file system decides letter case once preflight probed it', async (t) => {
+test('Linux round linux-r1 F3: the run folder\'s own file system decides letter case once ready check probed it', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'case-probe-'));
   t.after(async () => { setFoldsCase(null); await fs.rm(dir, { recursive: true, force: true }); });
   const folds = probeFoldsCase(path.join(dir, 'not', 'yet'));

@@ -11,7 +11,7 @@ import { hashWriteInventory, diffInventories, DEPENDENCIES_NOTE } from './snapsh
 import { setupIsolatedWorktree } from './worktree-utils.mjs';
 import { createDetachHandlers, retryDeadline, processStartToken } from './detach-utils.mjs';
 import { RunDescriptorError, readRunDescriptor } from './run-descriptor.mjs';
-import { snapshotMatches } from './preflight.mjs';
+import { snapshotMatches } from './ready.mjs';
 import { spawnCli, killTree as killTreeShared, completedRunRefusal, preserveEarlierResult, writeFinalMessage, answerGraceMs, atomicWriteJson } from './spawn-utils.mjs';
 import { runCli, installSignalForwarding as installSignalForwardingShared } from './cli-run.mjs';
 import { GIT_C_LOCALE, gitRepoFromProbe, isMainModule, pathSpellingsOf } from './path-utils.mjs';

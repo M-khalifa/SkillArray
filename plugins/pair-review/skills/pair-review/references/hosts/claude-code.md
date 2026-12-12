@@ -7,7 +7,7 @@ phase file.
 ## Recognise the host
 
 You are on `claude-code` when you have an agent-spawn tool and `SendMessage`. Pass
-`--host claude-code` to `preflight.mjs --host`; it writes `run.json` with the host and the
+`--host claude-code` to `ready.mjs --host`; it writes `run.json` with the host and the
 tools you matched (`--matched-tools`). `CLAUDECODE=1` in the environment is a hint only:
 Codex started from a Claude Code session inherits it.
 
@@ -24,7 +24,7 @@ you spawn the native ones with your agent tool and their brief paths.
 
 ## The seats file
 
-`preflight.mjs --host claude-code --cd <target> --run-dir <run-dir> --seats seats.json` reads
+`ready.mjs --host claude-code --cd <target> --run-dir <run-dir> --seats seats.json` reads
 this file and writes `run.json`. A complete example: two Claude seats on different models
 (native), the auditor on seat A's model:
 
@@ -41,7 +41,7 @@ The model ids and the effort in the example are placeholders: use the models you
 `review-config.mjs show`) and set `effort` only if you chose one. Every actor needs `provider`,
 `runtime`, `model` and `transport` (`native` or `cli`). `effort`
 may be `null` or left out. `role`, `sessionId`, `resultPath`, `worktreePath` and `outputDir`
-are filled in by preflight; leave them out. For CLI seats set `"transport": "cli"` on both
+are filled in by ready check; leave them out. For CLI seats set `"transport": "cli"` on both
 seats and the auditor. `flags` may be left out, or hold any of
 `falsification`, `mode` (`adversarial`, `collaborate` or `none`), `timeoutS` (whole seconds; absent means 3600, which applies to every CLI seat, the
 auditor, every resume and every verifier; 0 means no limit; set a smaller bound such as 600 for a smoke test), `repoOnly` (`true` when the task packet says web verification is off: a CLI seat then gets no `--web`; `review-config seats --repo-only` sets it, and it cannot be added once run.json exists) and `checklists` (outside checklist names such as `TARGET`, passed as
@@ -54,7 +54,7 @@ optional.
 Choose provider `openai`, runtime `codex` for both seats (`review-config.mjs` accepts a pair
 only when both seats share one vendor and the model ids differ). Everything runs through
 `codex-dispatch`, so every actor is `transport: cli` and `review-run.mjs` starts and waits for
-all of them; there is no native form. A Codex seat runs read-only and its brief names no scratch folder, so it writes no file and a test suite that needs temporary files fails there: run the target's tests in preflight Tier 2 (`--exec`, `--compact`) and cite those logs in the packet.
+all of them; there is no native form. A Codex seat runs read-only and its brief names no scratch folder, so it writes no file and a test suite that needs temporary files fails there: run the target's tests in ready check Tier 2 (`--exec`, `--compact`) and cite those logs in the packet.
 
 ```json
 {
@@ -78,7 +78,7 @@ your saved choices. Facts that differ from a Claude pair:
 - Verifiers (falsification) are the one actor `review-run` does not start: build each brief with
   `review-run verifier-brief` and start the verifier yourself with `codex-dispatch`, read-only, on
   the auditor's model (phase-3-scorecard.md, Audit steps c).
-- `preflight.mjs --host` skips the `claude -p --help` check when no actor runs on Claude.
+- `ready.mjs --host` skips the `claude -p --help` check when no actor runs on Claude.
 - Two models from one vendor share a training lineage, so expect fewer disagreements than in
   cross-review. The review reports what happened; it does not claim vendor diversity.
 

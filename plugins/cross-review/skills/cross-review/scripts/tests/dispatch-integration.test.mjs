@@ -932,7 +932,7 @@ test('dispatcher stamps deterministic timing fields on result.json, never leaves
 
 test('an argument error in any single-command script ends with the error line and never prints the full help', () => {
   const dir = path.dirname(fileURLToPath(new URL('../codex-dispatch.mjs', import.meta.url)));
-  for (const [script, prefix] of [['codex-dispatch.mjs', 'relay'], ['preflight.mjs', 'preflight.mjs']]) {
+  for (const [script, prefix] of [['codex-dispatch.mjs', 'relay'], ['ready.mjs', 'ready.mjs']]) {
     const r = spawnSync(process.execPath, [path.join(dir, script), '--bogus-flag'], { encoding: 'utf8', timeout: 30000 });
     assert.equal(r.status, 2, script);
     const lines = r.stderr.trimEnd().split('\n');

@@ -97,7 +97,7 @@ the owner before starting it.
 
 1. Pin the target: a public repository at a fixed commit, and a scope of about
    three components (the packet template's limit). Record the commit in the packet.
-2. Run a normal review with `preflight --host ... --keep-target-copy`, so the
+2. Run a normal review with `ready.mjs --host ... --keep-target-copy`, so the
    reviewed code stays available.
 3. Write a ground truth with no defects (`{"defects": []}`) and score the run:
    `node bench/score.mjs --findings <run>/phase3/findings.json --ground-truth <file>`.

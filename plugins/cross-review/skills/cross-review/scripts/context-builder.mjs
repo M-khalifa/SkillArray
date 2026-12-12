@@ -17,14 +17,14 @@
 // guess. This mirrors review-protocol.md's "a failed isolation attempt is
 // a failed pass, never a fallback to unsandboxed" principle.
 //
-// This script emits facts only, same discipline as preflight.mjs: no
+// This script emits facts only, same discipline as ready.mjs: no
 // interpretive text, no LLM call anywhere in this file.
 
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 
-import { runCapture, isGitRepo } from './preflight.mjs';
+import { runCapture, isGitRepo } from './ready.mjs';
 import { DIFF_PLAIN, GIT_PLAIN, isMainModule } from './path-utils.mjs';
 
 class RelayError extends Error {}
