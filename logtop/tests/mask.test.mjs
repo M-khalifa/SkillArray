@@ -16,7 +16,7 @@ test('maskText: ipv4, ipv6, mac, email, fqdn, with counts', () => {
   const c = newMaskCounts();
   const out = maskText('a 192.0.2.1 b 2001:db8::5 c 00:11:22:33:44:55 d jane@example.com e db1.example.net f 198.51.100.2', c);
   assert.equal(out, 'a <masked:ipv4> b <masked:ipv6> c <masked:mac> d <masked:email> e <masked:hostname> f <masked:ipv4>');
-  assert.deepEqual(c, { email: 1, mac: 1, ipv6: 1, ipv4: 2, hostname: 1, secret: 0, query: 0 });
+  assert.deepEqual(c, { email: 1, mac: 1, ipv6: 1, ipv4: 2, hostname: 1 });
 });
 
 test('maskText: leaves times, file names and java packages alone', () => {

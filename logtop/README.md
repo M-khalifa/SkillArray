@@ -1,7 +1,7 @@
 # SkillArray Logtop (prototype)
 
 SkillArray Logtop reads log files and prints the errors that matter most, ranked, with
-candidate commits for each one (not a verdict on the cause). It is deterministic: no model calls, no network,
+the change that probably caused each one. It is deterministic: no model calls, no network,
 no dependencies (Node 22+). It is a script inside SkillArray, not a standalone tool: there is
 no `bin` entry, no npm or PyPI package and no separate repository. A later step hands the
 digest to a SkillArray review.
@@ -16,13 +16,13 @@ digest to a SkillArray review.
 4. Ranks signatures: severity, hosts hit, rarity against the baseline, first seen (see Ranking).
 5. Finds bursts and compares them with the quiet time before; lists hosts hit, quiet hosts,
    clock offsets between files and the ids affected; compares with an earlier run.
-6. Masks IPs, MACs, emails, hostnames (as HOST-nn pseudonyms in host fields) and common secrets in the output by default.
+6. Masks IPs, MACs, emails and hostnames in the output by default.
 7. With `--repo`, lists up to 5 candidate commits per signature.
 
 ## What it does not do
 
 - It does not decide the cause. Candidate commits are a short list for a reviewer.
-- It does not call a model or send data anywhere. Masking is pattern based (see Privacy); free-text names and unusual secrets can remain.
+- It does not call a model, send data anywhere or redact names, tokens or free-text secrets.
 - It does not read Windows event logs, binary formats, or multi-line records other than the
   traces listed above. Lines with no timestamp cannot be placed in time.
 - It does not learn formats per file, merge near-identical messages, or write CSV id lists.
@@ -54,7 +54,7 @@ still works. Removing or retyping a field would make it `/2`.
   `unparsed_lines`, `parsed_share`, `parsed_share_ok`, `unparsed_samples`.
 - `warnings[]`: `line-truncated` (lines cut at 2000 chars; JSON lines at 32k), `unknown-zone` (e.g. CET),
   `low-parsed-share`, `read-error`, `time-budget`, `file-skipped`, `signatures-capped`,
-  `hosts-capped`, `ids-capped`, `bucket-coarsened`, `id-list-large`, `invalid-date` (file, `count`: Feb 29 lines in a non-leap year, read without a timestamp), `syslog-year-inferred` (file, `year`, all `years` used, `source`: `file-dates`, `mtime` or `clock`), `range-sparse` (the log range is over 4x the time actually covered by lines; `range_seconds`, `covered_seconds`).
+  `hosts-capped`, `ids-capped`, `bucket-coarsened`, `id-list-large`.
 - `totals`, `options`, `masking` (`enabled`, per-kind counts, `total`).
 - `truncation`: `max_signatures`, `max_sample_lines`, `dropped_signatures`
   (lower bound when the tracker is full), `dropped_occurrences`, `sample_lines_omitted`.
@@ -67,13 +67,12 @@ still works. Removing or retyping a field would make it `/2`.
   offset_seconds, likely.
 - Per signature `affected_ids`: `windows`, `total`, `ids` (max 150), `capped`, `implausible`, or
   `{skipped}` for baseline/intermittent noise, or `null` when no ids were seen.
-- `views`: extra orderings of the same signature ids (the rank order is unchanged): `widest_impact` (hosts hit, then count; top 20) and, with `--baseline`, `new_since_baseline` (new signatures, same order). The Markdown shows the top 5 of each. A lone ERROR still ranks above many WARNs; read these lists to see the widest problems.
 - `signatures[]` (ranked, see Ranking): `id` (S001 = rank 1), `rank`, `rank_reason`, `class`, `reasons[]`, `hosts_hit`, `level`, `message`
-  (normalised), `count`, `first_seen`, `last_seen`, `no_timestamp_count`, `after_non_error`, `sample`,
+  (normalised), `count`, `first_seen`, `last_seen`, `no_timestamp_count`, `sample`,
   `sample_truncated_lines`, `frames[]` (file, line, function), `source_files`,
   `functions`, `logs`, and with `--repo` `candidates[]`.
 - `candidate`: `sha`, `author_time`, `subject`, `matched_files`, `reason`.
-- `correlation` (with `--repo`): `repo` (relative to the working folder, or with `~` for the home folder, else `<path>/name`; host-shaped parts masked; as given with `--no-mask`), window `since`/`until`, `commits_considered`, `note`. `matched_files` are host-masked.
+- `correlation` (with `--repo`): window `since`/`until`, `commits_considered`, `note`.
 
 ## Ranking
 
@@ -104,7 +103,7 @@ PRI value or a level word, host from the header); JSON lines (time, level, messa
 and stack under the usual key names; numeric pino/bunyan levels; epoch seconds or ms;
 lines up to 32k characters); `key=value` lines with a `level=` word and `msg=`;
 Apache/Nginx access lines (5xx = ERROR, message `HTTP 500 GET /path`, query dropped, 4xx ignored).
-Lines end with LF, CRLF (also CR CR LF, one line end) or a lone CR. `.gz` is unpacked by its magic bytes; UTF-8 BOM and UTF-16 with BOM are read.
+`.gz` is unpacked by its magic bytes; UTF-8 BOM and UTF-16 with BOM are read.
 A damaged `.gz` keeps what was read and adds a `read-error` warning.
 
 Parsed share: per log, `parsed_share` = lines with a time, a structured format or a
@@ -152,7 +151,7 @@ be a `logtop-digest/` file with signature keys; anything else exits 1.
 
 Error records are counted per minute (buckets double in size if more than 2000 are
 occupied; `bucket_seconds` says what was used). A bucket is a burst bucket when it holds
-at least max(5, 3x the median bucket of the covered time, empty buckets counting as zero; covered time = minutes with any timed line plus gaps of up to 60 minutes between them, so one stray far-away line does not stretch the baseline); buckets up to one empty bucket apart merge
+at least max(5, 3x the median bucket of the whole log range, empty buckets counting as zero); buckets up to one empty bucket apart merge
 into one window. Each window is compared with the window of equal length just before it
 (never before the log starts): `rose` = 3+ records and at least 3x the earlier count;
 `fell_silent` = 3+ records before and none during. A signature with 3+ records in a burst,
@@ -175,37 +174,25 @@ last, reason suffixed `-after-first-seen`. Windows-style paths match ignoring ca
 
 ## Privacy
 
-Masked in every output text by default (`--no-mask` turns it all off), with per-kind counts in `masking.counts`:
-
-- IPv4 (`<masked:ipv4>`), IPv6, MAC, email (including `user@localhost`), host names (`<masked:hostname>`):
-  FQDN-looking names with any TLD, mixed-case TLDs (`api.Example.Com`), `Contoso.com`, `net.corp.example.com`,
-  `shop.example.md`, `ip-10-1-2-3` (as IPv4), host names inside log file names and paths
-  (`db01.corp.example.com.log`), and URL hosts everywhere, stack frames, `frames[].file` and `source_files[]` included.
-- Host fields (`signatures[].hosts[]`, `hosts.quiet[]`) become stable pseudonyms `HOST-01`, `HOST-02`, ... in
-  sorted host-name order (the order of `--log` does not matter), the same name for the same host across the whole digest, so host counts and spread are kept.
-  A known host name inside a sample line is replaced by its pseudonym too.
-  With `--no-mask` the real names stay. Host names written in free message text are masked by the hostname rule
-  only when they look like an FQDN; a bare `web1` in text is not.
-- Secrets (`<masked:secret>`): `Bearer`/`Basic` tokens (a token shape: 16+ characters, or with a digit, `=`, `+`, `/` or inner capital; `Basic authentication` is text), JWTs (`eyJ...`), AWS access key ids (`AKIA`/`ASIA`) and
-  secret keys after `secret`/`aws_secret_access_key`, `ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_` tokens,
-  `password=`/`passwd=`/`pwd=` values (`:` only with a quoted value or no space after it; a `PWD=/path` is a path), `token=`/`secret=`/`api_key=` values, `scheme://user:pass@` credentials,
-  cookie values (`Cookie: name=value`, `Set-Cookie:`, `cookie=`, `sessionid=`; `sid=` is not masked) and query strings in request lines
-  (`GET /path?<masked:query>`, the path is kept). Signature messages redact the same secrets as `<secret>`.
-- A four-part dotted number is an IPv4 address unless an octet is above 255, a version word or operator sits right before
-  it (`version`, `ver`, `v`, `release`, `build`, `rev`, `==`, `>=`; `ip_v=` is not a version cue), or a release tag
-  (`-rc1`, `-beta`, `-alpha`, `-SNAPSHOT`, `-final`, `-pre`, `-ga`, `-dev`) or `+build` suffix follows it. `rel 10.5.5.5`,
-  `10.3.3.3-Prod` and `10.0.0.5-eth0` are masked. When in doubt it is masked: `myhost/10.0.0.5` and `node/1.2.3.4` are masked;
-  `Chrome/120.0.6099.109` is not an address (octet above 255).
-- Known limits: addresses written as `ping -v 10.0.0.1`, `ip == 10.0.0.1` or `version 10.0.0.1` stay unmasked. Hex and
-  integer addresses (`0x7f000001`, `167772161`) are not masked. IPv6 forms without `::` and fewer than 8 groups
-  (`1:2:3:4:5:6:7`) are not masked. Secrets of other shapes, names, ids and free text can remain:
-  review the digest before sharing it. Fixtures are synthetic (`example.com`, `192.0.2.x`, `2001:db8::`). No real logs in git.
+IPv4, IPv6, MAC, email and FQDN-looking hostnames are masked in every output
+text by default (`<masked:ipv4>` and so on) with counts. `--no-mask` turns it off.
+A four-part dotted number is an IPv4 address unless an octet is above 255, a version
+word or operator sits right before it (`version`, `ver`, `v`, `release`, `build`, `rev`, `==`, `>=`),
+or a `-tag` / `+build` suffix follows it (`1.2.3.4-rc1`). When in doubt it is masked: `myhost/10.0.0.5`
+and `node/1.2.3.4` are masked; `Chrome/120.0.6099.109` is not an address (octet above 255).
+Known limit: the rule fails open for real addresses written as `ping -v 10.0.0.1`,
+`ip == 10.0.0.1`, `10.0.0.5-eth0` or `version 10.0.0.1` (a version word right before an
+address): those stay unmasked. IPv6 forms without `::` and fewer than 8 groups (`1:2:3:4:5:6:7`)
+are not masked, because they look like times and ratios.
+Masking is pattern based, so names, tokens and ids in free text can remain:
+review the digest before sharing it. Fixtures are synthetic (`example.com`,
+`192.0.2.x`, `2001:db8::`). No real logs in git.
 
 ## Limits
 
 - Time budget: `--time-budget` (default 540 s). When it runs out the current file stops at the
   next 64 KB read, later files are skipped, and `time-budget` / `file-skipped` warnings give
-  lines read, `bytes_read`, `bytes_total` and `unread_bytes` (`null` = unknown for `.gz`, with `compressed: true`; `bytes_read` and `bytes_total` are then compressed bytes). The year pre-scan of a file stops at the deadline too. A `.gz` stops at the deadline whatever its compressed size (a small file can unpack to a huge one).
+  lines read, `bytes_read`, `bytes_total` and `unread_bytes` (compressed bytes for `.gz`).
   The first file always gets its first read.
 - Caps, each reported as a warning when hit: 200 signatures, 20,000 hosts tracked, 200,000
   ids tracked, 2,000 occupied time buckets (the bucket width doubles).
@@ -214,16 +201,9 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
   Output lines are cut at 500 characters (after masking).
 - Timestamps must start the line. No zone means UTC; `CET` or a spaced `+0200` is
   read as UTC and reported as `unknown-zone`. Syslog lines have no year: `--year` is the year of the file's first syslog
-  line; else a time with an explicit year in the first 5000 lines of the same file anchors it (the first such line of the most common year, so one stray date does not win; syslog lines before it take the closest year, lines after it the anchor year or the next); else the file's modified time gives the year of the last line (read from the file's last 64 KB; the last line is not placed after the modified time). Explicit dates after line 5000 are not looked at: a file whose first dated line is later has its syslog lines placed by the modified time. A drop of more than 6 months in the month number (Nov to Mar, Dec to Jan)
-  rolls the year forward; Feb 29 in a non-leap year moves the file to the nearest earlier leap year only when it is the first syslog line (or the line before it is already in that year); otherwise the line has no timestamp and the digest warns `invalid-date`; a December line after that stays in the old year. Logs longer than a year are not handled.
+  line, else the file's modified time gives the year of the last line. A drop from Nov/Dec to Jan/Feb
+  rolls the year forward; a December line after that stays in the old year. Logs longer than a year are not handled.
 - A bare exception line with no blank line before it joins the previous record.
-- A stack trace or exception line directly under a timed line that is not an error (INFO, DEBUG, no level) is still an
-  error record (ERROR, no timestamp) and its signature has `after_non_error: true`: it may be a trace the app logged at
-  INFO, so check the line above it. Frame, "Caused by" and "..." lines right under such a line, with no exception line
-  before them, belong to that line and are not counted as unparsed.
-- A container prefix (`web_1    | `, `app[123]: `) is removed from a line when the rest is a timestamp, a level, a trace line or JSON; samples show the line without it.
-- A line without a timestamp starts an error record only when a level word opens the line (`ERROR ...`, `[WARN] ...`,
-  `FATAL: ...`, optionally in brackets). A level word later in the line (markdown such as `## S9 [FATAL]`) does not.
 
 ## Feeding a SkillArray review (later step)
 

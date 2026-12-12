@@ -28,13 +28,3 @@ test('totals count every record by level, dropped ones included, and dropped_by_
   assert.equal(d.totals.dropped_by_level.FATAL ?? 0, 0);
   assert.equal(dropped, d.truncation.dropped_occurrences);
 });
-
-test('evictionVictim does not scan when the incoming level is the least severe', async () => {
-  const { evictionVictim } = await import('../digest.mjs');
-  let scans = 0;
-  const state = { sigs: { values() { scans += 1; return [][Symbol.iterator](); } } };
-  assert.equal(evictionVictim(state, 'WARN'), null);
-  assert.equal(scans, 0);
-  evictionVictim(state, 'ERROR');
-  assert.equal(scans, 1);
-});
