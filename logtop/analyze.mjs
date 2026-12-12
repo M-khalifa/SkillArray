@@ -38,7 +38,8 @@ const PAIR_MIN_GAP_MS = 20 * 3600000;
 const PAIR_SIZE_RATIO = 1.5;
 const PAIR_DURATION_RATIO = 2;
 const BURST_SPIKE_FACTOR = 3;
-const COVER_MIN_RUNS = 4;
+const COVER_MIN_TICKS = 4;
+const COVER_MAX_TICK_GAP_MS = 6 * 3600000;
 const SPARSE_RANGE_FACTOR = 4;
 const SPARSE_MIN_EXTRA_BUCKETS = 60;
 const MAX_IDS_LISTED = 150;
@@ -115,17 +116,27 @@ function medianWithZeros(vals, total) {
 // Buckets that count as observed time: occupied ones plus empty ones in gaps no longer than the
 // log's own typical gap (x3, at least COVER_GAP_BUCKETS). A longer hole is not observed time: a lone
 // line a day after the rest does not make that day quiet.
-// With COVER_MIN_RUNS or more runs of activity, the typical gap between runs counts too, so the minutes inside one
-// dense incident do not make a log that writes every few hours look unobserved between its lines.
-function coveredBuckets(keys) {
+// Ticks: runs of activity one bucket long (a heartbeat, a lone line). When most runs are ticks, at least COVER_MIN_TICKS,
+// at most COVER_MAX_TICK_GAP_MS apart, their typical spacing counts as the log's gap, so the minutes inside one dense
+// incident do not make a log that writes every few hours look unobserved. Dense runs with nothing between them do not count.
+function tickGap(keys, ms) {
+  const runs = [];
+  for (const k of keys) {
+    const r = runs[runs.length - 1];
+    if (r && k - r.to <= BURST_GAP_BUCKETS) r.to = k;
+    else runs.push({ from: k, to: k });
+  }
+  const ticks = runs.filter((r) => r.from === r.to);
+  if (ticks.length < COVER_MIN_TICKS || ticks.length * 2 < runs.length) return 0;
+  const gap = median(ticks.slice(1).map((r, i) => r.from - ticks[i].from));
+  return gap * ms <= COVER_MAX_TICK_GAP_MS ? gap : 0;
+}
+
+function coveredBuckets(keys, ms) {
   if (keys.length === 0) return 0;
   const gaps = [];
-  const runGaps = [];
-  for (let i = 1; i < keys.length; i++) {
-    gaps.push(keys[i] - keys[i - 1]);
-    if (keys[i] - keys[i - 1] > BURST_GAP_BUCKETS) runGaps.push(keys[i] - keys[i - 1]);
-  }
-  const typical = runGaps.length + 1 >= COVER_MIN_RUNS ? Math.max(median(gaps), median(runGaps)) : median(gaps);
+  for (let i = 1; i < keys.length; i++) gaps.push(keys[i] - keys[i - 1]);
+  const typical = Math.max(median(gaps), tickGap(keys, ms));
   const limit = Math.max(COVER_GAP_BUCKETS + 1, COVER_GAP_FACTOR * typical);
   let total = 1;
   for (const gap of gaps) total += gap <= limit ? gap : 1;
@@ -379,7 +390,7 @@ function analyzeSignatures(sigs, scan) {
     totalHosts: scan.hostStats.size,
     valid: start !== null && end - start >= MIN_RANGE_BUCKETS * scan.buckets.ms,
   };
-  const covered = coveredBuckets([...scan.buckets.lines.keys()].sort((x, y) => x - y));
+  const covered = coveredBuckets([...scan.buckets.lines.keys()].sort((x, y) => x - y), scan.buckets.ms);
   ctx.covered = covered;
   scan.covered = covered;
   const totalBuckets = start === null ? 0 : Math.floor(range(scan) / scan.buckets.ms) + 1;

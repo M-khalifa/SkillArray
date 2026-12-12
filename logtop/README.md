@@ -160,8 +160,10 @@ Error records are counted per minute (buckets double in size if more than 2000 a
 occupied; `bucket_seconds` says what was used). A bucket is a burst bucket when it holds
 at least max(5, 3x the median bucket of the observed time, empty buckets counting as zero); buckets up to one empty bucket apart merge
 into one window. Observed time = minutes with any timed line plus the gaps between lines that are no longer than the log's own typical gap
-times 3 (at least 61 minutes). When the log has 4 or more runs of activity (lines with at most one empty minute between them), the typical gap
-between runs is used when it is longer, so a log that writes every few hours is observed between its lines even when one run is a dense incident.
+times 3 (at least 61 minutes). When most runs of activity (lines with at most one empty minute between them) are single minutes
+(a heartbeat or lone line), at least 4 of them at most 6 hours apart, their typical spacing is used when it is longer, so a log that
+writes every few hours is observed between its lines even when one run is a dense incident. Dense runs with nothing between them
+(short jobs at irregular times) do not extend observed time.
 A longer hole is not observed: one stray line a day after the rest does not make that day quiet.
 The nominal span (first to last line) can be far longer than the observed time (`range-sparse` warns).
 A window is reported as a burst only when: at least 30 minutes of observed quiet time remain outside the windows; the windows together are
