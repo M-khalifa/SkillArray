@@ -98,7 +98,7 @@ function coveredBuckets(keys) {
   let total = 1;
   for (let i = 1; i < keys.length; i++) {
     const gap = keys[i] - keys[i - 1];
-    total += gap <= COVER_GAP_BUCKETS + 1 ? gap : 1;
+    total += Math.min(gap, COVER_GAP_BUCKETS + 1);
   }
   return total;
 }
