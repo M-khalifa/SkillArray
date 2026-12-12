@@ -11,7 +11,6 @@
 - `--exec` warning in SKILL.md and SECURITY.md: it runs the target's own code with no OS sandbox.
 - A profile counts as Code only when a profile name is "code" (names split on `+`, `,`, `/`, `&`, "and"); "Infrastructure-as-code" no longer switches on the code-only steps.
 - New `logbook.mjs`: commit message, PR text, work-item comment and before/after table from a finished review run.
-- New SkillArray Logtop (`logtop/`): log digest that ranks error signatures and links them to commits.
 - New change-plan template (`references/change-plan-template.md`) for infrastructure change reviews.
 
 ## 1.2.4 - 2026-12-11
