@@ -67,6 +67,22 @@ test('F7/B6: two-field logfmt and lower-case levels after a time of day or a dot
   }
 });
 
+test('java.util.logging words are a level column only in upper case (config, fine are prose)', async () => {
+  const jul = await recs([`${T} CONFIG level=error applied`, `${T} FINE error path taken`]);
+  assert.equal(jul.totals.records, 0);
+  const prose = await recs([`${T} config load failed level=error`]);
+  assert.equal(prose.totals.records, 1);
+  assert.equal(prose.signatures[0].level, 'ERROR');
+});
+
+test('a short level code after a space-separated timestamp is a level, not a time zone name', async () => {
+  const d = await recs(['2026-03-01 10:00:10 ERR db write failed', '2026-03-01 10:00:11 WRN disk low', '2026-03-01 10:00:12 FTL out of memory']);
+  assert.equal(d.totals.records, 3);
+  assert.deepEqual(d.totals.occurrences_by_level, { ERROR: 1, WARN: 1, FATAL: 1 });
+  assert.ok(d.signatures.every((s) => s.first_seen !== null));
+  assert.ok(!d.warnings.some((w) => w.type === 'unknown-zone'), JSON.stringify(d.warnings));
+});
+
 test('error words on lines that are not records are counted and warned about', async () => {
   const d = await recs([
     `${T} INFO start`,

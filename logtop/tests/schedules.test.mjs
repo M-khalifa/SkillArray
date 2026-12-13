@@ -57,6 +57,15 @@ test('F8: one run half a period late does not change the period', async () => {
   assert.equal(p[0].period_seconds, 3600);
 });
 
+test('dense random incidents are not a schedule (fill must beat chance)', async () => {
+  let seed = 7;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const starts = new Set();
+  while (starts.size < 120) starts.add(Math.floor(rnd() * 2880));
+  const d = await digestOfText(log(2880, [...starts].sort((a, b) => a - b)), { year: 2026 });
+  assert.equal(scheduled(d).length, 0, JSON.stringify(scheduled(d)));
+});
+
 test('controls: a lone incident is a burst; an off-phase incident inside a schedule is a burst', async () => {
   const lone = await digestOfText(log(1440, [], [[810, 20, 'disk full on volume']]), { year: 2026 });
   assert.equal(lone.bursts.length, 1);

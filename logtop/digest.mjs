@@ -98,6 +98,9 @@ function parseArgs(argv) {
 
 const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
 const LEVEL_WORDS = new Set(['FATAL', 'CRITICAL', 'CRIT', 'SEVERE', 'ERROR', 'WARN', 'WARNING', 'INFO', 'DEBUG', 'TRACE', 'NOTICE']);
+// short level codes are never read as a time zone name after a timestamp (`10:00:10 ERR db failed`)
+const NOT_ZONE = new Set([...LEVEL_WORDS, 'ERR', 'ERRO', 'EROR', 'WRN', 'FTL', 'CRT', 'INF', 'DBG', 'DEBU', 'TRC', 'TRAC', 'VRB', 'FAIL',
+  'PANIC', 'EMERG', 'ALERT', 'FINE', 'FINER']);
 const ISO_RE = /^\s*[[(<]?\s*(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(Z|[+-]\d{2}(?::?\d{2})?)?(?!\d)/;
 const SYSLOG_RE = /^\s*(?:<\d+>)?([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})(?!\d)/;
 const APACHE_TS_RE = /^\[[A-Z][a-z]{2} ([A-Z][a-z]{2}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))? (\d{4})\]/;
@@ -149,7 +152,7 @@ function readIso(head) {
     } else if ((z = /^ ([+-]\d{4})(?!\d)/.exec(rest))) {
       unknownZone = z[1];
       end += z[0].length;
-    } else if ((z = /^ ([A-Z]{3,5})(?![A-Za-z])/.exec(rest)) && !LEVEL_WORDS.has(z[1])) {
+    } else if ((z = /^ ([A-Z]{3,5})(?![A-Za-z])/.exec(rest)) && !NOT_ZONE.has(z[1])) {
       unknownZone = z[1];
       end += z[0].length;
     }
@@ -309,6 +312,8 @@ const LEVEL_OF_WORD = { FATAL: 'FATAL', PANIC: 'FATAL', EMERG: 'FATAL', ALERT: '
   ERROR: 'ERROR', SEVERE: 'ERROR', ERR: 'ERROR', ERRO: 'ERROR', EROR: 'ERROR', FAIL: 'ERROR', WARN: 'WARN', WARNING: 'WARN', WRN: 'WARN' };
 const NON_ERROR_LEVELS = new Set(['INFO', 'INFORMATION', 'INF', 'DEBUG', 'DEBU', 'DBG', 'TRACE', 'TRAC', 'TRC', 'NOTICE', 'VERBOSE', 'VRB',
   'FINE', 'FINER', 'FINEST', 'CONFIG']);
+// java.util.logging levels that are also ordinary words: a level only in upper case
+const UPPER_ONLY_LEVELS = new Set(['FINE', 'FINER', 'FINEST', 'CONFIG']);
 const LEVEL_COLUMN_SCAN = 512;
 const MAX_CONTEXT_GROUPS = 12;
 
@@ -324,11 +329,12 @@ function levelColumn(rest, offset) {
     const start = close ? i + 1 : i;
     let end = start;
     while (end < s.length && /[A-Za-z]/.test(s[end])) end++;
-    const word = s.slice(start, end).toUpperCase();
+    const raw = s.slice(start, end);
+    const word = raw.toUpperCase();
     const after = s[end];
     const wordEnds = close ? after === close || after === ':' : after === undefined || ' \t:|,['.includes(after);
     if (word && wordEnds) {
-      if (NON_ERROR_LEVELS.has(word)) return { level: null };
+      if (NON_ERROR_LEVELS.has(word) && (raw === word || !UPPER_ONLY_LEVELS.has(word))) return { level: null };
       const level = LEVEL_OF_WORD[word];
       if (level && word !== 'FAIL') return { level, index: offset + (close ? start - 1 : start), length: end - start + (close ? 2 : 0), lead: true };
     }
