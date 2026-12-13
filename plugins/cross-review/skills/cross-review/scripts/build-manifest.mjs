@@ -363,6 +363,11 @@ async function collectFromRun(args) {
     await collectDir(role, path.join(runDir, 'phase1', role));
     await collectDir(role, path.join(runDir, 'phase2', role));
     for (const entry of (await readdir(phase3).catch(() => [])).filter((name) => name.startsWith(`redact-${role}`)).sort()) await collectDir(role, path.join(phase3, entry));
+    // A seat replaced by switch-seat keeps its dispatch folder under replaced/<n>-<role>/<role>; its unknown outcomes are listed, nothing else of it is a result.
+    for (const entry of (await readdir(path.join(runDir, 'replaced')).catch(() => [])).filter((name) => new RegExp(`^\\d+-${role}$`).test(name)).sort()) {
+      const dir = path.join(runDir, 'replaced', entry, role);
+      for (const name of (await readdir(dir).catch(() => [])).filter((n) => /^result(\.attempt-\d+)?\.json$/.test(n)).sort()) await noteUnknown(`${role} (replaced)`, path.join(dir, name));
+    }
   }
   await collectDir('auditor', path.join(path.dirname(runDir), `${path.basename(runDir)}-audit-dispatch`));
   for (const entry of (await readdir(phase3).catch(() => [])).filter((name) => /^verifier-\d+$/.test(name)).sort()) await collectDir(entry, path.join(phase3, entry));

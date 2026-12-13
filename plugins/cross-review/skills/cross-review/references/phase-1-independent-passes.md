@@ -357,7 +357,9 @@ OUTCOME (the call may have run and been charged): `--wait` stops, and `--redispa
 duplicate charge) resumes the failed session in the same worktree
 with a short continuation brief (`continue-brief.txt`), or dispatches the seat again as a new session
 when the failed call recorded no session id, and keeps the earlier `result.json` as
-`result.attempt-1.json` (then `-2`, ...), so nothing needs renaming by hand. A time-out, or a second
+`result.attempt-1.json` (then `-2`, ...), so nothing needs renaming by hand. Real Claude or Codex login
+or model errors usually arrive after a session or thread id, so they count as an UNKNOWN OUTCOME (the safe
+side) and need `--redispatch`; a usage limit after such an id does too, once its reset time has passed. A time-out, or a second
 failure of the same seat, stops the step instead; `--redispatch` starts it again. The user can turn the harness's stopping of background shells off
 for Claude Code (the Claude Code host file says how). Tell the user; never change their environment
 yourself. In the manifest, record the interruption in that reviewer's entry as

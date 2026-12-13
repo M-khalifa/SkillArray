@@ -548,3 +548,23 @@ test('D7 dispatchOutcome: no intent or a never-started CLI is never-sent, a refu
   assert.equal(preExecutionRejection('claude -p exited with code 1'), false);
   assert.equal(preExecutionRejection(undefined), false);
 });
+
+test('D7 F10: a record from before the dispatch field with a child pid, a cost or provider usage is unknown, not never-sent', async () => {
+  const { dispatchOutcome } = await import('../detach-utils.mjs');
+  assert.equal(dispatchOutcome({ status: 'running', workerPid: 1, childPid: 4242 }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'x', costUsd: 0.12 }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'x', usage: { source: 'provider', output_tokens: 3 } }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'x', usage: { source: 'unavailable' }, costUsd: null }), 'never-sent', 'no evidence the CLI ran');
+});
+
+test('D7 F11: a refusal text counts only as the CLI wrote it; a bare 401 or Unauthorized elsewhere in the error does not', async () => {
+  const { dispatchOutcome, preExecutionRejection } = await import('../detach-utils.mjs');
+  for (const text of ['claude -p exited with code 1\nconnect ECONNREFUSED 127.0.0.1:401', 'claude -p exited with code 1\nMCP server "x": Unauthorized', 'codex exec exited with code 1\nstderr: GET /v1/items 401', 'claude -p exited with code 1\nthe model gpt was fine, but your 401k is not logged in']) {
+    assert.equal(preExecutionRejection(text), false, text);
+  }
+  for (const text of ['claude -p exited with code 1\nInvalid API key · Please run /login', 'codex exec exited with code 1\ncodex reported: unknown model "x" | other', 'claude reported error: Not logged in', 'codex exec exited with code 2\nstderr: error: unknown option \'--y\'']) {
+    assert.equal(preExecutionRejection(text), true, text);
+  }
+  const at = '2026-12-12T00:00:00.000Z';
+  assert.equal(dispatchOutcome({ status: 'error', error: 'claude -p exited with code 1\nconnect ECONNREFUSED 127.0.0.1:401', dispatch: { state: 'spawned', childPid: 5, at } }), 'unknown');
+});

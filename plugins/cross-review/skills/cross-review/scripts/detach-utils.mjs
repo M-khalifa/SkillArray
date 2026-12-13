@@ -205,7 +205,8 @@ export function workerGone(record) {
 }
 
 // What the CLIs (or the shell that starts them) print when they refuse a call before running it: a login or key problem, an unknown model, a bad flag, a CLI that is not installed.
-const PRE_EXECUTION_REJECTION = /not logged in|please run \/login|invalid api key|invalid x-api-key|not authenticated|authentication[ _](?:failed|error)|unauthori[sz]ed|\b401\b|unknown model|invalid model|unsupported model|no such model|model\b[^\n]{0,60}(?:not found|does not exist|is not supported)|unknown (?:option|flag)|unrecognized (?:option|argument)|unexpected argument|invalid value for|is not recognized as an internal or external command|: command not found/i;
+// The CLI's own refusals start a line or a reported item (after "error:", "stderr:", "codex reported:" or "claude reported <subtype>:"); loose words and bare status codes are not matched.
+const PRE_EXECUTION_REJECTION = /(?:^|\n|\| )[ \t]*(?:(?:error|stderr|codex reported|claude reported(?: [a-z_]+)?)[ \t]*:[ \t]*)*(?:not logged in|please run \/login|invalid api key|invalid x-api-key|not authenticated|authentication[ _](?:failed|error)|unknown model|invalid model|unsupported model|no such model|model\b[^\n]{0,60}(?:not found|does not exist|is not supported)|unknown (?:option|flag)|unrecognized (?:option|argument)|unexpected argument|invalid value for)|is not recognized as an internal or external command|: command not found/i;
 
 export function preExecutionRejection(text) {
   return typeof text === 'string' && PRE_EXECUTION_REJECTION.test(text);
@@ -214,14 +215,21 @@ export function preExecutionRejection(text) {
 // How far a dispatch got, from the record its worker left (dispatch.state: intent, spawned, receipt, not-spawned):
 // 'never-sent' (no intent was written, or the CLI never started), 'rejected' (the CLI exited before any session or thread
 // existed, with a known pre-execution refusal), else 'unknown': the CLI may have run and been charged. A record from before
-// the dispatch field counts a session or thread id as a receipt.
+// the dispatch field counts a session or thread id, a child pid, a cost or usage as evidence the CLI ran.
 export function dispatchOutcome(record) {
   const d = record?.dispatch;
   if (record?.status === 'timed-out') return 'unknown';
   const receipt = Boolean(record?.sessionId || record?.threadId || d?.state === 'receipt');
+  if (!d && record && (record.childPid != null || record.costUsd != null || record.usage?.source === 'provider')) return 'unknown';
   if (!receipt && (!d || d.state === 'not-spawned')) return 'never-sent';
   if (!receipt && record?.status === 'error' && d?.state === 'spawned' && preExecutionRejection(record.error)) return 'rejected';
   return 'unknown';
+}
+
+// A usage-limit record that shows the call started (a session or thread id, a receipt, a cost or provider usage): the limit hit
+// mid-run, so a new start may be charged again. A limit refused before any receipt is not.
+export function rateLimitedStarted(record) {
+  return record?.status === 'rate-limited' && Boolean(record.sessionId || record.threadId || record.dispatch?.state === 'receipt' || record.costUsd != null || record.usage?.source === 'provider');
 }
 
 // The deadline is the first minute, within 27 hours from `after` (record time) less an hour, or 12 hours before now without

@@ -224,7 +224,9 @@ file-channel CLI seat's file to `phase1/<role>-findings.md`, compares the two re
 `family-distinct`) and stops if they are equal, then runs the completion gate below. When a CLI
 seat ended badly (an error, or a detached worker that died), a call that never reached its CLI, or that the CLI refused before running (login, model, flag), is dispatched again by the next `--wait`; any other ending has an UNKNOWN OUTCOME (the call may have been charged), so `--wait` stops and `--redispatch` (a possible duplicate charge) resumes the failed
 session in the same worktree with a short continuation brief (`continue-brief.txt`), or dispatches the
-seat again as a new session when the failed call recorded no session id. A time-out stops the step, and a second failure of any kind stops it too;
+seat again as a new session when the failed call recorded no session id. Real Claude or Codex login or
+model errors usually arrive after a session or thread id, so they count as an UNKNOWN OUTCOME (the safe
+side) and need `--redispatch`; a usage limit after such an id does too, once its reset time has passed. A time-out stops the step, and a second failure of any kind stops it too;
 `--redispatch` starts the seat again. Both briefs carry review-protocol.md's "Web verification: reviewer
 rules" subsection unless `run.json` `flags.repoOnly` is true (`review-config seats --repo-only`) —
 both pair-review seats come from one vendor, so this capability is symmetric between seats by

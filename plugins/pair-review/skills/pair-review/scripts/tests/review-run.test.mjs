@@ -2450,7 +2450,7 @@ test('a second failure that stops a seat still stops its live CLI child, and a P
   t.after(() => { try { stuck.kill(); } catch { /* already gone */ } });
   await new Promise((r) => stuck.once('spawn', r));
   const dir = path.join(s.run, 'phase1', 'A');
-  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ status: 'error', error: 'boom', childPid: stuck.pid, childStartedAt: new Date(processStartMs(stuck.pid) ?? Date.now()).toISOString(), childStartToken: processStartToken(stuck.pid) }));
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ status: 'error', error: 'boom', dispatch: { state: 'not-spawned', at: new Date().toISOString() }, childPid: stuck.pid, childStartedAt: new Date(processStartMs(stuck.pid) ?? Date.now()).toISOString(), childStartToken: processStartToken(stuck.pid) }));
   await fs.writeFile(path.join(dir, 'result.attempt-1.json'), JSON.stringify({ status: 'error' }));
   await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'));
   const before = (await s.calls()).length;
@@ -4957,7 +4957,7 @@ test('seatStatusLines: a worker-gone record says --wait dispatches again with no
   await fs.mkdir(path.dirname(record), { recursive: true });
   for (const [child, again, stops] of [
     [{}, /; phase1 --wait dispatches it again$/, /; phase1 --wait stops \(its second failure; --redispatch starts it again\)$/],
-    [{ childPid: process.pid }, /; phase1 --wait stops it and dispatches the seat again$/, /; phase1 --wait stops it and stops the seat \(its second failure; --redispatch starts it again\)$/],
+    [{ childPid: process.pid, dispatch: { state: 'not-spawned', at: new Date().toISOString() } }, /; phase1 --wait stops it and dispatches the seat again$/, /; phase1 --wait stops it and stops the seat \(its second failure; --redispatch starts it again\)$/],
   ]) {
     await fs.rm(path.join(s.run, 'phase1', 'A', 'result.attempt-1.json'), { force: true });
     await fs.writeFile(record, JSON.stringify({ status: 'running', workerPid: deadPid(), startedAt: new Date().toISOString(), ...child }));
@@ -4984,7 +4984,7 @@ test('switch-seat refuses a kept seat with finished work but no stored brief, an
 test('status says the CLI still runs when the seat worker is gone but its recorded child is alive', async (t) => {
   const s = await setup(t);
   await fs.mkdir(path.join(s.run, 'phase1', 'A'), { recursive: true });
-  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid(), childPid: process.pid, startedAt: new Date().toISOString() }));
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid(), childPid: process.pid, dispatch: { state: 'not-spawned', at: new Date().toISOString() }, startedAt: new Date().toISOString() }));
   const lines = await seatStatusLines(await readRunDescriptor(s.run), 'phase1');
   assert.match(lines[0], /^seat A: claude worker gone, CLI still running \(pid \d+\); phase1 --wait stops it and dispatches the seat again$/);
 });
@@ -5673,14 +5673,25 @@ test('D7: --redispatch starts an attempt of unknown outcome with a duplicate-cha
   }
 });
 
-test('D7: a usage limit keeps its own gate and is never an unknown outcome', async (t) => {
-  const s = await seatWithRecord(t, { status: 'rate-limited', retryAfter: null, finishedAt: dispatchedAt(), sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } });
+test('D7 F12: a usage limit before any receipt keeps its own gate and restarts; one after a receipt stops as an unknown outcome until --redispatch', async (t) => {
+  const s = await seatWithRecord(t, { status: 'rate-limited', retryAfter: null, finishedAt: dispatchedAt(), dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } });
   const held = await waitForSeat(s);
   assert.equal(held.started, false);
   assert.match(held.r.out, /hit a usage limit with no reset time this script can read/);
   assert.doesNotMatch(held.r.out, /UNKNOWN OUTCOME/);
   const passed = await waitForSeat(s, '--limit-passed', 'A');
-  assert.equal(passed.started, true, 'the user saying the limit is over still dispatches it');
+  assert.equal(passed.started, true, 'no receipt: the user saying the limit is over dispatches it');
+  const receipt = await seatWithRecord(t, { status: 'rate-limited', retryAfter: null, finishedAt: dispatchedAt(), sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } });
+  const gate = await waitForSeat(receipt);
+  assert.equal(gate.started, false);
+  assert.match(gate.r.out, /hit a usage limit with no reset time this script can read/);
+  const stopped = await waitForSeat(receipt, '--limit-passed', 'A');
+  assert.equal(stopped.started, false, stopped.r.out);
+  assert.match(stopped.r.out, /UNKNOWN OUTCOME \(status rate-limited\)/);
+  assert.match(stopped.r.lines.at(-1), /^next: .*--redispatch/);
+  const forced = await waitForSeat(receipt, '--limit-passed', 'A', '--redispatch');
+  assert.equal(forced.started, true, forced.r.out);
+  assert.ok(forced.r.lines.some((l) => /^warning: seat A: its previous attempt had an UNKNOWN OUTCOME \(rate-limited\).*possible duplicate charge/.test(l)), forced.r.out);
 });
 
 test('D7: completion evidence of an unknown outcome is reported and nothing is dispatched; a header-only file is no evidence', async (t) => {
@@ -5757,4 +5768,140 @@ test('D7: review-run status prints the unknown outcome of a seat, through the co
   const r = await s.rr('status', '--run-dir', s.run);
   assert.match(r.out, /seat A: claude unknown outcome: its worker \(pid \d+\) is gone without a final result and its CLI may have run and been charged; phase1 --wait stops; --redispatch starts it again/, r.out);
   assert.doesNotMatch(r.out, /seat A: claude stopped: .*dispatches it again/);
+});
+
+const staleLeftovers = async (s) => (await fs.readdir(path.join(s.run, 'phase1', 'A'))).filter((n) => /^dispatch\.lock\./.test(n));
+
+test('D7 F13: an empty, malformed or unreadable dispatch lock, or an old takeover marker, is held for a person: nothing is taken over, moved or dispatched', async (t) => {
+  const old = new Date(Date.now() - 600000);
+  for (const [name, make] of [
+    ['empty', async (lock) => fs.writeFile(lock, '')],
+    ['malformed', async (lock) => fs.writeFile(lock, '{"owner": "x", "pi')],
+    ['no pid', async (lock) => fs.writeFile(lock, JSON.stringify({ owner: 'x' }))],
+    ['unreadable (a folder)', async (lock) => fs.mkdir(lock)],
+  ]) {
+    const s = await seatWithRecord(t, { status: 'error', error: 'boom' });
+    const lock = path.join(s.run, 'phase1', 'A', 'dispatch.lock');
+    await make(lock);
+    await fs.utimes(lock, old, old);
+    const { r, started } = await waitForSeat(s);
+    assert.equal(started, false, `${name}: ${r.out}`);
+    assert.equal(r.code, 1, `${name}: ${r.out}`);
+    assert.match(r.out, /dispatch lock is empty, unreadable or malformed/, name);
+    assert.match(r.lines.at(-1), /^next: check that no review-run or dispatch worker is running for this run, then delete .*dispatch\.lock and rerun this command/, name);
+    assert.ok(await fs.access(lock).then(() => true, () => false), `${name}: the lock file is left where it was`);
+    assert.deepEqual(await staleLeftovers(s), [], `${name}: nothing was moved aside`);
+  }
+  const young = await seatWithRecord(t, { status: 'error', error: 'boom' });
+  await fs.writeFile(path.join(young.run, 'phase1', 'A', 'dispatch.lock'), '');
+  const busy = await waitForSeat(young);
+  assert.equal(busy.started, false);
+  assert.equal(busy.r.code, 3, busy.r.out);
+  const marker = await seatWithRecord(t, { status: 'error', error: 'boom' });
+  const lock = path.join(marker.run, 'phase1', 'A', 'dispatch.lock');
+  await fs.writeFile(lock, JSON.stringify({ owner: 'someone', pid: deadPid(), startedAt: new Date(Date.now() - 60000).toISOString(), at: dispatchedAt() }));
+  await fs.writeFile(`${lock}.takeover`, '');
+  await fs.utimes(`${lock}.takeover`, old, old);
+  const held = await waitForSeat(marker);
+  assert.equal(held.started, false, held.r.out);
+  assert.match(held.r.out, /left a takeover marker/);
+  assert.ok(await fs.access(lock).then(() => true, () => false), 'the stale lock stays while a takeover marker is held');
+});
+
+async function raceChildren(t, s, modes, setupLock = null) {
+  const go = path.join(s.hook, 'go');
+  if (setupLock) await setupLock(path.join(s.run, 'phase1', 'A', 'dispatch.lock'));
+  const kids = modes.map((mode) => new Promise((resolve) => {
+    const c = spawn(process.execPath, [path.join(SCRIPTS, 'tests', 'lock-child.mjs'), SCRIPTS, s.run, s.hook, go, mode, s.state.runAs], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let o = '';
+    let e = '';
+    c.stdout.on('data', (d) => { o += d; });
+    c.stderr.on('data', (d) => { e += d; });
+    c.on('close', (code) => resolve({ code, o, e }));
+  }));
+  await new Promise((r) => setTimeout(r, 1500));
+  await fs.writeFile(go, '');
+  const results = await Promise.all(kids);
+  const starts = (await fs.readFile(path.join(s.hook, 'dispatches.log'), 'utf8').catch(() => '')).split('\n').filter((l) => l.startsWith('claude-dispatch'));
+  return { results, starts, text: results.map((r) => r.o.trim() || r.e.trim().slice(0, 300)).join('\n') };
+}
+
+test('D7 F13: four review-run processes racing over a stale lock dispatch the seat once and leave no lock or takeover marker; over an empty lock none dispatches', async (t) => {
+  const stale = await seatWithRecord(t, { status: 'error', error: 'boom' });
+  const done = await raceChildren(t, stale, ['wait', 'wait', 'wait', 'wait'], (lock) => fs.writeFile(lock, JSON.stringify({ owner: 'dead', pid: deadPid(), startedAt: new Date(Date.now() - 600000).toISOString(), at: dispatchedAt() })));
+  assert.equal(done.starts.length, 1, done.text);
+  assert.deepEqual(await staleLeftovers(stale), [], done.text);
+  const empty = await seatWithRecord(t, { status: 'error', error: 'boom' });
+  const old = new Date(Date.now() - 600000);
+  const held = await raceChildren(t, empty, ['wait', 'wait', 'wait', 'wait'], async (lock) => { await fs.writeFile(lock, ''); await fs.utimes(lock, old, old); });
+  assert.equal(held.starts.length, 0, held.text);
+  assert.equal(await fs.readFile(path.join(empty.run, 'phase1', 'A', 'dispatch.lock'), 'utf8'), '', 'the empty lock is left for a person');
+  assert.deepEqual(await staleLeftovers(empty), []);
+});
+
+test('D7 F14: phase1 --start takes the dispatch lock; racing --start and --wait processes start the seat once', async (t) => {
+  const s = await setup(t);
+  const dir = path.join(s.run, 'phase1', 'A');
+  await fs.mkdir(dir, { recursive: true });
+  const owner = liveChild(t);
+  await fs.writeFile(path.join(dir, 'dispatch.lock'), JSON.stringify({ owner: 'someone', pid: owner.pid, startedAt: new Date().toISOString(), at: dispatchedAt() }));
+  const blocked = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(blocked.code, 3, blocked.out);
+  assert.match(blocked.out, /seat A is being dispatched by another review-run/);
+  assert.equal((await dispatches(s)).length, 0, 'a held lock keeps --start from dispatching');
+  const fresh = await setup(t);
+  const raced = await raceChildren(t, fresh, ['start', 'start', 'wait', 'wait']);
+  assert.equal(raced.starts.length, 1, raced.text);
+  assert.deepEqual(await staleLeftovers(fresh), [], raced.text);
+});
+
+test('D7 F15: an auditor result.json that exists but cannot be read is not treated as never dispatched', async (t) => {
+  const s = await auditorWithBrief(t, null, { output: false });
+  await fs.writeFile(path.join(auditDir(s), 'result.json'), '{"status": "runn');
+  const r = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /the auditor's .*result\.json exists but cannot be read, so whether its CLI ran is unknown/);
+  assert.match(r.lines.at(-1), /^next: check .*result\.json/);
+  assert.equal((await dispatches(s)).length, 0);
+});
+
+test('D7 F17: status shows a CLI auditor whose attempt has an unknown outcome, and the finished line counts unknown outcomes', async (t) => {
+  const gone = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: dispatchedAt(), dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } }, { output: false });
+  const r = await gone.rr('status', '--run-dir', gone.run);
+  assert.match(r.out, /audit: auditor claude unknown outcome: its worker \(pid \d+\) is gone without a final result and its CLI may have run and been charged; audit --finish stops; --redispatch starts it again/, r.out);
+  const failed = await auditorWithBrief(t, { status: 'error', sessionId: 'sess-1', startedAt: dispatchedAt(), dispatch: { state: 'receipt', at: dispatchedAt() } }, { output: false });
+  assert.match((await failed.rr('status', '--run-dir', failed.run)).out, /auditor claude unknown outcome: its attempt ended with status error/);
+  const fine = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: dispatchedAt() }, { output: false });
+  assert.match((await fine.rr('status', '--run-dir', fine.run)).out, /audit: the auditor is working or its output waits for audit --finish/);
+  const done = await prepared(t);
+  await fs.writeFile(path.join(done.run, 'manifest.json'), JSON.stringify({ status: 'completed', unknown_outcomes: [{ actor: 'B' }] }));
+  assert.match((await done.rr('status', '--run-dir', done.run)).out, /finished: manifest\.json is written; 1 attempt\(s\) had an UNKNOWN OUTCOME and may have been charged/);
+});
+
+test('D7 F18: a seat file or auditor object that is only partly written is reported as possibly partial, never as a complete answer', async (t) => {
+  const record = { status: 'running', workerPid: deadPid(), sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } };
+  const partial = await seatWithRecord(t, record);
+  await fs.writeFile(path.join(partial.run, 'phase1', 'seat-A', 'A-findings.md'), '# findings from A\n\n## A1 half a claim\n\nbody\n');
+  const stop = await waitForSeat(partial);
+  assert.equal(stop.started, false);
+  assert.match(stop.r.out, /a file exists that may be partial: .*A-findings\.md exists but fails the format check/);
+  assert.doesNotMatch(stop.r.out, /completion evidence exists|holds a complete answer/);
+  assert.match(stop.r.lines.at(-1), /^next: rerun review-run phase1 .* --wait --redispatch to start it again \(possible duplicate charge\)/);
+  for (const [name, body, complete] of [['empty object', '{}', false], ['no entries', '{"findings":[]}', false], ['empty entry', '{"findings":[{}]}', false], ['verdict entries', '{"findings":[{"id":"F1","verdict":"CONFIRMED"}]}', true]]) {
+    const a = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: new Date(Date.now() - 5000).toISOString(), sessionId: 'sess-2', dispatch: { state: 'receipt', at: dispatchedAt() } }, { output: false });
+    await fs.mkdir(path.dirname(auditOut(a)), { recursive: true });
+    await fs.writeFile(auditOut(a), body);
+    const r = await a.rr('audit', '--run-dir', a.run, '--finish');
+    assert.equal(r.code, 1, `${name}: ${r.out}`);
+    if (complete) assert.match(r.out, /completion evidence exists: .*findings\.audit\.json holds a complete answer/, name);
+    else assert.match(r.out, /a file exists that may be partial: .*findings\.audit\.json exists but fails the format check/, name);
+  }
+});
+
+test('D7: the next: line after a refusal under --redispatch names --redispatch, so the rerun is not stopped again', async (t) => {
+  const s = await seatWithRecord(t, { status: 'running', workerPid: deadPid(), dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } });
+  await fs.writeFile(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), 'left by the stopped worker\n');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.lines.at(-1), /^next: read .*A-findings\.md; to dispatch seat A again \(a new paid run\) move it aside first, then rerun: review-run phase1 .* --wait --redispatch; or report/);
 });
