@@ -1,9 +1,10 @@
-// Fixed allowlist for public event templates. Only these words (any letter case, or identifiers made only of
-// them) can appear in the default digest. Ordinary operational vocabulary only: no names, no product codes.
+// Fixed allowlist for public event templates. Only these words (lower case, Capitalised or ALL CAPS) can appear in
+// the default digest. Ordinary operational vocabulary only: no word that is commonly a name, product, company,
+// month or weekday.
 const LIST = `
 a an the and or but not no nor of to in on at by for from with without within into onto over under after before
 during while when where which who whom whose what why how than then that this these those there here it its is are
-was were be been being am do does did done doing has have had having can could should would will shall may might must
+was were be been being am do does did done doing has have had having can could should would shall might must
 as if else so such only also just still yet already again ever never always often sometimes all any some none each
 every both either neither other another same more most less least many much few several own very too quite rather
 about above below between among through throughout across along around against toward towards up down out off via per
@@ -51,18 +52,18 @@ metrics metric monitor monitoring cache caches cached miss missed hit evict evic
 pipelines stage stages step steps phase build builds deploy deployed deployment release version versions upgrade upgraded
 downgrade install installed package packages module modules plugin plugins library libraries dependency dependencies
 import imported export exported order orders payment payments charge charged card cards declined invoice invoices
-customer customers product products cart checkout price prices amount balance transfer refund item items inventory stock
-shipping shipment delivery report reports page pages view views render rendered rendering template templates upload
+customer customers product products cart checkout amount balance transfer refund item items inventory stock
+shipping shipment delivery report reports view views render rendered rendering template templates upload
 uploaded uploading download downloaded downloading image images video stream streams streaming topic topics partition
 partitions offset offsets consumer consumers producer producers broker brokers subscription subscriber publish published
-kafka redis postgres postgresql mysql mongo mongodb elasticsearch rabbitmq nginx apache tomcat docker kubernetes pod pods
-container containers registry java lang util io net sql javax python node js npm org com springframework spring hibernate
-jdbc exception exceptions throwable runtime illegal argument pointer number arithmetic cast such element operation
+pod pods
+container containers registry sql node
+exception exceptions throwable runtime illegal argument pointer number arithmetic cast such element operation
 concurrent concurrency modification interrupted end eof attribute name names zero division recursion assertion iteration
-implemented unicode reset peer broken pipe os main app application apps web www worker daemon cron batch session
+implemented unicode reset peer broken pipe os main app application apps web worker daemon cron batch session
 interface implementation abstract static final public private protected internal external local remote global default
-current target source destination origin internal invalidated stale fresh dirty clean pending complete completed
-completion incomplete partial partially total count counts counter max min maximum minimum average limit threshold rate
+current source destination origin internal invalidated stale fresh dirty clean pending complete completed
+completion incomplete partial partially total count counts counter maximum minimum average limit threshold rate
 rates quota quotas throttle throttled throttling backoff retryable transient permanent temporary fatal recoverable
 unrecoverable degraded outage incident maintenance migration migrate migrated rebalance rebalancing election elected
 heartbeat heartbeats ping pong latency slow fast long short high low large small big huge tiny too many few
@@ -72,7 +73,7 @@ alive dead die died dying zombie orphan orphaned child parent children signal si
 segmentation fault core dump dumped assert asserted condition conditions rule rules policy policies match matched matching
 pattern patterns regex expression expressions syntax token
 filter filters filtered sort sorted order ordered group grouped aggregate aggregated join joined merge merged split
-chunk chunks part parts piece segment segments block blocks page paged pagination cursor scroll search searched searching
+chunk chunks part parts piece segment segments block blocks pagination cursor scroll search searched searching
 lookup lookups find found fetch fetched fetching pull pulled push pushed pushing poll polled polling watch watched watching
 listen listening listener listeners bind bound binding unbound attach attached detach detached register registered
 unregistered deregistered subscribe subscribed unsubscribe notified emit emitted dispatch dispatched dispatching route
@@ -84,31 +85,31 @@ gateway bad internal unavailable conflict gone precondition entity unprocessable
 method allowed acceptable required requires require requirement optional mandatory missing extra unknown unrecognized
 unrecognised illegal disallowed prohibited blacklisted whitelisted allowlisted denylisted banned suspended
 memory disk inode inodes descriptor descriptors handle handles fd quota mount readonly read-only writable permission
-owner owners ownership chmod chown executable binary script scripts shell command commands cmd arguments flag flags
+owner owners ownership chmod chown executable binary script scripts command commands cmd arguments flag flags
 character characters string strings integer integers int long float double decimal boolean bool char byte bytes
 date dates datetime timestamp timestamps timezone zone zones clock clocks skew drift offset utc gmt day days hour hours
 minute minutes second seconds ms millisecond milliseconds microseconds nanoseconds week weeks month months year years
 today yesterday tomorrow morning night daily hourly weekly monthly nightly periodic interval intervals period window
-windows duration elapsed took
-monday tuesday wednesday thursday friday saturday sunday january february march april may june july august
-september october november december jan feb mar apr jun jul aug sep sept oct nov dec
+duration elapsed took
 true false off on yes enabled none unset blank whitespace newline line lines column columns row offset position char
 encoding utf ascii charset locale language translation
 request response client server upstream health ready live started stopped exited
 warn notice emerg emergency alert panic critical
 cause reason reasons
 late boom recent burst sparse plain rare bracketed data different leap activity lowest common cut readable stay
-anomaly unclassified capped noise totally midnight flagged non gap exporter billing ratio tick ordinary cap detects
+anomaly unclassified capped noise totally midnight flagged non exporter billing ratio tick ordinary cap detects
 shows tail steady noisy flood early unusual prints quiet detected ignored lowercase gracefully apart frame
 intermittent spike escalating blast radius insufficient carry marker multi once kernel growing spiky sits everywhere
 broke straggler real spikes shape kept injected unreachable stampede isolated refresh single side says untimed
 baseline traceback
-ledger background glitch operational thing brand storm rising falling unhandled sub
+background operational thing rising falling unhandled sub
 test bypass cannot unable auth bearer basic sanity realm sid pwd passphrase tokenizer compose prefixed separated pid relation
 id ids uuid guid level levels severity priority category tag tags label labels kind
 password passwords secret secrets token tokens cookie cookies credentials authorization signature pass
 `;
 
 const WORDS = new Set(LIST.split(/\s+/).map((w) => w.toLowerCase()).filter((w) => /^[a-z]{2,}$/.test(w)));
+// plural or past forms of list words that are commonly a product name
+const NOT_WORDS = new Set(['windows']);
 
-export { WORDS };
+export { WORDS, NOT_WORDS };

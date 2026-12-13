@@ -63,7 +63,7 @@ test('a long line is cut while streaming and counted; a 100 MB file without newl
 });
 
 test('UTF-16 LE and BE files with a BOM are decoded; UTF-8 BOM still works', async () => {
-  const text = `${LEAD}x failed\r\n${LEAD}x failed\r\n`;
+  const text = `${LEAD}disk failed\r\n${LEAD}disk failed\r\n`;
   const be = Buffer.from(text, 'utf16le');
   be.swap16();
   const variants = {
@@ -78,7 +78,7 @@ test('UTF-16 LE and BE files with a BOM are decoded; UTF-8 BOM still works', asy
       const d = finalizeDigest(await scanLogs([file], { year: 2025 }));
       assert.equal(d.signatures.length, 1, name);
       assert.equal(d.signatures[0].count, 2, name);
-      assert.equal(d.signatures[0].message, 'x failed', name);
+      assert.equal(d.signatures[0].message, 'disk failed', name);
     }
   });
 });

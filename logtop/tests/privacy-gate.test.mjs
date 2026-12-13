@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { WORDS } from '../words.mjs';
+import { WORDS, NOT_WORDS } from '../words.mjs';
 import { buildMatrix, markerForms, makeCase, KEYS } from './fixtures/privacy/matrix.mjs';
 
 const DIGEST = fileURLToPath(new URL('../digest.mjs', import.meta.url));
@@ -64,23 +64,28 @@ const RANK = /^severity (?:FATAL|CRITICAL|ERROR|WARN); (?:no host data|\d+ hosts
 
 function wordOk(w) {
   const l = w.toLowerCase();
+  if (NOT_WORDS.has(l)) return false;
   if (WORDS.has(l)) return true;
   const stems = [l.slice(0, -1), l.slice(0, -2), l.slice(0, -3), `${l.slice(0, -3)}e`];
   return (l.endsWith('s') && WORDS.has(stems[0])) || (l.endsWith('es') && WORDS.has(stems[1])) ||
     (l.endsWith('ed') && (WORDS.has(stems[1]) || WORDS.has(stems[0]))) || (l.endsWith('ing') && (WORDS.has(stems[2]) || WORDS.has(stems[3])));
 }
 
+// Each space-separated token: words are single list words of 2+ letters (lower, Capitalised or ALL CAPS), and no
+// two words, or a word and a placeholder, are joined inside one token.
 function templateOk(s) {
   if (/\d/.test(s)) return false;
-  const rest = s.split('<*>').join(' ').split('<redacted>').join(' ');
-  if (/[^A-Za-z.'_$=:,;()[\]{}!?#*+|&~^ -]/.test(rest)) return false;
-  for (const run of rest.split(/[^A-Za-z']+/)) {
-    const r = run.replace(/^'+|'+$/g, '');
-    if (r === '' || r.length === 1) continue;
-    if (/^(?:cant|dont|doesnt|isnt|wasnt|couldnt|wouldnt|shouldnt|didnt|hasnt|havent|arent|werent|wont|its|thats|theres|lets|cannot)$/i.test(r.replace(/'/g, ''))) continue;
-    const base = r.replace(/'s$/i, '');
-    const parts = base.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+/g) ?? [];
-    if (parts.join('') !== base || !parts.every((p) => p.length >= 2 && wordOk(p))) return false;
+  for (const tok of s.split(' ')) {
+    const rest = tok.split('<*>').join('\u0001').split('<redacted>').join('\u0001');
+    if (/[^A-Za-z'\u0001.=:,;()[\]{}!?#*+|&~^-]/.test(rest) || /[A-Za-z][^A-Za-z']+[A-Za-z]/.test(rest)) return false;
+    for (const run of rest.match(/[A-Za-z']+/g) ?? []) {
+      const r = run.replace(/^'+|'+$/g, '');
+      if (r === '') continue;
+      if (/^(?:cant|dont|doesnt|isnt|wasnt|couldnt|wouldnt|shouldnt|didnt|hasnt|havent|arent|werent|wont|its|thats|theres|lets|cannot)$/i.test(r.replace(/'/g, ''))) continue;
+      const base = r.replace(/'s$/i, '');
+      const caseOk = base === base.toLowerCase() || base === base.toUpperCase() || base.slice(1) === base.slice(1).toLowerCase();
+      if (base.length < 2 || !caseOk || !wordOk(base)) return false;
+    }
   }
   return true;
 }
@@ -134,7 +139,7 @@ test('privacy gate: benign control lines keep their allowlisted words, so an emp
     await fs.writeFile(p, '2026-03-01T10:00:00Z ERROR payment failed for order 42: card declined\n2026-03-01T10:00:01Z ERROR login failed password=hunter2\n');
     const r = await runCli(dir, [p]);
     const msgs = JSON.parse(r.json).signatures.map((s) => s.message);
-    assert.ok(msgs.includes('payment failed for order <*>: card declined'), JSON.stringify(msgs));
+    assert.ok(msgs.includes('payment failed for order <*>: <*>'), JSON.stringify(msgs));
     assert.ok(msgs.includes('login failed password <redacted>'), JSON.stringify(msgs));
     assert.equal(r.json.includes('hunter2'), false);
   });

@@ -37,7 +37,7 @@ test('a trace after a blank line under an INFO line is still an error record', a
   const text = ['2025-03-01T10:00:08Z INFO started', '', 'Traceback (most recent call last):', '  File "/srv/a.py", line 1, in f', 'ValueError: x', ''].join('\n');
   const d = await digestOfText(`${text}\n`);
   assert.equal(d.signatures.length, 1);
-  assert.match(d.signatures[0].message, /ValueError/);
+  assert.equal(d.signatures[0].message, '<*>: <*>');
 });
 
 test('an untimed line starts a record only when a level word opens the line', async () => {
@@ -80,6 +80,7 @@ test('a prefixed stack trace stays with its record, and a plain "a | b" line is 
   ].join('\n');
   const d = await digestOfText(`${text}\n`);
   assert.equal(d.totals.records, 1);
-  assert.match(d.signatures[0].message, /ValueError/);
+  assert.equal(d.signatures[0].message, 'render failed :: <*>: <*>');
+  assert.equal(d.signatures[0].with_stack, 1);
   assert.equal(d.logs[0].unparsed_lines, 1);
 });

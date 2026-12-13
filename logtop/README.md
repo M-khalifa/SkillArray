@@ -230,14 +230,20 @@ The digest is safe by default: it holds no original log text. This is a rule of 
 patterns to find. Raw lines stay inside the parser; everything written (JSON, Markdown, the line printed on
 stdout, error messages) is built only from:
 
-- **Templates.** A signature `message` keeps a word only when it is in a fixed list of ordinary operational English
-  words (`logtop/words.mjs`), or is an identifier made only of such words (`OrderService`, `connection_pool`).
-  Every other token becomes `<*>`: numbers, hex, ids, names, host names, addresses, paths, URLs, quoted text and
-  the value after any `key=`. The first secret-like word (`password`, `passwd`, `secret`, `token`, `cookie`,
-  `session`, `auth`, `key`, `bearer`, `credential`, `signature` and the same words in 13 other languages, also
-  inside identifiers such as `dbPassword1` or `X-Api-Key`) ends the template: the word is kept and the rest of the
-  line becomes `<redacted>`. Example: `login failed for bob password=hunter2 retry` gives
-  `login failed for <*> password <redacted>`.
+- **Templates.** A signature `message` is made of the line's space-separated tokens. A token is kept only when,
+  without the punctuation at its two ends, it is one word of a fixed list of ordinary operational English words
+  (`logtop/words.mjs`) of 2 or more letters, written in lower case, Capitalised or ALL CAPS (`error`, `Error`,
+  `ERROR`). Every other token becomes `<*>`: single letters, numbers, hex, ids, names, host names, addresses, paths,
+  URLs, quoted text, camelCase or PascalCase joins (`OrderService`, `ServiceNow`, `NullPointerException`) and any
+  token with `.`, `-`, `_`, `:`, `/` or other punctuation inside it (`connection_pool`, `api.service.local`,
+  `ledger-storm-glitch-brand`, `java.lang.Error`, `fe80::1`). Runs of `<*>` collapse to one. The value after a key
+  (`key=value`, `key = value`, `key: value`) becomes one `<*>` up to the end of its field: the next `name=` pair, a
+  `;` or `|`, a closing bracket the value did not open, or the end of the line (`customer: open table` gives
+  `customer: <*>`; `Error: disk full` gives `Error: <*>`). The first secret-like word (`password`, `passwd`,
+  `secret`, `token`, `cookie`, `session`, `auth`, `key`, `bearer`, `credential`, `signature` and the same words in
+  13 other languages, also inside identifiers such as `dbPassword1` or `X-Api-Key`) ends the template: the word is
+  kept when it is a list word (else `<*>`) and the rest of the line becomes `<redacted>`. Example:
+  `login failed for bob password=hunter2 retry` gives `login failed for <*> password <redacted>`.
 - Counts, times (ISO), levels and fixed codes (warning types, classes, reasons).
 - Generated ids: signatures `S001`, logs `L1`, `L2` (in `--log` order; no file names), bursts `B1`.
 - Hosts as `HOST-xxxxxx`: random for each run (not a hash, not an order of names). The same host has the same
@@ -268,12 +274,15 @@ host pseudonyms).
 
 Limits:
 
-- A secret that is an ordinary English word in the list and is not after a secret word (`login failed for user
-  dragon` when `dragon` were in the list) stays readable. Names and product codes are not in the list.
-- Over-redaction is accepted: different messages that differ only in non-list words, or only after a secret word,
-  become one signature (`token: refreshed` and `token: revoked` are both `token <redacted>`). Non-English text keeps
-  almost nothing. HTTP status codes and other numbers are `<*>`. Top-level domain words (`com`, `net`) are list
-  words and stay (`<*>.com`).
+- A secret made of list words, standing alone with spaces around it and not after a key or a secret word
+  (`login failed for user table zone`), stays readable. Words that are commonly a name, product, company, month or
+  weekday are not in the list. A list word written as a `name=` pair inside a dropped value starts the next field
+  and stays (`reason=open table status=x` gives `reason=<*> status=<*>`).
+- Over-redaction is accepted: different messages that differ only in non-list words, in values after a key, or
+  only after a secret word, become one signature (`token: refreshed` and `token: revoked` are both
+  `token <redacted>`; `KeyError: x` and `ValueError: y` are both `<*>: <*>`). Exception class names, program names
+  and dotted identifiers are always `<*>`. Non-English text keeps almost nothing. HTTP status codes and other numbers
+  are `<*>`.
 - There is no opt-in mode with samples. To see the lines, open the log itself.
 
 ## Limits

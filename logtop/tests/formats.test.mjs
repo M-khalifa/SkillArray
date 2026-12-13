@@ -46,7 +46,7 @@ test('key=value lines', async () => {
   const text = 'time=2025-03-10T10:00:00Z level=error msg="db down for 12 s" host=web2 service=orders\ntime=2025-03-10T10:00:05Z level=info msg=fine host=web2\n';
   const s = one(await digestOfText(text));
   assert.equal(s.level, 'ERROR');
-  assert.equal(s.message, 'db down for <*> s');
+  assert.equal(s.message, 'db down for <*>');
   assert.equal(s.hosts_hit, 1);
   assert.equal(s.first_seen, '2025-03-10T10:00:00.000Z');
 });

@@ -54,10 +54,10 @@ test('rarity: an anomaly outranks baseline noise of equal severity and hosts, ra
   const lines = [];
   for (let m = 0; m < 120; m += 4) lines.push(sys(Math.floor(m / 60), m % 60, 'a1', 'ERROR background noise'));
   for (let m = 0; m < 120; m += 6) lines.push(sys(Math.floor(m / 60), m % 60, 'a1', 'INFO tick'));
-  for (const m of [100, 101, 102, 103, 104, 105]) lines.push(sys(1, m - 60, 'a1', 'ERROR late failure A'));
-  for (const m of [100, 101, 102]) lines.push(sys(1, m - 60, 'a1', 'ERROR late failure B'));
+  for (const m of [100, 101, 102, 103, 104, 105]) lines.push(sys(1, m - 60, 'a1', 'ERROR late disk failure'));
+  for (const m of [100, 101, 102]) lines.push(sys(1, m - 60, 'a1', 'ERROR late queue failure'));
   const d = await digestOfText(`${lines.join('\n')}\n`);
-  assert.deepEqual(d.signatures.map((s) => s.message), ['late failure B', 'late failure A', 'background noise']);
+  assert.deepEqual(d.signatures.map((s) => s.message), ['late queue failure', 'late disk failure', 'background noise']);
 });
 
 test('rank ties on first seen: earlier first, then stable', async () => {

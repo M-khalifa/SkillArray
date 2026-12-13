@@ -15,7 +15,7 @@ export const TERMINATORS = ['', ' next', ',next', ';next', '&next=1', ')', ']', 
 let serial = 0;
 // 'words' mode: the value parts are allowlisted words, so only the secret-key cut can keep them out of the output.
 let mode = 'markers';
-const LIST_WORDS = [['admin', 'storm', 'test'], ['ledger', 'basic', 'glitch'], ['data', 'kernel', 'cache']];
+const LIST_WORDS = [['admin', 'flood', 'test'], ['table', 'basic', 'zone'], ['data', 'kernel', 'cache']];
 // One case: a value built from three markers joined by `joiner`; every marker is unique to the case.
 export function makeCase(joiner = '') {
   serial += 1;

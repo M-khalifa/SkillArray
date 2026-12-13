@@ -7,7 +7,8 @@ test('F4: host names that are ordinary words do not remove those words from othe
   const { d } = await digestWith(mod, { 'h.log': HOST_WORD_LOG });
   const msgs = d.signatures.map((s) => s.message);
   assert.ok(msgs.some((m) => m.includes('web request failed')), msgs.join(' / '));
-  assert.ok(msgs.some((m) => m.includes('connection to db lost')), msgs.join(' / '));
+  assert.ok(msgs.some((m) => m.includes('disk error on db')), msgs.join(' / '));
+  assert.ok(msgs.includes('db error: <*>'), msgs.join(' / '));
 });
 
 test('F4: the host field is a per-run pseudonym and no host name appears anywhere', async () => {

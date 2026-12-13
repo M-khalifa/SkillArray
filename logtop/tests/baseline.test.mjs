@@ -22,17 +22,17 @@ async function twoRuns(dir, textA, textB, optsA = {}, optsB = {}) {
   return { first, second, basePath };
 }
 
-const A = lines(sys(0, 0, 'h', 'ERROR disk slow on 10'), sys(0, 10, 'h', 'ERROR cache miss storm'), sys(1, 0, 'h', 'ERROR cache miss storm'), sys(2, 0, 'h', 'INFO end'));
-const B = lines(sys(0, 0, 'h', 'ERROR cache miss storm'), sys(0, 10, 'h', 'ERROR cache miss storm'), sys(0, 20, 'h', 'ERROR brand new failure'), sys(2, 0, 'h', 'INFO end'));
+const A = lines(sys(0, 0, 'h', 'ERROR disk slow on 10'), sys(0, 10, 'h', 'ERROR cache miss flood'), sys(1, 0, 'h', 'ERROR cache miss flood'), sys(2, 0, 'h', 'INFO end'));
+const B = lines(sys(0, 0, 'h', 'ERROR cache miss flood'), sys(0, 10, 'h', 'ERROR cache miss flood'), sys(0, 20, 'h', 'ERROR totally new failure'), sys(2, 0, 'h', 'INFO end'));
 
 test('new since the baseline run is flagged and ranks above older errors of the same severity', async () => {
   await withDir(async (dir) => {
     const { second } = await twoRuns(dir, A, B);
     const byMsg = Object.fromEntries(second.signatures.map((s) => [s.message, s]));
-    assert.equal(byMsg['brand new failure'].vs_baseline.status, 'new');
-    assert.equal(byMsg['cache miss storm'].vs_baseline.status, 'same');
-    assert.equal(byMsg['cache miss storm'].vs_baseline.previous_count, 2);
-    assert.equal(second.signatures[0].message, 'brand new failure');
+    assert.equal(byMsg['totally new failure'].vs_baseline.status, 'new');
+    assert.equal(byMsg['cache miss flood'].vs_baseline.status, 'same');
+    assert.equal(byMsg['cache miss flood'].vs_baseline.previous_count, 2);
+    assert.equal(second.signatures[0].message, 'totally new failure');
     assert.match(second.signatures[0].rank_reason, /new since the baseline run/);
   });
 });

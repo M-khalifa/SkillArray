@@ -1,7 +1,8 @@
-// Public event templates. Every word in a template comes from the fixed allowlist in words.mjs (or is an
-// identifier made only of such words); any other token becomes <*>, a key=value value is always dropped, and
-// the first secret-like word (password, token, cookie, session, key, auth, ...) cuts the rest as <redacted>.
-import { WORDS } from './words.mjs';
+// Public event templates. A whitespace-separated token is kept only when, without its edge punctuation, it is one
+// word of the fixed allowlist in words.mjs (lower case, Capitalised or ALL CAPS, 2+ letters); any other token becomes
+// <*>. The value after key=, key = or key: is dropped to the end of its field, and the first secret-like word
+// (password, token, cookie, session, key, auth, ...) cuts the rest as <redacted>.
+import { WORDS, NOT_WORDS } from './words.mjs';
 
 const PH = '<*>';
 const CUT = '<redacted>';
@@ -9,11 +10,11 @@ const MAX_INPUT = 2000;
 const MAX_TOKENS = 48;
 const RUN_RE = /[\p{L}\p{N}]+/gu;
 const PART_RE = /[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+|[^A-Za-z\d]+/g;
-const WORD_CHAR_RE = /[\p{L}\p{N}_$.'-]/u;
-const PUNCT = new Set('=:,;()[]{}!?#*+|&~^'.split(''));
-const PATH_CHARS = new Set(['/', '\\', '@']);
-const pathAt = (str, j) => PATH_CHARS.has(str[j]) || (str[j] === '%' && /^%[0-9A-Fa-f]{2}/.test(str.slice(j, j + 3)));
-const QUOTES = new Set(['"', '`', "'"]);
+// stripped from both ends of a token; of these, SHOWN characters are written to the template
+const EDGE = new Set('()[]{}<>,;:.!?*#+|&~^-\'"`'.split(''));
+const SHOWN = new Set('()[]{},;:.!?#*+|&~^-'.split(''));
+// a key=value pair after the value being dropped: the next field starts there
+const KEY_EQ_AT_RE = /[A-Za-z][\w.-]*=/y;
 
 // A run containing one of these anywhere is a secret-like key.
 const HINT_SUBSTR = ['password', 'passwd', 'passwort', 'passphrase', 'passcode', 'secret', 'token', 'cookie', 'sess', 'credential',
@@ -24,10 +25,12 @@ const HINT_EXACT = new Set(['pw', 'pass', 'sid', 'key', 'keys', 'sig', 'auth', '
 const NOT_HINT = new Set(['keyerror', 'passed', 'passing', 'passes', 'passive', 'passenger', 'passage', 'bypass', 'bypassed', 'compass']);
 const CONTRACTIONS = new Set(['cant', 'dont', 'doesnt', 'isnt', 'wasnt', 'couldnt', 'wouldnt', 'shouldnt', 'didnt', 'hasnt', 'havent',
   'arent', 'werent', 'wont', 'its', 'thats', 'theres', 'lets', 'cannot']);
+// Every hint (lower-cased) contains one of these; text without any is not scanned run by run.
+const HINT_ANY_RE = new RegExp([...HINT_SUBSTR, ...HINT_EXACT, 'cred', 'pass', 'key'].join('|'), 'u');
 
 function isHint(run) {
   const low = run.toLowerCase();
-  if (NOT_HINT.has(low)) return false;
+  if (!HINT_ANY_RE.test(low) || NOT_HINT.has(low)) return false;
   for (const s of HINT_SUBSTR) if (low.includes(s)) return true;
   for (const p of run.match(PART_RE) ?? []) {
     const w = p.toLowerCase();
@@ -38,6 +41,7 @@ function isHint(run) {
 }
 
 function known(w) {
+  if (NOT_WORDS.has(w)) return false;
   if (WORDS.has(w)) return true;
   if (w.length > 3 && w.endsWith('s') && WORDS.has(w.slice(0, -1))) return true;
   if (w.length > 4 && w.endsWith('es') && WORDS.has(w.slice(0, -2))) return true;
@@ -46,49 +50,83 @@ function known(w) {
   return false;
 }
 
-// One identifier segment (no . _ $ -): a single letter, or camelCase parts that are all allowlisted words.
-function allowedSegment(seg) {
-  if (seg.includes("'")) {
-    if (CONTRACTIONS.has(seg.replace(/'/g, '').toLowerCase())) return true;
-    const p = seg.split("'");
-    return p.length === 2 && p[1].toLowerCase() === 's' && allowedSegment(p[0]);
+// One list word of 2+ letters in lower case, Capitalised or ALL CAPS (never a camelCase join), or a contraction or
+// possessive of one. A single letter is never a word.
+function allowedWord(w) {
+  const q = w.indexOf("'");
+  if (q >= 0) {
+    if (/^[A-Za-z]+'[A-Za-z]+$/.test(w) && CONTRACTIONS.has(w.replace("'", '').toLowerCase())) return true;
+    return q === w.length - 2 && (w[q + 1] === 's' || w[q + 1] === 'S') && allowedWord(w.slice(0, q));
   }
-  if (!/^[A-Za-z]+$/.test(seg)) return false;
-  if (seg.length === 1) return true;
-  const parts = seg.match(PART_RE);
-  return parts.every((p) => p.length >= 2 && known(p.toLowerCase()));
+  if (w.length < 2 || !/^[A-Za-z]+$/.test(w)) return false;
+  const low = w.toLowerCase();
+  if (w !== low && w !== w.toUpperCase() && w.slice(1) !== low.slice(1)) return false;
+  return known(low);
 }
 
-// A word piece such as java.lang.NullPointerException or order-service-7f9c: each segment is kept or becomes <*>.
-function wordTokens(piece) {
-  const out = [];
-  const lead = /^[.'-]+/.exec(piece);
-  const trail = /[.'-]+$/.exec(piece);
-  const core = piece.slice(lead ? lead[0].length : 0, trail && trail.index >= (lead ? lead[0].length : 0) ? trail.index : piece.length);
-  if (lead && lead[0].includes('-')) out.push('-');
-  let variable = false;
-  const segs = [];
-  let sep = '';
-  for (const seg of core.split(/([._$-])/)) {
-    if (seg === '') continue;
-    if (seg.length === 1 && '._$-'.includes(seg)) {
-      sep += seg;
+function isWs(c) {
+  return c === 32 || (c >= 9 && c <= 13) || c === 0xa0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 ||
+    c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff;
+}
+
+function isLetter(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+// A double quote or backtick, or a single quote that is not between two letters (can't, user's), opens quoted text.
+function quoteAt(s, i) {
+  const c = s.charCodeAt(i);
+  if (c === 34 || c === 96) return true;
+  return c === 39 && !(isLetter(s.charCodeAt(i - 1)) && isLetter(s.charCodeAt(i + 1)));
+}
+
+// One token without spaces: its shown edge punctuation and the word inside, or <*>.
+function plainToken(text) {
+  let a = 0;
+  let b = text.length;
+  while (a < b && EDGE.has(text[a])) a++;
+  while (b > a && EDGE.has(text[b - 1])) b--;
+  let lead = '';
+  for (let k = 0; k < a; k++) if (SHOWN.has(text[k])) lead += text[k];
+  let trail = '';
+  for (let k = b; k < text.length; k++) if (SHOWN.has(text[k])) trail += text[k];
+  if (a === b) return { t: lead + trail, variable: false };
+  const ok = allowedWord(text.slice(a, b));
+  return { t: lead + (ok ? text.slice(a, b) : PH) + trail, variable: !ok };
+}
+
+// The value of a key runs to the next `name=` pair, a `;` or `|`, a closing bracket the value did not open, or the end.
+// Returns { end, any }: any = some non-space text was dropped.
+function dropValue(s, from) {
+  const n = s.length;
+  let p = from;
+  let depth = 0;
+  let any = false;
+  while (p < n) {
+    const c = s.charCodeAt(p);
+    if (isWs(c)) {
+      let q = p + 1;
+      while (q < n && isWs(s.charCodeAt(q))) q++;
+      KEY_EQ_AT_RE.lastIndex = q;
+      if (q < n && KEY_EQ_AT_RE.test(s)) return { end: q, any };
+      p = q;
       continue;
     }
-    const ok = allowedSegment(seg);
-    if (!ok) variable = true;
-    const t = ok ? seg : PH;
-    if (t === PH && segs.length && segs[segs.length - 1].t === PH) {
-      sep = '';
+    if (quoteAt(s, p)) {
+      const e = s.indexOf(s[p], p + 1);
+      p = e < 0 ? n : e + 1;
+      any = true;
       continue;
     }
-    segs.push({ sep: segs.length ? sep : '', t });
-    sep = '';
+    if (c === 40 || c === 91 || c === 123) depth++;
+    else if (c === 41 || c === 93 || c === 125) {
+      if (depth === 0) return { end: p, any };
+      depth--;
+    } else if ((c === 59 || c === 124) && depth === 0) return { end: p, any };
+    any = true;
+    p++;
   }
-  const text = segs.map((x) => x.sep + x.t).join('');
-  if (text) out.push(text);
-  if (trail && trail.index >= (lead ? lead[0].length : 0) && trail[0].includes('.')) out.push('.');
-  return { out, variable };
+  return { end: n, any };
 }
 
 // Returns { text, cut, variable }: cut = a secret-like key ended the template, variable = some token was replaced.
@@ -97,88 +135,83 @@ function templateOf(input) {
   if (s.length > MAX_INPUT) s = s.slice(0, MAX_INPUT);
   let cut = -1;
   let hintRun = null;
-  RUN_RE.lastIndex = 0;
-  for (let m; (m = RUN_RE.exec(s)) !== null;) {
-    if (isHint(m[0])) {
-      cut = m.index;
-      hintRun = m[0];
-      break;
+  if (HINT_ANY_RE.test(s.toLowerCase())) {
+    RUN_RE.lastIndex = 0;
+    for (let m; (m = RUN_RE.exec(s)) !== null;) {
+      if (isHint(m[0])) {
+        cut = m.index;
+        hintRun = m[0];
+        break;
+      }
     }
   }
   const head = cut >= 0 ? s.slice(0, cut) : s;
+  const n = head.length;
   const toks = [];
   let variable = false;
   let sp = false;
   const push = (t, space) => {
+    if (t === '') return;
     const last = toks[toks.length - 1];
     if (t === PH && last && last.t === PH) return;
     toks.push({ t, sp: space });
   };
-  const ws = (ch) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v';
-  const toSpace = (from) => {
-    let j = from;
-    while (j < head.length && !ws(head[j])) j++;
-    return j;
+  const drop = (from) => {
+    const d = dropValue(head, from);
+    if (d.any) {
+      push(PH, from < n && isWs(head.charCodeAt(from)));
+      variable = true;
+    }
+    return d.end;
   };
-  let afterEq = false;
   let i = 0;
-  while (i < head.length) {
-    const ch = head[i];
-    if (ws(ch)) {
+  while (i < n) {
+    if (isWs(head.charCodeAt(i))) {
       sp = true;
-      afterEq = false;
-      i += 1;
+      i++;
       continue;
     }
-    const wordQuote = ch === "'" && i > 0 && /[A-Za-z]/.test(head[i - 1]) && /[A-Za-z]/.test(head[i + 1] ?? '');
-    if (QUOTES.has(ch) && !wordQuote) {
-      const j = head.indexOf(ch, i + 1);
-      i = j < 0 ? head.length : j + 1;
+    if (quoteAt(head, i)) {
+      const e = head.indexOf(head[i], i + 1);
+      i = e < 0 ? n : e + 1;
       push(PH, sp);
       variable = true;
       sp = false;
-      afterEq = false;
-      continue;
-    }
-    if (afterEq) {
-      i = toSpace(i);
-      push(PH, sp);
-      variable = true;
-      sp = false;
-      afterEq = false;
       continue;
     }
     let j = i;
-    while (j < head.length && WORD_CHAR_RE.test(head[j]) && !(head[j] === "'" && !(/[A-Za-z]/.test(head[j - 1] ?? '') && /[A-Za-z]/.test(head[j + 1] ?? '')))) j++;
-    if (j > i) {
-      if (j < head.length && (pathAt(head, j) || (head[j] === ':' && head.startsWith('//', j + 1)))) {
-        i = toSpace(j);
-        push(PH, sp);
-        variable = true;
-      } else {
-        const w = wordTokens(head.slice(i, j));
-        if (w.variable) variable = true;
-        w.out.forEach((t, k) => push(t, k === 0 ? sp : false));
-        i = j;
-      }
-      sp = false;
-      continue;
-    }
-    if (pathAt(head, i)) {
-      i = toSpace(i);
-      push(PH, sp);
-      variable = true;
+    while (j < n && !isWs(head.charCodeAt(j)) && !quoteAt(head, j)) j++;
+    const chunk = head.slice(i, j);
+    const eq = chunk.indexOf('=');
+    if (eq >= 0) {
+      if (eq > 0) {
+        const k = plainToken(chunk.slice(0, eq));
+        if (k.variable) variable = true;
+        push(`${k.t}=`, sp);
+      } else push('=', sp);
+      let v = i + eq + 1;
+      while (v < j && (head[v] === '=' || head[v] === '>')) v++;
+      i = drop(v);
+    } else if (chunk.endsWith(':')) {
+      let b = chunk.length;
+      while (b > 0 && chunk[b - 1] === ':') b--;
+      const k = b > 0 ? plainToken(chunk.slice(0, b)) : { t: '', variable: false };
+      if (k.variable) variable = true;
+      push(`${k.t}:`, sp);
+      i = drop(j);
     } else {
-      if (PUNCT.has(ch)) push(ch, sp);
-      if (ch === '=' && i + 1 < head.length && !ws(head[i + 1]) && head[i + 1] !== '=') afterEq = true;
-      i += 1;
+      const k = plainToken(chunk);
+      if (k.variable) variable = true;
+      push(k.t, sp);
+      i = j;
     }
-    sp = false;
+    // a dropped value can end right before the next key, after the spaces between them
+    sp = i > 0 && i < n && isWs(head.charCodeAt(i - 1));
   }
   if (cut >= 0) {
     const last = toks[toks.length - 1];
-    const space = cut > 0 && (ws(s[cut - 1]) || '_-$'.includes(s[cut - 1]) || (last !== undefined && last.t === PH));
-    push(allowedSegment(hintRun) ? hintRun : PH, space);
+    const space = cut > 0 && (isWs(s.charCodeAt(cut - 1)) || '_-$'.includes(s[cut - 1]) || (last !== undefined && last.t === PH));
+    push(allowedWord(hintRun) ? hintRun : PH, space);
     push(CUT, true);
   }
   let capped = toks;
@@ -192,15 +225,33 @@ function templateOf(input) {
   return { text, cut: cut >= 0, variable };
 }
 
-// True when every word of `s` is allowlisted or a placeholder: the check run on every template before output.
+const MARK = '\u0001';
+const TEMPLATE_CHARS_RE = /[^A-Za-z'\u0001.=:,;()[\]{}!?#*+|&~^-]/;
+const WORD_RUN_RE = /[A-Za-z']+/g;
+const JOINED_RE = /[A-Za-z][^A-Za-z']+[A-Za-z]/;
+// what may follow a key (`name:`, `name=`, `=`, `:`): its dropped value, the next key, or the end of its field
+const AFTER_KEY_RE = /^(?:<\*>|[;|)\]}]|[A-Za-z]+(?:=|:$))/;
+
+// True when `s` follows the template grammar: every word is one allowed word, no two words (or a word and a value)
+// are joined inside one token, and a key is followed by its dropped value. Run on every string before output.
 function validTemplate(s) {
   if (typeof s !== 'string' || s.length > 4 * MAX_INPUT) return false;
-  for (const chunk of s.split(' ')) {
-    const rest = chunk.split(PH).join(' ').split(CUT).join(' ');
-    if (/[^A-Za-z.'_$=:,;()[\]{}!?#*+|&~^ -]/.test(rest)) return false;
-    for (const seg of rest.split(/[^A-Za-z']+/)) if (seg !== '' && !allowedSegment(seg.replace(/^'+|'+$/g, '')) && seg.replace(/'/g, '') !== '') return false;
+  const toks = s.split(' ');
+  for (let k = 0; k < toks.length; k++) {
+    const tok = toks[k];
+    if (tok === '') continue;
+    const rest = tok.split(PH).join(MARK).split(CUT).join(MARK);
+    if (TEMPLATE_CHARS_RE.test(rest) || JOINED_RE.test(rest)) return false;
+    for (const w of rest.match(WORD_RUN_RE) ?? []) {
+      const word = w.replace(/^'+|'+$/g, '');
+      if (word !== '' && !allowedWord(word)) return false;
+    }
+    const eq = tok.indexOf('=');
+    if (eq >= 0 && eq < tok.length - 1 && !tok.startsWith(PH, eq + 1)) return false;
+    const isKey = tok.endsWith('=') || (tok.endsWith(':') && tok !== '::' && !(tok === 'by:' && toks[k - 1] === 'caused'));
+    if (isKey && k + 1 < toks.length && !AFTER_KEY_RE.test(toks[k + 1]) && toks[k + 2] !== CUT) return false;
   }
   return true;
 }
 
-export { templateOf, validTemplate, isHint, allowedSegment, PH, CUT };
+export { templateOf, validTemplate, isHint, allowedWord, PH, CUT };

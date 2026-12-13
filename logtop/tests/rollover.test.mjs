@@ -41,7 +41,7 @@ test('a late December line after the rollover stays in the old year and does not
 });
 
 test('a mid-year log never rolls', async () => {
-  const d = await digestOfText(log('Mar 10 10:00:00 h ERROR a', 'Jun 10 10:00:00 h ERROR b', 'Nov 10 10:00:00 h ERROR c'), { year: 2025 });
+  const d = await digestOfText(log('Mar 10 10:00:00 h ERROR disk', 'Jun 10 10:00:00 h ERROR queue', 'Nov 10 10:00:00 h ERROR cache'), { year: 2025 });
   assert.deepEqual(d.signatures.map((s) => s.first_seen.slice(0, 4)), ['2025', '2025', '2025']);
 });
 

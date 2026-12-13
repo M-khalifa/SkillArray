@@ -49,7 +49,8 @@ test('coverage identities hold on every shipped fixture and on a mixed log', asy
 
 test('coverage identities hold when the signature cap drops records', async () => {
   const lines = [];
-  for (let i = 0; i < 30; i++) lines.push(`2026-03-01T10:00:${String(i).padStart(2, '0')}Z ERROR kind-${String.fromCharCode(97 + (i % 26))} failed`);
+  const kinds = ['disk', 'queue', 'cache', 'index', 'socket', 'buffer', 'thread', 'lock', 'pool', 'stream'];
+  for (let i = 0; i < 30; i++) lines.push(`2026-03-01T10:00:${String(i).padStart(2, '0')}Z ERROR ${kinds[i % kinds.length]} failed`);
   const d = await digestOfFiles({ 'c.log': `${lines.join('\n')}\n` }, { maxSignatures: 3 });
   assert.ok(d.truncation.dropped_occurrences > 0);
   checkIdentities(d);

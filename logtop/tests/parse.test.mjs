@@ -55,12 +55,12 @@ test('templates drop numbers, ids, quotes, paths, hosts', () => {
 
 test('fixtures: repeats collapse, different errors stay apart', async () => {
   const d = await digestOf([path.join(FIX, 'python-service.log')]);
-  const keyErr = d.signatures.filter((s) => s.message.includes('KeyError'));
+  const keyErr = d.signatures.filter((s) => s.message.includes('charge failed for order'));
   assert.equal(keyErr.length, 1);
   assert.equal(keyErr[0].count, 2);
   assert.equal(keyErr[0].first_seen, '2025-03-10T09:15:02.123Z');
   assert.equal(keyErr[0].last_seen, '2025-03-10T09:16:40.456Z');
-  const db = d.signatures.filter((s) => s.message.includes('OperationalError'));
+  const db = d.signatures.filter((s) => s.message.includes('could not connect to server'));
   assert.equal(db.length, 1);
   assert.equal(db[0].count, 2);
   assert.equal(d.signatures.length, 4);
@@ -69,7 +69,8 @@ test('fixtures: repeats collapse, different errors stay apart', async () => {
 
 test('fixtures: python traceback stays with its error; no frame text in the output', async () => {
   const d = await digestOf([path.join(FIX, 'python-service.log')]);
-  const s = d.signatures.find((x) => x.message.includes('KeyError'));
+  const s = d.signatures.find((x) => x.message.includes('charge failed for order'));
+  assert.equal(JSON.stringify(d).includes('KeyError'), false);
   assert.equal(s.with_stack, 2);
   assert.equal(JSON.stringify(d).includes('billing.py'), false);
   assert.equal(JSON.stringify(d).includes('lookup_rate'), false);
@@ -84,8 +85,9 @@ test('fixtures: node stack, bare errors, zone offset, fatal first', async () => 
   const up = d.signatures.find((x) => x.message.includes('upstream call failed'));
   assert.equal(up.count, 2);
   assert.equal(up.with_stack, 2);
-  const bare = d.signatures.find((x) => x.message.startsWith('TypeError'));
+  const bare = d.signatures.find((x) => x.message === '<*>: <*>');
   assert.equal(bare.count, 1);
+  assert.equal(bare.first_seen, null);
   assert.equal(JSON.stringify(d).includes('formatUser'), false);
   const slow = d.signatures.find((x) => x.level === 'WARN');
   assert.equal(slow.first_seen, '2025-03-11T12:10:00.000Z');
@@ -93,21 +95,23 @@ test('fixtures: node stack, bare errors, zone offset, fatal first', async () => 
 
 test('fixtures: java caused-by, syslog year, java frames', async () => {
   const d = await digestOf([path.join(FIX, 'java-syslog.log')]);
-  const pay = d.signatures.find((x) => x.message.includes('ledger closed'));
+  const pay = d.signatures.find((x) => x.message.includes('process payment'));
   assert.equal(pay.count, 2);
-  assert.ok(pay.message.includes(' | caused by: java.sql.SQLException'), pay.message);
+  assert.ok(pay.message.endsWith(' | caused by: <*>: <*>'), pay.message);
   assert.equal(JSON.stringify(d).includes('LedgerService.java'), false);
+  assert.equal(JSON.stringify(d).includes('SQLException'), false);
   assert.equal(pay.first_seen, '2025-03-12T08:10:05.000Z');
-  const npe = d.signatures.find((x) => x.message.includes('NullPointerException'));
+  const npe = d.signatures.find((x) => x.message.startsWith('Exception in thread'));
   assert.equal(npe.with_stack, 1);
 });
 
 test('signature cap drops new signatures and reports counts', async () => {
   const lines = [];
-  for (let i = 0; i < 10; i++) lines.push(`2025-03-10 09:00:0${i},000 ERROR kind-${'abcdefghij'[i]} failed`);
-  lines.push('2025-03-10 09:01:00,000 ERROR kind-a failed');
-  lines.push('2025-03-10 09:01:01,000 ERROR kind-j failed');
-  lines.push('2025-03-10 09:01:02,000 ERROR kind-j failed');
+  const kinds = ['disk', 'queue', 'cache', 'index', 'socket', 'buffer', 'thread', 'lock', 'pool', 'stream'];
+  for (let i = 0; i < 10; i++) lines.push(`2025-03-10 09:00:0${i},000 ERROR ${kinds[i]} failed`);
+  lines.push('2025-03-10 09:01:00,000 ERROR disk failed');
+  lines.push('2025-03-10 09:01:01,000 ERROR stream failed');
+  lines.push('2025-03-10 09:01:02,000 ERROR stream failed');
   const { file, cleanup } = await tmpLog(`${lines.join('\n')}\n`);
   try {
     const d = await digestOf([file], { maxSignatures: 3 });
@@ -115,7 +119,7 @@ test('signature cap drops new signatures and reports counts', async () => {
     assert.equal(d.truncation.dropped_signatures, 7);
     assert.equal(d.truncation.dropped_occurrences, 9);
     assert.equal(d.truncation.max_signatures, 3);
-    assert.equal(d.signatures.find((s) => s.message === 'kind-a failed').count, 2);
+    assert.equal(d.signatures.find((s) => s.message === 'disk failed').count, 2);
   } finally {
     await cleanup();
   }

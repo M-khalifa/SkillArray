@@ -93,14 +93,14 @@ test('git repo: candidates per signature are ranked and windowed', async () => {
   const repo = await makeRepo();
   try {
     const d = await buildDigest([PY], { repo: repo.dir });
-    const key = find(d, 'KeyError');
+    const key = find(d, 'charge failed');
     assert.deepEqual(subjects(key), ['change rates:file-in-stack', 'initial orders:file-in-stack', 'db tweak:time-only', 'docs update:time-only']);
     assert.equal(key.candidates[0].matched_files, 1);
     assert.equal(key.candidates[0].sha, repo.sha.c2);
     assert.equal(key.candidates[0].author_time, '2025-03-08T12:00:00.000Z');
-    const db = find(d, 'OperationalError');
+    const db = find(d, 'could not connect');
     assert.deepEqual(subjects(db), ['db tweak:file-in-stack', 'docs update:time-only']);
-    assert.deepEqual(find(d, 'RuntimeError').candidates, []);
+    assert.deepEqual(find(d, 'lost heartbeat').candidates, []);
     const shas = JSON.stringify(d.signatures);
     assert.ok(!shas.includes(repo.sha.c0) && !shas.includes(repo.sha.c5));
     assert.equal(d.correlation.since, '2025-03-03T09:15:02.123Z');
@@ -115,10 +115,10 @@ test('--since as a time and as a commit narrows the window', async () => {
   const repo = await makeRepo();
   try {
     const byTime = await buildDigest([PY], { repo: repo.dir, since: '2025-03-08T00:00:00Z' });
-    assert.ok(!subjects(find(byTime, 'KeyError')).some((s) => s.startsWith('initial orders')));
+    assert.ok(!subjects(find(byTime, 'charge failed')).some((s) => s.startsWith('initial orders')));
     assert.equal(byTime.correlation.commits_considered, 3);
     const byCommit = await buildDigest([PY], { repo: repo.dir, since: repo.sha.c3 });
-    assert.deepEqual(subjects(find(byCommit, 'KeyError')), ['db tweak:time-only', 'docs update:time-only']);
+    assert.deepEqual(subjects(find(byCommit, 'charge failed')), ['db tweak:time-only', 'docs update:time-only']);
     await assert.rejects(buildDigest([PY], { repo: repo.dir, since: 'no-such-ref' }), CorrelateError);
     await assert.rejects(buildDigest([PY], { repo: repo.dir, since: '--output=x' }), /invalid --since/);
   } finally {

@@ -26,7 +26,7 @@ test('an ExceptionGroup traceback is one record with one signature', async () =>
   assert.equal(d.signatures.length, 1, JSON.stringify(d.signatures.map((s) => s.message)));
   const s = d.signatures[0];
   assert.equal(s.count, 1);
-  assert.equal(s.message, 'task group failed :: ExceptionGroup: unhandled errors in a TaskGroup (<*> sub-exceptions)');
+  assert.equal(s.message, 'task group failed :: <*>: <*>');
   assert.equal(s.with_stack, 1);
   assert.equal(d.totals.records, 1);
   assert.equal(d.logs[0].unparsed_lines, 0);
@@ -43,7 +43,8 @@ test('a bare group traceback (no log line before it) is a record too', async () 
   const bare = GROUP.slice(1).map((l) => l.replace(/^  \+ Exception/, '+ Exception'));
   const d = await digestOfText(`${bare.join('\n')}\n`);
   assert.equal(d.signatures.length, 1);
-  assert.match(d.signatures[0].message, /^ExceptionGroup: unhandled errors/);
+  assert.equal(d.signatures[0].message, '<*>: <*>');
+  assert.equal(d.signatures[0].with_stack, 1);
 });
 
 test('the group record ends at the next log line', async () => {

@@ -442,11 +442,16 @@ function addLine(rec, line) {
   if (rec.head.length < MAX_ID_LINES) rec.head.push(line);
 }
 
+// The program tag after a syslog host (`sshd[22]:`, `kernel:`), or `app[web.1]:` after any timestamp.
+const SYSLOG_TAG_RE = /^[\w./-]+(?:\[[^\]\s]*\])?:\s+/;
+const PID_TAG_RE = /^[\w./-]+\[[^\]\s]*\]:\s+/;
+
 function headlineOf(line, ts, lv) {
   let s = ts ? line : line.replace(TIME_ONLY_RE, ' ');
   if (ts) {
     s = s.replace(ts.text, ' ');
-    if (ts.kind === 'syslog') s = s.replace(/^\s*(?:<\d+>)?\s*\S+\s+/, '');
+    if (ts.kind === 'syslog') s = s.replace(/^\s*(?:<\d+>)?\s*\S+\s+/, '').replace(SYSLOG_TAG_RE, '');
+    else s = s.replace(/^\s+/, '').replace(PID_TAG_RE, '');
   }
   if (lv) {
     const idx = detectLevel(s) ?? (lv.lead ? leadLevel(s, Boolean(ts)) : null);
