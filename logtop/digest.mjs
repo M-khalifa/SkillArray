@@ -38,6 +38,16 @@ const MAX_HOSTS_PER_SIG = 1000;
 
 class DigestError extends Error {}
 
+// Node error codes that may be printed or written; any other code is reported as 'read-failed'.
+const KNOWN_ERROR_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOTDIR', 'EMFILE', 'ENFILE', 'EIO', 'EBUSY', 'ELOOP',
+  'ENAMETOOLONG', 'EAGAIN', 'EINVAL', 'ENOSPC', 'EBADF', 'ETIMEDOUT', 'EROFS', 'ENODEV', 'ENXIO', 'EFBIG', 'EOVERFLOW', 'ECONNRESET',
+  'EPIPE', 'Z_DATA_ERROR', 'Z_BUF_ERROR', 'Z_MEM_ERROR', 'Z_STREAM_ERROR', 'Z_NEED_DICT', 'Z_VERSION_ERROR', 'ERR_STREAM_PREMATURE_CLOSE']);
+
+function errorCode(err) {
+  const c = err && typeof err.code === 'string' ? err.code : '';
+  return KNOWN_ERROR_CODES.has(c) ? c : 'read-failed';
+}
+
 function printUsageAndExit(code) {
   process.stderr.write(
     `Usage: node logtop/digest.mjs --log <file> [--log <file>...] --out <digest.json>\n` +
@@ -86,7 +96,7 @@ function parseArgs(argv) {
     else if (tok === '--baseline') args.baseline = takeValue();
     else if (tok === '--time-budget') args.timeBudgetMs = takeInt(1) * 1000;
     else if (tok === '-h' || tok === '--help') printUsageAndExit(0);
-    else throw new DigestError(`unrecognized argument: ${tok}`);
+    else throw new DigestError(`unrecognized argument (argument ${i + 1})`);
   }
   if (args.logs.length === 0) throw new DigestError('at least one --log <file> is required');
   if (!args.out) throw new DigestError('--out <digest.json> is required');
@@ -1047,9 +1057,9 @@ async function scanFile(state, file, year, size) {
     }
   }
   } catch (err) {
-    if (/^(?:E[A-Z]+)$/.test(String(err.code ?? '')) && !/^ERR_/.test(err.code)) throw new DigestError(`cannot read log file: ${file} (${err.code})`);
+    if (/^(?:E[A-Z]+)$/.test(String(err.code ?? '')) && !/^ERR_/.test(err.code)) throw new DigestError(`cannot read the --log file (--log number ${state.logs.length}, ${errorCode(err)})`);
     if (!/^Z_|ERR_/.test(String(err.code ?? '')) && !/zlib|gzip|unexpected end/i.test(String(err.message))) throw err;
-    fileStat.read_error = /^[A-Z][A-Z0-9_]{1,40}$/.test(String(err.code ?? '')) ? err.code : 'read-failed';
+    fileStat.read_error = errorCode(err);
   }
   flush();
   fileStat.truncated_lines = ctx.truncatedLines;
@@ -1150,21 +1160,21 @@ async function loadBaseline(file) {
   let text;
   try {
     text = await readFile(file, 'utf8');
-  } catch {
-    throw new DigestError(`cannot read baseline digest: ${file}`);
+  } catch (err) {
+    throw new DigestError(`cannot read the --baseline file (${errorCode(err)})`);
   }
   let d;
   try {
     d = JSON.parse(text.replace(/^﻿/, ''));
   } catch {
-    throw new DigestError(`baseline is not valid JSON: ${file}`);
+    throw new DigestError('the --baseline file is not valid JSON');
   }
   if (!d || typeof d.schema !== 'string' || !d.schema.startsWith('logtop-digest/') || !Array.isArray(d.signatures)) {
-    throw new DigestError(`baseline is not a logtop digest: ${file}`);
+    throw new DigestError('the --baseline file is not a logtop digest');
   }
-  if (d.schema !== SCHEMA) throw new DigestError(`baseline was made by another logtop version (${d.schema === 'logtop-digest/1' ? 'logtop-digest/1' : 'unknown schema'}); make it again with this version: ${file}`);
+  if (d.schema !== SCHEMA) throw new DigestError(`the --baseline file was made by another logtop version (${d.schema === 'logtop-digest/1' ? 'logtop-digest/1' : 'unknown schema'}); make it again with this version`);
   if (!d.signatures.every((s) => s && typeof s.key === 'string' && /^[0-9a-f]{12}$/.test(s.key))) {
-    throw new DigestError(`baseline has no valid signature keys: ${file}`);
+    throw new DigestError('the --baseline file has no valid signature keys');
   }
   const sigs = new Map(d.signatures.map((s) => [s.key, {
     key: s.key,
@@ -1193,14 +1203,14 @@ async function scanLogs(files, options = {}) {
   state.baseline = options.baseline ? await loadBaseline(options.baseline) : null;
   state.deadline = Date.now() + opts.timeBudgetMs;
   state.multiFile = files.length > 1;
-  for (const file of files) {
+  for (const [k, file] of files.entries()) {
     let st;
     try {
       st = await stat(file);
-    } catch {
-      throw new DigestError(`cannot read log file: ${file}`);
+    } catch (err) {
+      throw new DigestError(`cannot read the --log file (--log number ${k + 1}, ${errorCode(err)})`);
     }
-    if (st.isDirectory()) throw new DigestError(`--log needs a file, not a directory: ${file}`);
+    if (st.isDirectory()) throw new DigestError(`--log needs a file, not a directory (--log number ${k + 1})`);
     await scanFile(state, file, await yearFor(file, opts.year, state.deadline), st.size);
   }
   const sigs = [...state.sigs.values()];
@@ -1537,9 +1547,13 @@ function renderMarkdown(d) {
   return `${out.join('\n')}\n`;
 }
 
-async function writeOut(file, text) {
-  await mkdir(path.dirname(path.resolve(file)), { recursive: true });
-  await writeFile(file, text, 'utf8');
+async function writeOut(file, text, option) {
+  try {
+    await mkdir(path.dirname(path.resolve(file)), { recursive: true });
+    await writeFile(file, text, 'utf8');
+  } catch (err) {
+    throw new DigestError(`cannot write the ${option} file (${errorCode(err)})`);
+  }
 }
 
 async function main() {
@@ -1555,21 +1569,23 @@ async function main() {
       maxSignatures: args.maxSignatures, year: args.year,
       repo: args.repo, since: args.since, timeBudgetMs: args.timeBudgetMs, baseline: args.baseline,
     });
-    await writeOut(args.out, `${JSON.stringify(digest, null, 2)}\n`);
-    if (args.md) await writeOut(args.md, renderMarkdown(digest));
-    process.stdout.write(`digest.mjs: ${digest.totals.signatures} signatures from ${digest.totals.records} records; wrote ${args.out}\n`);
+    await writeOut(args.out, `${JSON.stringify(digest, null, 2)}\n`, '--out');
+    if (args.md) await writeOut(args.md, renderMarkdown(digest), '--md');
+    process.stdout.write(`digest.mjs: ${digest.totals.signatures} signatures from ${digest.totals.records} records; wrote the --out file${args.md ? ' and the --md file' : ''}\n`);
   } catch (err) {
     process.stderr.write(`digest.mjs: ${safeError(err)}\n`);
     process.exit(err instanceof DigestError || err instanceof CorrelateError ? 1 : 3);
   }
 }
 
-// Errors built by this tool name only command-line values; any other error is reported by its type and stack
-// frames, never by its message (a parser error message can quote the input).
+// Errors built by this tool name options, never their values; any other error is reported by its type and stack
+// frames (file names without folders), never by its message (a parser error message can quote the input).
 function safeError(err) {
   if (err instanceof DigestError || err instanceof CorrelateError) return err.message;
-  const frames = String(err && err.stack ? err.stack : '').split('\n').filter((l) => /^\s+at /.test(l)).slice(0, 8);
-  return [`unexpected failure (${err && err.name ? err.name : 'Error'}${err && typeof err.code === 'string' && /^[A-Z_0-9]+$/.test(err.code) ? ` ${err.code}` : ''})`, ...frames].join('\n');
+  const frames = String(err && err.stack ? err.stack : '').split('\n').filter((l) => /^\s+at /.test(l)).slice(0, 8)
+    .map((l) => l.replace(/(?:file:\/\/)?[^\s()]*[\\/]/g, ''));
+  const name = err && typeof err.name === 'string' && /^[A-Za-z]{1,40}$/.test(err.name) ? err.name : 'Error';
+  return [`unexpected failure (${name}${err && KNOWN_ERROR_CODES.has(err.code) ? ` ${err.code}` : ''})`, ...frames].join('\n');
 }
 
 const isDirectRun =

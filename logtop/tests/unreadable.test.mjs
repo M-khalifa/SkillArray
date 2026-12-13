@@ -35,6 +35,6 @@ test('an unreadable log exits 1 with a clear message, not 3', async (t) => {
     const r = spawnSync(process.execPath, [DIGEST, '--log', f, '--out', path.join(dir, 'o.json')]);
     if (process.platform === 'win32') spawnSync('icacls', [f, '/remove:d', os.userInfo().username]);
     assert.equal(r.status, 1, r.stderr.toString());
-    assert.match(r.stderr.toString(), /cannot read log file/);
+    assert.match(r.stderr.toString(), /cannot read the --log file \(--log number 1, E[A-Z]+\)/);
   });
 });

@@ -95,7 +95,7 @@ test('bad baseline files are refused with a clear message', async () => {
     const f = path.join(dir, 'a.log');
     await fs.writeFile(f, A);
     const cases = {
-      missing: [path.join(dir, 'nope.json'), /cannot read baseline/],
+      missing: [path.join(dir, 'nope.json'), /^cannot read the --baseline file \(ENOENT\)$/],
       notjson: ['{oops', /not valid JSON/],
       schema: [JSON.stringify({ schema: 'other/1', signatures: [] }), /not a logtop digest/],
       nokeys: [JSON.stringify({ schema: 'logtop-digest/2', totals: { records: 1 }, signatures: [{ id: 'S001', level: 'ERROR', message: 'x', count: 1 }] }), /no valid signature keys/],

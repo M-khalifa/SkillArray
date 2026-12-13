@@ -130,7 +130,7 @@ test('a folder that is not a git repository is a clear error', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'logtop-'));
   process.env.GIT_CEILING_DIRECTORIES = path.dirname(dir);
   try {
-    await assert.rejects(buildDigest([PY], { repo: dir }), { message: /^not a git repository: / });
+    await assert.rejects(buildDigest([PY], { repo: dir }), { message: /^the --repo folder is not a git repository$/ });
     assert.throws(() => correlate([], { repo: dir }), CorrelateError);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });

@@ -19,17 +19,15 @@ function runGit(repo, args) {
     env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
   });
   if (res.error) {
-    throw new CorrelateError(`cannot run git: ${res.error.message}`);
+    throw new CorrelateError(`cannot run git (${/^E[A-Z]{2,15}$/.test(String(res.error.code)) ? res.error.code : 'failed'})`);
   }
   return res;
 }
 
+// Messages name the option, never its value, and never pass git's own stderr through.
 function assertGitRepo(repo) {
   const res = runGit(repo, ['rev-parse', '--is-inside-work-tree']);
-  if (res.status !== 0 || res.stdout.trim() !== 'true') {
-    const why = (res.stderr || '').trim().split('\n')[0] || 'not inside a work tree';
-    throw new CorrelateError(`not a git repository: ${repo} (${why})`);
-  }
+  if (res.status !== 0 || res.stdout.trim() !== 'true') throw new CorrelateError('the --repo folder is not a git repository');
 }
 
 function toIso(ms) {
@@ -42,27 +40,27 @@ const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 // --since: a full ISO time (no zone means UTC), a date (UTC midnight), or else a git ref; returns epoch ms.
 function resolveSince(repo, since) {
   if (typeof since !== 'string' || since === '' || since.startsWith('-')) {
-    throw new CorrelateError(`invalid --since value: ${JSON.stringify(since)}`);
+    throw new CorrelateError('invalid --since value (empty or starting with -)');
   }
   const iso = FULL_ISO_RE.exec(since);
   if (iso || DATE_ONLY_RE.test(since)) {
     const [y, mo, d, h = 0, mi = 0, sec = 0] = (/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(since) ?? []).slice(1).map(Number);
     const day = new Date(Date.UTC(y, mo - 1, d));
     if (mo < 1 || mo > 12 || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d || h > 23 || mi > 59 || sec > 59) {
-      throw new CorrelateError(`--since is not a valid time: ${since}`);
+      throw new CorrelateError('--since is not a valid time');
     }
     let text = since.replace(' ', 'T');
     if (!iso) text += 'T00:00:00Z';
     else if (!iso[1]) text += 'Z';
     text = text.replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
     const ms = Date.parse(text);
-    if (Number.isNaN(ms)) throw new CorrelateError(`--since is not a valid time: ${since}`);
+    if (Number.isNaN(ms)) throw new CorrelateError('--since is not a valid time');
     return ms;
   }
   const res = runGit(repo, ['log', '-1', '--format=%ct', since, '--']);
   const secs = Number(res.stdout.trim());
   if (res.status !== 0 || !Number.isFinite(secs) || res.stdout.trim() === '') {
-    throw new CorrelateError(`--since is neither an ISO time nor a commit in ${repo}: ${since}`);
+    throw new CorrelateError('--since is neither an ISO time nor a commit in the --repo folder');
   }
   return secs * 1000;
 }
@@ -101,7 +99,7 @@ function readCommits(repo, { sinceMs = null, untilMs = null } = {}) {
   if (res.status !== 0) {
     // An empty repository has no HEAD; that is "no commits", not a failure.
     if (/does not have any commits|unknown revision|bad default revision/i.test(res.stderr)) return [];
-    throw new CorrelateError(`git log failed: ${(res.stderr || '').trim().split('\n')[0]}`);
+    throw new CorrelateError(`git log failed (exit ${Number.isInteger(res.status) ? res.status : 'unknown'})`);
   }
   return parseCommits(res.stdout, marker);
 }
