@@ -206,6 +206,25 @@ test('privacy gate: secret values made of list words give the same output as mar
   assert.deepEqual(differs, []);
 });
 
+test('privacy gate: the level routes (level column after context groups, short logfmt, MongoDB "s", time of day) keep markers out', async () => {
+  await withTmp(async (dir) => {
+    const p = path.join(dir, 'r.log');
+    const c = [makeCase(), makeCase(), makeCase(), makeCase()];
+    await fs.writeFile(p, [
+      `2026-03-01T10:00:00Z [main] [tenant=${c[0].markers[0]}] (${c[0].markers[1]}) ERROR login failed for ${c[0].markers[2]} password=${c[0].value}`,
+      `level=error msg="login failed ${c[1].markers[0]} token=${c[1].value}"`,
+      `{"t":{"$date":"2026-03-01T10:00:02Z"},"s":"E","c":"${c[2].markers[0]}","id":1,"ctx":"${c[2].markers[1]}","msg":"auth failed ${c[2].markers[2]}"}`,
+      `10:00:04.123 error login failed ${c[3].markers[0]} secret=${c[3].value}`,
+      `2026-03-01 10:00:05 ERR login failed ${c[3].markers[1]}`,
+    ].join('\n') + '\n');
+    const r = await runCli(dir, [p]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(leaks(r, c), []);
+    assert.equal(JSON.parse(r.json).totals.records, 5);
+    assert.deepEqual(closedSchemaViolations(r.json), []);
+  });
+});
+
 test('privacy gate: after a dangling secret key the next line is dropped unless it starts a timed record; a multi-line value stays out', async () => {
   await withTmp(async (dir) => {
     const p = path.join(dir, 'd.log');

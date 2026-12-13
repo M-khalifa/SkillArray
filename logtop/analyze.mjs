@@ -36,6 +36,7 @@ const PERIODIC_PHASE_TOLERANCE = 0.2;
 const PERIODIC_MIN_FILL = 0.6;
 const PERIODIC_MIN_OWN_RUNS = 4;
 const PERIODIC_CHANCE_MARGIN = 0.3;
+const NEW_IN_RUN_PRIOR_RUNS = 2;
 const MAX_SCHEDULES = 2;
 const MAX_SCHEDULE_EPISODES = 200;
 const PERIOD_CANDIDATE_REACH = 4;
@@ -269,8 +270,12 @@ function vetWindows(scan, windows, sigs) {
     rest = rest.filter((e) => !sch.members.includes(e));
   }
   if (schedules.length) {
-    const newInRun = (e, sch) => sigs.some((sig) => sumKeys(sig.buckets, e.from, e.to) >= BURST_SIG_MIN &&
-      sch.members.every((o) => o === e || sumKeys(sig.buckets, o.from, o.to) === 0));
+    // a signature first seen in this run: absent from every earlier run (at least NEW_IN_RUN_PRIOR_RUNS of them)
+    const newInRun = (e, sch) => {
+      const earlier = sch.members.filter((o) => o.from < e.from);
+      return earlier.length >= NEW_IN_RUN_PRIOR_RUNS && sigs.some((sig) => sumKeys(sig.buckets, e.from, e.to) >= BURST_SIG_MIN &&
+        earlier.every((o) => sumKeys(sig.buckets, o.from, o.to) === 0));
+    };
     const kept = windows.filter((w) => {
       const e = episodeOf(w);
       const i = schedules.findIndex((x) => x.members.includes(e));

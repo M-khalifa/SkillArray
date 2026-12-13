@@ -6,7 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { digestOfFiles } from './_helpers.mjs';
 
-const FIX = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'fixtures');
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const FIXTURE_DIRS = [path.join(HERE, '..', 'fixtures'), path.join(HERE, 'fixtures', 'round4'), path.join(HERE, 'fixtures', 'round5')];
 
 function checkIdentities(d) {
   for (const l of d.logs) {
@@ -28,7 +29,11 @@ function checkIdentities(d) {
 
 test('coverage identities hold on every shipped fixture and on a mixed log', async () => {
   const files = {};
-  for (const name of await fs.readdir(FIX)) if (name.endsWith('.log')) files[name] = await fs.readFile(path.join(FIX, name));
+  for (const dir of FIXTURE_DIRS) {
+    const names = await fs.readdir(dir).catch(() => []);
+    for (const name of names) if (name.endsWith('.log')) files[name] = await fs.readFile(path.join(dir, name));
+  }
+  assert.ok(Object.keys(files).length >= 10, Object.keys(files).join(' '));
   files['mixed.log'] = [
     '2026-03-01T10:00:00Z INFO start', '', 'garbage line', 'ERROR untimed failure', '2026-03-01T10:00:01Z ERROR login failed password=',
     'hunter2', '{"level":"error","msg":"json failed","time":"2026-03-01T10:00:02Z"}', 'level=error msg=bad',

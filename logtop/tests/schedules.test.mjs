@@ -50,6 +50,15 @@ test('F9: a new signature in the same minute as a scheduled run is reported as a
   assert.equal(d.bursts[0].schedule, 'P1');
 });
 
+test('F9: a new signature that recurs in later runs is a burst where it first appears', async () => {
+  const d = await digestOfText(log(600, hours(0, 10, 0), [[240, 6, 'disk full on volume'], [300, 6, 'disk full on volume'], [360, 6, 'disk full on volume']]), { year: 2026 });
+  const disk = d.signatures.find((s) => s.message.startsWith('disk full'));
+  const first = d.bursts.find((b) => b.start.startsWith('2026-03-01T04:00'));
+  assert.ok(first, JSON.stringify(d.bursts.map((b) => b.start)));
+  assert.equal(first.reason, 'new-in-schedule');
+  assert.ok(first.top_signatures.some((x) => x.id === disk.id));
+});
+
 test('F8: one run half a period late does not change the period', async () => {
   const d = await digestOfText(log(600, [0, 60, 120, 210, 240, 300, 360, 420, 480, 540]), { year: 2026 });
   const p = scheduled(d);

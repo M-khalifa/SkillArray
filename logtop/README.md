@@ -192,14 +192,18 @@ runs, for a job that runs only part of the log), and beats the fill that episode
 different periods). Each schedule adds one `periodic-activity` warning (`schedule` `P1` or `P2`).
 Schedules only annotate: a run of a schedule is left out of `bursts` only when it looks like the other runs. It stays a burst, with
 `schedule` set, when its peak minute has 3x the schedule's usual peak (`reason: spike-in-schedule`) or when it holds 3+ records of a
-signature seen in no other run of that schedule (`reason: new-in-schedule`, a new error in the same minute as the job). A window
+signature absent from every earlier run, after at least 2 earlier runs (`reason: new-in-schedule`, a new error in the same minute
+as the job; when it repeats in later runs only its first run is a burst). A window
 that starts off the phase stays a burst (`reason: rate`). Exactly 2 windows of similar size (within 1.5x records, 2x length)
 20 hours or more apart are reported as `periodic-activity` (a daily job seen twice) instead of bursts.
 If the quiet time is too short the digest adds an `insufficient-baseline` warning instead of a burst; when the windows cover more
 than 20% of observed time it adds `long-error-period`.
-Limits: an incident on the schedule's phase, under 3x its usual peak and made only of signatures the schedule's other runs also
-have, is not a burst; two genuine incidents of the same size about a day apart are reported as `periodic-activity`; a schedule with
+Limits: an incident on the schedule's phase, under 3x its usual peak and made only of signatures that earlier runs of the schedule
+also had (or with fewer than 2 earlier runs), is not a burst; two genuine incidents of the same size about a day apart are reported as `periodic-activity`; a schedule with
 fewer than 3 runs (other than the 2-run case) is not recognised; at most 2 schedules and the first 200 episodes are fitted.
+A job that runs hourly only in office hours over several days fills under 60% of its own slots (the nights are empty) and its
+runs are reported as bursts. Three or more incidents of the same size at equal spacing (3 over the whole log, or 4+ inside a part
+of it) look like a schedule and are reported as `periodic-activity`, not bursts.
 Each window is compared with the window of equal length just before it
 (never before the log starts): `rose` = 3+ records and at least 3x the earlier count;
 `fell_silent` = 3+ records before and none during. A signature with 3+ records in a burst,
