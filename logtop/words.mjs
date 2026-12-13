@@ -104,7 +104,7 @@ intermittent spike escalating blast radius insufficient carry marker multi once 
 broke straggler real spikes shape kept injected unreachable stampede isolated refresh single side says untimed
 baseline traceback
 ledger background glitch operational thing brand storm rising falling unhandled sub
-test bypass cannot unable auth bearer basic sanity realm oracle sid pwd passphrase tokenizer compose prefixed separated pid relation
+test bypass cannot unable auth bearer basic sanity realm sid pwd passphrase tokenizer compose prefixed separated pid relation
 id ids uuid guid level levels severity priority category tag tags label labels kind
 password passwords secret secrets token tokens cookie cookies credentials authorization signature pass
 `;

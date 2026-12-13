@@ -13,11 +13,14 @@ export const SEPARATORS = ['=', ': ', ':', ' = ', '=>', ' ', '\t', ':='];
 export const TERMINATORS = ['', ' next', ',next', ';next', '&next=1', ')', ']', '}', '"'];
 
 let serial = 0;
+// 'words' mode: the value parts are allowlisted words, so only the secret-key cut can keep them out of the output.
+let mode = 'markers';
+const LIST_WORDS = [['admin', 'storm', 'test'], ['ledger', 'basic', 'glitch'], ['data', 'kernel', 'cache']];
 // One case: a value built from three markers joined by `joiner`; every marker is unique to the case.
 export function makeCase(joiner = '') {
   serial += 1;
   const k = serial.toString(36).padStart(4, '0');
-  const markers = [`qzp${k}x`, `qzm${k}x`, `qzs${k}x`];
+  const markers = mode === 'words' ? LIST_WORDS[serial % LIST_WORDS.length] : [`qzp${k}x`, `qzm${k}x`, `qzs${k}x`];
   return { id: k, markers, value: markers.join(joiner) };
 }
 
@@ -25,7 +28,8 @@ const JOINERS = ['', '_', ',', ';', ')', ']', '}', '"', "'", ' ', '&', '%2C', '/
 const ts = (i) => new Date(Date.UTC(2026, 2, 1, 10, 0, 0) + i * 1000).toISOString();
 
 // Returns { name: { text, cases, records } } for every format; `records` is the expected error-record count.
-export function buildMatrix() {
+export function buildMatrix(valueMode = 'markers') {
+  mode = valueMode;
   const files = {};
   const add = (name, lines, cases, records = lines.length) => {
     files[name] = { text: `${lines.join('\n')}\n`, cases, records };
@@ -173,6 +177,7 @@ export function buildMatrix() {
     }
     add('trace.log', lines, cases, 20);
   }
+  mode = 'markers';
   return files;
 }
 

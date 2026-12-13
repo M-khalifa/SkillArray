@@ -54,7 +54,8 @@ const CODES = new Set(('FATAL CRITICAL ERROR WARN baseline anomaly intermittent 
   'syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ' +
   'ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising ' +
   'falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen ' +
-  'file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled').split(' '));
+  'file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled ' +
+  'templates-without-words').split(' '));
 const FIXED = new Set(['logtop-digest/2', 'time zone shift (whole hours)', 'clock skew or pipeline delay', 'no time range',
   'no timestamps in the logs and no since: the latest commits were used']);
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -176,6 +177,58 @@ test('privacy gate: --baseline and --repo paths, and exit-1 errors, carry no mar
     assert.deepEqual(closedSchemaViolations(r3.json), []);
     const r4 = await runCli(dir, [path.join(dir, `missing-${c.markers[0]}.log`)], [], 'r4');
     assert.equal(r4.status, 1);
+  });
+});
+
+test('privacy gate: secret values made of list words give the same output as marker values (the cut, not the allowlist, protects them)', async () => {
+  const markers = buildMatrix();
+  const words = buildMatrix('words');
+  const differs = [];
+  await withTmp(async (dir) => {
+    for (const name of Object.keys(markers)) {
+      const outs = [];
+      for (const [tag, f] of [['m', markers[name]], ['w', words[name]]]) {
+        const sub = path.join(dir, tag);
+        await fs.mkdir(sub, { recursive: true });
+        const p = path.join(sub, name);
+        await fs.writeFile(p, f.text);
+        const r = await runCli(sub, [p], [], 'out');
+        assert.equal(r.status, 0, r.stderr);
+        outs.push({ json: canonical(r.json), md: canonical(r.md), stdout: r.stdout.split(sub).join('') });
+      }
+      if (outs[0].json !== outs[1].json || outs[0].md !== outs[1].md || outs[0].stdout !== outs[1].stdout) {
+        const a = JSON.parse(outs[0].json).signatures.map((s) => s.message);
+        const b = JSON.parse(outs[1].json).signatures.map((s) => s.message);
+        differs.push(`${name}: ${b.filter((m) => !a.includes(m)).slice(0, 5).join(' / ')}`);
+      }
+    }
+  });
+  assert.deepEqual(differs, []);
+});
+
+test('privacy gate: after a dangling secret key the next line is dropped unless it starts a timed record; a multi-line value stays out', async () => {
+  await withTmp(async (dir) => {
+    const p = path.join(dir, 'd.log');
+    const c = makeCase();
+    await fs.writeFile(p, [
+      '2026-03-01T10:00:00Z ERROR login failed password=',
+      '2026-03-01T10:00:01Z ERROR disk full',
+      '2026-03-01T10:00:02Z ERROR tls setup failed private_key:',
+      '-----BEGIN PRIVATE KEY-----',
+      `${c.markers[0]}`,
+      `${c.markers[1]}`,
+      '-----END PRIVATE KEY-----',
+      '2026-03-01T10:00:03Z ERROR config load failed secret=',
+      `{"value": "${c.markers[2]}",`,
+      `  "next": "${c.value}"}`,
+    ].join('\n') + '\n');
+    const r = await runCli(dir, [p]);
+    assert.equal(r.status, 0, r.stderr);
+    const d = JSON.parse(r.json);
+    assert.deepEqual(leaks(r, [c]), []);
+    assert.ok(d.signatures.some((s) => s.message === 'disk full'), 'a timed record after a dangling key is still read');
+    assert.equal(d.totals.records, 4);
+    assert.deepEqual(closedSchemaViolations(r.json), []);
   });
 });
 

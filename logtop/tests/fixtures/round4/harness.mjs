@@ -14,6 +14,7 @@ export async function digestWith(mod, files, options = {}) {
       paths.push(p);
     }
     const d = mod.finalizeDigest(await mod.scanLogs(paths, { year: 2026, ...options }));
+    if (d.privacy.suppressed.invalid_fields !== 0) throw new Error(`invalid output fields: ${d.privacy.suppressed.invalid_fields}`);
     return { d, md: mod.renderMarkdown(d) };
   } finally {
     await fs.rm(dir, { recursive: true, force: true });

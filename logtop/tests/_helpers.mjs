@@ -22,7 +22,10 @@ export async function digestOfFiles(files, options = {}) {
       if (options.mtime) await fs.utimes(p, options.mtime, options.mtime);
       paths.push(p);
     }
-    return finalizeDigest(await scanLogs(paths, { year: 2025, ...options }));
+    const d = finalizeDigest(await scanLogs(paths, { year: 2025, ...options }));
+    // a new warning code or reason that the output validator does not know would silently become <invalid>
+    if (d.privacy.suppressed.invalid_fields !== 0) throw new Error(`invalid output fields: ${d.privacy.suppressed.invalid_fields}`);
+    return d;
   });
 }
 
