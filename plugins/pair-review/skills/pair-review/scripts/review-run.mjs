@@ -1093,7 +1093,7 @@ async function alreadyStarted(desc, role, phase) {
   // A result.json that exists but cannot be read may belong to a call that ran: it is held, never dispatched over.
   if (await exists(file)) {
     throw Object.assign(new StepError(`seat ${role}`, `seat ${role}'s ${file} exists but cannot be read, so whether its CLI ran is unknown and it is not dispatched`),
-      { next: `check ${file}; a worker may still be writing it (wait a minute, rerun review-run ${phase} --run-dir ${cmdPath(desc.runDir)} --start); if it is damaged, move it aside (a rerun then starts the seat, a new paid run), or report the review incomplete (rule 4: review-run manifest, then report)` });
+      { next: `check ${file}; a worker may still be writing it (wait a minute, rerun review-run ${phase} --run-dir ${cmdPath(desc.runDir)} ${phase === 'phase2' ? '--wait' : '--start'}); if it is damaged, move it aside (a rerun then starts the seat, a new paid run), or report the review incomplete (rule 4: review-run manifest, then report)` });
   }
   return null;
 }
@@ -2201,7 +2201,7 @@ export async function seatStatusLines(desc, phase, nativeAgents = {}, nowMs = Da
         lines.push(`seat ${role}: ${actor.runtime} running ${formatElapsed(nowMs - Date.parse(record.startedAt))}${failures > 0 ? `, ${failures} exec_command failure(s) so far` : ''}${actor.runtime === 'codex' ? await quietFor(liveFile, nowMs, Date.parse(record.startedAt), 'stderr') : ''}`);
       } else {
         const unknown = record.status !== 'completed' && (record.status !== 'rate-limited' || rateLimitedStarted(record)) && dispatchOutcome(record) === 'unknown';
-        lines.push(`seat ${role}: ${actor.runtime} ${record.status}${Number.isFinite(record.durationMs) ? ` in ${formatElapsed(record.durationMs)}` : ''}${unknown ? '; unknown outcome: its CLI may have been charged, --redispatch starts it again (possible duplicate charge)' : ''}`);
+        lines.push(`seat ${role}: ${actor.runtime} ${record.status}${Number.isFinite(record.durationMs) ? ` in ${formatElapsed(record.durationMs)}` : ''}${unknown ? `; unknown outcome: its CLI may have been charged, --redispatch${record.status === 'rate-limited' ? ` (with --limit-passed ${role} before its reset time)` : ''} starts it again (possible duplicate charge)` : ''}`);
       }
     } else if (nativeAgents[role]) {
       const file = await agentTranscript(nativeAgents[role], role).catch(() => null);
