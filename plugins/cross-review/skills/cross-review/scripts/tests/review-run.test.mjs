@@ -5554,12 +5554,36 @@ async function addHistoryRun(s, name = 'earlier') {
 test('phase1 --start prints the forecast, writes estimate.json and keeps it out of manifest.json', async (t) => {
   const s = await setup(t);
   await addHistoryRun(s);
-  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-tokens', '1000');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--forecast', '--max-tokens', '1000');
   assert.equal(r.code, 0, r.out + r.err);
   assert.equal(r.lines.filter((l) => l.startsWith('forecast: about 395 new input + output tokens')).length, 1, r.out);
   const estimate = JSON.parse(await fs.readFile(path.join(s.run, 'estimate.json'), 'utf8'));
   assert.deepEqual({ forecast_tokens: estimate.forecast_tokens, runs: estimate.runs, cap: estimate.cap }, { forecast_tokens: 395, runs: 1, cap: 1000 });
   assert.equal(await fs.access(path.join(s.run, 'manifest.json')).then(() => true, () => false), false);
+});
+
+test('phase1 --start without --forecast prints no forecast line, writes no estimate.json and reads no history', async (t) => {
+  const s = await setup(t);
+  await addHistoryRun(s);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(r.lines.some((l) => /forecast/.test(l)), false, r.out);
+  assert.equal(await fs.access(path.join(s.run, 'estimate.json')).then(() => true, () => false), false);
+});
+
+test('--max-tokens or --runs-root alone turns the forecast on', async (t) => {
+  const s = await setup(t);
+  await addHistoryRun(s);
+  const capped = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-tokens', '1000');
+  assert.equal(capped.code, 0, capped.out + capped.err);
+  assert.equal(capped.lines.filter((l) => l.startsWith('forecast: about 395 new input + output tokens')).length, 1, capped.out);
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'estimate.json'), 'utf8')).cap, 1000);
+  const s2 = await setup(t);
+  await addHistoryRun(s2);
+  const rooted = await s2.rr('phase1', '--run-dir', s2.run, '--start', '--runs-root', s2.base);
+  assert.equal(rooted.code, 0, rooted.out + rooted.err);
+  assert.equal(rooted.lines.filter((l) => l.startsWith('forecast: about 395')).length, 1, rooted.out);
+  assert.equal(await fs.access(path.join(s2.run, 'estimate.json')).then(() => true, () => false), true);
 });
 
 test('phase1 --start over the cap refuses and starts no seat', async (t) => {
@@ -5580,7 +5604,7 @@ test('phase1 --start with --max-tokens and no history refuses; without it the fo
   assert.ok(refused.lines.some((l) => /refused: --max-tokens needs an earlier run to forecast from, and none was found under /.test(l)), refused.out);
   assert.match(refused.lines.at(-1), /^next: run: review-run phase1 --run-dir .* --start --runs-root <folder with earlier runs>, or run without --max-tokens$/);
   assert.deepEqual(await s.calls(), []);
-  const plain = await s.rr('phase1', '--run-dir', s.run, '--start');
+  const plain = await s.rr('phase1', '--run-dir', s.run, '--start', '--forecast');
   assert.equal(plain.code, 0, plain.out + plain.err);
   assert.ok(plain.lines.some((l) => l.startsWith('forecast: none.') && !l.includes('$')), plain.out);
 });
@@ -5593,6 +5617,12 @@ test('phase1 --start again with every seat started prints no forecast and does n
   assert.equal(again.code, 0, again.out + again.err);
   assert.equal(again.lines.some((l) => l.startsWith('forecast:')), false, again.out);
   assert.equal(again.lines.filter((l) => /already started/.test(l)).length, 2);
+});
+
+test('--forecast is accepted by phase1 --start only', async (t) => {
+  assert.equal(parseArgs(['phase1', '--run-dir', 'r', '--start', '--forecast']).forecast, true);
+  assert.throws(() => parseArgs(['phase1', '--run-dir', 'r', '--wait', '--forecast']), /only accepted by phase1 --start/);
+  assert.throws(() => parseArgs(['phase2', '--run-dir', 'r', '--start', '--forecast']), /only accepted by phase1 --start/);
 });
 
 test('--max-tokens and --runs-root are accepted by phase1 --start only', async (t) => {

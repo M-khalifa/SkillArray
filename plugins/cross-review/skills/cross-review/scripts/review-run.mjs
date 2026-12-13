@@ -55,7 +55,7 @@ const FORWARD = {
 const USAGE = `review-run.mjs -- run one documented step of a review from <run-dir>/run.json.
 
 Usage:
-  node review-run.mjs phase1 --run-dir <dir> --start [--runs-root <dir>] [--max-tokens <n>] | --wait [--max-wait <seconds>] [--native-done <A|B|A,B>] [--native-agent <A|B>=<agent id, Codex thread id or rollout path>] [--accept-drift] [--limit-passed [A|B|A,B]] [--redispatch] [--local]
+  node review-run.mjs phase1 --run-dir <dir> --start [--forecast] [--runs-root <dir>] [--max-tokens <n>] | --wait [--max-wait <seconds>] [--native-done <A|B|A,B>] [--native-agent <A|B>=<agent id, Codex thread id or rollout path>] [--accept-drift] [--limit-passed [A|B|A,B]] [--redispatch] [--local]
   node review-run.mjs phase2 --run-dir <dir> --start | --wait [--max-wait <seconds>] [--native-done <A|B|A,B>] [--native-agent <A|B>=<agent id, Codex thread id or rollout path>] [--accept-drift] [--limit-passed [A|B|A,B]] [--redispatch] [--incomplete-seat <A|B>] [--local]
   node review-run.mjs status --run-dir <dir> [--run-dir <dir>]...
   node review-run.mjs cleanup --run-dir <dir> [--yes]
@@ -72,8 +72,8 @@ Usage:
   node review-run.mjs switch-seat --run-dir <dir> --seat A|B --model <id> [--provider <p> --runtime <r>] [--effort <level>] [--transport cli] --reason "<text>"
 
 phase1 --start builds both Phase 1 briefs, starts every CLI seat detached and prints the brief of
-each native seat. It first prints a token forecast from earlier runs of this repository and models under --runs-root
-(default: the folder holding the run folder); --max-tokens <n> refuses to start when the forecast is above n or cannot be made. --wait waits for every seat, publishes file-channel seat output, checks that a
+each native seat. With --forecast it first prints a token forecast from earlier runs of this repository and models under --runs-root
+(default: the folder holding the run folder); --max-tokens <n> (which turns the forecast on) refuses to start when the forecast is above n or cannot be made. --wait waits for every seat, publishes file-channel seat output, checks that a
 pair-review's seats are distinct, and runs blind-relabel validate.
 phase2 --start runs exchange prepare and resumes every CLI seat on its Phase 1 session.
 --wait waits, then runs exchange finish. Mode none (pair-review) skips Phase 2.
@@ -250,6 +250,9 @@ function parseArgs(argv) {
     } else if (a === '--redispatch') {
       if (command !== 'audit' && command !== 'phase1' && command !== 'phase2') throw new UsageError('--redispatch is only accepted by phase1, phase2 and audit');
       args.redispatch = true;
+    } else if (a === '--forecast') {
+      if (command !== 'phase1') throw new UsageError('--forecast is only accepted by phase1 --start');
+      args.forecast = true;
     } else if (a === '--runs-root' || a === '--max-tokens') {
       if (command !== 'phase1') throw new UsageError(`${a} is only accepted by phase1 --start`);
       const v = rest[++i];
@@ -271,7 +274,7 @@ function parseArgs(argv) {
   }
   if (!args.runDir) throw new UsageError('--run-dir is required');
   if (args.half === null) throw new UsageError(`${command} needs one of ${HALVES[command].join(' / ')}`);
-  if ((args.runsRoot !== undefined || args.maxTokens !== undefined) && args.half !== 'start') throw new UsageError('--runs-root and --max-tokens are only accepted by phase1 --start');
+  if ((args.forecast || args.runsRoot !== undefined || args.maxTokens !== undefined) && args.half !== 'start') throw new UsageError('--forecast, --runs-root and --max-tokens are only accepted by phase1 --start');
   if (args.incompleteSeat && args.half !== 'wait') throw new UsageError('--incomplete-seat is only accepted by phase2 --wait');
   if (args.limitPassed && args.half !== 'wait' && args.half !== 'finish') throw new UsageError('--limit-passed is only accepted by phase1 --wait, phase2 --wait and audit --finish');
   if (args.redispatch && args.half !== 'wait' && args.half !== 'finish') throw new UsageError('--redispatch is only accepted by phase1 --wait, phase2 --wait and audit --finish');
@@ -1120,8 +1123,9 @@ export function widerRunsRoot(root, { home = os.homedir(), tmp = os.tmpdir() } =
   return [home, tmp].some((d) => comparablePath(d) === comparablePath(up)) ? null : up;
 }
 
-// Prints the token forecast and, with --max-tokens, refuses a start above it; a repeated --start with every CLI seat running prints nothing.
+// With --forecast, --runs-root or --max-tokens, prints the token forecast and, with --max-tokens, refuses a start above it; a repeated --start with every CLI seat running prints nothing.
 async function forecastGate(desc, args, report) {
+  if (args.forecast !== true && args.runsRoot === undefined && args.maxTokens === undefined) return;
   const cli = SEATS.filter((role) => isCli(desc[`seat${role}`]));
   if (cli.length > 0 && (await Promise.all(cli.map((role) => alreadyStarted(desc, role, 'phase1')))).every(Boolean)) return;
   let root = path.resolve(args.runsRoot ?? path.dirname(desc.runDir));

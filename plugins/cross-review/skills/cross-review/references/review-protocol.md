@@ -351,7 +351,7 @@ outside fact to check plus one fetch per source to quote, and state it in the
 packet. At about 13,000 tokens each, a cap of 50 can add some 650,000 tokens per
 seat per phase.
 
-**Forecast.** `review-run phase1 --start` prints a token forecast from earlier runs of the same repository and models (see `phase-1-independent-passes.md`). `--max-tokens` only gates the start; the cap above is the only limit while a seat runs.
+**Forecast.** `review-run phase1 --start --forecast` (optional; `--max-tokens` also turns it on) prints a token forecast from earlier runs of the same repository and models (see `phase-1-independent-passes.md`). `--max-tokens` only gates the start; the cap above is the only limit while a seat runs.
 
 **Citation is mandatory, not optional, for any web-backed claim.** Use
 `Basis: SOURCE_CITATION` (already in the Evidence and findings schema above;
