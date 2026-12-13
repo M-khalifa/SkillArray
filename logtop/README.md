@@ -11,18 +11,18 @@ digest to a SkillArray review.
 1. Streams each log line by line (a 1 GB file is never loaded whole), including `.gz`.
 2. Reads Python, Node and Java traces, plain level lines, JSON lines, key=value, syslog (3164, 5424),
    Apache/Nginx access and error logs (see Formats).
-3. Groups repeats into signatures (numbers, ids, quoted text, IPs, emails, hosts and deep paths
-   become placeholders). A stack trace stays with its error.
+3. Groups repeats into signatures. A signature's message is a template of ordinary words; everything else
+   becomes `<*>` (see Privacy). A stack trace stays with its error.
 4. Ranks signatures: severity, hosts hit, rarity against the baseline, first seen (see Ranking).
 5. Finds bursts and compares them with the quiet time before; lists hosts hit, quiet hosts,
-   clock offsets between files and the ids affected; compares with an earlier run.
-6. Masks IPs, MACs, emails, hostnames (as HOST-nn pseudonyms in host fields) and common secrets in the output by default.
+   clock offsets between files and the number of ids affected; compares with an earlier run.
+6. Writes no original log text: templates, counts, times, levels, random host pseudonyms and fixed codes only (see Privacy).
 7. With `--repo`, lists up to 5 candidate commits per signature.
 
 ## What it does not do
 
 - It does not decide the cause. Candidate commits are a short list for a reviewer.
-- It does not call a model or send data anywhere. Masking is pattern based (see Privacy); free-text names and unusual secrets can remain.
+- It does not call a model or send data anywhere. It does not show log lines: to read a line, open the log.
 - It does not read Windows event logs, binary formats, or multi-line records other than the
   traces listed above. Lines with no timestamp cannot be placed in time.
 - It does not learn formats per file, merge near-identical messages, or write CSV id lists.
@@ -35,45 +35,52 @@ digest to a SkillArray review.
 ```
 node logtop/digest.mjs --log app.log [--log other.log] --out digest.json \
   [--md digest.md] [--repo <git repo> [--since <ISO time or commit>]] \
-  [--max-signatures 200] [--max-sample-lines 20] [--year 2025] [--no-mask] \
-  [--time-budget 540] [--baseline earlier-digest.json]
+  [--max-signatures 200] [--year 2025] [--time-budget 540] [--baseline earlier-digest.json]
 ```
 
 Example: `node logtop/digest.mjs --log web.log.gz --log app.log --repo . --out digest.json --md digest.md`.
 Exit 0 ok, 1 runtime error (unreadable log, a directory as `--log`, not a git repo, bad
-`--since`, bad `--baseline`), 2 bad arguments. `--since`: full ISO time (no zone = UTC), a date, or a git ref.
+`--since`, bad `--baseline`), 2 bad arguments (also the removed `--no-mask` and `--max-sample-lines`). `--since`: full ISO time (no zone = UTC), a date, or a git ref.
 Tests: `node --test logtop/tests/*.test.mjs` (run the files one at a time if the machine is slow).
 
-## Output (`logtop-digest/1`)
+## Output (`logtop-digest/2`)
 
-The schema id stays `logtop-digest/1`: every change since the prototype adds fields or reorders
-`signatures[]` (now by rank, ids follow the rank) and removes none. A reader of the old shape
-still works. Removing or retyping a field would make it `/2`.
+The schema is `logtop-digest/2`: samples, frames, file names, id lists and commit subjects were removed and
+`message` became a template (see Privacy). A `/1` digest is refused as `--baseline`; make the baseline again.
 
-- `logs[]`: file (masked basename), lines, records, no-timestamp and truncated lines, `parsed_lines`,
-  `unparsed_lines`, `parsed_share`, `parsed_share_ok`, `unparsed_samples`.
-- `warnings[]`: `line-truncated` (lines cut at 2000 chars; JSON lines at 32k), `unknown-zone` (e.g. CET),
-  `low-parsed-share`, `read-error`, `time-budget`, `file-skipped`, `signatures-capped`,
-  `hosts-capped`, `ids-capped`, `bucket-coarsened`, `id-list-large`, `invalid-date` (file, `count`: lines whose date does not exist or cannot be read, kept without a timestamp), `syslog-year-inferred` (file, `year`, all `years` used, `source`: `file-dates`, `mtime` or `clock`), `insufficient-baseline` (candidates, `range_seconds`, `observed_seconds`, `baseline_seconds`, `min_baseline_seconds`), `periodic-activity` (`windows`, `period_seconds`), `range-sparse` (the log range is over 4x the time actually covered by lines; `range_seconds`, `covered_seconds`).
-- `totals`, `options`, `masking` (`enabled`, per-kind counts, `total`).
-- `truncation`: `max_signatures`, `max_sample_lines`, `dropped_signatures`
-  (lower bound when the tracker is full), `dropped_occurrences`, `sample_lines_omitted`.
-- With `--baseline`: `baseline` (`file`, `new`, `rising`, `falling`, `resolved[]`, `resolved_total`,
-  `new_reliable`, `resolved_reliable`) and per signature `vs_baseline` (`status`, `previous_count`).
-  Every signature has a `key` (12 hex characters, a hash of its level and normalised text).
-- `bursts[]`: `id`, `start`, `end` (first and last record), `records`, `bucket_seconds`,
-  `top_signatures`, `rose`/`fell_silent` (signature counts before vs during), `prior_window`.
-- `hosts`: `known`, `capped`, `quiet[]` (host, last_seen, lines). `clock_offsets[]`: files, shared_ids,
-  offset_seconds, likely.
-- Per signature `affected_ids`: `windows`, `total`, `ids` (max 150), `capped`, `implausible`, or
-  `{skipped}` for baseline/intermittent noise, or `null` when no ids were seen.
-- `views`: extra orderings of the same signature ids (the rank order is unchanged): `widest_impact` (hosts hit, then count; top 20) and, with `--baseline`, `new_since_baseline` (new signatures, same order). The Markdown shows the top 5 of each. A lone ERROR still ranks above many WARNs; read these lists to see the widest problems.
-- `signatures[]` (ranked, see Ranking): `id` (S001 = rank 1), `rank`, `rank_reason`, `class`, `reasons[]`, `hosts_hit`, `level`, `message`
-  (normalised), `count`, `first_seen`, `last_seen`, `no_timestamp_count`, `after_non_error`, `sample`,
-  `sample_truncated_lines`, `frames[]` (file, line, function), `source_files`,
-  `functions`, `logs`, and with `--repo` `candidates[]`.
-- `candidate`: `sha`, `author_time`, `subject`, `matched_files`, `reason`.
-- `correlation` (with `--repo`): `repo` (relative to the working folder, or with `~` for the home folder, else `<path>/name`; host-shaped parts masked; as given with `--no-mask`), window `since`/`until`, `commits_considered`, `note`. `matched_files` are host-masked.
+- `privacy`: `output` (`no-original-text`), `run_random_fields` (`hosts`), `suppressed` (`secret_key_cut`,
+  `variable_tokens`, `secret_value_lines`, `no_word_templates`, `invalid_fields`).
+- `logs[]`: `id` (`L1`, `L2`, ... in `--log` order), lines, records, no-timestamp and truncated lines,
+  `unknown_zone_records`, `parsed_lines`, `unparsed_lines`, `parsed_share`, `parsed_share_ok`, `error_token_lines`
+  (unparsed lines with an error word), and `coverage`: every line is in exactly one of `blank_lines`,
+  `record_start_lines`, `continuation_lines`, `structured_lines` (JSON, key=value, access, RFC 5424), `other_timed_lines`
+  (a time but no error level), `secret_value_lines` and `unparsed_lines`; they add up to `lines`.
+- `warnings[]` (each names its log as `log: "L1"` where it is about one log): `line-truncated` (lines cut at 2000 chars;
+  JSON lines at 32k), `unknown-zone` (count), `low-parsed-share`, `read-error` (`code`, an error code such as
+  `Z_DATA_ERROR`), `time-budget`, `file-skipped`, `signatures-capped`, `hosts-capped`, `ids-capped`, `bucket-coarsened`,
+  `id-list-large`, `invalid-date` (`count`: lines whose date does not exist or cannot be read, kept without a timestamp),
+  `syslog-year-inferred` (`year`, all `years` used, `source`: `file-dates`, `mtime` or `clock`), `insufficient-baseline`
+  (candidates, `range_seconds`, `observed_seconds`, `baseline_seconds`, `min_baseline_seconds`), `periodic-activity`
+  (`schedule` `P1`/`P2`, `windows`, `period_seconds`; one warning per schedule), `long-error-period` (`windows`, `window_seconds`,
+  `observed_seconds`), `range-sparse` (`range_seconds`, `covered_seconds`), `baseline-incomplete`, `error-token-unclassified`
+  (`count`), `templates-without-words` (`records`, `of_records`: over half of 10+ records have a template with no list word).
+- `totals`, `options` (`max_signatures`, `time_budget_seconds`).
+- `truncation`: `max_signatures`, `dropped_signatures` (lower bound when the tracker is full), `dropped_occurrences`.
+- With `--baseline`: `baseline` (`new`, `rising`, `falling`, `resolved[]` with key, level, template and count,
+  `resolved_total`, `new_reliable`, `resolved_reliable`) and per signature `vs_baseline` (`status`, `previous_count`).
+  Every signature has a `key` (12 hex characters, a hash of its level and template).
+- `bursts[]`: `id`, `start`, `end`, `records`, `bucket_seconds`, `top_signatures`, `rose`/`fell_silent`, `prior_window`,
+  `reason` (`rate`, or for a run of a schedule `spike-in-schedule` / `new-in-schedule`), `schedule` (`P1`, `P2` or null).
+- `hosts`: `known`, `capped`, `quiet[]` (host pseudonym, last_seen, lines). `clock_offsets[]`: `logs` (two log ids),
+  shared_ids, offset_seconds, likely.
+- Per signature `affected_ids`: `windows`, `total` (distinct ids), `capped`, `implausible`, or `{skipped}` for
+  baseline/intermittent noise, or `null` when no ids were seen.
+- `views`: `widest_impact` and, with `--baseline`, `new_since_baseline` (signature ids, top 20; Markdown shows 5).
+- `signatures[]` (ranked): `id`, `key`, `rank`, `rank_reason`, `level`, `class`, `reasons[]`, `hosts_hit`, `hosts[]`
+  (pseudonym, count; up to 10), `message` (template), `count`, `first_seen`, `last_seen`, `no_timestamp_count`,
+  `after_non_error`, `with_stack` (records with a stack trace), `logs` (log ids), `affected_ids`, and with `--repo`
+  `candidates[]` (`sha`, `author_time`, `reason`, `matched_files`: a count).
+- `correlation` (with `--repo`): `since`, `until`, `commits_considered`, `note`.
 
 ## Ranking
 
@@ -114,14 +121,23 @@ A damaged `.gz` keeps what was read and adds a `read-error` warning.
 
 Parsed share: per log, `parsed_share` = lines with a time, a structured format or a
 record continuation, over all non-blank lines. Below 95% (`parsed_share_ok: false`) the
-digest adds a `low-parsed-share` warning with up to 3 unparsed sample lines: treat the
-result as incomplete, the log probably has a format not listed here.
+digest adds a `low-parsed-share` warning (counts only, no lines): treat the result as incomplete, the log probably
+has a format not listed here. Unparsed lines that contain `error`, `fatal`, `exception`, `fail`, `panic` or
+similar words are counted in `error_token_lines` and the `error-token-unclassified` warning: errors may be missing.
+
+Levels: when a timestamp is followed by a level column (after up to 12 context groups such as `[main]` or
+`(tenant=x)`, within 512 characters), that column is the level. An INFO, DEBUG, TRACE, NOTICE or VERBOSE column is
+never turned into an error by `level=error`, `severity=` or an error word later in the line, and an ERROR column is
+not changed by them. `ERRO` and `EROR` (Go) read as ERROR. `CONFIG` and `FINE` (java.util.logging) are level columns only in
+upper case. A short level code after a timestamp (`ERR`, `WRN`, `FTL`) is a level, not a time zone name. key=value lines need two fields (`level=error msg=...`).
+MongoDB JSON logs give their level in `s` (`F`, `E`, `W`, `I`). A level word right after a time of day or a
+dotted date the parser cannot read (`10:00:04.123 error ...`, `01.03.26 10:00 ERROR ...`) gives a record without a time.
 
 ## Hosts and clocks
 
 Hosts come from the syslog host field, RFC 5424 headers and JSON/key=value `host`,
 `hostname`, `node`, `pod`, `instance` or `server` keys (access and plain ISO lines have no host).
-Each signature lists the hosts it hit (up to 10, with counts). `hosts.quiet` lists
+Each signature lists the hosts it hit (up to 10, with counts) as random per-run pseudonyms (see Privacy). `hosts.quiet` lists
 hosts with 5+ lines that went silent at least max(5 minutes, 10% of the log range) before
 the log ended. With 2+ log files, ids such as `request_id=...`, `trace_id`, `session_id`,
 `job_id`, `user_id` found in both are compared by first-seen time: 3+ shared ids and a median
@@ -133,26 +149,24 @@ number of hours is labelled a likely time zone shift). No shared ids, no check.
 Ids (`request_id`, `trace_id`, `session_id`, `job_id`, `user_id`, `order_id` and similar keys,
 as `key=value`, `key: value` or JSON) are taken from a signature's records only inside the
 window where it is unusual: the burst windows if it has the `burst` reason, else its own
-first-to-last span if it is an `anomaly`. Baseline and intermittent noise get no list.
-The list keeps the first 150 ids in time order; `total` is exact (up to 5000 id-bearing
-records per signature, then `capped`). If the list holds more than a third of all ids seen in the
+first-to-last span if it is an `anomaly`. Baseline and intermittent noise get `{skipped}`.
+Id values are never written: `total` is the number of distinct ids in those windows (up to 5000 id-bearing
+records per signature, then `capped`). If `total` is more than a third of all ids seen in the
 log, `implausible` is set and an `id-list-large` warning is added: the error probably
-hit everything, so the list does not narrow anything. Id values are replaced by `<id>` in
-signature text so records that differ only by id group together. Ids pass through
-masking. Session ids (`session_id`, `sessionId`) are secrets: they are masked in all text, never listed and
-not counted in the id share; they are used only to compare clocks between files. There is no CSV export.
+hit everything. Session ids are not counted; they are used only to compare clocks between files.
+There is no id list and no CSV export.
 
 ## Comparing with an earlier run
 
 `--baseline <earlier digest.json>` marks what changed since that run, so "new" means new
-since last week and not only late in this log. Signatures match by `key` (independent of masking).
+since last week and not only late in this log. Signatures match by `key` (a hash of level and template).
 Status per signature: `new` (not in the baseline), `rising` (share of all lines at least 2x
 and 5+ records), `falling` (half or less, 5+ records before), else `same`. A `new` signature
 ranks above every older one of the same severity and hosts hit. Signatures in the baseline but
 absent now are listed under `baseline.resolved` (up to 50). If the baseline run hit the
 signature cap, `new` may be wrong (`new_reliable: false`, warning `baseline-incomplete`); if this
 run hit the cap, the resolved list is empty and `resolved_reliable` is false. The baseline must
-be a `logtop-digest/` file with signature keys; anything else exits 1.
+be a `logtop-digest/2` file with signature keys; anything else (a `/1` digest included) exits 1.
 
 ## Bursts
 
@@ -168,18 +182,25 @@ A longer hole is not observed: one stray line a day after the rest does not make
 The nominal span (first to last line) can be far longer than the observed time (`range-sparse` warns).
 A window is reported as a burst only when: at least 30 minutes of observed quiet time remain outside the windows; the windows together are
 at most 20% of observed time (a long error period is an outage, not a burst); and they are not part of a schedule.
-Schedule check: error minutes with at most one empty minute between them form an episode. The episodes that hold a burst window give
-the period (the typical spacing of their starts, refined over the whole span) and the phase (where most of them start in the period). An
-episode that starts within 20% of a period of that phase is on schedule. It is a schedule when 3 or more episodes are on schedule and they
-fill at least 60% of the period slots in the log's time range. How long each run lasts and how many records it has do not matter, so a
-nightly batch that runs 10 to 60 minutes, an hourly job that skips one hour or runs long once, and a 4-hourly ETL whose minutes go
-up and down are one schedule each. Windows on schedule are not bursts, and the digest adds `periodic-activity`; a window on schedule whose peak minute has 3x the schedule's
-usual peak stays a burst, and a window that starts off the phase (an incident at 13:30 in an hourly :10 job) stays a burst. Three incidents
-2 hours apart in a 12-hour log fill only 3 of 6 slots and stay bursts. Exactly 2 windows of similar size (within 1.5x records, 2x length)
-20 hours or more apart are also reported as `periodic-activity` (a daily job seen twice) instead of bursts.
-If the quiet time is too short the digest adds an `insufficient-baseline` warning instead of a burst.
-Limits: an incident that starts on the schedule's phase with less than 3x its usual peak is hidden in the schedule; two genuine incidents of the same size about a day apart are reported as
-`periodic-activity`, not bursts; a schedule with fewer than 3 runs in the log (other than the 2-run case) is not recognised. Each window is compared with the window of equal length just before it
+Schedule check: error minutes with at most one empty minute between them form an episode. Candidate periods are the
+mean start spacings of nearby episodes that hold a burst window; for each period and phase, an episode that starts within 20% of a
+period of the phase is on schedule. The best period has the most runs on schedule times the share of its own slots they fill, so an
+extra job at a half-period offset or one extra incident does not shrink the period, and start jitter does not change it. It is a
+schedule when it fills at least 60% of its slots, either over the whole log range (3+ runs) or over its own first-to-last run (4+
+runs, for a job that runs only part of the log), and beats the fill that episodes this dense would reach by chance by 30 points
+(random incidents are not a schedule). After the first schedule a second one is fitted on the remaining episodes (two jobs with
+different periods). Each schedule adds one `periodic-activity` warning (`schedule` `P1` or `P2`).
+Schedules only annotate: a run of a schedule is left out of `bursts` only when it looks like the other runs. It stays a burst, with
+`schedule` set, when its peak minute has 3x the schedule's usual peak (`reason: spike-in-schedule`) or when it holds 3+ records of a
+signature seen in no other run of that schedule (`reason: new-in-schedule`, a new error in the same minute as the job). A window
+that starts off the phase stays a burst (`reason: rate`). Exactly 2 windows of similar size (within 1.5x records, 2x length)
+20 hours or more apart are reported as `periodic-activity` (a daily job seen twice) instead of bursts.
+If the quiet time is too short the digest adds an `insufficient-baseline` warning instead of a burst; when the windows cover more
+than 20% of observed time it adds `long-error-period`.
+Limits: an incident on the schedule's phase, under 3x its usual peak and made only of signatures the schedule's other runs also
+have, is not a burst; two genuine incidents of the same size about a day apart are reported as `periodic-activity`; a schedule with
+fewer than 3 runs (other than the 2-run case) is not recognised; at most 2 schedules and the first 200 episodes are fitted.
+Each window is compared with the window of equal length just before it
 (never before the log starts): `rose` = 3+ records and at least 3x the earlier count;
 `fell_silent` = 3+ records before and none during. A signature with 3+ records in a burst,
 and at least half of its records there, gets the `burst` reason. Up to 20 bursts, largest first
@@ -201,68 +222,60 @@ last, reason suffixed `-after-first-seen`. Windows-style paths match ignoring ca
 
 ## Privacy
 
-Masked in every output text by default (`--no-mask` turns it all off), with per-kind counts in `masking.counts`:
+The digest is safe by default: it holds no original log text. This is a rule of the output, not a list of
+patterns to find. Raw lines stay inside the parser; everything written (JSON, Markdown, the line printed on
+stdout, error messages) is built only from:
 
-- IPv4 (`<masked:ipv4>`), IPv6, MAC, email (including `user@localhost`), host names (`<masked:hostname>`):
-  FQDN-looking names with any TLD, mixed-case TLDs (`api.Example.Com`), `Contoso.com`, `net.corp.example.com`,
-  `shop.example.md`, `ip-10-1-2-3` (as IPv4), host names inside log file names and paths
-  (`db01.corp.example.com.log`), and URL hosts everywhere, stack frames, `frames[].file` and `source_files[]` included.
-- Host fields (`signatures[].hosts[]`, `hosts.quiet[]`) become stable pseudonyms `HOST-01`, `HOST-02`, ... in
-  sorted host-name order (the order of `--log` does not matter), the same name for the same host across the whole digest, so host counts and spread are kept.
-  In sample lines the host field is replaced, and so is a known host name in the text unless it is an ordinary word
-  (`web`, `app`, `db`, `localhost`, ... stay as written) or part of a path or a stack frame line. In `message` such a name is `<host>`.
-  With `--no-mask` the real names stay. Other host names in free text are masked by the hostname rule only when they look like an FQDN.
-- Secrets (`<masked:secret>`), by key name and separator, not by value shape. Secret rules run before the host rules.
-  A key is split into words at `_`, `-`, `.` and camelCase. It is a secret key when its last word is a secret noun (`password`,
-  `passwd`, `passphrase`, `passcode`, `pass`, `pwd`, `pw`, `secret`, `token`, `creds`, `credential(s)`, `session`, `sess`, `sid`,
-  `signature`, `cookie`, `apikey`, a word ending in `password`/`secret`/`token`/`sessionid`/`sessid` such as `PGPASSWORD`, `csrftoken`,
-  `JSESSIONID`, or `key` after `api`/`access`/`private`/`secret`/`client`), or when up to two qualifier words follow such a noun (`hash`,
-  `confirm(ation)`, `value`, `base`, `id`, `key`, `digest`, `salt`, ...). So `DB_PASS`, `password_hash`, `passwordConfirm`, `secret_key_base`,
-  `api_key_id`, `secretValue`, `connect.sid`, `rack.session`, `laravel_session`, `ASP.NET_SessionId` and `X-Api-Key` are secret keys;
-  `password_min_length`, `token_count`, `max_tokens` and `tokenizer` are not (their last word is not a secret noun).
-  `pwd` is not masked when its value is a path, `sid` when its value is under 8 characters or follows `oracle` (`oracle sid: ORCLPROD1`).
-  Separators `=`, `:`, `=>`, URL-encoded `%3D` (`password%3D...`, also after `%26`), and, for an upper-case key ending in `PASSWORD`,
-  `PASSWD`, `PASSPHRASE`, `SECRET` or `TOKEN`, spaces (`ENV REDIS_PASSWORD value`). XML elements (`<password>...</password>`).
-  The same keys in French, German, Spanish, Portuguese, Dutch, Swedish, Polish, Italian, Turkish, Russian, Japanese, Chinese and
-  Korean (`mot de passe=`, `Passwort:`, `пароль=`, `パスワード=`) when followed by a separator.
-  Values bare, in single or double quotes (a quote that is never closed, as in a cut line, runs to the end of the line), or JSON text
-  escaped inside a JSON string; JSON and JSON-lines at any depth. After `=` or `=>` the value is masked unless it is `true`, `false`,
-  `null`, `nil` or `undefined` (`require_password=false`). After `:` (or spaces) a bare value is masked unless it is a status or filler
-  word from a fixed list (`password: must contain 8`, `token: expired`, `token: refreshed`, `password: OK`, `session: started`,
-  `cookies: 3 rejected`), or CamelCase made only of such words (`secret: NotFound`, `token: QueueFull`); any other word is the value, even
-  when more words follow (`password: opensesame for admin`).
-  `Authorization:` with a scheme (`Bearer`, `Basic`, `Digest`, `AWS4-HMAC-SHA256`, ...) is always masked, including all `name=value`
-  parameters (`Digest ... response="..."`, `AWS4 ... Signature=...`); without a scheme it follows the `:` rule (`Authorization: denied for role admin` stays).
-  A standalone `Bearer` token in any letter case is masked unless it is a stop-list word (`Bearer tokens expired`) or an auth
-  parameter name (`Bearer realm="api"`); a standalone `Basic` value only when it looks encoded (a digit, `+`, `/`, `=` or an inner
-  capital), so `Basic settings loaded` and `Running basic sanity checks` stay. Also JWTs (`eyJ...`), AWS key ids (`AKIA`/`ASIA`), `ghp_`-style GitHub tokens,
-  `scheme://user:pass@` credentials (also an empty user, or an `@` inside the password), and query strings in request lines
-  (`GET /path?<masked:query>`). URL hosts are masked for every host of `scheme://u:p@h1,h2:port/`, and single-label hosts when the URL
-  has credentials or a network scheme (not `localhost`). Signature messages redact the same secrets as `<secret>`.
-- A line that ends with a secret key and its separator (`password=`, `token:`) or with `Authorization: Bearer` has its value on the next
-  line: when that next line is an unparsed line, its first token is masked. Unparsed sample lines are masked first and cut to 200 characters after.
-- Known secret limits: a password that is itself a stop-list word (`password: required`, `token: refreshed`) stays, and a single
-  capitalised word after a secret key is masked even when it is prose (`secret: Kubernetes secret mounted`), and `pass` is a secret key, so a
-  test counter written `pass=3` is masked; an `&` ends an unquoted value
-  (`passwd=a&b` masks `a`); a key in lower case followed only by a space (`passwd value`, `auth password value`), command-line flags
-  (`mysql -pvalue`), a user and password with no secret key (`auth=bob:value`, `login failed for bob/value`) and secrets inside URL paths
-  (webhook URLs) are not masked; a continuation value is masked only on an unparsed line (not inside a stack trace); a secret with no key
-  (a bare token on its own, an id such as `request_id=...`, `user_id=...`) is not masked: ids are listed on purpose. Basic-auth user names in
-  `user@host` form without a password are not masked.
-- A four-part dotted number is an IPv4 address unless an octet is above 255, a version word or operator sits right before
-  it (`version`, `ver`, `v`, `release`, `build`, `rev`, `==`, `>=`; `ip_v=` is not a version cue), or a release tag
-  (`-rc1`, `-beta`, `-alpha`, `-SNAPSHOT`, `-final`, `-pre`, `-ga`, `-dev`) or `+build` suffix follows it. `rel 10.5.5.5`,
-  `10.3.3.3-Prod` and `10.0.0.5-eth0` are masked. When in doubt it is masked: `myhost/10.0.0.5` and `node/1.2.3.4` are masked;
-  `Chrome/120.0.6099.109` is not an address (octet above 255).
-- Known limits: addresses written as `ping -v 10.0.0.1`, `ip == 10.0.0.1` or `version 10.0.0.1` stay unmasked. Hex and
-  integer addresses (`0x7f000001`, `167772161`) are not masked. IPv6 forms without `::` and fewer than 8 groups
-  (`1:2:3:4:5:6:7`) are not masked. Secrets of other shapes, names, ids and free text can remain:
-  review the digest before sharing it. Fixtures are synthetic (`example.com`, `192.0.2.x`, `2001:db8::`). No real logs in git.
+- **Templates.** A signature `message` keeps a word only when it is in a fixed list of ordinary operational English
+  words (`logtop/words.mjs`), or is an identifier made only of such words (`OrderService`, `connection_pool`).
+  Every other token becomes `<*>`: numbers, hex, ids, names, host names, addresses, paths, URLs, quoted text and
+  the value after any `key=`. The first secret-like word (`password`, `passwd`, `secret`, `token`, `cookie`,
+  `session`, `auth`, `key`, `bearer`, `credential`, `signature` and the same words in 13 other languages, also
+  inside identifiers such as `dbPassword1` or `X-Api-Key`) ends the template: the word is kept and the rest of the
+  line becomes `<redacted>`. Example: `login failed for bob password=hunter2 retry` gives
+  `login failed for <*> password <redacted>`.
+- Counts, times (ISO), levels and fixed codes (warning types, classes, reasons).
+- Generated ids: signatures `S001`, logs `L1`, `L2` (in `--log` order; no file names), bursts `B1`.
+- Hosts as `HOST-xxxxxx`: random for each run (not a hash, not an order of names). The same host has the same
+  pseudonym inside one digest; two runs give different pseudonyms (`privacy.run_random_fields`).
+- Id values are never written: `affected_ids` gives the number of distinct ids, not the ids.
+- With `--repo`: commit sha, author time, reason and the number of matched files. File names, commit subjects and
+  the repo path are not written.
+
+A last check walks the whole digest before it is written: a string that is not one of these shapes becomes
+`<invalid>` and is counted in `privacy.suppressed.invalid_fields` (0 in every test). `privacy.suppressed` also
+counts records whose template was cut at a secret word (`secret_key_cut`), records with at least one `<*>`
+(`variable_tokens`), and lines dropped whole because they hold the value of a secret key from the line above
+(`secret_value_lines`, for example `password:` at the end of one line and the value on the next), and records whose
+template has no list word at all (`no_word_templates`; when that is over half of 10+ records the `templates-without-words`
+warning says that different errors may share one signature).
+
+A baseline file is read for keys, levels and counts only; its messages are kept only when they are valid
+templates. A failure that is not a logtop error prints its error type and stack frames, never its message.
+
+`--no-mask` and `--max-sample-lines` were removed (exit 2): there are no samples and nothing to unmask.
+
+Tests: `tests/privacy-gate.test.mjs` runs the CLI on a matrix of synthetic secrets (55 key spellings, 8
+separators, 9 end characters and the formats text, JSON (also nested and arrays), XML, URL-encoded, headers and
+cookies, continuation lines, command-line flags, syslog hosts and stack traces). It checks that no marker, nor its
+upper-case, URL-encoded, JSON-escaped or base64 form, is in the JSON, the Markdown, stdout or stderr; that every
+string has an allowed shape; and that changing only a secret value leaves the whole output the same (apart from
+host pseudonyms).
+
+Limits:
+
+- A secret that is an ordinary English word in the list and is not after a secret word (`login failed for user
+  dragon` when `dragon` were in the list) stays readable. Names and product codes are not in the list.
+- Over-redaction is accepted: different messages that differ only in non-list words, or only after a secret word,
+  become one signature (`token: refreshed` and `token: revoked` are both `token <redacted>`). Non-English text keeps
+  almost nothing. HTTP status codes and other numbers are `<*>`. Top-level domain words (`com`, `net`) are list
+  words and stay (`<*>.com`).
+- There is no opt-in mode with samples. To see the lines, open the log itself.
 
 ## Limits
 
 - Platforms: tested on Windows only. macOS and Linux are untested.
-- Signature keys (and so `--baseline` matches) change for lines whose secrets were not masked before; compare digests made by the same version.
+- Signature keys (and so `--baseline` matches) depend on the word list; compare digests made by the same version.
 - Time budget: `--time-budget` (default 540 s). When it runs out the current file stops at the
   next 64 KB read, later files are skipped, and `time-budget` / `file-skipped` warnings give
   lines read, `bytes_read`, `bytes_total` and `unread_bytes` (`null` = unknown for `.gz`, with `compressed: true`; `bytes_read` and `bytes_total` are then compressed bytes). The year pre-scan of a file stops at the deadline too. A `.gz` stops at the deadline whatever its compressed size (a small file can unpack to a huge one).
@@ -270,8 +283,6 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
 - Caps, each reported as a warning when hit: 200 signatures, 20,000 hosts tracked, 200,000
   ids tracked, 2,000 occupied time buckets (the bucket width doubles).
 - Signatures: the first 200 seen are kept (configurable). When the cap is full, a new signature of higher severity replaces the least severe, least frequent kept one; otherwise it is only counted. `totals.occurrences_by_level` counts every record, dropped ones included; `totals.dropped_by_level` lists the records of dropped or replaced signatures.
-- Samples come from the first occurrence: first lines, an "omitted" marker, last 5 lines.
-  Output lines are cut at 500 characters (after masking).
 - Timestamps must start the line. No zone means UTC; `CET` or a spaced `+0200` is
   read as UTC and reported as `unknown-zone`. Syslog lines have no year: `--year` is the year of the file's first syslog
   line; else a time with an explicit year in the first 5000 lines of the same file anchors it (the first such line of the most common year, so one stray date does not win; syslog lines before it take the closest year, lines after it the anchor year or the next); else the file's modified time gives the year of the last line (read from the file's last 64 KB; the last line is not placed after the modified time). Explicit dates after line 5000 are not looked at: a file whose first dated line is later has its syslog lines placed by the modified time. A drop of more than 6 months in the month number (Nov to Mar, Dec to Jan)
@@ -282,7 +293,7 @@ Masked in every output text by default (`--no-mask` turns it all off), with per-
   error record (ERROR, no timestamp) and its signature has `after_non_error: true`: it may be a trace the app logged at
   INFO, so check the line above it. Frame, "Caused by" and "..." lines right under such a line, with no exception line
   before them, belong to that line and are not counted as unparsed.
-- A container prefix (`web_1    | `, `app[123]: `) is removed for parsing when the rest is a timestamp, a level, a trace line or JSON, unless its first column is itself a date, a time or a level word (`<ts> | ERROR | msg`, `ERROR | <ts> | msg`). Samples keep the line as written, prefix included. `ERROR | <ts> | msg` is read with its time; `10:00:04.123 [main] ERROR ...` (time of day only) is kept without a timestamp.
+- A container prefix (`web_1    | `, `app[123]: `) is removed for parsing when the rest is a timestamp, a level, a trace line or JSON, unless its first column is itself a date, a time or a level word (`<ts> | ERROR | msg`, `ERROR | <ts> | msg`). `ERROR | <ts> | msg` is read with its time; `10:00:04.123 [main] ERROR ...` (time of day only) is kept without a timestamp.
 - A line without a timestamp starts an error record only when a level word opens the line (`ERROR ...`, `[WARN] ...`,
   `FATAL: ...`, `fail: ...`, `panic: ...`, optionally in brackets), or after an unreadable date as above. Such lines count as parsed, not as unparsed. A level word later in the line (markdown such as `## S9 [FATAL]`) does not, except after a time of day.
 - A valid error or warning record is never dropped for a time it cannot read: it is kept with no timestamp and counted in `no_timestamp_records`.
