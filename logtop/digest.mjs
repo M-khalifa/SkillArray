@@ -300,13 +300,45 @@ function readTimestamp(line, year) {
 // ---------- levels and record shapes ----------
 
 const WORD_LEVEL_RE = /(?<![A-Za-z0-9_])(FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)(?![A-Za-z0-9_])/;
-const BRACKET_LEVEL_RE = /\[(?:\w+:)?(fatal|crit|critical|error|warn|warning|info|debug|notice|emerg|alert|err|eror|wrn|ftl|crt)\]/i;
+const BRACKET_LEVEL_RE = /\[(?:\w+:)?(fatal|crit|critical|error|warn|warning|info|debug|notice|emerg|alert|err|eror|erro|wrn|ftl|crt)\]/i;
 // A level word in any letter case right where the level column starts: after the timestamp (`<ts>\terror\t`, `<ts> warn`), or at
 // the start of an untimed line when a colon follows (.NET `fail:`, `error:`, `warn:`).
-const LEAD_LEVEL_RE = /^[\s|,\]-]*[[(<]?(fatal|panic|critical|crit|severe|error|err|warn|warning|emerg|alert|fail)[\])>]?(?=([\s:|,]|$))/i;
-const KV_LEVEL_RE = /(?:^|[\s,;])(?:level|severity|lvl|loglevel)[ \t]*[=:][ \t]*"?(fatal|panic|critical|crit|severe|error|err|warn|warning|emerg|alert)(?![A-Za-z])/i;
+const LEAD_LEVEL_RE = /^[\s|,\]-]*[[(<]?(fatal|panic|critical|crit|severe|error|erro|eror|err|warn|warning|emerg|alert|fail)[\])>]?(?=([\s:|,[]|$))/i;
+const KV_LEVEL_RE = /(?:^|[\s,;])(?:level|severity|lvl|loglevel)[ \t]*[=:][ \t]*"?(fatal|panic|critical|crit|severe|error|erro|eror|err|warn|warning|emerg|alert)(?![A-Za-z])/i;
 const LEVEL_OF_WORD = { FATAL: 'FATAL', PANIC: 'FATAL', EMERG: 'FATAL', ALERT: 'FATAL', FTL: 'FATAL', CRITICAL: 'CRITICAL', CRIT: 'CRITICAL', CRT: 'CRITICAL',
-  ERROR: 'ERROR', SEVERE: 'ERROR', ERR: 'ERROR', EROR: 'ERROR', FAIL: 'ERROR', WARN: 'WARN', WARNING: 'WARN', WRN: 'WARN' };
+  ERROR: 'ERROR', SEVERE: 'ERROR', ERR: 'ERROR', ERRO: 'ERROR', EROR: 'ERROR', FAIL: 'ERROR', WARN: 'WARN', WARNING: 'WARN', WRN: 'WARN' };
+const NON_ERROR_LEVELS = new Set(['INFO', 'INFORMATION', 'INF', 'DEBUG', 'DEBU', 'DBG', 'TRACE', 'TRAC', 'TRC', 'NOTICE', 'VERBOSE', 'VRB',
+  'FINE', 'FINER', 'FINEST', 'CONFIG']);
+const LEVEL_COLUMN_SCAN = 512;
+const MAX_CONTEXT_GROUPS = 12;
+
+// The level column after a timestamp: skips context groups such as [main] or (tenant=x) and returns
+// { level, index, length } for an error level word, { level: null } for an explicit non-error level word, or null.
+function levelColumn(rest, offset) {
+  const s = rest.length > LEVEL_COLUMN_SCAN ? rest.slice(0, LEVEL_COLUMN_SCAN) : rest;
+  let i = 0;
+  for (let groups = 0; groups <= MAX_CONTEXT_GROUPS; groups++) {
+    while (i < s.length && ' \t|,-'.includes(s[i])) i++;
+    const open = s[i];
+    const close = open === '[' ? ']' : open === '(' ? ')' : null;
+    const start = close ? i + 1 : i;
+    let end = start;
+    while (end < s.length && /[A-Za-z]/.test(s[end])) end++;
+    const word = s.slice(start, end).toUpperCase();
+    const after = s[end];
+    const wordEnds = close ? after === close || after === ':' : after === undefined || ' \t:|,['.includes(after);
+    if (word && wordEnds) {
+      if (NON_ERROR_LEVELS.has(word)) return { level: null };
+      const level = LEVEL_OF_WORD[word];
+      if (level && word !== 'FAIL') return { level, index: offset + (close ? start - 1 : start), length: end - start + (close ? 2 : 0), lead: true };
+    }
+    if (!close) return null;
+    const shut = s.indexOf(close, i + 1);
+    if (shut < 0) return null;
+    i = shut + 1;
+  }
+  return null;
+}
 
 // `text` is the part of the line after its timestamp (`timed`) or the whole untimed line. Returns { level, index, length } or null.
 function leadLevel(text, timed) {
@@ -821,6 +853,17 @@ function unreadableDatePrefix(line, index) {
   return DATEISH_RE.test(p) && (p.match(/[A-Za-z]{4,}/g) ?? []).every((w) => DATE_NAMES.has(w.toLowerCase()));
 }
 
+const ERROR_TOKEN_RE = /(?<![A-Za-z])(?:error|errors|fatal|critical|panic|exception|fail|failed|failure)(?![A-Za-z])/i;
+const LOOSE_PREFIX_RE = /^\s*\d[\d./,:T-]*(?: \d[\d.,:]*)?(?=[ \t])/;
+
+// A level word in any letter case after a time of day or a date-time prefix that readTimestamp does not know.
+function looseLead(line) {
+  const m = LOOSE_PREFIX_RE.exec(line);
+  if (!m || !/\d:\d\d/.test(m[0])) return null;
+  const r = leadLevel(line.slice(m[0].length), true);
+  return r && r.index >= 0 ? { ...r, index: r.index + m[0].length } : null;
+}
+
 function timeOnlyLevel(line, found) {
   const m = TIME_ONLY_RE.exec(line);
   return m !== null && found.index >= m[0].length && found.index - m[0].length <= TIME_ONLY_LEVEL_WINDOW;
@@ -830,7 +873,7 @@ async function scanFile(state, file, year, size) {
   const fileStat = {
     file, label: `L${state.logs.length + 1}`, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0,
     parsed_lines: 0, unparsed_lines: 0, read_error: null, ids: new Map(),
-    budget_stop: null, skipped: null, year_inferred: null, invalid_dates: 0,
+    budget_stop: null, skipped: null, year_inferred: null, invalid_dates: 0, error_token_lines: 0,
   };
   state.logs.push(fileStat);
   if (state.logs.length > 1 && Date.now() >= state.deadline) {
@@ -918,7 +961,10 @@ async function scanFile(state, file, year, size) {
         afterNonError = Boolean(cur.ignore);
         flush();
       }
-      const st = parseStructured(line, deps);
+      // A timestamp followed by a level column decides the level; key=value text later in the line cannot override it.
+      const ts0 = line.charCodeAt(0) === 123 ? null : readTimestamp(line, year);
+      const col = ts0 && !ts0.invalid && ts0.kind !== 'syslog' && !ts0.level ? levelColumn(line.slice(ts0.text.length), ts0.text.length) : null;
+      const st = col ? null : parseStructured(line, deps);
       if (st) {
         afterNonError = false;
         fileStat.parsed_lines += 1;
@@ -928,14 +974,18 @@ async function scanFile(state, file, year, size) {
         if (st.level) commitStructured(state, st, rawLine, file, fileStat, stHost);
         continue;
       }
-      const ts = readTimestamp(line, year);
+      const ts = ts0;
       if (ts) acceptSyslog(year, ts);
       if (ts && ts.invalid) fileStat.invalid_dates += 1;
       const tsMs = ts && !ts.invalid ? ts.ms : null;
       trackIds(state, fileStat, line, tsMs);
-      let found = detectLevel(line);
-      if (!found && ts) found = ts.level ? { level: ts.level, index: -1, length: 0, lead: true } : ts.kind === 'syslog' ? null : leadLevel(line.slice(ts.text.length), true);
-      else if (!found && !EXC_START_RE.test(line)) found = leadLevel(line, false);
+      let found;
+      if (col) found = col.level ? col : null;
+      else {
+        found = detectLevel(line);
+        if (!found && ts) found = ts.level ? { level: ts.level, index: -1, length: 0, lead: true } : ts.kind === 'syslog' ? null : leadLevel(line.slice(ts.text.length), true);
+        else if (!found && !EXC_START_RE.test(line)) found = leadLevel(line, false) ?? looseLead(line);
+      }
       let lv = found && (ts || found.lead || UNTIMED_LEVEL_RE.test(line) || timeOnlyLevel(line, found)) ? found : null;
       // A level word right after a date-like prefix that could not be read: kept without a time and counted as an invalid date.
       const unreadable = !lv && found !== null && !ts && unreadableDatePrefix(line, found.index);
@@ -949,7 +999,10 @@ async function scanFile(state, file, year, size) {
       const afterNon = afterNonError && !ts && !lv && (header || bareExc || groupHead);
       afterNonError = false;
       if (ts || lv || header || bareExc || groupHead) fileStat.parsed_lines += 1;
-      else fileStat.unparsed_lines += 1;
+      else {
+        fileStat.unparsed_lines += 1;
+        if (ERROR_TOKEN_RE.test(line.length > MAX_RAW_LINE_CHARS ? line.slice(0, MAX_RAW_LINE_CHARS) : line)) fileStat.error_token_lines += 1;
+      }
       const host = ts ? hostAlias(state, hostOf(line, ts)) : null;
       if (tsMs !== null) noteLine(state, tsMs, host);
       if (lv || header || bareExc || groupHead) {
@@ -1284,12 +1337,14 @@ function finalizeDigest(raw, correlation = null) {
     if (l.skipped) warnings.push({ type: 'file-skipped', log, reason: l.skipped });
     if (l.budget_stop) warnings.push({ type: 'time-budget', log, ...l.budget_stop, unread_bytes: l.budget_stop.compressed ? null : l.budget_stop.bytes_total - l.budget_stop.bytes_read });
     if (l.invalid_dates) warnings.push({ type: 'invalid-date', log, count: l.invalid_dates });
+    if (l.error_token_lines) warnings.push({ type: 'error-token-unclassified', log, count: l.error_token_lines });
     if (l.year_inferred) warnings.push({ type: 'syslog-year-inferred', log, year: l.year_inferred.years[0], years: l.year_inferred.years, source: l.year_inferred.source });
     if (l.read_error) warnings.push({ type: 'read-error', log, code: l.read_error });
     return {
       id: log, lines: l.lines, records: l.records, no_timestamp_records: l.no_timestamp_records,
       truncated_lines: l.truncated_lines, unknown_zone_records: l.unknown_zone_records,
       parsed_lines: l.parsed_lines, unparsed_lines: l.unparsed_lines, parsed_share: share, parsed_share_ok: shareOk,
+      error_token_lines: l.error_token_lines,
     };
   });
   const privacy = {
@@ -1375,6 +1430,7 @@ function describeWarning(w) {
     case 'file-skipped': return `${w.log}: skipped (${w.reason})`;
     case 'time-budget': return w.unread_bytes === null ? `${w.log}: stopped after ${w.lines_read} lines; unread size unknown (gzip, ${w.bytes_total} compressed bytes)` : `${w.log}: stopped after ${w.lines_read} lines; ${w.unread_bytes} of ${w.bytes_total} bytes unread`;
     case 'invalid-date': return `${w.log}: ${w.count} lines have a date that does not exist (Feb 30, month 13, Feb 29 in a non-leap year) or cannot be read; kept without a timestamp`;
+    case 'error-token-unclassified': return `${w.log}: ${w.count} lines with an error word were not read as records (no timestamp or level found); check the log format`;
     case 'read-error': return `${w.log}: read error (${w.code})`;
     case 'syslog-year-inferred': return `${w.log}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;
     case 'insufficient-baseline': return `${w.candidate_windows} burst candidate(s) not reported: ${w.baseline_seconds} s of observed quiet time, ${w.min_baseline_seconds} s needed (observed ${w.observed_seconds} s of a ${w.range_seconds} s range)`;

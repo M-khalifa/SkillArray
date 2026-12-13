@@ -4,11 +4,11 @@
 const LEVEL_NAMES = {
   fatal: 'FATAL', panic: 'FATAL', emerg: 'FATAL', emergency: 'FATAL', alert: 'FATAL',
   crit: 'CRITICAL', critical: 'CRITICAL',
-  err: 'ERROR', error: 'ERROR', severe: 'ERROR',
+  err: 'ERROR', error: 'ERROR', erro: 'ERROR', eror: 'ERROR', severe: 'ERROR',
   warn: 'WARN', warning: 'WARN',
 };
 const KNOWN_LEVEL_WORDS = new Set([...Object.keys(LEVEL_NAMES), 'info', 'debug', 'trace', 'notice', 'verbose']);
-const TS_KEYS = ['@timestamp', 'timestamp', 'time', 'ts', 'datetime', 'date', 't', '@t'];
+const TS_KEYS = ['@timestamp', 'timestamp', 'time', 'ts', 'datetime', 'date', 't.$date', 't', '@t'];
 const MSG_KEYS = ['message', 'msg', '@m', '@mt', 'error', 'err', 'log', 'text', 'event'];
 const LEVEL_KEYS = ['level', 'lvl', 'severity', 'levelname', 'loglevel', '@l', 'log.level'];
 const HOST_KEYS = ['host', 'hostname', 'host.name', 'node', 'pod', 'instance', 'server'];
@@ -55,8 +55,14 @@ function stackLines(v) {
   return text ? text.split(/\r?\n/).filter((l) => l.trim() !== '') : null;
 }
 
+// MongoDB 4.4+ JSON logs: severity in "s" (F, E, W, I, D1-D5), only when "c" and "msg" are there too.
+const MONGO_LEVELS = { F: 'fatal', E: 'error', W: 'warn', I: 'info' };
+
 function fromMap(map, line, deps, kind) {
-  const rawLevel = firstOf(map, LEVEL_KEYS);
+  let rawLevel = firstOf(map, LEVEL_KEYS);
+  if (rawLevel === undefined && kind === 'json' && typeof map.get('s') === 'string' && map.has('c') && map.has('msg')) {
+    rawLevel = MONGO_LEVELS[map.get('s')] ?? 'debug';
+  }
   if (kind === 'logfmt' && !(typeof rawLevel === 'string' && KNOWN_LEVEL_WORDS.has(rawLevel.trim().toLowerCase()) && map.has('msg'))) return null;
   const level = levelFromValue(rawLevel);
   const rawTs = firstOf(map, TS_KEYS);
@@ -134,7 +140,7 @@ function parseLogfmt(line, deps) {
     }
     if (!map.has(m[1].toLowerCase())) map.set(m[1].toLowerCase(), v);
   }
-  if (map.size < 3) return null;
+  if (map.size < 2) return null;
   return fromMap(map, line, deps, 'logfmt');
 }
 
