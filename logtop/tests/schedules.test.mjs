@@ -59,6 +59,19 @@ test('F9: a new signature that recurs in later runs is a burst where it first ap
   assert.ok(first.top_signatures.some((x) => x.id === disk.id));
 });
 
+test('F9: an incident that lands on the slot between two nightly runs is still a burst', async () => {
+  const L = [];
+  for (let m = 0; m < 2880; m += 5) L.push([m * 60, `${at(m)} INFO heartbeat`]);
+  for (const [start, msg] of [[120, 'backup job failed'], [840, 'payment gateway refused'], [1560, 'backup job failed']]) {
+    for (let i = 0; i < 20; i++) for (let k = 0; k < 15; k++) L.push([(start + i) * 60 + k, `${at(start + i, k)} ERROR ${msg}`]);
+  }
+  L.sort((a, b) => a[0] - b[0]);
+  const d = await digestOfText(`${L.map((x) => x[1]).join('\n')}\n`, { year: 2026 });
+  const pay = d.signatures.find((s) => s.message.startsWith('payment'));
+  assert.equal(d.bursts.length, 1, JSON.stringify(d.warnings));
+  assert.ok(d.bursts[0].top_signatures.some((x) => x.id === pay.id));
+});
+
 test('F8: one run half a period late does not change the period', async () => {
   const d = await digestOfText(log(600, [0, 60, 120, 210, 240, 300, 360, 420, 480, 540]), { year: 2026 });
   const p = scheduled(d);
