@@ -34,6 +34,11 @@ const BURST_MIN_BASELINE_MS = 1800000;
 const PERIODIC_MIN_WINDOWS = 3;
 const PERIODIC_PHASE_TOLERANCE = 0.2;
 const PERIODIC_MIN_FILL = 0.6;
+const PERIODIC_MIN_OWN_RUNS = 4;
+const PERIODIC_CHANCE_MARGIN = 0.3;
+const MAX_SCHEDULES = 2;
+const MAX_SCHEDULE_EPISODES = 200;
+const PERIOD_CANDIDATE_REACH = 4;
 const PAIR_MIN_GAP_MS = 20 * 3600000;
 const PAIR_SIZE_RATIO = 1.5;
 const PAIR_DURATION_RATIO = 2;
@@ -181,37 +186,70 @@ function errorEpisodes(global) {
   return eps;
 }
 
-// A schedule: episodes that start at the same phase of one period (the median spacing of the episodes holding burst
-// candidates), at least PERIODIC_MIN_WINDOWS of them, filling at least PERIODIC_MIN_FILL of the slots in the log range.
-// Run length and record count do not matter, so a run that skips a slot or runs long stays part of the schedule.
+// A schedule: episodes that start at the same phase of one period. Candidate periods are the mean start spacings
+// of nearby episodes; the best candidate has the most hit slots times the share of its own slots hit (so a second job
+// at a half-period offset, or one extra incident, does not shrink the period). It is a schedule when it hits PERIODIC_MIN_FILL of the slots over the whole log range with
+// PERIODIC_MIN_WINDOWS runs, or of the slots over its own first-to-last run with PERIODIC_MIN_OWN_RUNS runs
+// (a job that runs only part of the log). Run length and record count do not matter.
 function findSchedule(eps, startKey, endKey) {
   if (eps.length < PERIODIC_MIN_WINDOWS) return null;
-  // the median start gap, refined over the whole span (each gap counted as a whole number of periods) so start jitter does not drift the phase
-  const gaps = eps.slice(1).map((e, i) => e.from - eps[i].from);
-  const rough = median(gaps);
-  const slotsSpanned = gaps.reduce((n, g) => n + Math.round(g / Math.max(1, rough)), 0);
-  if (rough < 1 || slotsSpanned < 1) return null;
-  const period = (eps[eps.length - 1].from - eps[0].from) / slotsSpanned;
-  const tol = PERIODIC_PHASE_TOLERANCE * period;
-  const dist = (a, b) => {
-    const d = (((a - b) % period) + period) % period;
-    return Math.min(d, period - d);
+  const list = eps.length > MAX_SCHEDULE_EPISODES ? eps.slice(0, MAX_SCHEDULE_EPISODES) : eps;
+  const fit = (period, anchor) => {
+    const tol = PERIODIC_PHASE_TOLERANCE * period;
+    const slotOf = (k) => Math.round((k - anchor) / period);
+    const members = list.filter((e) => Math.abs(e.from - anchor - slotOf(e.from) * period) <= tol);
+    const hits = new Set(members.map((e) => slotOf(e.from))).size;
+    const own = members.length ? slotOf(members[members.length - 1].from) - slotOf(members[0].from) + 1 : 1;
+    return { members, hits, period, score: (hits * hits) / own };
   };
-  let members = [];
-  for (const e of eps) {
-    const near = eps.filter((x) => dist(x.from, e.from) <= tol);
-    if (near.length > members.length) members = near;
+  const candidates = new Set();
+  for (let i = 0; i < list.length; i++) {
+    for (let j = i + 1; j < Math.min(list.length, i + 1 + PERIOD_CANDIDATE_REACH); j++) {
+      // the spacing over j - i runs, so start jitter still yields the true period
+      const d = Math.round((list[j].from - list[i].from) / (j - i));
+      if (d >= 2) candidates.add(d);
+    }
   }
-  if (members.length < PERIODIC_MIN_WINDOWS) return null;
-  const phase = members[members.length >> 1].from;
-  let slots = 0;
-  for (let k = phase - Math.floor((phase - startKey + tol) / period) * period; k <= endKey + tol; k += period) slots += 1;
-  return members.length >= PERIODIC_MIN_FILL * slots ? { members, period } : null;
+  let best = null;
+  for (const period of candidates) {
+    const phases = new Set();
+    for (const e of list) {
+      const ph = e.from % period;
+      if (phases.has(ph)) continue;
+      phases.add(ph);
+      const f = fit(period, e.from);
+      if (f.hits < PERIODIC_MIN_WINDOWS) continue;
+      if (!best || f.score > best.score || (f.score === best.score && period < best.period)) best = f;
+    }
+  }
+  if (!best) return null;
+  // refine the period over the members' own span so start jitter does not drift the phase
+  const first = best.members[0].from;
+  const last = best.members[best.members.length - 1].from;
+  const span = Math.round((last - first) / best.period);
+  const refined = span >= 1 ? fit((last - first) / span, best.members[best.members.length >> 1].from) : best;
+  const s = refined.score >= best.score ? refined : best;
+  const tol = PERIODIC_PHASE_TOLERANCE * s.period;
+  const phase = s.members[s.members.length >> 1].from;
+  let rangeSlots = 0;
+  for (let k = phase - Math.floor((phase - startKey + tol) / s.period) * s.period; k <= endKey + tol; k += s.period) rangeSlots += 1;
+  const ownSlots = Math.round((s.members[s.members.length - 1].from - s.members[0].from) / s.period) + 1;
+  // episodes this dense hit a slot by chance this often; a schedule must beat that by PERIODIC_CHANCE_MARGIN
+  const chance = (from, to) => {
+    const n = list.filter((e) => e.from >= from - tol && e.from <= to + tol).length;
+    return 1 - Math.exp(-(n / Math.max(1, to - from + 2 * tol)) * 2 * tol);
+  };
+  const need = (from, to) => Math.max(PERIODIC_MIN_FILL, chance(from, to) + PERIODIC_CHANCE_MARGIN);
+  const wholeRange = s.hits >= need(startKey, endKey) * rangeSlots;
+  const ownSpan = s.hits >= PERIODIC_MIN_OWN_RUNS && s.hits >= need(s.members[0].from, s.members[s.members.length - 1].from) * ownSlots;
+  return wholeRange || ownSpan ? { members: s.members, period: s.period } : null;
 }
 
 // A window is a burst only against enough observed quiet time: at least BURST_MIN_BASELINE_MS outside
 // the windows, the windows no more than BURST_MAX_SHARE of observed time, and not part of a schedule.
-function vetWindows(scan, windows) {
+// Schedules only annotate: an on-schedule window stays a burst when its peak is BURST_SPIKE_FACTOR times the
+// schedule's usual peak, or when it holds BURST_SIG_MIN+ records of a signature seen in no other run of the schedule.
+function vetWindows(scan, windows, sigs) {
   if (windows.length === 0) return windows;
   const b = scan.buckets;
   const allBuckets = windows.reduce((n, w) => n + w.to - w.from + 1, 0);
@@ -222,22 +260,34 @@ function vetWindows(scan, windows) {
   const held = [...new Set(windows.map(episodeOf))];
   const startKey = Math.floor(scan.lineRange.start / b.ms);
   const endKey = Math.floor(scan.lineRange.end / b.ms);
-  const schedule = findSchedule(held, startKey, endKey);
-  if (schedule) {
-    // an on-schedule window stays a candidate only with BURST_SPIKE_FACTOR times the schedule's usual peak
-    const usualPeak = median(schedule.members.map((e) => e.peak));
+  const schedules = [];
+  let rest = held;
+  for (let n = 0; n < MAX_SCHEDULES; n++) {
+    const sch = findSchedule(rest, startKey, endKey);
+    if (!sch) break;
+    schedules.push(sch);
+    rest = rest.filter((e) => !sch.members.includes(e));
+  }
+  if (schedules.length) {
+    const newInRun = (e, sch) => sigs.some((sig) => sumKeys(sig.buckets, e.from, e.to) >= BURST_SIG_MIN &&
+      sch.members.every((o) => o === e || sumKeys(sig.buckets, o.from, o.to) === 0));
     const kept = windows.filter((w) => {
       const e = episodeOf(w);
-      return !schedule.members.includes(e) || e.peak >= BURST_SPIKE_FACTOR * usualPeak;
+      const i = schedules.findIndex((x) => x.members.includes(e));
+      if (i < 0) return true;
+      w.schedule = `P${i + 1}`;
+      if (e.peak >= BURST_SPIKE_FACTOR * median(schedules[i].members.map((m) => m.peak))) w.reason = 'spike-in-schedule';
+      else if (newInRun(e, schedules[i])) w.reason = 'new-in-schedule';
+      return Boolean(w.reason);
     });
-    if (kept.length < windows.length) scan.burstSuppressed = { type: 'periodic-activity', windows: schedule.members.length, period_seconds: seconds(schedule.period) };
+    scan.scheduleNotes = schedules.map((sch, i) => ({ type: 'periodic-activity', schedule: `P${i + 1}`, windows: sch.members.length, period_seconds: seconds(sch.period) }));
     windows = kept;
   } else if (held.length === 2) {
     // two runs of the same size a day apart: probably a daily job seen twice, too few to call it a schedule
     const [x, y] = held;
     const ratio = (p, q) => Math.max(p, q) / Math.max(1, Math.min(p, q));
     if ((y.from - x.from) * b.ms >= PAIR_MIN_GAP_MS && ratio(x.records, y.records) <= PAIR_SIZE_RATIO && ratio(x.to - x.from + 1, y.to - y.from + 1) <= PAIR_DURATION_RATIO) {
-      scan.burstSuppressed = { type: 'periodic-activity', windows: 2, period_seconds: seconds(y.from - x.from) };
+      scan.scheduleNotes = [{ type: 'periodic-activity', schedule: 'P1', windows: 2, period_seconds: seconds(y.from - x.from) }];
       return [];
     }
   }
@@ -251,7 +301,11 @@ function vetWindows(scan, windows) {
     };
     return [];
   }
-  return winBuckets > BURST_MAX_SHARE * scan.covered ? [] : windows;
+  if (winBuckets > BURST_MAX_SHARE * scan.covered) {
+    scan.burstSuppressed = { type: 'long-error-period', windows: windows.length, window_seconds: seconds(winBuckets), observed_seconds: seconds(scan.covered) };
+    return [];
+  }
+  return windows;
 }
 
 // Windows where the error-record rate stands out from the typical non-empty bucket.
@@ -268,7 +322,7 @@ function detectBursts(scan, sigs) {
     if (last && k - last.to <= BURST_GAP_BUCKETS) last.to = k;
     else windows.push({ from: k, to: k });
   }
-  const kept = vetWindows(scan, windows)
+  const kept = vetWindows(scan, windows, sigs)
     .map((w) => {
       let records = 0;
       for (let k = w.from; k <= w.to; k++) records += b.global.get(k)?.n ?? 0;
@@ -414,9 +468,11 @@ function analyzeSignatures(sigs, scan) {
       rose: list((x) => x.during >= BURST_SIG_MIN && x.during >= 3 * x.before).map(ref),
       fell_silent: list((x) => x.before >= BURST_SIG_MIN && x.during === 0).map(ref),
       prior_window: { start: iso(w.priorFrom * scan.buckets.ms), end: iso(Math.min(w.start, (w.priorTo + 1) * scan.buckets.ms)) },
+      reason: w.reason ?? 'rate',
+      schedule: w.schedule ?? null,
     };
   });
-  return { ctx, bursts, sparse, suppressed: scan.burstSuppressed ?? null };
+  return { ctx, bursts, sparse, suppressed: [...(scan.scheduleNotes ?? []), ...(scan.burstSuppressed ? [scan.burstSuppressed] : [])] };
 }
 
 // Hosts that logged a fair amount and then stopped well before the log ended.

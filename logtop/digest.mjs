@@ -1266,7 +1266,7 @@ function buildViews(signatures, withBaseline) {
 const ISO_OUT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const GENERATED_RE = /^(?:S\d{3,}|B\d+|L\d+|P\d+|HOST-[0-9a-f]{6}|[0-9a-f]{12}|[0-9a-f]{40}|[0-9a-f]{64})$/;
 const RANK_REASON_RE = /^severity (?:FATAL|CRITICAL|ERROR|WARN); (?:no host data|\d+ hosts? hit); [a-z ,()-]+; count \d+; first seen (?:unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
-const CODES = new Set(("FATAL CRITICAL ERROR WARN baseline anomaly intermittent unclassified new spike escalating blast-radius severe-short burst new-in-schedule id-list-large line-truncated unknown-zone low-parsed-share file-skipped time-budget invalid-date syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled templates-without-words").split(' '));
+const CODES = new Set(("FATAL CRITICAL ERROR WARN baseline anomaly intermittent unclassified new spike escalating blast-radius severe-short burst new-in-schedule id-list-large line-truncated unknown-zone low-parsed-share file-skipped time-budget invalid-date syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled templates-without-words rate spike-in-schedule").split(' '));
 const ERROR_CODE_RE = /^(?:Z_|ERR_|E)[A-Z0-9_]{1,40}$/;
 const KEY_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,60}$/;
 const FIXED_TEXT = new Set([SCHEMA, 'time zone shift (whole hours)', 'clock skew or pipeline delay', 'no time range',
@@ -1392,7 +1392,7 @@ function finalizeDigest(raw, correlation = null) {
     warnings.push({ type: 'signatures-capped', max_signatures: t.max_signatures, dropped_signatures: t.dropped_signatures, dropped_signatures_is_lower_bound: t.dropped_signatures_is_lower_bound, dropped_occurrences: t.dropped_occurrences });
   }
   if (raw.sparse) warnings.push({ type: 'range-sparse', ...raw.sparse });
-  if (raw.suppressed) warnings.push(raw.suppressed);
+  for (const w of raw.suppressed) warnings.push(w);
   if (raw.hosts.capped) warnings.push({ type: 'hosts-capped', max_hosts: raw.opts.maxHosts });
   if (raw.idsCapped) warnings.push({ type: 'ids-capped', max_ids: raw.opts.maxIds });
   if (raw.bucketCoarsened > 0) warnings.push({ type: 'bucket-coarsened', bucket_seconds: raw.bucketSeconds });
@@ -1456,7 +1456,8 @@ function describeWarning(w) {
     case 'read-error': return `${w.log}: read error (${w.code})`;
     case 'syslog-year-inferred': return `${w.log}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;
     case 'insufficient-baseline': return `${w.candidate_windows} burst candidate(s) not reported: ${w.baseline_seconds} s of observed quiet time, ${w.min_baseline_seconds} s needed (observed ${w.observed_seconds} s of a ${w.range_seconds} s range)`;
-    case 'periodic-activity': return `${w.windows} equally spaced error windows (about every ${w.period_seconds} s) look like a schedule, not bursts`;
+    case 'periodic-activity': return `${w.schedule ? `schedule ${w.schedule}: ` : ''}${w.windows} equally spaced error windows (about every ${w.period_seconds} s) look like a schedule; its usual runs are not listed as bursts`;
+    case 'long-error-period': return `${w.windows} burst candidate(s) not reported: they cover ${w.window_seconds} s of ${w.observed_seconds} s observed, too long to stand out from the rest of the log`;
     case 'range-sparse': return `time range is ${w.range_seconds} s but lines cover only ${w.covered_seconds} s`;
     case 'signatures-capped': return `cap ${w.max_signatures}; ${w.dropped_signatures}${w.dropped_signatures_is_lower_bound ? '+' : ''} signatures dropped (${w.dropped_occurrences} occurrences)`;
     case 'hosts-capped': return `host tracking stopped at ${w.max_hosts}`;
@@ -1496,7 +1497,7 @@ function renderMarkdown(d) {
     out.push('## Bursts', '');
     for (const b of d.bursts) {
       const fmt = (list) => list.map((x) => `${x.id} ${x.before}->${x.during}`).join(', ') || 'none';
-      out.push(`- ${b.id} ${b.start} to ${b.end}: ${b.records} records; top ${b.top_signatures.map((x) => `${x.id} (${x.count})`).join(', ')}; rose ${fmt(b.rose)}; fell silent ${fmt(b.fell_silent)}`);
+      out.push(`- ${b.id} ${b.start} to ${b.end}: ${b.records} records${b.schedule ? ` (${b.reason} during schedule ${b.schedule})` : ''}; top ${b.top_signatures.map((x) => `${x.id} (${x.count})`).join(', ')}; rose ${fmt(b.rose)}; fell silent ${fmt(b.fell_silent)}`);
     }
     out.push('');
   }

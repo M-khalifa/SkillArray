@@ -55,7 +55,7 @@ const CODES = new Set(('FATAL CRITICAL ERROR WARN baseline anomaly intermittent 
   'ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising ' +
   'falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen ' +
   'file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled ' +
-  'templates-without-words').split(' '));
+  'templates-without-words rate spike-in-schedule').split(' '));
 const FIXED = new Set(['logtop-digest/2', 'time zone shift (whole hours)', 'clock skew or pipeline delay', 'no time range',
   'no timestamps in the logs and no since: the latest commits were used']);
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
