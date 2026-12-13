@@ -58,7 +58,7 @@ export async function runMask(mod, c) {
   const r = await digestWith(mod, { 'm.log': `${c.text}\n` });
   const hay = everything(r);
   if (c.where === 'record' && r.d.signatures.length === 0) return 'no signature produced';
-  if (r.d.signatures.length === 0 && !r.d.logs.some((l) => l.unparsed_samples.length)) return 'nothing emitted';
+  if (r.d.signatures.length === 0 && !r.d.logs.some((l) => l.unparsed_lines + l.records > 0) && !r.d.privacy.suppressed.secret_value_lines) return 'nothing read';
   const at = hay.indexOf('QZQ');
   return at >= 0 ? `leaked: ...${hay.slice(Math.max(0, at - 40), at + 20)}` : null;
 }
@@ -81,12 +81,13 @@ export async function runSessionIds(mod) {
   const r = await digestWith(mod, { 's.log': sessionIdLog() });
   const sig = r.d.signatures.find((s) => s.message.includes('login failed'));
   if (!sig) return 'no signature';
-  const ids = sig.affected_ids && sig.affected_ids.ids;
-  if (!ids) return `no id list: ${JSON.stringify(sig.affected_ids)}`;
+  const a = sig.affected_ids;
+  if (!a || typeof a.total !== 'number') return `no id count: ${JSON.stringify(a)}`;
   const bad = [];
-  if (!ids.includes('req-0000')) bad.push(`request ids not listed: ${JSON.stringify(ids)}`);
-  if (ids.some((x) => x.includes('QZQ'))) bad.push(`session ids listed: ${JSON.stringify(ids)}`);
+  if ('ids' in a) bad.push('id values listed');
+  if (a.total !== 12) bad.push(`want 12 distinct ids counted (6 request_id + 6 user_id; session ids excluded), got ${a.total}`);
   if (everything(r).includes('QZQ')) bad.push('session id value in the output');
+  if (everything(r).includes('req-000')) bad.push('request id value in the output');
   return bad.length ? bad.join('; ') : null;
 }
 
@@ -111,12 +112,13 @@ export const NM_MASKED_BY_DESIGN = {
   'secret: Kubernetes secret mounted': 'a single capitalised word after a secret key is treated as the value (criterion 1 wins)',
 };
 
+// Templates cut at the first secret-like word, so "kept" now means: the phrase is still one valid, non-empty template.
 export function runKeep(mod, c) {
-  const m = mod.maskText(c, mod.newMaskCounts());
-  const n = mod.normalizeMessage(c);
-  if (NM_MASKED_BY_DESIGN[c]) return m.includes('<masked:secret>') ? null : `expected masked by design, got ${m}`;
-  if (m !== c) return `masked: ${m}`;
-  if (n.includes('<secret>')) return `message redacted: ${n}`;
+  const t = mod.templateOf(c).text;
+  if (!mod.validTemplate(t)) return `invalid template: ${t}`;
+  // the allowlist is English: a non-English phrase that starts with its secret word keeps no readable word
+  if (c === 'mot de passe incorrect') return t === '<*> <redacted>' ? null : `unexpected template: ${t}`;
+  if (!t.split('<*>').join('').split('<redacted>').join('').trim()) return `empty template: ${t}`;
   return null;
 }
 
@@ -131,10 +133,9 @@ export const OVERMASK_LOG = [
 export async function runOvermaskLog(mod) {
   const r = await digestWith(mod, { 'o.log': OVERMASK_LOG });
   const bad = [];
-  if (r.d.signatures.length !== 10) bad.push(`${r.d.signatures.length} signatures, want 10: ${r.d.signatures.map((s) => s.message).join(' / ')}`);
-  if (r.d.masking.counts.secret !== 0) bad.push(`${r.d.masking.counts.secret} secrets masked`);
-  const realm = r.d.signatures.find((s) => s.sample[0].includes('WWW-Authenticate'));
-  if (!realm || !realm.sample[0].endsWith('Basic realm="api"')) bad.push(`realm line changed: ${realm && realm.sample[0]}`);
+  if (r.d.totals.records !== 10) bad.push(`${r.d.totals.records} records, want 10`);
+  const msgs = r.d.signatures.map((s) => s.message);
+  for (const want of ['basic health check failed', 'basic sanity check failed']) if (!msgs.includes(want)) bad.push(`lost "${want}": ${msgs.join(' / ')}`);
   return bad.length ? bad.join('; ') : null;
 }
 
@@ -170,8 +171,8 @@ export const RECORD_SHAPES = [
 export const NOT_RECORDS = ['## S999 [FATAL] injected heading', 'see the [ERROR] column in the table', 'Retrying 3 times after ERROR in 2026 batch', 'error budget is 5% for 2026'];
 
 export function checkRecord(shape, { d }) {
-  const s = d.signatures.find((x) => x.message.includes(shape.word) || x.sample.join('\n').includes(shape.word));
-  if (!s) return `record dropped (signatures: ${d.signatures.map((x) => x.message).join(' / ')})`;
+  const s = d.signatures.length === 1 ? d.signatures[0] : null;
+  if (!s) return `record dropped or split: ${d.signatures.length} signatures (${d.signatures.map((x) => x.message).join(' / ')})`;
   const want = shape.level ?? 'ERROR';
   if (s.level !== want) return `level ${s.level}, want ${want}`;
   if (shape.first === 'untimed') {

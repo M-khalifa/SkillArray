@@ -11,7 +11,7 @@ test('yearless syslog lines anchor to explicit years in the same file, not the f
   const disk = d.signatures.find((s) => s.message.includes('disk full'));
   assert.equal(disk.first_seen, '2025-03-01T10:00:00.000Z');
   const w = d.warnings.find((x) => x.type === 'syslog-year-inferred');
-  assert.deepEqual([w.file, w.year, w.source], ['m.log', 2025, 'file-dates']);
+  assert.deepEqual([w.log, w.year, w.source], ['L1', 2025, 'file-dates']);
 });
 
 test('without explicit years the mtime gives the year and the warning says so', async () => {

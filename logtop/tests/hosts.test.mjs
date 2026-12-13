@@ -18,13 +18,19 @@ test('hosts hit per signature are listed with counts, masked', async () => {
   const d = await digestOfText(fleetLog());
   const s = d.signatures[0];
   assert.equal(s.hosts_hit, 2);
-  assert.deepEqual(s.hosts, [{ host: 'HOST-01', count: 1 }, { host: 'HOST-03', count: 1 }]);
+  assert.equal(s.hosts.length, 2);
+  for (const h of s.hosts) {
+    assert.match(h.host, /^HOST-[0-9a-f]{6}$/);
+    assert.equal(h.count, 1);
+  }
 });
 
 test('hosts section: known hosts and hosts that stopped logging', async () => {
   const d = await digestOfText(fleetLog());
   assert.equal(d.hosts.known, 4);
-  assert.deepEqual(d.hosts.quiet.map((h) => h.host), ['HOST-04']);
+  assert.equal(d.hosts.quiet.length, 1);
+  assert.match(d.hosts.quiet[0].host, /^HOST-[0-9a-f]{6}$/);
+  assert.equal(d.signatures[0].hosts.some((h) => h.host === d.hosts.quiet[0].host), false);
   assert.equal(d.hosts.quiet[0].last_seen, '2025-03-10T01:00:00.000Z');
   assert.equal(d.hosts.quiet[0].lines, 13);
 });
@@ -52,7 +58,7 @@ test('clock offset between files that share request ids: whole-hour shift', asyn
   const d = await digestOfFiles(pair(3600));
   assert.equal(d.clock_offsets.length, 1);
   const c = d.clock_offsets[0];
-  assert.deepEqual(c.files, ['a.log', 'b.log']);
+  assert.deepEqual(c.logs, ['L1', 'L2']);
   assert.equal(c.shared_ids, 6);
   assert.equal(c.offset_seconds, 3600);
   assert.match(c.likely, /time zone/);

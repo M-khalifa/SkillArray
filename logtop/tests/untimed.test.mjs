@@ -65,7 +65,7 @@ test('docker compose and tag[pid] prefixes are stripped before time and level de
   ].join('\n');
   const d = await digestOfText(`${text}\n`);
   assert.equal(d.totals.records, 3, JSON.stringify(d.signatures.map((s) => s.message)));
-  assert.deepEqual(d.signatures.map((s) => s.message).sort(), ['cache stampede', 'payment failed for order <n>', 'queue unreachable']);
+  assert.deepEqual(d.signatures.map((s) => s.message).sort(), ['cache stampede', 'payment failed for order <*>', 'queue unreachable']);
   const timed = d.signatures.find((s) => s.message.startsWith('payment'));
   assert.equal(timed.first_seen, '2025-03-01T10:00:00.000Z');
 });

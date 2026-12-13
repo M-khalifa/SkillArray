@@ -3,11 +3,6 @@
 const MAX_IDS_PER_LINE = 5;
 const ID_RE = /(?<![A-Za-z0-9])(request|req|trace|correlation|session|job|user|order|txn|transaction|task|tenant|customer|device)[_-]?id["']?\s*[=:]\s*["']?([A-Za-z0-9][\w.@:-]{3,63})/gi;
 
-// Replaces the value of every `xxx_id=value` pair with <id>, keeping the key (for signature keys).
-function normalizeIdValues(text) {
-  return text.replace(ID_RE, (m, k, v) => `${m.slice(0, m.length - v.length)}<id>`);
-}
-
 // Session ids are secrets: they are only returned with `sessions` (clock-offset matching), never for listing.
 function extractIds(text, { sessions = false } = {}) {
   const out = [];
@@ -22,4 +17,4 @@ function extractIds(text, { sessions = false } = {}) {
   return out;
 }
 
-export { extractIds, normalizeIdValues };
+export { extractIds };

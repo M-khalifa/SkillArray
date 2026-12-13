@@ -24,16 +24,15 @@ test('affected ids come only from the window where the error is unusual', async 
   const q = d.signatures.find((s) => s.message.startsWith('queue full'));
   assert.equal(q.reasons.includes('burst'), true);
   const ids = q.affected_ids;
-  assert.equal(ids.total, 20);
-  assert.equal(ids.ids[0], 'req-2000');
-  assert.ok(!ids.ids.some((x) => x.startsWith('early-')));
+  assert.equal(ids.total, 20, 'the 3 early ids outside the burst window are not counted');
+  assert.equal('ids' in ids, false);
   assert.equal(ids.capped, false);
   assert.ok(ids.windows.length >= 1 && ids.windows[0].start.startsWith('2025-03-10T02:10'));
 });
 
 test('baseline noise gets no id list', async () => {
   const d = await digestOfText(incident());
-  const g = d.signatures.find((s) => s.message.startsWith('background glitch'));
+  const g = d.signatures.find((s) => s.message.startsWith('background'));
   assert.equal(g.class, 'baseline');
   assert.deepEqual(g.affected_ids, { skipped: 'baseline' });
 });
@@ -55,7 +54,7 @@ test('implausibly large lists are flagged and warned about', async () => {
   assert.ok(d.warnings.some((w) => w.type === 'id-list-large' && w.signature === s.id), JSON.stringify(d.warnings));
 });
 
-test('list is capped at 150 ids but the total is exact', async () => {
+test('the distinct-id total is exact for 400 ids', async () => {
   const lines = [sys(0, 0, 'h', 'INFO start request_id=first-id')];
   for (let i = 0; i < 400; i++) lines.push(sys(2, 20 + Math.floor(i / 60), 'h', `ERROR many request_id=r-${10000 + i}`, i % 60));
   for (let i = 0; i < 2000; i++) lines.push(sys(0, 30 + (i % 25), 'h', `INFO load request_id=l-${10000 + i}`, i % 60));
@@ -63,16 +62,15 @@ test('list is capped at 150 ids but the total is exact', async () => {
   const d = await digestOfText(`${lines.join('\n')}\n`);
   const s = d.signatures.find((x) => x.message.startsWith('many'));
   assert.equal(s.affected_ids.total, 400);
-  assert.equal(s.affected_ids.ids.length, 150);
-  assert.equal(s.affected_ids.capped, true);
+  assert.equal(s.affected_ids.capped, false);
   assert.equal(s.affected_ids.implausible, false);
 });
 
-test('ids are masked like any other output text', async () => {
+test('id values never reach the output; only their count does', async () => {
   const lines = [sys(0, 0, 'h', 'INFO start')];
   for (let i = 0; i < 4; i++) lines.push(sys(2, 20, 'h', `ERROR rare user_id=jane${i}@example.com`, i));
   lines.push(sys(2, 59, 'h', 'INFO end'));
   const d = await digestOfText(`${lines.join('\n')}\n`);
-  const ids = d.signatures[0].affected_ids.ids;
-  assert.ok(ids.length === 4 && ids.every((x) => x === '<masked:email>'), JSON.stringify(ids));
+  assert.equal(d.signatures[0].affected_ids.total, 4);
+  assert.equal(JSON.stringify(d).includes('jane'), false);
 });

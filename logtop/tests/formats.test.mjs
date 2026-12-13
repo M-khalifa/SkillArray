@@ -17,10 +17,10 @@ test('JSON lines: level, message, host, time and stack frames', async () => {
   const s = one(await digestOfText(`${text}\n`));
   assert.equal(s.level, 'ERROR');
   assert.equal(s.count, 2);
-  assert.match(s.message, /^payment failed for order <n>/);
+  assert.match(s.message, /^payment failed for order <\*>/);
   assert.equal(s.first_seen, '2025-03-10T10:00:00.000Z');
   assert.equal(s.hosts_hit, 2);
-  assert.deepEqual(s.frames.map((f) => [f.file, f.line]), [['/srv/app/pay.js', 10]]);
+  assert.equal(s.with_stack, 2);
 });
 
 test('JSON lines: numeric levels and epoch timestamps', async () => {
@@ -46,7 +46,7 @@ test('key=value lines', async () => {
   const text = 'time=2025-03-10T10:00:00Z level=error msg="db down for 12 s" host=web2 service=orders\ntime=2025-03-10T10:00:05Z level=info msg=fine host=web2\n';
   const s = one(await digestOfText(text));
   assert.equal(s.level, 'ERROR');
-  assert.equal(s.message, 'db down for <n> s');
+  assert.equal(s.message, 'db down for <*> s');
   assert.equal(s.hosts_hit, 1);
   assert.equal(s.first_seen, '2025-03-10T10:00:00.000Z');
 });
@@ -61,7 +61,7 @@ test('Apache/Nginx access log: only 5xx are errors, query string dropped', async
   const s = one(await digestOfText(`${text}\n`));
   assert.equal(s.level, 'ERROR');
   assert.equal(s.count, 2);
-  assert.equal(s.message, 'HTTP <n> GET /api/orders');
+  assert.equal(s.message, 'HTTP <*> GET <*>');
   assert.equal(s.first_seen, '2025-03-10T10:00:00.000Z');
 });
 
@@ -126,7 +126,8 @@ test('parsed share: counts lines with a time, structure or a record continuation
   assert.equal(l.unparsed_lines, 2);
   assert.equal(l.parsed_share, 0.9);
   assert.equal(l.parsed_share_ok, false);
-  assert.deepEqual(l.unparsed_samples, ['garbage line one', 'garbage line two']);
+  assert.equal('unparsed_samples' in l, false);
+  assert.equal(JSON.stringify(d).includes('garbage'), false);
   assert.ok(d.warnings.some((w) => w.type === 'low-parsed-share'));
 });
 

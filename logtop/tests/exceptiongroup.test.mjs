@@ -26,8 +26,8 @@ test('an ExceptionGroup traceback is one record with one signature', async () =>
   assert.equal(d.signatures.length, 1, JSON.stringify(d.signatures.map((s) => s.message)));
   const s = d.signatures[0];
   assert.equal(s.count, 1);
-  assert.equal(s.message, 'task group failed :: ExceptionGroup: unhandled errors in a TaskGroup (<n> sub-exceptions)');
-  assert.deepEqual(s.source_files, ['/srv/app/main.py', '/srv/app/jobs/a.py', '/srv/app/jobs/b.py']);
+  assert.equal(s.message, 'task group failed :: ExceptionGroup: unhandled errors in a TaskGroup (<*> sub-exceptions)');
+  assert.equal(s.with_stack, 1);
   assert.equal(d.totals.records, 1);
   assert.equal(d.logs[0].unparsed_lines, 0);
 });
@@ -46,12 +46,12 @@ test('a bare group traceback (no log line before it) is a record too', async () 
   assert.match(d.signatures[0].message, /^ExceptionGroup: unhandled errors/);
 });
 
-test('the sample keeps the group lines and the record ends at the next log line', async () => {
+test('the group record ends at the next log line', async () => {
   const d = await digestOfText(`${GROUP.join('\n')}\n2025-03-10 10:00:05,000 ERROR second\n`);
   assert.equal(d.signatures.length, 2);
-  const g = d.signatures.find((s) => s.message.startsWith('task group'));
-  assert.ok(g.sample.some((l) => l.includes('ValueError: bad')));
-  assert.ok(!g.sample.some((l) => l.includes('second')));
+  assert.equal(d.totals.records, 2);
+  assert.ok(d.signatures.some((s) => s.message.startsWith('task group')));
+  assert.ok(d.signatures.some((s) => s.message === 'second'));
 });
 
 const CHAINED = [

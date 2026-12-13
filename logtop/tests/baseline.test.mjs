@@ -40,8 +40,8 @@ test('new since the baseline run is flagged and ranks above older errors of the 
 test('errors in the baseline but gone now are listed as resolved', async () => {
   await withDir(async (dir) => {
     const { second } = await twoRuns(dir, A, B);
-    assert.equal(second.baseline.file, 'week1.json');
-    assert.deepEqual(second.baseline.resolved.map((r) => [r.level, r.message, r.count]), [['ERROR', 'disk slow on <n>', 1]]);
+    assert.equal('file' in second.baseline, false);
+    assert.deepEqual(second.baseline.resolved.map((r) => [r.level, r.message, r.count]), [['ERROR', 'disk slow on <*>', 1]]);
     assert.equal(second.baseline.new, 1);
     assert.equal(second.baseline.resolved_reliable, true);
   });
@@ -60,9 +60,9 @@ test('rising and falling use the share of all records, not raw counts', async ()
   });
 });
 
-test('signature keys do not depend on masking', async () => {
+test('signature keys do not depend on host names or addresses', async () => {
   await withDir(async (dir) => {
-    const { second } = await twoRuns(dir, lines(sys(0, 0, 'web1.example.com', 'ERROR connect to 192.0.2.7 failed'), sys(1, 0, 'h', 'INFO x')), lines(sys(0, 0, 'web2.example.com', 'ERROR connect to 192.0.2.9 failed'), sys(1, 0, 'h', 'INFO x')), { mask: false }, { mask: true });
+    const { second } = await twoRuns(dir, lines(sys(0, 0, 'web1.example.com', 'ERROR connect to 192.0.2.7 failed'), sys(1, 0, 'h', 'INFO x')), lines(sys(0, 0, 'web2.example.com', 'ERROR connect to 192.0.2.9 failed'), sys(1, 0, 'h', 'INFO x')));
     assert.equal(second.signatures[0].vs_baseline.status, 'same');
   });
 });
@@ -98,7 +98,8 @@ test('bad baseline files are refused with a clear message', async () => {
       missing: [path.join(dir, 'nope.json'), /cannot read baseline/],
       notjson: ['{oops', /not valid JSON/],
       schema: [JSON.stringify({ schema: 'other/1', signatures: [] }), /not a logtop digest/],
-      nokeys: [JSON.stringify({ schema: 'logtop-digest/1', totals: { records: 1 }, signatures: [{ id: 'S001', level: 'ERROR', message: 'x', count: 1 }] }), /no signature keys/],
+      nokeys: [JSON.stringify({ schema: 'logtop-digest/2', totals: { records: 1 }, signatures: [{ id: 'S001', level: 'ERROR', message: 'x', count: 1 }] }), /no valid signature keys/],
+      v1: [JSON.stringify({ schema: 'logtop-digest/1', signatures: [] }), /another logtop version/],
     };
     for (const [name, [content, re]] of Object.entries(cases)) {
       const p = name === 'missing' ? content : path.join(dir, `${name}.json`);

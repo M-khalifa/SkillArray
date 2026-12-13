@@ -18,7 +18,7 @@ function incidentLog() {
 test('rank: severity, then hosts hit, then rarity, then first seen', async () => {
   const d = await digestOfText(incidentLog());
   const order = d.signatures.map((s) => s.message);
-  assert.deepEqual(order, ['kernel panic', 'disk full on volume <n>', 'cache miss rate high <n>', 'retry queue growing <n>']);
+  assert.deepEqual(order, ['kernel panic', 'disk full on volume <*>', 'cache miss rate high <*>', 'retry queue growing <*>']);
   assert.deepEqual(d.signatures.map((s) => s.rank), [1, 2, 3, 4]);
   assert.deepEqual(d.signatures.map((s) => s.id), ['S001', 'S002', 'S003', 'S004']);
 });
@@ -26,15 +26,15 @@ test('rank: severity, then hosts hit, then rarity, then first seen', async () =>
 test('rank: hosts hit counted per signature', async () => {
   const d = await digestOfText(incidentLog());
   const by = Object.fromEntries(d.signatures.map((s) => [s.message, s]));
-  assert.equal(by['disk full on volume <n>'].hosts_hit, 3);
-  assert.equal(by['cache miss rate high <n>'].hosts_hit, 1);
+  assert.equal(by['disk full on volume <*>'].hosts_hit, 3);
+  assert.equal(by['cache miss rate high <*>'].hosts_hit, 1);
 });
 
 test('class: noise spanning the whole log is baseline, a late burst is an anomaly with reasons', async () => {
   const d = await digestOfText(incidentLog());
   const by = Object.fromEntries(d.signatures.map((s) => [s.message, s]));
-  assert.equal(by['cache miss rate high <n>'].class, 'baseline');
-  const disk = by['disk full on volume <n>'];
+  assert.equal(by['cache miss rate high <*>'].class, 'baseline');
+  const disk = by['disk full on volume <*>'];
   assert.equal(disk.class, 'anomaly');
   for (const r of ['new', 'blast-radius']) assert.ok(disk.reasons.includes(r), `${r} in ${disk.reasons}`);
 });
@@ -61,9 +61,9 @@ test('rarity: an anomaly outranks baseline noise of equal severity and hosts, ra
 });
 
 test('rank ties on first seen: earlier first, then stable', async () => {
-  const text = [sys(1, 10, 'h1', 'ERROR zeta thing'), sys(1, 5, 'h1', 'ERROR alpha thing'), sys(1, 0, 'h1', 'INFO ok'), sys(2, 59, 'h1', 'INFO ok')].join('\n');
+  const text = [sys(1, 10, 'h1', 'ERROR second thing'), sys(1, 5, 'h1', 'ERROR first thing'), sys(1, 0, 'h1', 'INFO ok'), sys(2, 59, 'h1', 'INFO ok')].join('\n');
   const d = await digestOfText(`${text}\n`);
-  assert.deepEqual(d.signatures.map((s) => s.message), ['alpha thing', 'zeta thing']);
+  assert.deepEqual(d.signatures.map((s) => s.message), ['first thing', 'second thing']);
 });
 
 test('reasons: spike and escalating', async () => {
@@ -86,9 +86,9 @@ test('no timestamps: no class by time, order is severity then rarity then count'
   assert.match(d.signatures[1].rank_reason, /no usable time range/);
 });
 
-test('digest shape: schema stays logtop-digest/1', async () => {
+test('digest shape: schema is logtop-digest/2', async () => {
   const d = await digestOfText('ERROR x\n');
-  assert.equal(d.schema, 'logtop-digest/1');
+  assert.equal(d.schema, 'logtop-digest/2');
 });
 
 test('hosts hit outranks rarity: a baseline error on 3 hosts sits above a rare anomaly on 1 host', async () => {

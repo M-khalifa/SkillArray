@@ -47,7 +47,7 @@ test('200k-line file streams: counts exact, memory stays small', async () => {
     const errs = d.signatures.find((s) => s.level === 'ERROR');
     const warns = d.signatures.find((s) => s.level === 'WARN');
     assert.equal(errs.count, N / 1000);
-    assert.equal(errs.sample.length, 4);
+    assert.equal(errs.with_stack, N / 1000);
     const warnCount = Array.from({ length: N }, (_, i) => i).filter((i) => i % 1000 !== 0 && i % 7 === 0).length;
     assert.equal(warns.count, warnCount);
     assert.equal(d.logs[0].lines, N + 3 * (N / 1000));

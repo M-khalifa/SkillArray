@@ -25,11 +25,11 @@ test('time budget: stops reading, reports what was and was not read, skips later
     const d = finalizeDigest(await scanLogs([a, b], { year: 2025, timeBudgetMs: 0 }));
     const w = d.warnings.find((x) => x.type === 'time-budget');
     assert.ok(w, JSON.stringify(d.warnings));
-    assert.equal(w.file, 'a.log');
+    assert.equal(w.log, 'L1');
     assert.ok(w.lines_read > 0 && w.lines_read < 60000, String(w.lines_read));
     assert.ok(w.bytes_read < w.bytes_total);
     assert.equal(w.unread_bytes, w.bytes_total - w.bytes_read);
-    assert.ok(d.warnings.some((x) => x.type === 'file-skipped' && x.file === 'b.log' && x.reason === 'time-budget'));
+    assert.ok(d.warnings.some((x) => x.type === 'file-skipped' && x.log === 'L2' && x.reason === 'time-budget'));
     assert.equal(d.options.time_budget_seconds, 0);
     assert.equal(d.signatures.length, 0);
   });

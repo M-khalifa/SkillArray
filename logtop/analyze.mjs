@@ -42,7 +42,6 @@ const COVER_MIN_TICKS = 4;
 const COVER_MAX_TICK_GAP_MS = 6 * 3600000;
 const SPARSE_RANGE_FACTOR = 4;
 const SPARSE_MIN_EXTRA_BUCKETS = 60;
-const MAX_IDS_LISTED = 150;
 const IDS_IMPLAUSIBLE_SHARE = 1 / 3;
 const RARITY = { 'new-since-baseline': 0, anomaly: 1, intermittent: 2, unclassified: 2, baseline: 3 };
 
@@ -351,30 +350,24 @@ function rankReason(sig, totalHosts) {
   return [`severity ${sig.level}`, hosts, classLabel(sig), `count ${sig.count}`, first].join('; ');
 }
 
-// Ids from the windows where the signature is unusual: the bursts it sits in, else its own first-to-last span.
+// How many distinct ids the signature's records carry inside the windows where it is unusual: the bursts it sits in,
+// else its own first-to-last span. Ids are run-local numbers from the parser; no id value reaches the output.
 function affectedIds(sig, bursts, knownIds) {
   if (sig.idRecs.length === 0) return null;
   const unusual = sig.class === 'anomaly' || sig.new_since_baseline;
   if (!unusual) return { skipped: sig.class === 'unclassified' ? 'no time range' : sig.class };
   const windows = sig.in_burst ? bursts.map((w) => [w.start, w.end]) : [[sig.first_seen_ms, sig.last_seen_ms]];
   const seen = new Set();
-  const ordered = [];
   for (const [ts, ids] of sig.idRecs) {
     if (!windows.some(([a, b]) => ts >= a && ts <= b)) continue;
-    for (const id of ids) {
-      if (!seen.has(id)) {
-        seen.add(id);
-        ordered.push(id);
-      }
-    }
+    for (const id of ids) seen.add(id);
   }
   const iso = (ms) => new Date(ms).toISOString();
-  const total = ordered.length;
+  const total = seen.size;
   return {
     windows: windows.map(([a, b]) => ({ start: iso(a), end: iso(b) })),
     total,
-    ids: ordered.slice(0, MAX_IDS_LISTED),
-    capped: total > MAX_IDS_LISTED || sig.idRecsDropped > 0,
+    capped: sig.idRecsDropped > 0,
     implausible: knownIds > 0 && total / knownIds > IDS_IMPLAUSIBLE_SHARE,
   };
 }
@@ -406,7 +399,7 @@ function analyzeSignatures(sigs, scan) {
     s.id = `S${String(i + 1).padStart(3, '0')}`;
     s.rank_reason = rankReason(s, ctx.totalHosts);
   });
-  for (const s of sigs) s.affected_ids = affectedIds(s, windows, scan.allIds.size);
+  for (const s of sigs) s.affected_ids = affectedIds(s, windows, scan.idIndex.size);
   const iso = (ms) => new Date(ms).toISOString();
   const bursts = windows.map((w) => {
     const list = (pick) => w.perSig.filter(pick).sort((x, y) => y.during - x.during || y.before - x.before || x.sig.rank - y.sig.rank).slice(0, MAX_BURST_LIST);
@@ -431,9 +424,10 @@ function quietHosts(scan) {
   const { start, end } = scan.lineRange;
   if (start === null) return [];
   const gap = Math.max(QUIET_MIN_MS, QUIET_RANGE_SHARE * (end - start));
+  // ties keep first-seen order (host names are random per run, so they cannot order anything)
   return [...scan.hostStats.entries()]
     .filter(([, h]) => h.lines >= QUIET_MIN_LINES && end - h.last >= gap)
-    .sort((a, b) => b[1].lines - a[1].lines || (a[0] < b[0] ? -1 : 1))
+    .sort((a, b) => b[1].lines - a[1].lines)
     .slice(0, MAX_QUIET_HOSTS)
     .map(([host, h]) => ({ host, last_seen: new Date(h.last).toISOString(), lines: h.lines }));
 }
@@ -455,7 +449,7 @@ function clockOffsets(files) {
       const hours = Math.round(Math.abs(off) / 3600000);
       const whole = hours >= 1 && Math.abs(Math.abs(off) - hours * 3600000) <= WHOLE_HOUR_TOLERANCE_MS;
       out.push({
-        files: [files[i].file, files[j].file],
+        logs: [files[i].label, files[j].label],
         shared_ids: deltas.length,
         offset_seconds: Math.round(off / 1000),
         likely: whole ? 'time zone shift (whole hours)' : 'clock skew or pipeline delay',

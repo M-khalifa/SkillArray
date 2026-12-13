@@ -44,11 +44,15 @@ async function makeRepo() {
   sha.c3 = await commit(dir, '2025-03-09T09:45:00Z', 'docs update', ['docs/README.md']);
   sha.c4 = await commit(dir, '2025-03-09T22:00:00Z', 'db tweak', ['src/orders/db.py']);
   sha.c5 = await commit(dir, '2025-03-11T10:00:00Z', 'after the incident', ['src/orders/billing.py']);
+  const names = { c0: 'ancient billing change', c1: 'initial orders', c2: 'change rates', c3: 'docs update', c4: 'db tweak', c5: 'after the incident' };
+  for (const [k, v] of Object.entries(sha)) SUBJECT.set(v, names[k]);
   return { dir, sha, cleanup: () => fs.rm(dir, { recursive: true, force: true }) };
 }
 
 const find = (d, text) => d.signatures.find((s) => s.message.includes(text));
-const subjects = (s) => s.candidates.map((c) => `${c.subject}:${c.reason}`);
+// the digest has no commit subjects (free text); tests map each candidate sha back to its subject
+const SUBJECT = new Map();
+const subjects = (s) => s.candidates.map((c) => `${SUBJECT.get(c.sha)}:${c.reason}`);
 
 test('path suffix matching works on segment boundaries both ways', () => {
   assert.ok(pathsMatch('src/orders/billing.py', '/srv/app/src/orders/billing.py'));
@@ -91,7 +95,7 @@ test('git repo: candidates per signature are ranked and windowed', async () => {
     const d = await buildDigest([PY], { repo: repo.dir });
     const key = find(d, 'KeyError');
     assert.deepEqual(subjects(key), ['change rates:file-in-stack', 'initial orders:file-in-stack', 'db tweak:time-only', 'docs update:time-only']);
-    assert.deepEqual(key.candidates[0].matched_files, ['src/orders/pricing.py']);
+    assert.equal(key.candidates[0].matched_files, 1);
     assert.equal(key.candidates[0].sha, repo.sha.c2);
     assert.equal(key.candidates[0].author_time, '2025-03-08T12:00:00.000Z');
     const db = find(d, 'OperationalError');

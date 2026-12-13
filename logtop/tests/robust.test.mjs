@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { normalizeMessage, scanLogs, finalizeDigest, DigestError } from '../digest.mjs';
+import { templateOf, scanLogs, finalizeDigest, DigestError } from '../digest.mjs';
 
 const DIGEST = fileURLToPath(new URL('../digest.mjs', import.meta.url));
 const LEAD = '2025-03-10 09:00:00,000 ERROR ';
@@ -20,7 +20,7 @@ async function withTmp(fn) {
   }
 }
 
-test('80k-character lines normalise and mask in under a second', async () => {
+test('80k-character lines are templated in under a second', async () => {
   const shapes = {
     word: 'a'.repeat(80000),
     dots: 'a.'.repeat(40000),
@@ -31,7 +31,7 @@ test('80k-character lines normalise and mask in under a second', async () => {
   await withTmp(async (dir) => {
     for (const [name, body] of Object.entries(shapes)) {
       const t0 = Date.now();
-      normalizeMessage(body);
+      templateOf(body);
       const file = path.join(dir, `${name}.log`);
       await fs.writeFile(file, `${LEAD}${body}\n`);
       const d = finalizeDigest(await scanLogs([file], { year: 2025 }));
@@ -56,7 +56,7 @@ test('a long line is cut while streaming and counted; a 100 MB file without newl
     assert.equal(r.status, 0, r.stderr.toString().slice(0, 300));
     const d = JSON.parse(await fs.readFile(out, 'utf8'));
     assert.equal(d.totals.records, 1);
-    assert.ok(d.signatures[0].sample[0].length <= 503);
+    assert.equal(d.signatures[0].message, '<*>');
     assert.deepEqual(d.warnings.map((w) => [w.type, w.count]), [['line-truncated', 1]]);
     assert.equal(d.logs[0].truncated_lines, 1);
   });

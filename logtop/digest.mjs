@@ -1,26 +1,24 @@
 #!/usr/bin/env node
-// Deterministic log digest: streams logs, groups errors into signatures,
-// masks sensitive tokens, and (with --repo) lists candidate git commits.
-// No model calls, no network. Design: logtop/README.md.
+// Deterministic log digest: streams logs, groups errors into signatures and (with --repo) lists candidate git
+// commits. Raw log text stays inside the parser: the output holds templates of allowlisted words, counts, times and
+// generated ids only. No model calls, no network. Design: logtop/README.md.
 
 import { createReadStream } from 'node:fs';
 import { stat, writeFile, mkdir, readFile, open } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createGunzip } from 'node:zlib';
-import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { correlate, CorrelateError } from './correlate.mjs';
 import { parseStructured, MAX_JSON_CHARS } from './formats.mjs';
 import { newBuckets, addToBuckets, removeFromBuckets, noteLineBucket, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
-import { extractIds, normalizeIdValues } from './ids.mjs';
+import { extractIds } from './ids.mjs';
+import { templateOf, validTemplate, isHint, PH } from './template.mjs';
 
-const SCHEMA = 'logtop-digest/1';
+const SCHEMA = 'logtop-digest/2';
 const MAX_SEVERITY = Math.max(...Object.values(SEVERITY));
 const DEFAULT_MAX_SIGNATURES = 200;
-const DEFAULT_MAX_SAMPLE_LINES = 20;
-const MAX_LINE_CHARS = 500;
 const MAX_RAW_LINE_CHARS = 2000;
 const MAX_FRAMES_PER_RECORD = 100;
 const MAX_LIST = 20;
@@ -33,8 +31,7 @@ const MAX_IDS_PER_FILE = 50000;
 const MAX_IDS_TRACKED = 200000;
 const MAX_ID_RECS_PER_SIG = 5000;
 const MAX_SIG_HOSTS_LISTED = 10;
-const MAX_UNPARSED_SAMPLES = 3;
-const MAX_UNPARSED_CHARS = 200;
+const MAX_ID_LINES = 14;
 const PARSED_SHARE_MIN = 0.95;
 const MAX_HOSTS_TRACKED = 20000;
 const MAX_HOSTS_PER_SIG = 1000;
@@ -45,16 +42,15 @@ function printUsageAndExit(code) {
   process.stderr.write(
     `Usage: node logtop/digest.mjs --log <file> [--log <file>...] --out <digest.json>\n` +
       `  [--md <digest.md>] [--repo <git repo> [--since <ISO time or commit>]]\n` +
-      `  [--max-signatures N] [--max-sample-lines N] [--year YYYY] [--no-mask] [--time-budget SECONDS]\n` +
-      `  [--baseline <earlier digest.json>]\n\n` +
+      `  [--max-signatures N] [--year YYYY] [--time-budget SECONDS] [--baseline <earlier digest.json>]\n\n` +
+      `The digest holds no original log text: messages become templates of common words, values and names are removed.\n` +
       `--log: a log file; repeat for several. Read line by line, never loaded whole.\n` +
       `--out: digest JSON path (parent folders are created).\n` +
       `--md: also write a Markdown version.\n` +
       `--repo/--since: list candidate commits per signature; --since needs --repo.\n` +
-      `--max-signatures: default ${DEFAULT_MAX_SIGNATURES}. --max-sample-lines: default ${DEFAULT_MAX_SAMPLE_LINES}.\n` +
+      `--max-signatures: default ${DEFAULT_MAX_SIGNATURES}.\n` +
       `--year: year for syslog timestamps (no year in the line). Default: the log file's modified year.\n` +
-      `--no-mask: keep IP/MAC/email/hostname values (masking is on by default).\n` +
-      `--baseline: an earlier digest of the same system; marks errors that are new since then.\n` +
+      `--baseline: an earlier digest (same logtop version) of the same system; marks errors that are new since then.\n` +
       `--time-budget: stop reading after this many seconds (default ${DEFAULT_TIME_BUDGET_MS / 1000}); the unread rest is reported in warnings.\n` +
       `Timestamps without a zone are read as UTC.\n`
   );
@@ -63,8 +59,8 @@ function printUsageAndExit(code) {
 
 function parseArgs(argv) {
   const args = {
-    logs: [], out: null, md: null, repo: null, since: null, mask: true,
-    maxSignatures: DEFAULT_MAX_SIGNATURES, maxSampleLines: DEFAULT_MAX_SAMPLE_LINES, year: null,
+    logs: [], out: null, md: null, repo: null, since: null,
+    maxSignatures: DEFAULT_MAX_SIGNATURES, year: null,
     timeBudgetMs: DEFAULT_TIME_BUDGET_MS, baseline: null,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -84,9 +80,8 @@ function parseArgs(argv) {
     else if (tok === '--md') args.md = takeValue();
     else if (tok === '--repo') args.repo = takeValue();
     else if (tok === '--since') args.since = takeValue();
-    else if (tok === '--no-mask') args.mask = false;
+    else if (tok === '--no-mask' || tok === '--max-sample-lines') throw new DigestError(`${tok} was removed: the digest holds no log text, so there is nothing to unmask or sample`);
     else if (tok === '--max-signatures') args.maxSignatures = takeInt(1);
-    else if (tok === '--max-sample-lines') args.maxSampleLines = takeInt(1);
     else if (tok === '--year') args.year = takeInt(1970);
     else if (tok === '--baseline') args.baseline = takeValue();
     else if (tok === '--time-budget') args.timeBudgetMs = takeInt(1) * 1000;
@@ -383,351 +378,13 @@ function usableFrame(f) {
   return f && f.file && !f.file.startsWith('<') && !f.file.startsWith('node:');
 }
 
-// ---------- shared token patterns (linear: every start is anchored by a lookbehind) ----------
-
-const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+(?:@|%40)(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9_-])/g;
-const EMAIL_BRACKET_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+(?:@|%40)\[[0-9A-Fa-f:.]{2,45}\]/g;
-const MAC_RE = /(?<![0-9A-Fa-f:-])[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}(?![0-9A-Fa-f:-])/g;
-const MAC_DOT_RE = /(?<![0-9A-Fa-f.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![0-9A-Fa-f.])/g;
-const MAC_KEYED_RE = /(?<![A-Za-z0-9_])((?:mac(?:addr(?:ess)?)?|hwaddr|ether)(?:\s*[=:]\s*|\s+))[0-9A-Fa-f]{12}(?![0-9A-Fa-f])/gi;
-const IPV6_RE = /(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})(?:(?![\w:])|(?=:\d{1,5}(?![\w:])))/g;
-const IP_DASH_RE = /(?<![A-Za-z0-9])ip-\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}(?![0-9])/gi;
-const IPV4_RE = /(?<![0-9]|[0-9]\.)(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.[0-9])/g;
-const HOST_RE = /(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,24}(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_<])(?!\()/g;
-// scheme://[userinfo@]host[:port][,host[:port]...]: the host list of a URL, one or several hosts.
-const URL_AUTH_RE = /(\b([a-z][a-z0-9+.-]{1,15}):\/\/(?:[^\s\/@]*@)?)([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*(?::\d{1,5})?(?:,[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*(?::\d{1,5})?)*)/g;
-const LOCALHOST_EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@localhost(?![A-Za-z0-9_.-])/g;
-
-const FILE_EXTENSIONS = new Set(('java json log txt cfg conf yaml yml xml html htm bash mjs cjs js jsx ts tsx go rb php cpp hpp ' +
-  'class jar sql ini lock pid csv tsv toml gz tar png jpg jpeg svg css kt scala war ear dll exe bat ps1 tmp bak out err sock').split(' '));
-const AMBIGUOUS_EXTENSIONS = new Set(['py', 'sh', 'rs', 'md', 'pl', 'ps', 'cs', 'cc', 'so', 'zip', 'mov']);
-// A dotted host name directly followed by a file extension (db01.corp.example.com.conf).
-const HOST_FILE_EXTENSIONS = [...new Set([...FILE_EXTENSIONS, 'jsn', 'zip', 'tgz'])];
-const HOST_FILE_RE = new RegExp(String.raw`(?<![A-Za-z0-9_@.%-])(?:[A-Za-z0-9_-]+\.){2,}[A-Za-z]{2,24}(?=\.(?:${HOST_FILE_EXTENSIONS.join('|')})(?![A-Za-z0-9_]))`, 'g');
-const METHOD_WORDS = new Set(('get set put exec call send read write open close start stop init main load save push pop add remove ' +
-  'update create emit then catch finally map filter apply bind connect fetch parse join split keys values length size count text ' +
-  'data body done next end log debug warn error trace fatal').split(' '));
-const KNOWN_TLDS = new Set(('com net org io co edu gov mil int info biz dev app ai cloud local internal corp lan home xyz online site tech me us uk de fr nl in cn jp ru br au ca md').split(' '));
-const STRONG_TLDS = new Set(['com', 'edu', 'gov', 'mil', 'biz', 'local', 'internal', 'corp', 'lan']);
-const PACKAGE_ROOTS = new Set(['com', 'org', 'net', 'io', 'java', 'javax', 'jakarta', 'sun', 'jdk', 'android', 'kotlin', 'scala']);
-
-// Decides whether a dotted match is a hostname rather than a file, member call, class or package name.
-function hostLike(m) {
-  const parts = m.split('.');
-  const last = parts[parts.length - 1];
-  const lower = last.toLowerCase();
-  if (FILE_EXTENSIONS.has(lower) || METHOD_WORDS.has(lower)) return false;
-  if (parts.length === 2 && AMBIGUOUS_EXTENSIONS.has(lower)) return false;
-  if (last !== lower && last !== last.toUpperCase() && !KNOWN_TLDS.has(lower)) return false;
-  if (parts.length >= 3 && PACKAGE_ROOTS.has(parts[0]) && !STRONG_TLDS.has(lower)) return false;
-  if (parts.length === 2 && /^[A-Z][a-z]+(?:[A-Z][a-z]+)*$/.test(parts[0]) && !STRONG_TLDS.has(lower)) return false;
-  return true;
-}
-
-const CONFIG_FIRST_LABELS = new Set('app application appsettings config settings messages strings translations locale locales i18n lang labels resources logging'.split(' '));
-const ENV_LAST_LABELS = new Set('local dev prod production test staging development default example sample override'.split(' '));
-
-// app.config.local.ini and messages.pt.br.json are config and locale files, not host names.
-function hostFileLike(m) {
-  const dot = m.lastIndexOf('.');
-  const last = m.slice(dot + 1).toLowerCase();
-  if (CONFIG_FIRST_LABELS.has(m.slice(0, m.indexOf('.')).toLowerCase()) && (ENV_LAST_LABELS.has(last) || last.length === 2)) return false;
-  return hostLike(m) && (KNOWN_TLDS.has(last) || m.length - dot === 3);
-}
-
-const NETWORK_SCHEMES = new Set(('http https ftp ftps sftp ssh ws wss tcp udp amqp amqps redis rediss postgres postgresql mysql mongodb ldap ldaps smtp ' +
-  'smtps imap kafka nats grpc jdbc').split(' '));
-
-// Masks each host of a URL host list: dotted names that look like hosts, and single-label names when
-// the URL has credentials or a network scheme (never localhost). `mark()` returns the replacement text.
-function replaceUrlHosts(pre, scheme, hosts, mark) {
-  const creds = pre.includes('@');
-  return hosts.split(',').map((h) => {
-    const [name, port = ''] = h.split(/(?=:\d)/);
-    const dotted = name.includes('.');
-    const hit = name.toLowerCase() !== 'localhost' && !/^\d+$/.test(name) && (dotted ? creds || hostLike(name) : creds || NETWORK_SCHEMES.has(scheme));
-    return hit ? mark() + port : h;
-  }).join(',');
-}
-
-const VERSION_CUE_RE = /(?<![A-Za-z0-9_])(?:v|ver|version|release|build|rev|revision)\s*[:=]?\s*$|[=<>~!]=\s*$/i;
-const VERSION_SUFFIX_RE = /^(?:-(?:rc|alpha|beta|snapshot|final|release|pre|ga|dev|m)(?![A-Za-z])|\+[A-Za-z0-9])/i;
-
-// A four-part dotted number is an IPv4 address unless an octet is above 255, a version word or
-// operator comes right before it (version, v, build, ==, >=), or a -tag / +build suffix follows it.
-function isIpv4(m, offset, whole) {
-  if (m.split('.').some((o) => Number(o) > 255)) return false;
-  if (VERSION_CUE_RE.test(whole.slice(Math.max(0, offset - 16), offset))) return false;
-  return !VERSION_SUFFIX_RE.test(whole.slice(offset + m.length, offset + m.length + 12));
-}
-
-function isIpv6(s) {
-  if (!/[0-9A-Fa-f]/.test(s)) return false;
-  const colons = (s.match(/:/g) || []).length;
-  if (s.includes('::')) return true;
-  return s.includes('.') ? colons >= 6 : colons >= 7;
-}
-
-// ---------- normalisation (signature keys) ----------
-
-const MAX_MESSAGE_CHARS = 2000;
-
-const NORMALISERS = [
-  [/"[^"\n]*"|(?<![\w])'[^'\n]*'(?!\w)|`[^`\n]*`/g, '<str>'],
-  [/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>'],
-  [EMAIL_BRACKET_RE, '<email>'],
-  [EMAIL_RE, '<email>'],
-  [MAC_RE, '<mac>'],
-  [MAC_DOT_RE, '<mac>'],
-  [IPV6_RE, (m) => (isIpv6(m) ? '<ip>' : m)],
-  [IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? '<ip>' : m)],
-  [HOST_FILE_RE, (m) => (hostFileLike(m) ? '<host>' : m)],
-  [URL_AUTH_RE, (m, pre, scheme, hosts) => pre + replaceUrlHosts(pre, scheme, hosts, () => '<host>')],
-  [HOST_RE, (m) => (hostLike(m) ? '<host>' : m)],
-  [/(?<![0-9A-Za-z])0x[0-9a-fA-F]+(?![0-9A-Za-z])|(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{8,}(?![0-9A-Za-z])/gi, '<hex>'],
-  [/(?:[A-Za-z]:)?(?:[\\/][\w.@+~-]+){3,}/g, (m) => {
-    const sep = m.includes('\\') ? '\\' : '/';
-    const parts = m.split(/[\\/]/).filter(Boolean);
-    const lead = /^[A-Za-z]:/.test(m) ? '' : sep;
-    return `${lead}${parts.slice(0, 2).join(sep)}${sep}<path>`;
-  }],
-  [/\d+(?:\.\d+)?/g, '<n>'],
-  [/\bsub-exceptions?\b/g, 'sub-exceptions'],
-];
-
-function normalizeMessage(text) {
-  let s = redactSecrets(String(text).slice(0, MAX_MESSAGE_CHARS));
-  s = normalizeIdValues(s);
-  for (const [re, rep] of NORMALISERS) s = s.replace(re, rep);
-  s = s.replace(/\s+/g, ' ').trim();
-  return s.length > 300 ? `${s.slice(0, 300)}...` : s;
-}
-
-// ---------- masking ----------
-
-function newMaskCounts() {
-  return { email: 0, mac: 0, ipv6: 0, ipv4: 0, hostname: 0, secret: 0, query: 0 };
-}
-
-// A lone word after "key:" or after Bearer/Basic is prose only when it is a status or filler word (or CamelCase made of them,
-// such as NotFound); any other word is the value. The list is closed on purpose: an unknown word is treated as a secret.
-const PROSE_WORDS = new Set(('a an the is are was were be been not no cannot can could should must may might will would shall needs need needed ' +
-  'required requires invalid missing empty expired expiring disabled enabled incorrect wrong mismatch rejected failed failure unknown unset none null ' +
-  'undefined true false consent policy reset changed updated update hash hashed length check validation authentication authorization scheme auth ' +
-  'credentials header type realm manager rotation rotated too short long weak strong same old accepted denied provided supplied specified found set ' +
-  'used ignored redacted hidden masked encrypted configuration token realm for in of to on at and or but if when while with without ' +
-  'ok okay present absent loaded loading refresh refreshed refreshing revoked revoking issued issuing valid validated validating verified verifying ' +
-  'changing rotate rotating generated generating mounted skipped started starting stopped expire expires closed closing succeeded success successful ' +
-  'successfully sent sending prompt prompted pending blocked granted allowed approved created deleted removed added saved stored cached cleared renewed ' +
-  'requested received retrieved fetched applied enforced restored synced initialized ready done complete completed timeout unavailable available ' +
-  'forbidden unauthorized unauthenticated authenticated locked unlocked active inactive queue full connection refused error errors tokens secrets ' +
-  'passwords cookies sessions keys only via from by as using').split(' '));
-const SCHEME_WORDS = /^(?:Bearer|Basic|Digest|Token|ApiKey|NTLM|Negotiate)$/i;
-
-function isProse(token) {
-  if (!/^[A-Za-z]+$/.test(token)) return false;
-  if (PROSE_WORDS.has(token.toLowerCase())) return true;
-  const humps = token.match(/[A-Z][a-z]+/g);
-  return humps !== null && humps.length >= 2 && humps.join('') === token && humps.every((w) => PROSE_WORDS.has(w.toLowerCase()));
-}
-
-// A key is secret by its words (split at _ - . and camelCase): the last word is a secret noun, or a qualifier
-// (hash, confirm, value, base, id, ...) after one. password_hash, passwordConfirm, secret_key_base, api_key_id and
-// ASP.NET_SessionId are secret; password_min_length, token_count and max_tokens are not.
-const KEY_HINT_RE = /pass|pw|secret|token|cred|sess|sid|signature|key|cookie/i;
-const KEY_NOUNS = new Set('password passwd passphrase passcode pass pwd pw secret token creds credential credentials session sess sid signature apikey cookie'.split(' '));
-const KEY_NOUN_END_RE = /(?:password|passwd|secret|token|sessionid|sessid|apikey)$/;
-const KEY_PAIR_FIRST = new Set('api access private secret client signing encryption master'.split(' '));
-const KEY_QUALIFIERS = new Set('hash confirmation confirm value base id key digest salt enc encrypted b64 base64 raw plain plaintext old new current str string text val data'.split(' '));
-const COOKIE_KEY_RE = /^(?:set-)?cookies?$/i;
-
-// Returns 'pwd', 'sid', 'secret' or null.
-function secretKeyKind(key) {
-  if (!KEY_HINT_RE.test(key) || COOKIE_KEY_RE.test(key)) return null;
-  const segs = key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[\s_.-]+/).filter(Boolean).map((x) => x.toLowerCase());
-  const noun = (i) => i >= 0 && (KEY_NOUNS.has(segs[i]) || KEY_NOUN_END_RE.test(segs[i]) || (segs[i] === 'key' && i > 0 && KEY_PAIR_FIRST.has(segs[i - 1])));
-  let i = segs.length - 1;
-  for (let q = 0; q < 2 && i > 0 && !noun(i) && KEY_QUALIFIERS.has(segs[i]); q++) i -= 1;
-  if (!noun(i)) return null;
-  return segs[i] === 'pwd' || segs[i] === 'sid' ? segs[i] : 'secret';
-}
-
-// A quoted value with no closing quote (cut line, broken log) runs to the end of the line.
-const VALUE_ALT = String.raw`\\"(?:[^"\\]|\\(?!"))*(?:\\"|$)|"(?:[^"\\\n]|\\.)*(?:"|(?=\n)|$)|'[^'\n]*(?:'|(?=\n)|$)|[^\s,;&"'}\])]+`;
-const KEY_HEAD_RE = /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+)(?:\\?["'])?[ \t]*(=>|=|:)[ \t]*/g;
-const VALUE_AT_RE = new RegExp(VALUE_ALT, 'y');
-// ENV REDIS_PASSWORD value, PASSWORD value: an upper-case password, secret or token key, then spaces, then the value.
-const CAPS_KEY_RE = /(?<![A-Za-z0-9_.-])((?:[A-Z][A-Z0-9_]*)?(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN))([ \t]+)([^\s,;&"'}\])]+)/g;
-const NATIVE_KEY_RE = new RegExp(String.raw`(?<![\p{L}\p{N}_])((?:mot[ _]de[ _]passe|passwort|kennwort|contrase[ñn]a|senha|wachtwoord|lösenord|hasło|parola|şifre|пароль|パスワード|密码|密碼|비밀번호)(?:\\?["'])?[ \t]*(=>|=|:)[ \t]*)(${VALUE_ALT})`, 'giu');
-// <password>value</password>, or cut before the closing tag (a bare <secret> placeholder is followed by other text)
-const XML_KEY_RE = /<([A-Za-z_][\w.-]*)((?:\s[^<>]*)?>)([^<\n]+)(?=<\/\1>|\n|$)/g;
-const URLENC_KEY_RE = /((?:^|[^A-Za-z0-9_.%-]|%26|%3[Ff]|%2[Cc])([A-Za-z0-9_.-]+)%3[Dd])((?:[^\s&%"]|%(?!26)[0-9A-Fa-f]{2})+)/g;
-const COOKIE_RE = /(?<![A-Za-z0-9_-])((?:Set-Cookie|Cookie|cookies?)(?:\\?["'])?[ \t]*(=>|=|:)[ \t]*)((?:"[^"\n]*"|'[^'\n]*'|[^\s;]+)(?:;[ \t]*[^\s;]+)*)/gi;
-const PATHISH_RE = /^(?:["']?\/|["']?[A-Za-z]:[\\/])/;
-const OPEN_QUOTE_RE = /^\\?["']/;
-const PLACEHOLDER_RE = /^<(?:masked:\w+|secret|n|str|id|uuid|hex)>$/;
-const LITERAL_RE = /^(?:true|false|null|nil|undefined)$/i;
-const AUTH_SCHEMES = 'Bearer|Basic|Digest|Token|ApiKey|NTLM|Negotiate|AWS4-HMAC-SHA256|OAuth|HOBA|Mutual|Signature|SCRAM-SHA-256|SCRAM-SHA-1';
-// Digest/AWS4 style: name=value pairs after the scheme, masked as one value.
-const AUTH_PARAMS = String.raw`[\w-]+=(?:"[^"\n]*(?:"|$)|[^\s,"]*)(?:[ \t]*,[ \t]*[\w-]+=(?:"[^"\n]*(?:"|$)|[^\s,"]*))*`;
-const AUTHZ_RE = new RegExp(String.raw`(?<![A-Za-z0-9_-])((?:Proxy-)?Authorization(?:\\?["'])?[ \t]*([:=])[ \t]*)((?:${AUTH_SCHEMES})[ \t]+)?(${AUTH_PARAMS}|"[^"\n]*(?:"|$)|'[^'\n]*(?:'|$)|[^\s,;&"']+)`, 'gi');
-
-// Keeps a value that is a placeholder, a literal (true, false, null) or, after ":" or spaces, a prose word.
-function keepValue(kind, sep, value, before) {
-  const q = OPEN_QUOTE_RE.exec(value)?.[0] ?? '';
-  const inner = q ? value.replace(OPEN_QUOTE_RE, '').replace(/\\?["']$/, '') : value;
-  if (q === '' && (PLACEHOLDER_RE.test(inner) || LITERAL_RE.test(inner))) return true;
-  if (q === '' && sep !== '=' && sep !== '=>' && isProse(inner)) return true;
-  if (kind === 'pwd' && PATHISH_RE.test(value)) return true;
-  // Oracle SIDs (ORCL, oracle sid: ORCLPROD1) are database names; a session sid is 8+ characters.
-  if (kind === 'sid' && (inner.length < 8 || /oracle[ \t_]*$/i.test(before))) return true;
-  return false;
-}
-
-// key=value / key: value / key => value with a secret key. Scanning resumes right after the separator of any other
-// key, so a value such as `dump:  password: x` or `https://h/cb?token=x` is still looked into.
-function maskKeyedValues(text, mark, onHit) {
-  let out = '';
-  let last = 0;
-  KEY_HEAD_RE.lastIndex = 0;
-  let m;
-  while ((m = KEY_HEAD_RE.exec(text)) !== null) {
-    const kind = secretKeyKind(m[1]);
-    if (!kind) continue;
-    const end = m.index + m[0].length;
-    VALUE_AT_RE.lastIndex = end;
-    const v = VALUE_AT_RE.exec(text);
-    if (!v) continue;
-    const before = `${text.slice(Math.max(0, m.index - 12), m.index)}${m[1].slice(0, -3)}`;
-    if (keepValue(kind, m[2], v[0], before)) continue;
-    out += `${text.slice(last, end)}${mark}`;
-    last = end + v[0].length;
-    KEY_HEAD_RE.lastIndex = last;
-    onHit();
-  }
-  return last === 0 ? text : out + text.slice(last);
-}
-
-function authorization(mark, m, head, sep, scheme, value) {
-  if (scheme) return `${head}${scheme}${mark}`;
-  if (SCHEME_WORDS.test(value) || PLACEHOLDER_RE.test(value)) return null;
-  return sep === ':' && isProse(value) ? null : `${head}${mark}`;
-}
-
-// A standalone Bearer token is masked unless it is a prose word or an auth parameter name (realm="api"); a standalone
-// Basic value only when it looks encoded (a digit, +, /, = or an inner capital), since "basic" is an ordinary word.
-function bearerBasic(mark, m, head, tok) {
-  if (isProse(tok) || PLACEHOLDER_RE.test(tok)) return null;
-  if (/^(?:realm|charset|scope|error|nonce|algorithm|qop|opaque|domain|stale|title)=$/i.test(tok)) return null;
-  if (/^basic/i.test(head) && !/[0-9+\/=]|.[A-Z]/.test(tok)) return null;
-  return `${head}${mark}`;
-}
-
-// [regex, replacer(mark, match, ...groups, offset, whole)]; the replacer returns the new text or null to leave the match.
-const SECRET_RULES = [
-  [AUTHZ_RE, authorization],
-  [/(?<![A-Za-z0-9_-])((?:Bearer|Basic)[ \t]+)([A-Za-z0-9._~+\/-]+=*)/gi, bearerBasic],
-  [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, (mark) => mark],
-  [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, (mark) => mark],
-  [/(?<![A-Za-z0-9])(secret(?:[_ -]?(?:access[_ -]?)?key)?\s*[=: ]\s*["']?)[A-Za-z0-9\/+=]{40}(?![A-Za-z0-9\/+=])/gi, (mark, m, head) => `${head}${mark}`],
-  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, (mark) => mark],
-  [XML_KEY_RE, (mark, m, name, rest, value) => (secretKeyKind(name) && !PLACEHOLDER_RE.test(value) ? `<${name}${rest}${mark}` : null)],
-  [URLENC_KEY_RE, (mark, m, head, key) => (secretKeyKind(key) ? `${head}${mark}` : null)],
-  [NATIVE_KEY_RE, (mark, m, head, sep, value) => (keepValue('secret', sep, value, '') ? null : `${head}${mark}`)],
-  [COOKIE_RE, (mark, m, head, sep, value) => (keepValue('secret', sep, value, '') || (sep === ':' && /^\d+$/.test(value)) ? null : `${head}${mark}`)],
-  maskKeyedValues,
-  [CAPS_KEY_RE, (mark, m, key, gap, value) => (keepValue('secret', ' ', value, '') ? null : `${key}${gap}${mark}`)],
-  [/(\b[a-z][a-z0-9+.-]{1,15}:\/\/)[^\s\/@:]*:[^\s\/]+@/g, (mark, m, head) => `${head}${mark}@`],
-];
-
-// A line that ends with a secret key and its separator, or with a Bearer/Basic/Authorization head: its value is on the next line.
-const DANGLING_KEY_RE = /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+)(?:\\?["'])?[ \t]*(?:=>|=|:)$/;
-const DANGLING_SCHEME_RE = /(?:(?<![A-Za-z0-9_-])(?:Bearer|Basic|Digest)|Authorization(?:\\?["'])?[ \t]*[:=])$/i;
-
-function endsWithSecretKey(line) {
-  const tail = line.trimEnd().slice(-120);
-  const c = tail[tail.length - 1];
-  if (c === '=' || c === ':' || c === '>') {
-    const m = DANGLING_KEY_RE.exec(tail);
-    return m !== null && secretKeyKind(m[1]) !== null;
-  }
-  return DANGLING_SCHEME_RE.test(tail);
-}
-
-// The value that continues a dangling key: the first token (or quoted text) of the line.
-function maskContinuation(line, mark) {
-  return line.replace(/^(\s*)(?:"[^"\n]*(?:"|$)|'[^'\n]*(?:'|$)|\S+)/, (m, ws) => `${ws}${mark}`);
-}
-
-// Applies every rule once, in order; `mark` replaces a secret and `onHit` is called per replacement.
-function applySecretRules(text, mark, onHit) {
-  let s = text;
-  for (const rule of SECRET_RULES) {
-    if (typeof rule === 'function') {
-      s = rule(s, mark, onHit);
-      continue;
-    }
-    const [re, fn] = rule;
-    s = s.replace(re, (...a) => {
-      const r = fn(mark, ...a);
-      if (r === null) return a[0];
-      onHit();
-      return r;
-    });
-  }
-  return s;
-}
-
-// Signature text is built from digits-normalised text, so secrets must go before normalisation.
-function redactSecrets(text) {
-  return applySecretRules(text, '<secret>', () => {});
-}
-
-const QUERY_RE = /\b((?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+[^\s?"]*)\?[^\s"]*/g;
-
-// `hosts: false` is for code identifiers (frames, function names, file paths), where dotted names are not hosts.
-function maskText(text, counts, { hosts = true } = {}) {
-  const hit = (kind) => () => {
-    counts[kind] += 1;
-    return `<masked:${kind}>`;
-  };
-  let s = String(text);
-  s = applySecretRules(s, '<masked:secret>', () => {
-    counts.secret += 1;
-  });
-  s = s.replace(QUERY_RE, (m, head) => {
-    counts.query += 1;
-    return `${head}?<masked:query>`;
-  });
-  s = s.replace(IP_DASH_RE, hit('ipv4'));
-  s = s.replace(LOCALHOST_EMAIL_RE, hit('email'));
-  s = s.replace(EMAIL_BRACKET_RE, hit('email')).replace(EMAIL_RE, hit('email'));
-  s = s.replace(MAC_KEYED_RE, (m, key) => {
-    counts.mac += 1;
-    return `${key}<masked:mac>`;
-  });
-  s = s.replace(MAC_RE, hit('mac')).replace(MAC_DOT_RE, hit('mac'));
-  s = s.replace(IPV6_RE, (m) => (isIpv6(m) ? hit('ipv6')() : m));
-  s = s.replace(IPV4_RE, (m, offset, whole) => (isIpv4(m, offset, whole) ? hit('ipv4')() : m));
-  s = s.replace(URL_AUTH_RE, (m, pre, scheme, hosts) => pre + replaceUrlHosts(pre, scheme, hosts, hit('hostname')));
-  if (hosts) {
-    s = s.replace(HOST_FILE_RE, (m) => (hostFileLike(m) ? hit('hostname')() : m));
-    // connect.sid=<masked:secret> is a key, not a host
-    s = s.replace(HOST_RE, (m, offset, whole) => (hostLike(m) && !/^[ \t]*[:=][ \t]*<masked:secret>/.test(whole.slice(offset + m.length, offset + m.length + 20)) ? hit('hostname')() : m));
-  }
-  return s;
-}
-
 // ---------- scanning ----------
 
-function clip(line) {
-  return line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}...` : line;
-}
-
+// Raw record text stays in these parser-side records; commitRecord turns each one into template, counts and times.
 function newRecord(level, ts, headline, bare, line, logFile, host = null) {
   return {
     level, ts, host, headline, bare, exc: null, rootCause: null, inGroup: false, pyTrace: false, hadTrace: false, chainPending: false, blank: false,
-    head: [line], tail: [], omitted: 0, frames: [], logFile,
+    head: [line], frames: [], logFile,
   };
 }
 
@@ -742,26 +399,9 @@ function absorbGroupLine(rec, line) {
   } else if (rec.exc === null && !/^\s/.test(inner) && EXC_START_RE.test(inner)) rec.exc = inner.trim();
 }
 
-function addLine(rec, line, cap) {
-  const headCap = cap >= 8 ? cap - 6 : cap;
-  if (rec.head.length < headCap) {
-    rec.head.push(line);
-    return;
-  }
-  if (cap < 8) {
-    rec.omitted += 1;
-    return;
-  }
-  rec.tail.push(line);
-  if (rec.tail.length > 5) {
-    rec.tail.shift();
-    rec.omitted += 1;
-  }
-}
-
-function recordSample(rec) {
-  if (rec.omitted === 0) return [...rec.head, ...rec.tail];
-  return [...rec.head, `... ${rec.omitted} lines omitted ...`, ...rec.tail];
+// The first lines of a record are kept (inside the parser) only to count the ids they carry.
+function addLine(rec, line) {
+  if (rec.head.length < MAX_ID_LINES) rec.head.push(line);
 }
 
 function headlineOf(line, ts, lv) {
@@ -777,12 +417,23 @@ function headlineOf(line, ts, lv) {
   return s.replace(/^[\s\-:|,]+/, '').trim();
 }
 
-function signatureText(rec) {
-  if (rec.bare) return normalizeMessage(rec.exc ?? rec.headline);
-  let s = normalizeMessage(rec.headline);
-  if (rec.exc) s += ` :: ${normalizeMessage(rec.exc)}`;
-  if (rec.rootCause) s += ` <= ${normalizeMessage(rec.rootCause)}`;
-  return s;
+// Public signature text: allowlisted templates of the headline, the exception line and the root cause.
+// Suppression is counted once per record and reason, so the length or shape of a hidden value never changes a count.
+function signatureTemplate(state, rec) {
+  const parts = rec.bare ? [[rec.exc ?? rec.headline, '']] : [[rec.headline, ''], [rec.exc, ' :: '], [rec.rootCause, ' | caused by: ']];
+  let text = '';
+  let cut = false;
+  let variable = false;
+  for (const [raw, join] of parts) {
+    if (join && !raw) continue;
+    const t = templateOf(raw ?? '');
+    text += join + t.text;
+    cut ||= t.cut;
+    variable ||= t.variable;
+  }
+  if (cut) state.suppressed.secret_key_cut += 1;
+  if (variable) state.suppressed.variable_tokens += 1;
+  return text;
 }
 
 function pushUnique(list, value) {
@@ -798,16 +449,66 @@ function newState(opts) {
     droppedOccurrences: 0,
     levelCounts: {},
     droppedByLevel: {},
-    sampleLinesTruncated: 0,
     logs: [],
     buckets: newBuckets(),
     lineRange: { start: null, end: null },
     hostStats: new Map(),
+    hostAlias: new Map(),
     hostsCapped: false,
     multiFile: false,
-    allIds: new Set(),
+    idIndex: new Map(),
     idsCapped: false,
+    suppressed: { secret_key_cut: 0, variable_tokens: 0, secret_value_lines: 0 },
+    repoHints: opts.repo ? new Map() : null,
   };
+}
+
+// Host names never leave the parser: each one gets a random per-run pseudonym (never derived from the name).
+function hostAlias(state, raw) {
+  if (!raw) return null;
+  const known = state.hostAlias.get(raw);
+  if (known) return known;
+  if (state.hostAlias.size >= state.opts.maxHosts) {
+    state.hostsCapped = true;
+    return null;
+  }
+  const used = new Set(state.hostAlias.values());
+  let alias;
+  do alias = `HOST-${randomBytes(3).toString('hex')}`;
+  while (used.has(alias));
+  state.hostAlias.set(raw, alias);
+  return alias;
+}
+
+const DANGLING_SCHEMES = new Set(['bearer', 'basic', 'digest', 'negotiate', 'ntlm']);
+const KEY_CHAR_RE = /[\p{L}\p{N}_.-]/u;
+
+// True when the line ends with a secret-like key and its separator (password=, Cookie:, token =>) or an auth scheme
+// (Authorization: Bearer): its value is on the next line.
+function endsWithSecretKey(line) {
+  let i = line.length - 1;
+  while (i >= 0 && (line[i] === ' ' || line[i] === '\t')) i--;
+  if (i < 0) return false;
+  if (line[i] !== '=' && line[i] !== ':' && line[i] !== '>') {
+    const word = /[A-Za-z]{4,9}$/.exec(line.slice(Math.max(0, i - 8), i + 1));
+    return word !== null && DANGLING_SCHEMES.has(word[0].toLowerCase());
+  }
+  while (i >= 0 && '=:> \t"\''.includes(line[i])) i--;
+  const end = i + 1;
+  while (i >= 0 && end - i <= 80 && KEY_CHAR_RE.test(line[i])) i--;
+  return end - i > 1 && isHint(line.slice(i + 1, end));
+}
+
+// Id values never leave the parser: each distinct value becomes a run-local number.
+function internId(state, raw) {
+  const known = state.idIndex.get(raw);
+  if (known !== undefined) return known;
+  if (state.idIndex.size >= state.opts.maxIds) {
+    state.idsCapped = true;
+    return null;
+  }
+  state.idIndex.set(raw, state.idIndex.size);
+  return state.idIndex.size - 1;
 }
 
 function noteDropped(state, key, level, n) {
@@ -832,6 +533,7 @@ function evictionVictim(state, level) {
 
 function dropSignature(state, sig) {
   state.sigs.delete(sig.key);
+  if (state.repoHints) state.repoHints.delete(sig.key);
   state.buckets.sigMaps.delete(sig.buckets);
   removeFromBuckets(state.buckets, sig.buckets);
   noteDropped(state, sig.key, sig.level, sig.count);
@@ -840,7 +542,7 @@ function dropSignature(state, sig) {
 function commitRecord(state, rec, fileStat) {
   fileStat.records += 1;
   if (rec.ts === null) fileStat.no_timestamp_records += 1;
-  const sigText = signatureText(rec);
+  const sigText = signatureTemplate(state, rec);
   const key = `${rec.level}|${sigText}`;
   let sig = state.sigs.get(key);
   state.levelCounts[rec.level] = (state.levelCounts[rec.level] ?? 0) + 1;
@@ -854,22 +556,20 @@ function commitRecord(state, rec, fileStat) {
       }
     }
     state.dropped.delete(key);
-    const frames = rec.frames.filter(usableFrame);
-    state.sampleLinesTruncated += rec.omitted;
     sig = {
       key, hash: createHash('sha1').update(key).digest('hex').slice(0, 12), level: rec.level, message: sigText, count: 0, first_seen_ms: null, last_seen_ms: null,
-      no_timestamp_count: 0, after_non_error_count: 0, sample: recordSample(rec), sample_truncated_lines: rec.omitted,
-      frames: frames.slice(0, MAX_LIST), source_files: [], functions: [], logs: [],
+      no_timestamp_count: 0, after_non_error_count: 0, with_stack_count: 0, logs: [],
       buckets: new Map(), hosts: new Map(), idRecs: [], idRecsDropped: 0,
-      match_text: [rec.headline, rec.exc, rec.rootCause].filter(Boolean).join('\n'),
     };
     state.sigs.set(key, sig);
     state.buckets.sigMaps.add(sig.buckets);
+    if (state.repoHints) state.repoHints.set(key, { source_files: [], match_text: [rec.headline, rec.exc, rec.rootCause].filter(Boolean).join('\n') });
   }
   sig.count += 1;
   if (rec.afterNonError) sig.after_non_error_count += 1;
+  if (rec.frames.length) sig.with_stack_count += 1;
   if (rec.ts !== null) {
-    const ids = extractIds(rec.head.join('\n'));
+    const ids = extractIds(rec.head.join('\n')).map((v) => internId(state, v)).filter((n) => n !== null);
     if (ids.length) {
       if (sig.idRecs.length < MAX_ID_RECS_PER_SIG) sig.idRecs.push([rec.ts, ids]);
       else sig.idRecsDropped += 1;
@@ -882,27 +582,23 @@ function commitRecord(state, rec, fileStat) {
     if (sig.last_seen_ms === null || rec.ts > sig.last_seen_ms) sig.last_seen_ms = rec.ts;
     addToBuckets(state.buckets, sig.buckets, rec.ts);
   }
-  for (const f of rec.frames) {
-    if (!usableFrame(f) || isJdkFrame(f)) continue;
-    pushUnique(sig.source_files, f.file);
-    pushUnique(sig.functions, f.function);
+  const hint = state.repoHints ? state.repoHints.get(key) : null;
+  if (hint) {
+    for (const f of rec.frames) if (usableFrame(f) && !isJdkFrame(f)) pushUnique(hint.source_files, f.file);
   }
-  pushUnique(sig.logs, rec.logFile);
+  pushUnique(sig.logs, fileStat.label);
 }
 
-// Remembers every id seen (for the share check) and, with several logs, its first-seen time per file.
+// Counts every id seen (for the share check) and, with several logs, keeps its first-seen time per file for the clock check.
 function trackIds(state, fileStat, line, ms) {
-  for (const id of extractIds(line)) {
-    if (state.allIds.size < state.opts.maxIds) state.allIds.add(id);
-    else state.idsCapped = true;
-  }
+  for (const id of extractIds(line)) internId(state, id);
   if (!state.multiFile || ms === null) return;
   for (const id of extractIds(line, { sessions: true })) {
     if (!fileStat.ids.has(id) && fileStat.ids.size < MAX_IDS_PER_FILE) fileStat.ids.set(id, ms);
   }
 }
 
-function commitStructured(state, st, line, file, fileStat, cap) {
+function commitStructured(state, st, line, file, fileStat, host) {
   const frames = [];
   let exc = null;
   for (const l of st.stack ?? []) {
@@ -910,7 +606,7 @@ function commitStructured(state, st, line, file, fileStat, cap) {
     if (fr && frames.length < MAX_FRAMES_PER_RECORD) frames.push(fr);
     else if (exc === null && !fr && EXC_START_RE.test(l.trim())) exc = l.trim();
   }
-  const rec = newRecord(st.level, st.ts, st.message, false, line.slice(0, MAX_RAW_LINE_CHARS), file, st.host);
+  const rec = newRecord(st.level, st.ts, st.message, false, line.slice(0, MAX_RAW_LINE_CHARS), file, host);
   rec.exc = exc;
   rec.frames = frames;
   commitRecord(state, rec, fileStat);
@@ -1131,10 +827,9 @@ function timeOnlyLevel(line, found) {
 }
 
 async function scanFile(state, file, year, size) {
-  const cap = state.opts.maxSampleLines;
   const fileStat = {
-    file, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0, unknown_zones: [],
-    parsed_lines: 0, unparsed_lines: 0, unparsed_samples: [], read_error: null, ids: new Map(),
+    file, label: `L${state.logs.length + 1}`, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0,
+    parsed_lines: 0, unparsed_lines: 0, read_error: null, ids: new Map(),
     budget_stop: null, skipped: null, year_inferred: null, invalid_dates: 0,
   };
   state.logs.push(fileStat);
@@ -1145,7 +840,7 @@ async function scanFile(state, file, year, size) {
   const ctx = { truncatedLines: 0 };
   let cur = null;
   let afterNonError = false;
-  let danglingKey = false;
+  let pendingSecret = false;
   const flush = () => {
     if (cur && !cur.ignore) commitRecord(state, cur, fileStat);
     cur = null;
@@ -1161,8 +856,16 @@ async function scanFile(state, file, year, size) {
         if (cur) cur.blank = true;
         continue;
       }
-      const afterSecretKey = danglingKey;
-      danglingKey = endsWithSecretKey(line);
+      // the value of a dangling secret key: never parsed, unless the line starts a timed or structured record
+      if (pendingSecret) {
+        pendingSecret = false;
+        if (!line.startsWith('{') && parseTimestamp(line, 2000) === null) {
+          state.suppressed.secret_value_lines += 1;
+          fileStat.parsed_lines += 1;
+          continue;
+        }
+      }
+      pendingSecret = endsWithSecretKey(line);
       if (cur) {
         const isHeader = TRACE_HEADER_RE.test(line);
         const isChain = CHAIN_NOTE_RE.test(line);
@@ -1209,7 +912,7 @@ async function scanFile(state, file, year, size) {
         if (consumed) {
           cur.blank = false;
           fileStat.parsed_lines += 1;
-          addLine(cur, rawLine, cap);
+          addLine(cur, rawLine);
           continue;
         }
         afterNonError = Boolean(cur.ignore);
@@ -1219,9 +922,10 @@ async function scanFile(state, file, year, size) {
       if (st) {
         afterNonError = false;
         fileStat.parsed_lines += 1;
-        if (st.ts !== null) noteLine(state, st.ts, st.host);
+        const stHost = hostAlias(state, st.host);
+        if (st.ts !== null) noteLine(state, st.ts, stHost);
         trackIds(state, fileStat, line, st.ts);
-        if (st.level) commitStructured(state, st, rawLine, file, fileStat, cap);
+        if (st.level) commitStructured(state, st, rawLine, file, fileStat, stHost);
         continue;
       }
       const ts = readTimestamp(line, year);
@@ -1245,18 +949,11 @@ async function scanFile(state, file, year, size) {
       const afterNon = afterNonError && !ts && !lv && (header || bareExc || groupHead);
       afterNonError = false;
       if (ts || lv || header || bareExc || groupHead) fileStat.parsed_lines += 1;
-      else {
-        fileStat.unparsed_lines += 1;
-        // kept whole and cut only after masking, so a cut never opens a quoted secret
-        if (fileStat.unparsed_samples.length < MAX_UNPARSED_SAMPLES) fileStat.unparsed_samples.push({ text: line, afterKey: afterSecretKey });
-      }
-      const host = ts ? hostOf(line, ts) : null;
+      else fileStat.unparsed_lines += 1;
+      const host = ts ? hostAlias(state, hostOf(line, ts)) : null;
       if (tsMs !== null) noteLine(state, tsMs, host);
       if (lv || header || bareExc || groupHead) {
-        if (ts && ts.unknownZone) {
-          fileStat.unknown_zone_records += 1;
-          if (!fileStat.unknown_zones.includes(ts.unknownZone) && fileStat.unknown_zones.length < 5) fileStat.unknown_zones.push(ts.unknownZone);
-        }
+        if (ts && ts.unknownZone) fileStat.unknown_zone_records += 1;
         const headline = unreadable ? headlineOf(line.slice(lv.index), null, lv) : headlineOf(line, ts, lv);
         cur = newRecord(lv ? lv.level : 'ERROR', tsMs, headline, !lv, rawLine, file, host);
         cur.afterNonError = afterNon;
@@ -1278,7 +975,7 @@ async function scanFile(state, file, year, size) {
   } catch (err) {
     if (/^(?:E[A-Z]+)$/.test(String(err.code ?? '')) && !/^ERR_/.test(err.code)) throw new DigestError(`cannot read log file: ${file} (${err.code})`);
     if (!/^Z_|ERR_/.test(String(err.code ?? '')) && !/zlib|gzip|unexpected end/i.test(String(err.message))) throw err;
-    fileStat.read_error = String(err.message).slice(0, 200);
+    fileStat.read_error = /^[A-Z][A-Z0-9_]{1,40}$/.test(String(err.code ?? '')) ? err.code : 'read-failed';
   }
   flush();
   fileStat.truncated_lines = ctx.truncatedLines;
@@ -1373,6 +1070,8 @@ async function yearFor(file, explicit, deadline) {
   return { ...base, year: mtimeYear, mtimeMs, tail, source: 'mtime' };
 }
 
+// A baseline is an earlier logtop-digest/2 file. Only its keys, levels and counts are read; a message is kept
+// only when it is a valid template, so a hand-edited or older file cannot bring text into this digest.
 async function loadBaseline(file) {
   let text;
   try {
@@ -1382,31 +1081,39 @@ async function loadBaseline(file) {
   }
   let d;
   try {
-    d = JSON.parse(text.replace(/^\uFEFF/, ''));
+    d = JSON.parse(text.replace(/^﻿/, ''));
   } catch {
     throw new DigestError(`baseline is not valid JSON: ${file}`);
   }
   if (!d || typeof d.schema !== 'string' || !d.schema.startsWith('logtop-digest/') || !Array.isArray(d.signatures)) {
     throw new DigestError(`baseline is not a logtop digest: ${file}`);
   }
-  if (!d.signatures.every((s) => s && typeof s.key === 'string')) {
-    throw new DigestError(`baseline has no signature keys (made by an older logtop?): ${file}`);
+  if (d.schema !== SCHEMA) throw new DigestError(`baseline was made by another logtop version (${d.schema === 'logtop-digest/1' ? 'logtop-digest/1' : 'unknown schema'}); make it again with this version: ${file}`);
+  if (!d.signatures.every((s) => s && typeof s.key === 'string' && /^[0-9a-f]{12}$/.test(s.key))) {
+    throw new DigestError(`baseline has no valid signature keys: ${file}`);
   }
-  const sigs = new Map(d.signatures.map((s) => [s.key, s]));
+  const sigs = new Map(d.signatures.map((s) => [s.key, {
+    key: s.key,
+    level: Object.hasOwn(SEVERITY, s.level) ? s.level : 'ERROR',
+    count: Number.isInteger(s.count) && s.count >= 0 ? s.count : 0,
+    message: validTemplate(s.message) ? s.message : PH,
+  }]));
   const lines = Number(d.totals?.lines) || 0;
-  return { file, schema: d.schema, lines, sigs, incomplete: (d.truncation?.dropped_occurrences ?? 0) > 0 };
+  return { lines, sigs, incomplete: (d.truncation?.dropped_occurrences ?? 0) > 0 };
 }
 
-// Raw scan result: signatures still carry internal fields (match_text, *_ms) and unmasked text.
+// Parser boundary. The result holds counts, times, levels, generated ids (S001, L1, HOST-xxxxxx) and allowlisted
+// templates only. Frame paths and raw message text for --repo stay in REPO_HINTS, read only by buildDigest for correlate.
+const REPO_HINTS = new WeakMap();
+
 async function scanLogs(files, options = {}) {
   const opts = {
     maxSignatures: options.maxSignatures ?? DEFAULT_MAX_SIGNATURES,
-    maxSampleLines: options.maxSampleLines ?? DEFAULT_MAX_SAMPLE_LINES,
     year: options.year ?? null,
-    mask: options.mask !== false,
     timeBudgetMs: options.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS,
     maxHosts: options.maxHosts ?? MAX_HOSTS_TRACKED,
     maxIds: options.maxIds ?? MAX_IDS_TRACKED,
+    repo: Boolean(options.repo),
   };
   const state = newState(opts);
   state.baseline = options.baseline ? await loadBaseline(options.baseline) : null;
@@ -1424,21 +1131,24 @@ async function scanLogs(files, options = {}) {
   }
   const sigs = [...state.sigs.values()];
   const { bursts, sparse, suppressed } = analyzeSignatures(sigs, state);
-  return {
-    opts,
-    logs: state.logs,
+  const offsets = state.multiFile ? clockOffsets(state.logs) : [];
+  const logs = state.logs.map(({ file, ids, ...rest }) => rest);
+  const result = {
+    opts: { maxSignatures: opts.maxSignatures, timeBudgetMs: opts.timeBudgetMs, maxHosts: opts.maxHosts, maxIds: opts.maxIds },
+    logs,
     bursts,
     sparse,
     suppressed,
-    hostOrder: [...state.hostStats.keys()],
     hosts: { known: state.hostStats.size, capped: state.hostsCapped, quiet: quietHosts(state) },
+    hostOrder: new Map([...state.hostAlias.values()].map((alias, i) => [alias, i])),
     baseline: state.baseline,
-    knownIds: state.allIds.size,
+    knownIds: state.idIndex.size,
     idsCapped: state.idsCapped,
     bucketCoarsened: state.buckets.coarsened,
     bucketSeconds: state.buckets.ms / 1000,
-    clockOffsets: state.multiFile ? clockOffsets(state.logs) : [],
+    clockOffsets: offsets,
     signatures: sigs,
+    privacy: { ...state.suppressed },
     totals: {
       lines: state.logs.reduce((n, l) => n + l.lines, 0),
       records: state.logs.reduce((n, l) => n + l.records, 0),
@@ -1448,23 +1158,16 @@ async function scanLogs(files, options = {}) {
     },
     truncation: {
       max_signatures: opts.maxSignatures,
-      max_sample_lines: opts.maxSampleLines,
       dropped_signatures: state.dropped.size,
       dropped_signatures_is_lower_bound: state.droppedCapped,
       dropped_occurrences: state.droppedOccurrences,
-      sample_lines_omitted: state.sampleLinesTruncated,
     },
   };
+  if (state.repoHints) REPO_HINTS.set(result, state.repoHints);
+  return result;
 }
 
 // ---------- output ----------
-
-const COMMON_HOST_WORDS = new Set(('web app db api www mail smtp proxy cache queue worker server host node master primary replica backup main default ' +
-  'localhost test dev prod staging admin gateway lb nginx redis postgres mysql mongo kafka cron batch job jobs auth login store files data').split(' '));
-const HOST_TOKEN_RE = /(?<![\w.\/\\<>-])[A-Za-z0-9][\w.<>-]*(?![\w.<>\/\\-])/g;
-const SYSLOG_HOST_FIELD_RE = /^(\s*(?:<\d+>)?[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+)([A-Za-z0-9][\w.-]*)(?=\s)/;
-const RFC5424_HOST_FIELD_RE = /^(<\d{1,3}>1 \S+ )(\S+)/;
-const KEYED_HOST_RE = /((?:"|\b)(?:host|hostname|host\.name|node|pod|instance|server)"?\s*[:=]\s*"?)([A-Za-z0-9][\w.-]*)/gi;
 
 function isoOrNull(ms) {
   return typeof ms === 'number' ? new Date(ms).toISOString() : null;
@@ -1494,64 +1197,47 @@ function buildViews(signatures, withBaseline) {
   return views;
 }
 
-// Relative to the working folder when inside it, with ~ for the home folder, else <path>/name.
-function displayRepo(repo) {
-  const abs = path.resolve(repo);
-  const rel = path.relative(process.cwd(), abs);
-  if (!rel.startsWith('..') && !path.isAbsolute(rel)) return rel === '' ? '.' : rel.split(path.sep).join('/');
-  const home = os.homedir();
-  const fromHome = path.relative(home, abs);
-  if (!fromHome.startsWith('..') && !path.isAbsolute(fromHome)) return `~${fromHome === '' ? '' : `/${fromHome.split(path.sep).join('/')}`}`;
-  return `<path>/${path.basename(abs)}`;
+// ---------- output validation ----------
+
+// Every string in the digest must be one of these shapes; anything else is replaced and counted.
+const ISO_OUT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const GENERATED_RE = /^(?:S\d{3,}|B\d+|L\d+|P\d+|HOST-[0-9a-f]{6}|[0-9a-f]{12}|[0-9a-f]{40}|[0-9a-f]{64})$/;
+const RANK_REASON_RE = /^severity (?:FATAL|CRITICAL|ERROR|WARN); (?:no host data|\d+ hosts? hit); [a-z ,()-]+; count \d+; first seen (?:unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
+const CODES = new Set(("FATAL CRITICAL ERROR WARN baseline anomaly intermittent unclassified new spike escalating blast-radius severe-short burst new-in-schedule id-list-large line-truncated unknown-zone low-parsed-share file-skipped time-budget invalid-date syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled").split(' '));
+const ERROR_CODE_RE = /^(?:Z_|ERR_|E)[A-Z0-9_]{1,40}$/;
+const KEY_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,60}$/;
+const FIXED_TEXT = new Set([SCHEMA, 'time zone shift (whole hours)', 'clock skew or pipeline delay', 'no time range',
+  'no timestamps in the logs and no since: the latest commits were used']);
+
+function allowedString(s) {
+  return ISO_OUT_RE.test(s) || GENERATED_RE.test(s) || CODES.has(s) || ERROR_CODE_RE.test(s) || FIXED_TEXT.has(s) || RANK_REASON_RE.test(s) || validTemplate(s);
 }
 
+// The last gate before output: object keys must be plain field names, strings must pass allowedString.
+function validateProjection(value, counts) {
+  if (typeof value === 'string') {
+    if (allowedString(value)) return value;
+    counts.invalid_fields += 1;
+    return '<invalid>';
+  }
+  if (Array.isArray(value)) return value.map((v) => validateProjection(v, counts));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (!KEY_NAME_RE.test(k)) {
+        counts.invalid_fields += 1;
+        continue;
+      }
+      out[k] = validateProjection(v, counts);
+    }
+    return out;
+  }
+  return typeof value === 'number' || typeof value === 'boolean' || value === null ? value : null;
+}
+
+const CORRELATION_NOTE = 'no timestamps in the logs and no since: the latest commits were used';
+
 function finalizeDigest(raw, correlation = null) {
-  const counts = newMaskCounts();
-  const on = raw.opts.mask;
-  const m = on ? (s) => maskText(s, counts) : (s) => s;
-  const pseudonyms = new Map();
-  const host = (h) => {
-    if (!on || h === null || h === undefined) return h;
-    if (!pseudonyms.has(h)) pseudonyms.set(h, `HOST-${String(pseudonyms.size + 1).padStart(2, '0')}`);
-    return pseudonyms.get(h);
-  };
-  const knownHosts = new Set(raw.hostOrder);
-  for (const h of [...knownHosts].sort()) host(h);
-  // A host name that is also an ordinary word (web, app, db) is replaced only in the host field, never in text.
-  const textHosts = new Set([...knownHosts].filter((h) => !COMMON_HOST_WORDS.has(h.toLowerCase())));
-  const textHostsNorm = new Set([...textHosts].map((h) => h.replace(/\d+(?:\.\d+)?/g, '<n>')));
-  const swapTokens = (s, test, to) => s.replace(HOST_TOKEN_RE, (tok) => {
-    const core = tok.replace(/[.-]+$/, '');
-    return test(core) ? to(core) + tok.slice(core.length) : tok;
-  });
-  const swapField = (s) => {
-    for (const re of [SYSLOG_HOST_FIELD_RE, RFC5424_HOST_FIELD_RE]) {
-      const m = re.exec(s);
-      if (m) return knownHosts.has(m[2]) ? m[1] + host(m[2]) + s.slice(m[0].length) : s;
-    }
-    return s.replace(KEYED_HOST_RE, (m, head, value) => (knownHosts.has(value) ? head + host(value) : m));
-  };
-  const messageHosts = (s) => (on && textHostsNorm.size ? swapTokens(s, (c) => textHostsNorm.has(c), () => '<host>') : s);
-  const sampleHosts = (s) => {
-    if (!on || !knownHosts.size) return s;
-    const body = stripContainerPrefix(s);
-    const field = swapField(body);
-    return s.slice(0, s.length - body.length) + (isFrameLine(body) ? field : swapTokens(field, (c) => textHosts.has(c), host));
-  };
-  const code = on ? (s) => maskText(s, counts, { hosts: false }) : (s) => s;
-  const line = (s) => clip(on ? maskText(sampleHosts(s), counts, { hosts: !isFrameLine(stripContainerPrefix(s)) }) : s);
-  const logName = (file) => (on ? maskText(path.basename(file), counts) : file);
-  // An unparsed line right after a dangling secret key (password=, Authorization: Bearer) starts with its value.
-  const unparsed = ({ text, afterKey }) => {
-    let s = text;
-    if (on && afterKey) {
-      const c = maskContinuation(s, '<masked:secret>');
-      if (c !== s) counts.secret += 1;
-      s = c;
-    }
-    if (on) s = maskText(sampleHosts(s), counts, { hosts: !isFrameLine(stripContainerPrefix(s)) });
-    return s.length > MAX_UNPARSED_CHARS ? s.slice(0, MAX_UNPARSED_CHARS) : s;
-  };
   const idWarnings = [];
   const signatures = raw.signatures.map((s) => {
     const out = {
@@ -1563,28 +1249,24 @@ function finalizeDigest(raw, correlation = null) {
       class: s.class,
       reasons: s.reasons,
       hosts_hit: s.hosts_hit,
-      affected_ids: s.affected_ids && s.affected_ids.ids ? { ...s.affected_ids, ids: s.affected_ids.ids.map(m) } : s.affected_ids,
+      affected_ids: s.affected_ids,
       hosts: [...s.hosts.entries()]
-        .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+        .sort((a, b) => b[1] - a[1] || raw.hostOrder.get(a[0]) - raw.hostOrder.get(b[0]))
         .slice(0, MAX_SIG_HOSTS_LISTED)
-        .map(([name, count]) => ({ host: host(name), count })),
-      message: m(messageHosts(s.message)),
+        .map(([host, count]) => ({ host, count })),
+      message: s.message,
       count: s.count,
       first_seen: isoOrNull(s.first_seen_ms),
       last_seen: isoOrNull(s.last_seen_ms),
       no_timestamp_count: s.no_timestamp_count,
       after_non_error: s.after_non_error_count === s.count,
-      sample: s.sample.map(line),
-      sample_truncated_lines: s.sample_truncated_lines,
-      frames: s.frames.map((f) => ({ file: code(f.file), line: f.line, function: f.function === null ? null : code(f.function) })),
-      source_files: s.source_files.map(code),
-      functions: s.functions.map(code),
-      logs: s.logs.map(logName),
+      with_stack: s.with_stack_count,
+      logs: s.logs,
     };
     if (raw.baseline) out.vs_baseline = baselineStatus(s, raw);
     if (correlation) {
       out.candidates = (correlation.candidates[s.id] ?? []).map((c) => ({
-        ...c, subject: m(c.subject), matched_files: c.matched_files.map(m),
+        sha: c.sha, author_time: c.author_time, reason: c.reason, matched_files: c.matched_files.length,
       }));
     }
     if (s.affected_ids && s.affected_ids.implausible) idWarnings.push({ type: 'id-list-large', signature: s.id, total: s.affected_ids.total, known_ids: raw.knownIds });
@@ -1592,41 +1274,43 @@ function finalizeDigest(raw, correlation = null) {
   });
   const warnings = [...idWarnings];
   const logs = raw.logs.map((l) => {
-    const file = logName(l.file);
-    if (l.truncated_lines) warnings.push({ type: 'line-truncated', file, count: l.truncated_lines, max_chars: MAX_RAW_LINE_CHARS });
-    if (l.unknown_zone_records) warnings.push({ type: 'unknown-zone', file, count: l.unknown_zone_records, zones: l.unknown_zones.map(m) });
+    const log = l.label;
+    if (l.truncated_lines) warnings.push({ type: 'line-truncated', log, count: l.truncated_lines, max_chars: MAX_RAW_LINE_CHARS });
+    if (l.unknown_zone_records) warnings.push({ type: 'unknown-zone', log, count: l.unknown_zone_records });
     const seen = l.parsed_lines + l.unparsed_lines;
     const share = seen === 0 ? null : Math.round((l.parsed_lines / seen) * 10000) / 10000;
     const shareOk = share === null || share >= PARSED_SHARE_MIN;
-    if (!shareOk) warnings.push({ type: 'low-parsed-share', file, parsed_share: share, unparsed_lines: l.unparsed_lines, min: PARSED_SHARE_MIN });
-    if (l.skipped) warnings.push({ type: 'file-skipped', file, reason: l.skipped });
-    if (l.budget_stop) warnings.push({ type: 'time-budget', file, ...l.budget_stop, unread_bytes: l.budget_stop.compressed ? null : l.budget_stop.bytes_total - l.budget_stop.bytes_read });
-    if (l.invalid_dates) warnings.push({ type: 'invalid-date', file, count: l.invalid_dates });
-    if (l.year_inferred) warnings.push({ type: 'syslog-year-inferred', file, year: l.year_inferred.years[0], years: l.year_inferred.years, source: l.year_inferred.source });
-    if (l.read_error) warnings.push({ type: 'read-error', file, message: l.read_error });
+    if (!shareOk) warnings.push({ type: 'low-parsed-share', log, parsed_share: share, unparsed_lines: l.unparsed_lines, min: PARSED_SHARE_MIN });
+    if (l.skipped) warnings.push({ type: 'file-skipped', log, reason: l.skipped });
+    if (l.budget_stop) warnings.push({ type: 'time-budget', log, ...l.budget_stop, unread_bytes: l.budget_stop.compressed ? null : l.budget_stop.bytes_total - l.budget_stop.bytes_read });
+    if (l.invalid_dates) warnings.push({ type: 'invalid-date', log, count: l.invalid_dates });
+    if (l.year_inferred) warnings.push({ type: 'syslog-year-inferred', log, year: l.year_inferred.years[0], years: l.year_inferred.years, source: l.year_inferred.source });
+    if (l.read_error) warnings.push({ type: 'read-error', log, code: l.read_error });
     return {
-      file, lines: l.lines, records: l.records, no_timestamp_records: l.no_timestamp_records,
+      id: log, lines: l.lines, records: l.records, no_timestamp_records: l.no_timestamp_records,
       truncated_lines: l.truncated_lines, unknown_zone_records: l.unknown_zone_records,
       parsed_lines: l.parsed_lines, unparsed_lines: l.unparsed_lines, parsed_share: share, parsed_share_ok: shareOk,
-      unparsed_samples: l.unparsed_samples.map(unparsed),
     };
   });
+  const privacy = {
+    output: 'no-original-text',
+    run_random_fields: ['hosts'],
+    suppressed: { ...raw.privacy, invalid_fields: 0 },
+  };
   const digest = {
     schema: SCHEMA,
+    privacy,
     options: {
       max_signatures: raw.opts.maxSignatures,
-      max_sample_lines: raw.opts.maxSampleLines,
-      mask: raw.opts.mask,
       time_budget_seconds: raw.opts.timeBudgetMs / 1000,
     },
     logs,
     totals: raw.totals,
     truncation: raw.truncation,
     warnings,
-    masking: { enabled: raw.opts.mask, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) },
     bursts: raw.bursts,
-    hosts: { ...raw.hosts, quiet: raw.hosts.quiet.map((h) => ({ ...h, host: host(h.host) })) },
-    clock_offsets: raw.clockOffsets.map((c) => ({ ...c, files: c.files.map(logName) })),
+    hosts: raw.hosts,
+    clock_offsets: raw.clockOffsets,
     signatures,
   };
   digest.views = buildViews(signatures, Boolean(raw.baseline));
@@ -1645,26 +1329,32 @@ function finalizeDigest(raw, correlation = null) {
     const reliable = raw.truncation.dropped_occurrences === 0;
     const resolved = reliable ? [...bl.sigs.values()].filter((x) => !now.has(x.key)) : [];
     const stat = (name) => signatures.filter((x) => x.vs_baseline.status === name).length;
-    if (bl.incomplete) warnings.push({ type: 'baseline-incomplete', file: logName(bl.file) });
+    if (bl.incomplete) warnings.push({ type: 'baseline-incomplete' });
     digest.baseline = {
-      file: logName(bl.file), schema: bl.schema, new: stat('new'), rising: stat('rising'), falling: stat('falling'),
+      new: stat('new'), rising: stat('rising'), falling: stat('falling'),
       new_reliable: !bl.incomplete,
       resolved_reliable: reliable,
-      resolved: resolved.slice(0, MAX_RESOLVED_LISTED).map((x) => ({ key: x.key, level: x.level, message: m(String(x.message)), count: x.count })),
+      resolved: resolved.slice(0, MAX_RESOLVED_LISTED).map((x) => ({ key: x.key, level: x.level, message: x.message, count: x.count })),
       resolved_total: resolved.length,
     };
   }
-  if (correlation) digest.correlation = { ...correlation.info, repo: on ? m(displayRepo(correlation.info.repo)) : correlation.info.repo };
-  return digest;
+  if (correlation) {
+    const c = correlation.info;
+    digest.correlation = { since: c.since, until: c.until, commits_considered: c.commits_considered, note: c.note ? CORRELATION_NOTE : null };
+  }
+  const checked = validateProjection(digest, privacy.suppressed);
+  checked.privacy.suppressed.invalid_fields = privacy.suppressed.invalid_fields;
+  return checked;
 }
 
 async function buildDigest(files, options = {}) {
   const raw = await scanLogs(files, options);
   let correlation = null;
   if (options.repo) {
+    const hints = REPO_HINTS.get(raw) ?? new Map();
     correlation = correlate(
       raw.signatures.map((s) => ({
-        id: s.id, source_files: s.source_files, match_text: s.match_text,
+        id: s.id, source_files: hints.get(s.key)?.source_files ?? [], match_text: hints.get(s.key)?.match_text ?? '',
         first_seen_ms: s.first_seen_ms, last_seen_ms: s.last_seen_ms,
       })),
       { repo: options.repo, since: options.since ?? null }
@@ -1678,15 +1368,15 @@ const pct = (x) => `${Math.round(x * 1000) / 10}%`;
 // One readable sentence per warning kind; an unknown kind prints its fields as key=value.
 function describeWarning(w) {
   switch (w.type) {
-    case 'id-list-large': return `${w.signature} lists ${w.total} ids of ${w.known_ids} seen; it probably hit everything`;
-    case 'line-truncated': return `${w.file}: ${w.count} lines cut at ${w.max_chars} characters`;
-    case 'unknown-zone': return `${w.file}: ${w.count} records with an unknown time zone (${w.zones.join(', ')}), read as UTC`;
-    case 'low-parsed-share': return `${w.file}: only ${pct(w.parsed_share)} of lines parsed (min ${pct(w.min)}), ${w.unparsed_lines} unparsed; the format is probably not supported`;
-    case 'file-skipped': return `${w.file}: skipped (${w.reason})`;
-    case 'time-budget': return w.unread_bytes === null ? `${w.file}: stopped after ${w.lines_read} lines; unread size unknown (gzip, ${w.bytes_total} compressed bytes)` : `${w.file}: stopped after ${w.lines_read} lines; ${w.unread_bytes} of ${w.bytes_total} bytes unread`;
-    case 'invalid-date': return `${w.file}: ${w.count} lines have a date that does not exist (Feb 30, month 13, Feb 29 in a non-leap year) or cannot be read; kept without a timestamp`;
-    case 'read-error': return `${w.file}: ${w.message}`;
-    case 'syslog-year-inferred': return `${w.file}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;
+    case 'id-list-large': return `${w.signature} has ${w.total} distinct ids of ${w.known_ids} seen; it probably hit everything`;
+    case 'line-truncated': return `${w.log}: ${w.count} lines cut at ${w.max_chars} characters`;
+    case 'unknown-zone': return `${w.log}: ${w.count} records with an unknown time zone, read as UTC`;
+    case 'low-parsed-share': return `${w.log}: only ${pct(w.parsed_share)} of lines parsed (min ${pct(w.min)}), ${w.unparsed_lines} unparsed; the format is probably not supported`;
+    case 'file-skipped': return `${w.log}: skipped (${w.reason})`;
+    case 'time-budget': return w.unread_bytes === null ? `${w.log}: stopped after ${w.lines_read} lines; unread size unknown (gzip, ${w.bytes_total} compressed bytes)` : `${w.log}: stopped after ${w.lines_read} lines; ${w.unread_bytes} of ${w.bytes_total} bytes unread`;
+    case 'invalid-date': return `${w.log}: ${w.count} lines have a date that does not exist (Feb 30, month 13, Feb 29 in a non-leap year) or cannot be read; kept without a timestamp`;
+    case 'read-error': return `${w.log}: read error (${w.code})`;
+    case 'syslog-year-inferred': return `${w.log}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;
     case 'insufficient-baseline': return `${w.candidate_windows} burst candidate(s) not reported: ${w.baseline_seconds} s of observed quiet time, ${w.min_baseline_seconds} s needed (observed ${w.observed_seconds} s of a ${w.range_seconds} s range)`;
     case 'periodic-activity': return `${w.windows} equally spaced error windows (about every ${w.period_seconds} s) look like a schedule, not bursts`;
     case 'range-sparse': return `time range is ${w.range_seconds} s but lines cover only ${w.covered_seconds} s`;
@@ -1694,20 +1384,21 @@ function describeWarning(w) {
     case 'hosts-capped': return `host tracking stopped at ${w.max_hosts}`;
     case 'ids-capped': return `id tracking stopped at ${w.max_ids}`;
     case 'bucket-coarsened': return `time buckets widened to ${w.bucket_seconds} s`;
-    case 'baseline-incomplete': return `baseline ${w.file} hit the signature cap; new may be wrong`;
+    case 'baseline-incomplete': return 'the baseline hit the signature cap; new may be wrong';
     default: return Object.entries(w).filter(([k]) => k !== 'type').map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
   }
 }
 
+// Renders only fields of the validated digest.
 function renderMarkdown(d) {
   const out = [];
   out.push('# Log digest', '');
-  out.push(`- Logs: ${d.logs.map((l) => `${path.basename(l.file)} (${l.lines} lines)`).join(', ')}`);
+  out.push('- Privacy: no original log text (templates of allowlisted words; values, ids and names removed; host names are random per run)');
+  out.push(`- Logs: ${d.logs.map((l) => `${l.id} (${l.lines} lines)`).join(', ')}`);
   out.push(`- Signatures: ${d.totals.signatures} from ${d.totals.records} error/warning records`);
   const t = d.truncation;
-  out.push(`- Truncated: ${t.dropped_signatures}${t.dropped_signatures_is_lower_bound ? '+' : ''} signatures dropped (${t.dropped_occurrences} occurrences, cap ${t.max_signatures}); ${t.sample_lines_omitted} sample lines omitted`);
+  out.push(`- Truncated: ${t.dropped_signatures}${t.dropped_signatures_is_lower_bound ? '+' : ''} signatures dropped (${t.dropped_occurrences} occurrences, cap ${t.max_signatures})`);
   for (const w of d.warnings) out.push(`- Warning: ${w.type}: ${describeWarning(w)}`);
-  out.push(`- Masking: ${d.masking.enabled ? `on, ${d.masking.total} items masked` : 'OFF'}`);
   if (d.correlation) {
     const c = d.correlation;
     out.push(`- Git window: ${c.since ?? 'open'} to ${c.until ?? 'open'}, ${c.commits_considered} commits${c.note ? ` (${c.note})` : ''}`);
@@ -1715,12 +1406,12 @@ function renderMarkdown(d) {
   out.push('');
   if (d.baseline) {
     const b = d.baseline;
-    out.push(`- Baseline ${b.file}: ${b.new} new, ${b.rising} rising, ${b.falling} falling, ${b.resolved_reliable ? `${b.resolved_total} gone` : 'gone list not reliable (signatures were capped)'}`);
+    out.push(`- Baseline: ${b.new} new, ${b.rising} rising, ${b.falling} falling, ${b.resolved_reliable ? `${b.resolved_total} gone` : 'gone list not reliable (signatures were capped)'}`);
     for (const r of b.resolved) out.push(`  - gone: [${r.level}] ${r.message} (was ${r.count})`);
     out.push('');
   }
   if (d.hosts.quiet.length) out.push(`- Quiet hosts (stopped logging early): ${d.hosts.quiet.map((h) => `${h.host} (last ${h.last_seen})`).join(', ')}`, '');
-  for (const c of d.clock_offsets) out.push(`- Clock offset ${c.files.join(' vs ')}: ${c.offset_seconds} s over ${c.shared_ids} shared ids (${c.likely})`);
+  for (const c of d.clock_offsets) out.push(`- Clock offset ${c.logs.join(' vs ')}: ${c.offset_seconds} s over ${c.shared_ids} shared ids (${c.likely})`);
   if (d.clock_offsets.length) out.push('');
   if (d.bursts.length) {
     out.push('## Bursts', '');
@@ -1739,17 +1430,15 @@ function renderMarkdown(d) {
   for (const s of d.signatures) {
     out.push(`## ${s.id} [${s.level}] ${s.message}`, '');
     out.push(`- Rank ${s.rank}: ${s.rank_reason}${s.vs_baseline ? `; vs baseline: ${s.vs_baseline.status} (was ${s.vs_baseline.previous_count})` : ''}`);
-    out.push(`- Count: ${s.count}; first seen ${s.first_seen ?? 'unknown'}; last seen ${s.last_seen ?? 'unknown'}${s.no_timestamp_count ? `; ${s.no_timestamp_count} without timestamp` : ''}`);
-    if (s.source_files.length) out.push(`- Source files: ${s.source_files.join(', ')}`);
-    if (s.functions.length) out.push(`- Functions: ${s.functions.join(', ')}`);
-    out.push(`- Logs: ${s.logs.map((l) => path.basename(l)).join(', ')}`, '', '```text', ...s.sample, '```', '');
+    out.push(`- Count: ${s.count}; first seen ${s.first_seen ?? 'unknown'}; last seen ${s.last_seen ?? 'unknown'}${s.no_timestamp_count ? `; ${s.no_timestamp_count} without timestamp` : ''}${s.with_stack ? `; ${s.with_stack} with a stack trace` : ''}`);
+    if (s.hosts.length) out.push(`- Hosts: ${s.hosts.map((h) => `${h.host} (${h.count})`).join(', ')}`);
+    if (s.affected_ids && typeof s.affected_ids.total === 'number') out.push(`- Distinct ids in its unusual window: ${s.affected_ids.total}${s.affected_ids.capped ? '+' : ''}`);
+    out.push(`- Logs: ${s.logs.join(', ')}`, '');
     if (s.candidates) {
       if (s.candidates.length === 0) out.push('Candidate commits: none found in the window.', '');
       else {
         out.push('Candidate commits:', '');
-        for (const c of s.candidates) {
-          out.push(`- ${c.sha.slice(0, 10)} ${c.author_time} ${c.subject} [${c.reason}]${c.matched_files.length ? ` ${c.matched_files.join(', ')}` : ''}`);
-        }
+        for (const c of s.candidates) out.push(`- ${c.sha.slice(0, 10)} ${c.author_time} [${c.reason}]${c.matched_files ? ` ${c.matched_files} matched files` : ''}`);
         out.push('');
       }
     }
@@ -1772,16 +1461,24 @@ async function main() {
   }
   try {
     const digest = await buildDigest(args.logs, {
-      maxSignatures: args.maxSignatures, maxSampleLines: args.maxSampleLines, year: args.year,
-      mask: args.mask, repo: args.repo, since: args.since, timeBudgetMs: args.timeBudgetMs, baseline: args.baseline,
+      maxSignatures: args.maxSignatures, year: args.year,
+      repo: args.repo, since: args.since, timeBudgetMs: args.timeBudgetMs, baseline: args.baseline,
     });
     await writeOut(args.out, `${JSON.stringify(digest, null, 2)}\n`);
     if (args.md) await writeOut(args.md, renderMarkdown(digest));
     process.stdout.write(`digest.mjs: ${digest.totals.signatures} signatures from ${digest.totals.records} records; wrote ${args.out}\n`);
   } catch (err) {
-    process.stderr.write(`digest.mjs: ${err.message}\n`);
+    process.stderr.write(`digest.mjs: ${safeError(err)}\n`);
     process.exit(err instanceof DigestError || err instanceof CorrelateError ? 1 : 3);
   }
+}
+
+// Errors built by this tool name only command-line values; any other error is reported by its type and stack
+// frames, never by its message (a parser error message can quote the input).
+function safeError(err) {
+  if (err instanceof DigestError || err instanceof CorrelateError) return err.message;
+  const frames = String(err && err.stack ? err.stack : '').split('\n').filter((l) => /^\s+at /.test(l)).slice(0, 8);
+  return [`unexpected failure (${err && err.name ? err.name : 'Error'}${err && typeof err.code === 'string' && /^[A-Z_0-9]+$/.test(err.code) ? ` ${err.code}` : ''})`, ...frames].join('\n');
 }
 
 const isDirectRun =
@@ -1789,12 +1486,12 @@ const isDirectRun =
   import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isDirectRun) {
   main().catch((err) => {
-    process.stderr.write(`digest.mjs: unexpected failure: ${err.stack || err}\n`);
+    process.stderr.write(`digest.mjs: ${safeError(err)}\n`);
     process.exit(1);
   });
 }
 
 export {
-  parseArgs, parseTimestamp, detectLevel, parseFrame, normalizeMessage, maskText, newMaskCounts,
-  scanLogs, finalizeDigest, buildDigest, evictionVictim, renderMarkdown, DigestError, SCHEMA,
+  parseArgs, parseTimestamp, detectLevel, parseFrame, templateOf, validTemplate,
+  scanLogs, finalizeDigest, buildDigest, evictionVictim, renderMarkdown, validateProjection, DigestError, SCHEMA,
 };
