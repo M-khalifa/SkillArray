@@ -122,8 +122,10 @@ A damaged `.gz` keeps what was read and adds a `read-error` warning.
 Parsed share: per log, `parsed_share` = lines with a time, a structured format or a
 record continuation, over all non-blank lines. Below 95% (`parsed_share_ok: false`) the
 digest adds a `low-parsed-share` warning (counts only, no lines): treat the result as incomplete, the log probably
-has a format not listed here. Unparsed lines that contain `error`, `fatal`, `exception`, `fail`, `panic` or
-similar words are counted in `error_token_lines` and the `error-token-unclassified` warning: errors may be missing.
+has a format not listed here. Unparsed lines, and timed lines with no level, that contain `error`, `fatal`,
+`exception`, `fail`, `panic` or similar words are counted in `error_token_lines` and the `error-token-unclassified`
+warning: errors may be missing (`kernel: [1.2] EXT4-fs error ...`). A timed line with an explicit non-error level
+(`INFO`, `notice:`, `<14>` PRI, `level=info`) is not counted.
 
 Levels: when a timestamp is followed by a level column (after up to 12 context groups such as `[main]` or
 `(tenant=x)`, within 512 characters), that column is the level. An INFO, DEBUG, TRACE, NOTICE or VERBOSE column is
@@ -132,6 +134,11 @@ not changed by them. `ERRO` and `EROR` (Go) read as ERROR. `CONFIG` and `FINE` (
 upper case. A short level code after a timestamp (`ERR`, `WRN`, `FTL`) is a level, not a time zone name. key=value lines need two fields (`level=error msg=...`).
 MongoDB JSON logs give their level in `s` (`F`, `E`, `W`, `I`). A level word right after a time of day or a
 dotted date the parser cannot read (`10:00:04.123 error ...`, `01.03.26 10:00 ERROR ...`) gives a record without a time.
+A level word in any letter case right after a program tag also counts (`sshd[22]: error: ...` in syslog,
+`app[web.1]: error: ...` after an ISO time). A syslog 3164 line with `<PRI>` and no level word gets the level of
+the PRI severity (0-1 FATAL, 2 CRITICAL, 3 ERROR, 4 WARN; 5-7 are not errors and only an upper-case level word
+overrides them). A timed line whose text starts with an exception (`Exception in thread "main" x.Y: z`,
+`ValueError: ...`) and has no level is an ERROR record.
 
 ## Hosts and clocks
 

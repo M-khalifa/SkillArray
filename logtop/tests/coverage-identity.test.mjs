@@ -17,7 +17,7 @@ function checkIdentities(d) {
     assert.equal(l.parsed_lines + l.unparsed_lines + c.blank_lines, l.lines, l.id);
     assert.ok(l.records <= c.record_start_lines + c.structured_lines, l.id);
     assert.ok(l.no_timestamp_records <= l.records, l.id);
-    assert.ok(l.error_token_lines <= l.unparsed_lines, l.id);
+    assert.ok(l.error_token_lines <= l.unparsed_lines + c.other_timed_lines, l.id);
   }
   const byLevel = Object.values(d.totals.occurrences_by_level).reduce((a, b) => a + b, 0);
   assert.equal(byLevel, d.totals.records);

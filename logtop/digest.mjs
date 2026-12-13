@@ -11,7 +11,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { correlate, CorrelateError } from './correlate.mjs';
-import { parseStructured, MAX_JSON_CHARS } from './formats.mjs';
+import { parseStructured, MAX_JSON_CHARS, PRI_LEVELS } from './formats.mjs';
 import { newBuckets, addToBuckets, removeFromBuckets, noteLineBucket, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
 import { extractIds } from './ids.mjs';
 import { templateOf, validTemplate, isHint, PH } from './template.mjs';
@@ -229,7 +229,10 @@ function parseSyslog(head, yearArg) {
     y = { year: ly, first: true };
   }
   if (!validParts(y.year, mon + 1, +m[2], +m[3], +m[4], +m[5])) return null;
-  return { ms: Date.UTC(y.year, mon, +m[2], +m[3], +m[4], +m[5]), text: m[0].trimStart(), kind: 'syslog', unknownZone: null, mon, ...y };
+  // `<PRI>` before the date: its severity (PRI & 7) gives the level when the message has no level word.
+  const pri = /^\s*<(\d{1,3})>/.exec(head);
+  const sev = pri ? Number(pri[1]) & 7 : null;
+  return { ms: Date.UTC(y.year, mon, +m[2], +m[3], +m[4], +m[5]), text: m[0].trimStart(), kind: 'syslog', unknownZone: null, mon, sev, ...y };
 }
 
 function parseApacheTs(head) {
@@ -456,13 +459,14 @@ function addLine(rec, line) {
 const SYSLOG_TAG_RE = /^[\w./-]+(?:\[[^\]\s]*\])?:\s+/;
 const PID_TAG_RE = /^[\w./-]+\[[^\]\s]*\]:\s+/;
 
+// The text after a line's timestamp, without the syslog host and program tag (`sshd[22]:`) or an `app[pid]:` tag.
+function timedRest(line, ts) {
+  const s = line.replace(ts.text, ' ');
+  return ts.kind === 'syslog' ? s.replace(/^\s*(?:<\d+>)?\s*\S+\s+/, '').replace(SYSLOG_TAG_RE, '') : s.replace(/^\s+/, '').replace(PID_TAG_RE, '');
+}
+
 function headlineOf(line, ts, lv) {
-  let s = ts ? line : line.replace(TIME_ONLY_RE, ' ');
-  if (ts) {
-    s = s.replace(ts.text, ' ');
-    if (ts.kind === 'syslog') s = s.replace(/^\s*(?:<\d+>)?\s*\S+\s+/, '').replace(SYSLOG_TAG_RE, '');
-    else s = s.replace(/^\s+/, '').replace(PID_TAG_RE, '');
-  }
+  let s = ts ? timedRest(line, ts) : line.replace(TIME_ONLY_RE, ' ');
   if (lv) {
     const idx = detectLevel(s) ?? (lv.lead ? leadLevel(s, Boolean(ts)) : null);
     if (idx && idx.index >= 0) s = `${s.slice(0, idx.index)} ${s.slice(idx.index + idx.length)}`;
@@ -1009,10 +1013,15 @@ async function scanFile(state, file, year, size) {
       const tsMs = ts && !ts.invalid ? ts.ms : null;
       trackIds(state, fileStat, line, tsMs);
       let found;
+      const rest = ts ? timedRest(line, ts) : null;
       if (col) found = col.level ? col : null;
       else {
         found = detectLevel(line);
-        if (!found && ts) found = ts.level ? { level: ts.level, index: -1, length: 0, lead: true } : ts.kind === 'syslog' ? null : leadLevel(line.slice(ts.text.length), true);
+        if (!found && ts) {
+          // A <PRI> severity of notice, info or debug (5-7) is an explicit non-error level: only an upper-case level word overrides it.
+          found = ts.level ? { level: ts.level, index: -1, length: 0, lead: true } : ts.sev >= 5 ? null : leadLevel(rest, true);
+          if (!found && PRI_LEVELS[ts.sev]) found = { level: PRI_LEVELS[ts.sev], index: -1, length: 0, lead: true };
+        }
         else if (!found && !EXC_START_RE.test(line)) found = leadLevel(line, false) ?? looseLead(line);
       }
       let lv = found && (ts || found.lead || UNTIMED_LEVEL_RE.test(line) || timeOnlyLevel(line, found)) ? found : null;
@@ -1023,7 +1032,8 @@ async function scanFile(state, file, year, size) {
         fileStat.invalid_dates += 1;
       }
       const header = TRACE_HEADER_RE.test(line);
-      const bareExc = !lv && EXC_START_RE.test(line);
+      // An exception line after a timestamp, with no level (`<time> Exception in thread "main" x.Y: z`), is an ERROR record.
+      const bareExc = !lv && (EXC_START_RE.test(line) || (rest !== null && !(col && !col.level) && EXC_START_RE.test(rest)));
       const groupHead = !lv && GROUP_HEADER_RE.test(line);
       const afterNon = afterNonError && !ts && !lv && (header || bareExc || groupHead);
       afterNonError = false;
@@ -1045,8 +1055,10 @@ async function scanFile(state, file, year, size) {
           cur.pyTrace = true;
           cur.hadTrace = true;
         } else if (groupHead) cur.inGroup = true;
-        else if (bareExc) cur.exc = line.trim();
+        else if (bareExc) cur.exc = (EXC_START_RE.test(line) ? line : rest).trim();
       } else if (ts) {
+        // A timed line with an error word but no level and no explicit non-error level (kernel: ... error) may be a missed error.
+        if (!(col && !col.level) && !(ts.sev >= 5) && levelColumn(rest, 0)?.level !== null && ERROR_TOKEN_RE.test(rest.length > MAX_RAW_LINE_CHARS ? rest.slice(0, MAX_RAW_LINE_CHARS) : rest)) fileStat.error_token_lines += 1;
         cur = newRecord(null, tsMs, '', true, rawLine, file, host);
         cur.ignore = true;
       }
@@ -1473,7 +1485,7 @@ function describeWarning(w) {
     case 'file-skipped': return `${w.log}: skipped (${w.reason})`;
     case 'time-budget': return w.unread_bytes === null ? `${w.log}: stopped after ${w.lines_read} lines; unread size unknown (gzip, ${w.bytes_total} compressed bytes)` : `${w.log}: stopped after ${w.lines_read} lines; ${w.unread_bytes} of ${w.bytes_total} bytes unread`;
     case 'invalid-date': return `${w.log}: ${w.count} lines have a date that does not exist (Feb 30, month 13, Feb 29 in a non-leap year) or cannot be read; kept without a timestamp`;
-    case 'error-token-unclassified': return `${w.log}: ${w.count} lines with an error word were not read as records (no timestamp or level found); check the log format`;
+    case 'error-token-unclassified': return `${w.log}: ${w.count} lines with an error word were not read as records (no error level found); check the log format`;
     case 'read-error': return `${w.log}: read error (${w.code})`;
     case 'syslog-year-inferred': return `${w.log}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;
     case 'insufficient-baseline': return `${w.candidate_windows} burst candidate(s) not reported: ${w.baseline_seconds} s of observed quiet time, ${w.min_baseline_seconds} s needed (observed ${w.observed_seconds} s of a ${w.range_seconds} s range)`;

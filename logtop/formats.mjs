@@ -189,4 +189,4 @@ function parseStructured(line, deps) {
   return null;
 }
 
-export { parseStructured, MAX_JSON_CHARS };
+export { parseStructured, MAX_JSON_CHARS, PRI_LEVELS };
