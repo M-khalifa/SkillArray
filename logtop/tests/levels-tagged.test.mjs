@@ -16,11 +16,15 @@ test('lower-case level words after a syslog or pid tag start records', async () 
     '2026-03-01T10:00:03Z app[web.1]: error: queue full',
     'Mar  1 10:00:08 host1 app[33]: info: tick',
     '2026-03-01T10:00:09Z app[web.1]: info: tick',
+    'Mar  1 10:00:10 host1 error: lock lost',
+    'Mar  1 10:00:11 host1 warning: cache slow',
+    'Mar  1 10:00:12 host1 info: error count normal',
   ]);
   assert.deepEqual(sigs(d), [
     ['ERROR', '<*> authentication failure', 1],
-    ['WARN', 'cache slow', 1],
+    ['WARN', 'cache slow', 2],
     ['ERROR', 'disk full on pool', 1],
+    ['ERROR', 'lock lost', 1],
     ['ERROR', 'queue full', 1],
   ]);
   assert.equal(d.logs[0].error_token_lines, 0);
@@ -32,6 +36,7 @@ test('syslog <PRI> severity gives the level when the message has none', async ()
     '<14>Mar  1 10:00:01 host1 app[1]: disk write stalled',
     '<12>Mar  1 10:00:02 host1 app[1]: cache slow',
     '<14>Mar  1 10:00:03 host1 app[1]: error count normal',
+    '<14>Mar  1 10:00:04 host1 app[1]: java.lang.IllegalStateException: logged at info',
   ]);
   assert.deepEqual(sigs(d), [['WARN', 'cache slow', 1], ['ERROR', 'disk write <*>', 1]]);
   assert.equal(d.logs[0].error_token_lines, 0);

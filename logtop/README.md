@@ -258,6 +258,8 @@ stdout, error messages) is built only from:
 - Id values are never written: `affected_ids` gives the number of distinct ids, not the ids.
 - With `--repo`: commit sha, author time, reason and the number of matched files. File names, commit subjects and
   the repo path are not written.
+- Messages on stdout and stderr name the option (`--log`, `--out`, `--baseline`, `--repo`, `--since`), the `--log`
+  number or the argument position and a fixed error code, never the value given; git's own messages are not passed on.
 
 A last check walks the whole digest before it is written: a string that is not one of these shapes becomes
 `<invalid>` and is counted in `privacy.suppressed.invalid_fields` (0 in every test). `privacy.suppressed` also

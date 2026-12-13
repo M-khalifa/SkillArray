@@ -236,7 +236,8 @@ function parseSyslog(head, yearArg) {
   }
   if (!validParts(y.year, mon + 1, +m[2], +m[3], +m[4], +m[5])) return null;
   // `<PRI>` before the date: its severity (PRI & 7) gives the level when the message has no level word.
-  const pri = /^\s*<(\d{1,3})>/.exec(head);
+  const lt = head.indexOf('<');
+  const pri = lt >= 0 && lt < 4 ? /^\s*<(\d{1,3})>/.exec(head) : null;
   const sev = pri ? Number(pri[1]) & 7 : null;
   return { ms: Date.UTC(y.year, mon, +m[2], +m[3], +m[4], +m[5]), text: m[0].trimStart(), kind: 'syslog', unknownZone: null, mon, sev, ...y };
 }
@@ -465,10 +466,15 @@ function addLine(rec, line) {
 const SYSLOG_TAG_RE = /^[\w./-]+(?:\[[^\]\s]*\])?:\s+/;
 const PID_TAG_RE = /^[\w./-]+\[[^\]\s]*\]:\s+/;
 
+// A syslog "tag" that is really a level word (`host1 error: disk full`) is kept.
+const LEVEL_TAG_RE = /^(?:fatal|panic|critical|crit|severe|error|erro|eror|err|warn|warning|emerg|alert|fail|info|information|notice|debug|trace|verbose)(?:\[[^\]\s]*\])?:/i;
+
 // The text after a line's timestamp, without the syslog host and program tag (`sshd[22]:`) or an `app[pid]:` tag.
 function timedRest(line, ts) {
   const s = line.replace(ts.text, ' ');
-  return ts.kind === 'syslog' ? s.replace(/^\s*(?:<\d+>)?\s*\S+\s+/, '').replace(SYSLOG_TAG_RE, '') : s.replace(/^\s+/, '').replace(PID_TAG_RE, '');
+  if (ts.kind !== 'syslog') return s.replace(/^\s+/, '').replace(PID_TAG_RE, '');
+  const t = s.replace(/^\s*(?:<\d+>)?\s*\S+\s+/, '');
+  return LEVEL_TAG_RE.test(t) ? t : t.replace(SYSLOG_TAG_RE, '');
 }
 
 function headlineOf(line, ts, lv) {
@@ -1019,13 +1025,14 @@ async function scanFile(state, file, year, size) {
       const tsMs = ts && !ts.invalid ? ts.ms : null;
       trackIds(state, fileStat, line, tsMs);
       let found;
-      const rest = ts ? timedRest(line, ts) : null;
+      let rest = null;
+      const restOf = () => (rest ??= timedRest(line, ts));
       if (col) found = col.level ? col : null;
       else {
         found = detectLevel(line);
         if (!found && ts) {
           // A <PRI> severity of notice, info or debug (5-7) is an explicit non-error level: only an upper-case level word overrides it.
-          found = ts.level ? { level: ts.level, index: -1, length: 0, lead: true } : ts.sev >= 5 ? null : leadLevel(rest, true);
+          found = ts.level ? { level: ts.level, index: -1, length: 0, lead: true } : ts.sev >= 5 ? null : leadLevel(restOf(), true);
           if (!found && PRI_LEVELS[ts.sev]) found = { level: PRI_LEVELS[ts.sev], index: -1, length: 0, lead: true };
         }
         else if (!found && !EXC_START_RE.test(line)) found = leadLevel(line, false) ?? looseLead(line);
@@ -1039,7 +1046,8 @@ async function scanFile(state, file, year, size) {
       }
       const header = TRACE_HEADER_RE.test(line);
       // An exception line after a timestamp, with no level (`<time> Exception in thread "main" x.Y: z`), is an ERROR record.
-      const bareExc = !lv && (EXC_START_RE.test(line) || (rest !== null && !(col && !col.level) && EXC_START_RE.test(rest)));
+      const bareExc = !lv && (EXC_START_RE.test(line) || (ts !== null && !(col && !col.level) && !(ts.sev >= 5) &&
+        (line.includes('Error') || line.includes('Exception')) && EXC_START_RE.test(restOf())));
       const groupHead = !lv && GROUP_HEADER_RE.test(line);
       const afterNon = afterNonError && !ts && !lv && (header || bareExc || groupHead);
       afterNonError = false;
@@ -1064,7 +1072,10 @@ async function scanFile(state, file, year, size) {
         else if (bareExc) cur.exc = (EXC_START_RE.test(line) ? line : rest).trim();
       } else if (ts) {
         // A timed line with an error word but no level and no explicit non-error level (kernel: ... error) may be a missed error.
-        if (!(col && !col.level) && !(ts.sev >= 5) && levelColumn(rest, 0)?.level !== null && ERROR_TOKEN_RE.test(rest.length > MAX_RAW_LINE_CHARS ? rest.slice(0, MAX_RAW_LINE_CHARS) : rest)) fileStat.error_token_lines += 1;
+        if (!(col && !col.level) && !(ts.sev >= 5) && ERROR_TOKEN_RE.test(line.length > MAX_RAW_LINE_CHARS ? line.slice(0, MAX_RAW_LINE_CHARS) : line)) {
+          const r = restOf();
+          if (levelColumn(r, 0)?.level !== null && ERROR_TOKEN_RE.test(r.length > MAX_RAW_LINE_CHARS ? r.slice(0, MAX_RAW_LINE_CHARS) : r)) fileStat.error_token_lines += 1;
+        }
         cur = newRecord(null, tsMs, '', true, rawLine, file, host);
         cur.ignore = true;
       }
