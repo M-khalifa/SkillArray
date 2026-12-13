@@ -451,6 +451,8 @@ function headlineOf(line, ts, lv) {
 
 // Public signature text: allowlisted templates of the headline, the exception line and the root cause.
 // Suppression is counted once per record and reason, so the length or shape of a hidden value never changes a count.
+const WORD_IN_TEMPLATE_RE = /[A-Za-z]{2}/;
+
 function signatureTemplate(state, rec) {
   const parts = rec.bare ? [[rec.exc ?? rec.headline, '']] : [[rec.headline, ''], [rec.exc, ' :: '], [rec.rootCause, ' | caused by: ']];
   let text = '';
@@ -465,6 +467,7 @@ function signatureTemplate(state, rec) {
   }
   if (cut) state.suppressed.secret_key_cut += 1;
   if (variable) state.suppressed.variable_tokens += 1;
+  if (!WORD_IN_TEMPLATE_RE.test(text.split(PH).join(' ').split('<redacted>').join(' '))) state.suppressed.no_word_templates += 1;
   return text;
 }
 
@@ -490,7 +493,7 @@ function newState(opts) {
     multiFile: false,
     idIndex: new Map(),
     idsCapped: false,
-    suppressed: { secret_key_cut: 0, variable_tokens: 0, secret_value_lines: 0 },
+    suppressed: { secret_key_cut: 0, variable_tokens: 0, secret_value_lines: 0, no_word_templates: 0 },
     repoHints: opts.repo ? new Map() : null,
   };
 }
@@ -874,6 +877,7 @@ async function scanFile(state, file, year, size) {
     file, label: `L${state.logs.length + 1}`, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0,
     parsed_lines: 0, unparsed_lines: 0, read_error: null, ids: new Map(),
     budget_stop: null, skipped: null, year_inferred: null, invalid_dates: 0, error_token_lines: 0,
+    cov: { blank: 0, secret_value: 0, continuation: 0, structured: 0, record_start: 0, timed_other: 0 },
   };
   state.logs.push(fileStat);
   if (state.logs.length > 1 && Date.now() >= state.deadline) {
@@ -896,6 +900,7 @@ async function scanFile(state, file, year, size) {
       const line = canonicalLevelFirst(stripContainerPrefix(rawLine));
       if (typeof year !== 'number') year.lineNo = fileStat.lines;
       if (line.trim() === '') {
+        fileStat.cov.blank += 1;
         if (cur) cur.blank = true;
         continue;
       }
@@ -904,6 +909,7 @@ async function scanFile(state, file, year, size) {
         pendingSecret = false;
         if (!line.startsWith('{') && parseTimestamp(line, 2000) === null) {
           state.suppressed.secret_value_lines += 1;
+          fileStat.cov.secret_value += 1;
           fileStat.parsed_lines += 1;
           continue;
         }
@@ -954,6 +960,7 @@ async function scanFile(state, file, year, size) {
         }
         if (consumed) {
           cur.blank = false;
+          fileStat.cov.continuation += 1;
           fileStat.parsed_lines += 1;
           addLine(cur, rawLine);
           continue;
@@ -967,6 +974,7 @@ async function scanFile(state, file, year, size) {
       const st = col ? null : parseStructured(line, deps);
       if (st) {
         afterNonError = false;
+        fileStat.cov.structured += 1;
         fileStat.parsed_lines += 1;
         const stHost = hostAlias(state, st.host);
         if (st.ts !== null) noteLine(state, st.ts, stHost);
@@ -998,6 +1006,8 @@ async function scanFile(state, file, year, size) {
       const groupHead = !lv && GROUP_HEADER_RE.test(line);
       const afterNon = afterNonError && !ts && !lv && (header || bareExc || groupHead);
       afterNonError = false;
+      if (lv || header || bareExc || groupHead) fileStat.cov.record_start += 1;
+      else if (ts) fileStat.cov.timed_other += 1;
       if (ts || lv || header || bareExc || groupHead) fileStat.parsed_lines += 1;
       else {
         fileStat.unparsed_lines += 1;
@@ -1256,7 +1266,7 @@ function buildViews(signatures, withBaseline) {
 const ISO_OUT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const GENERATED_RE = /^(?:S\d{3,}|B\d+|L\d+|P\d+|HOST-[0-9a-f]{6}|[0-9a-f]{12}|[0-9a-f]{40}|[0-9a-f]{64})$/;
 const RANK_REASON_RE = /^severity (?:FATAL|CRITICAL|ERROR|WARN); (?:no host data|\d+ hosts? hit); [a-z ,()-]+; count \d+; first seen (?:unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
-const CODES = new Set(("FATAL CRITICAL ERROR WARN baseline anomaly intermittent unclassified new spike escalating blast-radius severe-short burst new-in-schedule id-list-large line-truncated unknown-zone low-parsed-share file-skipped time-budget invalid-date syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled").split(' '));
+const CODES = new Set(("FATAL CRITICAL ERROR WARN baseline anomaly intermittent unclassified new spike escalating blast-radius severe-short burst new-in-schedule id-list-large line-truncated unknown-zone low-parsed-share file-skipped time-budget invalid-date syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled templates-without-words").split(' '));
 const ERROR_CODE_RE = /^(?:Z_|ERR_|E)[A-Z0-9_]{1,40}$/;
 const KEY_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,60}$/;
 const FIXED_TEXT = new Set([SCHEMA, 'time zone shift (whole hours)', 'clock skew or pipeline delay', 'no time range',
@@ -1288,6 +1298,8 @@ function validateProjection(value, counts) {
   return typeof value === 'number' || typeof value === 'boolean' || value === null ? value : null;
 }
 
+const NO_WORD_MIN_RECORDS = 10;
+const NO_WORD_SHARE = 0.5;
 const CORRELATION_NOTE = 'no timestamps in the logs and no since: the latest commits were used';
 
 function finalizeDigest(raw, correlation = null) {
@@ -1345,6 +1357,12 @@ function finalizeDigest(raw, correlation = null) {
       truncated_lines: l.truncated_lines, unknown_zone_records: l.unknown_zone_records,
       parsed_lines: l.parsed_lines, unparsed_lines: l.unparsed_lines, parsed_share: share, parsed_share_ok: shareOk,
       error_token_lines: l.error_token_lines,
+      // lines = blank + record_start + continuation + structured + other_timed + secret_value + unparsed
+      coverage: {
+        blank_lines: l.cov.blank, record_start_lines: l.cov.record_start, continuation_lines: l.cov.continuation,
+        structured_lines: l.cov.structured, other_timed_lines: l.cov.timed_other, secret_value_lines: l.cov.secret_value,
+        unparsed_lines: l.unparsed_lines,
+      },
     };
   });
   const privacy = {
@@ -1378,6 +1396,10 @@ function finalizeDigest(raw, correlation = null) {
   if (raw.hosts.capped) warnings.push({ type: 'hosts-capped', max_hosts: raw.opts.maxHosts });
   if (raw.idsCapped) warnings.push({ type: 'ids-capped', max_ids: raw.opts.maxIds });
   if (raw.bucketCoarsened > 0) warnings.push({ type: 'bucket-coarsened', bucket_seconds: raw.bucketSeconds });
+  const recs = raw.totals.records;
+  if (recs >= NO_WORD_MIN_RECORDS && raw.privacy.no_word_templates / recs > NO_WORD_SHARE) {
+    warnings.push({ type: 'templates-without-words', records: raw.privacy.no_word_templates, of_records: recs });
+  }
   if (raw.baseline) {
     const bl = raw.baseline;
     const now = new Set(raw.signatures.map((x) => x.hash));
@@ -1440,6 +1462,7 @@ function describeWarning(w) {
     case 'hosts-capped': return `host tracking stopped at ${w.max_hosts}`;
     case 'ids-capped': return `id tracking stopped at ${w.max_ids}`;
     case 'bucket-coarsened': return `time buckets widened to ${w.bucket_seconds} s`;
+    case 'templates-without-words': return `${w.records} of ${w.of_records} records have a template with no readable word; different errors may share one signature`;
     case 'baseline-incomplete': return 'the baseline hit the signature cap; new may be wrong';
     default: return Object.entries(w).filter(([k]) => k !== 'type').map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
   }
