@@ -5949,7 +5949,7 @@ test('D7 F1: a seat result.json that exists but cannot be read holds phase1 --st
   const r2 = await p2.rr('phase2', '--run-dir', p2.run, '--start');
   assert.equal(r2.code, 1, r2.out);
   assert.match(r2.out, /seat A's .*result\.json exists but cannot be read/);
-  assert.match(r2.lines.at(-1), /^next: check .*result\.json; .*rerun review-run phase2 .* --start/);
+  assert.match(r2.lines.at(-1), /^next: check .*result\.json; .*rerun review-run phase2 .* --wait\)/);
   assert.equal((await dispatches(p2)).length, before, 'phase2 --start dispatched nothing');
 });
 
@@ -6000,7 +6000,7 @@ test('D7 F3: before the reset time, the wait message for a started limit says it
 
 test('D7 F2: a usage limit after a receipt is an unknown outcome in status (seat and auditor); one before any receipt is not', async (t) => {
   const s = await seatWithRecord(t, receiptLimit());
-  assert.match((await s.rr('status', '--run-dir', s.run)).out, /seat A: claude rate-limited.*; unknown outcome: its CLI may have been charged, --redispatch starts it again/);
+  assert.match((await s.rr('status', '--run-dir', s.run)).out, /seat A: claude rate-limited.*; unknown outcome: its CLI may have been charged, --redispatch \(with --limit-passed A before its reset time\) starts it again/);
   const plain = await seatWithRecord(t, { status: 'rate-limited', retryAfter: null, finishedAt: dispatchedAt() });
   assert.doesNotMatch((await plain.rr('status', '--run-dir', plain.run)).out, /seat A: claude rate-limited.*unknown outcome/);
   const a = await auditorWithBrief(t, receiptLimit({ touchedFiles: [] }), { output: false });
