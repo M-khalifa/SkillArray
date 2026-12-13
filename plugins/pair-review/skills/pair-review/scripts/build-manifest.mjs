@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { rolloutUsage, rolloutModel, rolloutCommands, findThreadRollout } from './rollout-utils.mjs';
 import { findAgentTranscripts, findSessionTranscripts, transcriptCommands } from './native-agent.mjs';
 import { readRunDescriptor } from './run-descriptor.mjs';
+import { dispatchOutcome, rateLimitedStarted, workerGone } from './detach-utils.mjs';
 import { comparablePath } from './path-utils.mjs';
 import { parseSeatFile } from './seat-file.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
@@ -341,7 +342,16 @@ async function collectFromRun(args) {
   if (!args.falsification && descriptor.flags.falsification === true) args.falsification = await first(path.join(phase3, 'falsification-breakdown.json'));
   const completed = async (file) => (await readJsonIfPresent(file))?.status === 'completed';
   const explicit = new Set(Object.keys(args.reviewerResults));
-  const collect = async (role, file) => { if (!explicit.has(role) && (await completed(file))) (args.reviewerResults[role] ??= []).push(file); };
+  // An attempt whose CLI may have run and been charged but did not complete (dispatch outcome unknown) is listed, so it is not lost.
+  const noteUnknown = async (role, file) => {
+    const record = await readJsonIfPresent(file);
+    if (!record || record.status === 'completed' || (record.status === 'rate-limited' && !rateLimitedStarted(record)) || (record.status === 'running' && !workerGone(record)) || dispatchOutcome(record) !== 'unknown') return;
+    (args.unknownOutcomes ??= []).push({ actor: role, file: path.relative(runDir, file).split(path.sep).join('/'), status: record.status, session_id: record.sessionId ?? record.threadId ?? null });
+  };
+  const collect = async (role, file) => {
+    await noteUnknown(role, file);
+    if (!explicit.has(role) && (await completed(file))) (args.reviewerResults[role] ??= []).push(file);
+  };
   // A retried call's earlier attempts (result.attempt-<n>.json, in number order), then its result.json.
   const collectDir = async (role, dir) => {
     for (const entry of (await readdir(dir).catch(() => [])).filter((name) => /^result\.attempt-\d+\.json$/.test(name)).sort((a, b) => Number(/\d+/.exec(a)[0]) - Number(/\d+/.exec(b)[0]))) {
@@ -353,6 +363,11 @@ async function collectFromRun(args) {
     await collectDir(role, path.join(runDir, 'phase1', role));
     await collectDir(role, path.join(runDir, 'phase2', role));
     for (const entry of (await readdir(phase3).catch(() => [])).filter((name) => name.startsWith(`redact-${role}`)).sort()) await collectDir(role, path.join(phase3, entry));
+    // A seat replaced by switch-seat keeps its dispatch folder under replaced/<n>-<role>/<role>; its unknown outcomes are listed, nothing else of it is a result.
+    for (const entry of (await readdir(path.join(runDir, 'replaced')).catch(() => [])).filter((name) => new RegExp(`^\\d+-${role}$`).test(name)).sort()) {
+      const dir = path.join(runDir, 'replaced', entry, role);
+      for (const name of (await readdir(dir).catch(() => [])).filter((n) => /^result(\.attempt-\d+)?\.json$/.test(n)).sort()) await noteUnknown(`${role} (replaced)`, path.join(dir, name));
+    }
   }
   await collectDir('auditor', path.join(path.dirname(runDir), `${path.basename(runDir)}-audit-dispatch`));
   for (const entry of (await readdir(phase3).catch(() => [])).filter((name) => /^verifier-\d+$/.test(name)).sort()) await collectDir(entry, path.join(phase3, entry));
@@ -1063,6 +1078,10 @@ async function run(args) {
   }
   const seats = Object.fromEntries(Object.entries(reviewerResults).filter(([role]) => role === 'A' || role === 'B'));
   const actors = Object.fromEntries(Object.entries(reviewerResults).filter(([role]) => role !== 'A' && role !== 'B'));
+  if (args.unknownOutcomes?.length > 0) {
+    manifest.unknown_outcomes = args.unknownOutcomes;
+    warnings.push(`UNKNOWN_OUTCOME: ${args.unknownOutcomes.map((u) => `${u.actor} (${u.file})`).join(', ')} ended with an unknown outcome: the CLI may have run and been charged although no completed result exists, so the cost may be higher than this manifest shows`);
+  }
   if (Object.keys(seats).length > 0) manifest.reviewers = await fillReviewers(manifest, seats, warnings);
   if (Object.keys(actors).length > 0) manifest.actors = await fillReviewers(manifest, actors, warnings, 'actors');
   if (args.falsification) manifest.falsification = await fillFalsification(manifest.falsification, args.falsification, warnings);

@@ -351,10 +351,15 @@ and must be set for the user (SKILL.md, Quickstart). Read `result.json` as UTF-8
 
 **A seat that ended badly.** When a CLI seat's call ended with an error, or its detached worker
 died and left `status: "running"` behind (for example the harness stopped a background shell for
-low memory), the next `review-run phase1 --wait` resumes the failed session in the same worktree
+low memory), a call that never reached its CLI, or that the CLI refused before running (login, model,
+flag), is dispatched again by the next `review-run phase1 --wait`. Any other ending has an UNKNOWN
+OUTCOME (the call may have run and been charged): `--wait` stops, and `--redispatch` (a possible
+duplicate charge) resumes the failed session in the same worktree
 with a short continuation brief (`continue-brief.txt`), or dispatches the seat again as a new session
 when the failed call recorded no session id, and keeps the earlier `result.json` as
-`result.attempt-1.json` (then `-2`, ...), so nothing needs renaming by hand. A time-out, or a second
+`result.attempt-1.json` (then `-2`, ...), so nothing needs renaming by hand. Real Claude or Codex login
+or model errors usually arrive after a session or thread id, so they count as an UNKNOWN OUTCOME (the safe
+side) and need `--redispatch`; a usage limit after such an id does too, once its reset time has passed. A time-out, or a second
 failure of the same seat, stops the step instead; `--redispatch` starts it again. The user can turn the harness's stopping of background shells off
 for Claude Code (the Claude Code host file says how). Tell the user; never change their environment
 yourself. In the manifest, record the interruption in that reviewer's entry as
@@ -362,7 +367,9 @@ yourself. In the manifest, record the interruption in that reviewer's entry as
 
 **A usage limit.** `status: "rate-limited"` means the account hit a usage limit. `review-run
 phase1 --wait` then exits 3 with the time in `retryAfter` (Codex's own text, in this machine's local
-time) until that time has passed, and dispatches the seat again after it. `retryAfter` can be days
+time) until that time has passed. A limit that hit before any session or thread id is dispatched again after it; but the real CLIs issue
+that id before any API call, so practically every usage limit is an UNKNOWN OUTCOME and needs `--redispatch` after the reset
+(`--wait --limit-passed <seat> --redispatch` while the time is unknown or ahead; the `next:` line names the flags). `retryAfter` can be days
 away (one run showed "Oct 3rd, 2026 1:51 PM"; a Claude weekly limit names a weekday or date). When
 it holds no time the script can read, `--wait` stops with exit 1 instead of dispatching into the same
 limit; when the user says the quota is back, rerun `--wait --limit-passed <seat>`, naming only the seats

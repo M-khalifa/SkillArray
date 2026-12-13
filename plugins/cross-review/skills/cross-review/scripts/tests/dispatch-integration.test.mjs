@@ -1040,3 +1040,60 @@ setInterval(() => {}, 1000);
   for (let i = 0; i < 50 && alive(child); i++) await new Promise((r) => setTimeout(r, 100));
   assert.ok(!alive(child), 'codex is gone');
 });
+
+test('D7: codex-dispatch records the dispatch intent before codex starts, then spawned and receipt; the next dispatch keeps the attempt with its dispatch record [slow]', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dispatch intent '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'bin');
+  await fs.mkdir(bin);
+  const fake = path.join(bin, 'fake.mjs');
+  await fs.writeFile(fake, MCP_LIST + `import fs from 'node:fs';
+let input = '';
+for await (const chunk of process.stdin) input += chunk;
+const probe = JSON.parse(input);
+if (probe.copy) fs.copyFileSync(probe.copy[0], probe.copy[1]);
+console.log(JSON.stringify({type:'thread.started', thread_id:'t-intent'}));
+console.log(JSON.stringify({type:'item.completed', item:{type:'agent_message', text:'done'}}));
+`);
+  const shim = path.join(bin, process.platform === 'win32' ? 'codex.cmd' : 'codex');
+  await fs.writeFile(shim, process.platform === 'win32'
+    ? '@echo off\r\n"' + process.execPath + '" "' + fake + '" %*\r\n'
+    : '#!/bin/sh\nexec "' + process.execPath + '" "' + fake + '" "$@"\n', { mode: 0o755 });
+  const script = fileURLToPath(new URL('../codex-dispatch.mjs', import.meta.url));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'path'));
+  env.PATH = bin + path.delimiter + realGitDir();
+  const folder = path.join(dir, 'phase1', 'B');
+  await fs.mkdir(folder, { recursive: true });
+  const brief = path.join(folder, 'brief.txt');
+  const resultPath = path.join(folder, 'result.json');
+  const probe = path.join(dir, 'result-at-launch.json');
+  await fs.writeFile(brief, JSON.stringify({ copy: [resultPath, probe] }));
+  const d = spawnSync(process.execPath, [script, '--brief', brief, '--cd', dir, '--detach'], { env, encoding: 'utf8', timeout: 30000 });
+  assert.equal(d.status, 0, d.stderr);
+  const w = spawnSync(process.execPath, [script, '--wait', resultPath, '--max-wait', '150'], { env, encoding: 'utf8', timeout: 180000 });
+  assert.equal(w.status, 0, w.stdout + w.stderr);
+  const early = JSON.parse(await fs.readFile(probe, 'utf8'));
+  assert.equal(early.status, 'running');
+  assert.ok(['intent', 'spawned'].includes(early.dispatch?.state), `the record on disk when codex starts: ${JSON.stringify(early.dispatch)}`);
+  const final = JSON.parse(await fs.readFile(resultPath, 'utf8'));
+  assert.equal(final.status, 'completed');
+  assert.equal(final.dispatch.state, 'receipt');
+  assert.ok(Number.isInteger(final.dispatch.childPid));
+  assert.equal(final.threadId, 't-intent');
+  // A second dispatch keeps the first attempt, dispatch record included.
+  await fs.writeFile(brief, '{}');
+  const again = spawnSync(process.execPath, [script, '--brief', brief, '--cd', dir, '--replace-completed'], { env, encoding: 'utf8', timeout: 60000 });
+  assert.equal(again.status, 0, again.stderr);
+  const kept = JSON.parse(await fs.readFile(path.join(folder, 'result.attempt-1.json'), 'utf8'));
+  assert.equal(kept.dispatch.state, 'receipt');
+  assert.equal(kept.threadId, 't-intent');
+  // A call refused before codex starts (no such folder) records no intent.
+  const refused = path.join(dir, 'phase2', 'B');
+  await fs.mkdir(refused, { recursive: true });
+  await fs.writeFile(path.join(refused, 'brief.txt'), '{}');
+  const bad = spawnSync(process.execPath, [script, '--brief', path.join(refused, 'brief.txt'), '--cd', path.join(dir, 'no such folder')], { env, encoding: 'utf8', timeout: 60000 });
+  assert.equal(bad.status, 1);
+  const record = JSON.parse(await fs.readFile(path.join(refused, 'result.json'), 'utf8'));
+  assert.equal(record.status, 'error');
+  assert.equal('dispatch' in record, false);
+});

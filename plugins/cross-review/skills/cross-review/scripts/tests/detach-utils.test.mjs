@@ -530,3 +530,47 @@ test('stopRecordedChild reports a failed stop through outcome and keeps its retu
   assert.equal(stopRecordedChild({ childPid: 100, childStartToken: 'ticks:1' }, { ...posix, outcome, kill: gone }), false);
   assert.equal(outcome.failed, undefined, 'ESRCH: already gone');
 });
+
+test('D7 dispatchOutcome: no intent or a never-started CLI is never-sent, a refusal before any session is rejected, everything else that did not complete is unknown', async () => {
+  const { dispatchOutcome, preExecutionRejection } = await import('../detach-utils.mjs');
+  const at = '2026-12-12T00:00:00.000Z';
+  assert.equal(dispatchOutcome({ status: 'running', workerPid: 1 }), 'never-sent', 'killed before the intent write');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'x', dispatch: { state: 'not-spawned', at } }), 'never-sent');
+  assert.equal(dispatchOutcome({ status: 'running', dispatch: { state: 'intent', at } }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'running', dispatch: { state: 'spawned', childPid: 5, at } }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'running', sessionId: 's', dispatch: { state: 'receipt', at } }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', threadId: 't' }), 'unknown', 'a record from before the dispatch field: a thread id is a receipt');
+  assert.equal(dispatchOutcome({ status: 'timed-out' }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'Invalid API key', dispatch: { state: 'spawned', childPid: 5, at } }), 'rejected');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'Invalid API key', sessionId: 's', dispatch: { state: 'receipt', at } }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'boom', dispatch: { state: 'spawned', childPid: 5, at } }), 'unknown');
+  for (const text of ['Please run /login', 'unknown model "x"', "error: unknown option '--y'", '"claude" is not recognized as an internal or external command']) assert.equal(preExecutionRejection(text), true, text);
+  assert.equal(preExecutionRejection('claude -p exited with code 1'), false);
+  assert.equal(preExecutionRejection(undefined), false);
+});
+
+test('D7 F10: a record from before the dispatch field with a child pid, a cost or provider usage is unknown, not never-sent', async () => {
+  const { dispatchOutcome } = await import('../detach-utils.mjs');
+  assert.equal(dispatchOutcome({ status: 'running', workerPid: 1, childPid: 4242 }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'x', costUsd: 0.12 }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'x', usage: { source: 'provider', output_tokens: 3 } }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'x', usage: { source: 'unavailable' }, costUsd: null }), 'never-sent', 'no evidence the CLI ran');
+});
+
+test('D7 F11: a refusal text counts only as the CLI wrote it; a bare 401 or Unauthorized elsewhere in the error does not', async () => {
+  const { dispatchOutcome, preExecutionRejection } = await import('../detach-utils.mjs');
+  for (const text of ['claude -p exited with code 1\nconnect ECONNREFUSED 127.0.0.1:401', 'claude -p exited with code 1\nMCP server "x": Unauthorized', 'codex exec exited with code 1\nstderr: GET /v1/items 401', 'claude -p exited with code 1\nthe model gpt was fine, but your 401k is not logged in', 'claude -p exited with code 1\nsome text\n  unknown option in the reviewed config file', 'claude -p exited with code 1\nunexpected argument in the reviewed script']) {
+    assert.equal(preExecutionRejection(text), false, text);
+  }
+  const real = ['codex exec exited with code 1\ncodex reported: HTTP 401: Incorrect API key provided: sk-svc****', "codex exec exited with code 1\ncodex reported: The 'gpt-9' model is not supported when using Codex with a ChatGPT account.",
+    'claude -p exited with code 1\nAPI Error: 401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}'];
+  for (const text of ['claude -p exited with code 1\nInvalid API key · Please run /login', ...real, 'claude reported error: Not logged in', 'codex exec exited with code 2\nstderr: error: unknown option \'--y\'', "claude -p exited with code 1\nerror: unknown option '--bogus'"]) {
+    assert.equal(preExecutionRejection(text), true, text);
+  }
+  const at = '2026-12-12T00:00:00.000Z';
+  for (const text of real) {
+    assert.equal(dispatchOutcome({ status: 'error', error: text, dispatch: { state: 'spawned', childPid: 5, at } }), 'rejected', text);
+    assert.equal(dispatchOutcome({ status: 'error', error: text, threadId: 't-1', dispatch: { state: 'spawned', childPid: 5, at } }), 'unknown', 'a thread id means the call ran');
+  }
+  assert.equal(dispatchOutcome({ status: 'error', error: 'claude -p exited with code 1\nconnect ECONNREFUSED 127.0.0.1:401', dispatch: { state: 'spawned', childPid: 5, at } }), 'unknown');
+});

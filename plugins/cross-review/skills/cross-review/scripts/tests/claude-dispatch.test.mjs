@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { writeRunDescriptor } from '../run-descriptor.mjs';
 import { computeSnapshotHash } from '../ready.mjs';
 import { psBinary } from '../spawn-utils.mjs';
+import { dispatchOutcome } from '../detach-utils.mjs';
 import { pathSpellingsOf } from '../path-utils.mjs';
 
 const script = fileURLToPath(new URL('../claude-dispatch.mjs', import.meta.url));
@@ -1063,4 +1064,77 @@ test('field run: a session limit given as the error result text is rate-limited 
   const waited = h.launch(['--wait', s.result, '--max-wait', '1']);
   assert.equal(waited.status, 1);
   assert.match(waited.stdout + waited.stderr, /finished with status "rate-limited": .*session limit/);
+});
+
+test('D7: a detached worker records the dispatch intent before the CLI starts, then spawned and receipt; a call refused before the CLI starts records none [slow]', async t => {
+  const h = await harness(t);
+  const s = await h.seat('intent');
+  const probe = path.join(h.dir, 'result-at-launch.json');
+  await fs.writeFile(s.brief, JSON.stringify({ copyFile: [s.result, probe], delayMs: 200 }));
+  assert.equal(h.launch([...s.args, '--detach']).status, 0);
+  assert.equal(h.launch(['--wait', s.result, '--max-wait', '90']).status, 0);
+  const early = JSON.parse(await fs.readFile(probe, 'utf8'));
+  assert.equal(early.status, 'running');
+  assert.ok(['intent', 'spawned'].includes(early.dispatch?.state), `the record on disk when the CLI starts: ${JSON.stringify(early.dispatch)}`);
+  assert.ok(Date.parse(early.dispatch.at) >= Date.parse(early.startedAt));
+  const final = await h.record(s);
+  assert.equal(final.status, 'completed');
+  assert.equal(final.dispatch.state, 'receipt');
+  assert.ok(Number.isInteger(final.dispatch.childPid));
+  assert.equal(final.sessionId, 'fixture-session');
+  const refused = await h.seat('refused');
+  const missing = h.launch([...refused.args.slice(0, 2), '--cd', path.join(h.dir, 'no such folder'), ...refused.args.slice(4)]);
+  assert.equal(missing.status, 1);
+  const record = await h.record(refused);
+  assert.equal(record.status, 'error');
+  assert.equal('dispatch' in record, false, 'no intent: the CLI cannot have been sent anything');
+});
+
+test('D7: a CLI that cannot be started is a call that was never sent, whether the OS or the shell reports it [slow]', async t => {
+  const h = await harness(t);
+  const s = await h.seat('nostart');
+  const gitDir = h.env.PATH.split(path.delimiter).at(-1);
+  const run = h.launch(s.args, { PATH: gitDir });
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  const record = await h.record(s);
+  assert.equal(record.status, 'error');
+  // Windows starts the CLI through cmd.exe, which starts and then reports the missing command.
+  assert.equal(record.dispatch?.state, process.platform === 'win32' ? 'spawned' : 'not-spawned', JSON.stringify(record.dispatch) + record.error);
+  assert.notEqual(dispatchOutcome(record), 'unknown', 'a plain rerun may dispatch it again');
+});
+
+test('D7: a detached worker killed after the spawn, before and after the session starts, leaves a record whose outcome is unknown [slow]', async t => {
+  const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+  for (const [name, config, state] of [['after the spawn, before the receipt', { hang: true, noInit: true }, 'spawned'], ['after the receipt', { hang: true }, 'receipt']]) {
+    const h = await harness(t);
+    const pidFile = path.join(h.dir, 'pids.json');
+    const s = await h.seat(`killed ${state}`, { ...config, pidFile });
+    const realPath = h.env.PATH + path.delimiter + '/bin' + path.delimiter + '/usr/bin';
+    const run = h.launch([...s.args, '--detach'], process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot, REVIEW_SEAT_JOB: 'off' } : { PATH: realPath });
+    assert.equal(run.status, 0, run.stderr);
+    let pids;
+    for (let i = 0; i < 150 && !pids; i++) {
+      pids = await fs.readFile(pidFile, 'utf8').then(JSON.parse, () => null);
+      if (!pids) await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.ok(pids, `${name}: the fake CLI never started`);
+    t.after(() => { for (const pid of pids) { if (process.platform === 'win32') spawnSync(taskkill, ['/pid', String(pid), '/T', '/F']); else { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } } } });
+    let running = await h.record(s);
+    for (let i = 0; i < 100 && (running.dispatch?.state !== state || (state === 'receipt' && !running.sessionId)); i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      running = await h.record(s);
+    }
+    assert.equal(running.dispatch?.state, state, `${name}: ${JSON.stringify(running.dispatch)}`);
+    if (process.platform === 'win32') spawnSync(taskkill, ['/pid', String(running.workerPid), '/F']);
+    else process.kill(running.workerPid, 'SIGKILL');
+    for (let i = 0; i < 50 && alive(running.workerPid); i++) await new Promise(resolve => setTimeout(resolve, 100));
+    const left = await h.record(s);
+    assert.equal(left.status, 'running', name);
+    assert.equal(Boolean(left.sessionId), state === 'receipt', name);
+    assert.equal(dispatchOutcome(left), 'unknown', `${name}: the call may have been charged`);
+    for (const pid of pids) { if (process.platform === 'win32') spawnSync(taskkill, ['/pid', String(pid), '/T', '/F']); else { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } } }
+    for (let i = 0; i < 50 && pids.some(alive); i++) await new Promise(resolve => setTimeout(resolve, 100));
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
 });
