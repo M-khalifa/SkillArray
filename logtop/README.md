@@ -268,7 +268,9 @@ template has no list word at all (`no_word_templates`; when that is over half of
 warning says that different errors may share one signature).
 
 A baseline file is read for keys, levels and counts only; its messages are kept only when they are valid
-templates. A failure that is not a logtop error prints its error type and stack frames, never its message.
+templates, and a count or line total that is not a whole number from 0 to 10^12 reads as 0. The last check also
+replaces numbers that are not finite or are larger than 2^53, and accepts error codes only from a fixed list
+(`ENOENT`, `EACCES`, `Z_DATA_ERROR`, ...). A failure that is not a logtop error prints its error type and stack frames, never its message.
 
 `--no-mask` and `--max-sample-lines` were removed (exit 2): there are no samples and nothing to unmask.
 

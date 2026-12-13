@@ -165,12 +165,14 @@ function parse5424(line, deps) {
   if (!m) return null;
   const sev = Number(m[1]) & 7;
   const t = m[2] === '-' ? null : deps.parseIso(m[2]);
-  const msg = m[8];
+  const msg = m[8].replace(/^﻿/, '');
   const word = deps.detectLevel(msg);
+  // The level word is not part of the message, so `ERROR disk full` and a PRI-level `disk full` share a signature.
+  const text = word ? `${msg.slice(0, word.index)} ${msg.slice(word.index + word.length)}`.replace(/^[\s\-:|,]+/, '') : msg;
   return {
     ts: t ? t.ms : null,
     level: word ? word.level : PRI_LEVELS[sev] ?? null,
-    message: msg.replace(/^﻿/, '').trim(),
+    message: text.trim(),
     host: m[3] === '-' ? null : m[3],
     stack: null,
     kind: 'syslog5424',

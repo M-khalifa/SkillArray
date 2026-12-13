@@ -43,6 +43,12 @@ const KNOWN_ERROR_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOTD
   'ENAMETOOLONG', 'EAGAIN', 'EINVAL', 'ENOSPC', 'EBADF', 'ETIMEDOUT', 'EROFS', 'ENODEV', 'ENXIO', 'EFBIG', 'EOVERFLOW', 'ECONNRESET',
   'EPIPE', 'Z_DATA_ERROR', 'Z_BUF_ERROR', 'Z_MEM_ERROR', 'Z_STREAM_ERROR', 'Z_NEED_DICT', 'Z_VERSION_ERROR', 'ERR_STREAM_PREMATURE_CLOSE']);
 
+// A count read from a --baseline file: a JSON integer from 0 to MAX_BASELINE_COUNT, else 0.
+const MAX_BASELINE_COUNT = 1e12;
+function boundedCount(v) {
+  return Number.isSafeInteger(v) && v >= 0 && v <= MAX_BASELINE_COUNT ? v : 0;
+}
+
 function errorCode(err) {
   const c = err && typeof err.code === 'string' ? err.code : '';
   return KNOWN_ERROR_CODES.has(c) ? c : 'read-failed';
@@ -1191,10 +1197,10 @@ async function loadBaseline(file) {
   const sigs = new Map(d.signatures.map((s) => [s.key, {
     key: s.key,
     level: Object.hasOwn(SEVERITY, s.level) ? s.level : 'ERROR',
-    count: Number.isInteger(s.count) && s.count >= 0 ? s.count : 0,
+    count: boundedCount(s.count),
     message: validTemplate(s.message) ? s.message : PH,
   }]));
-  const lines = Number(d.totals?.lines) || 0;
+  const lines = boundedCount(d.totals?.lines);
   return { lines, sigs, incomplete: (d.truncation?.dropped_occurrences ?? 0) > 0 };
 }
 
@@ -1297,16 +1303,15 @@ function buildViews(signatures, withBaseline) {
 
 // Every string in the digest must be one of these shapes; anything else is replaced and counted.
 const ISO_OUT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const GENERATED_RE = /^(?:S\d{3,}|B\d+|L\d+|P\d+|HOST-[0-9a-f]{6}|[0-9a-f]{12}|[0-9a-f]{40}|[0-9a-f]{64})$/;
+const GENERATED_RE = /^(?:S\d{3,7}|B\d{1,2}|L\d{1,6}|P\d|HOST-[0-9a-f]{6}|[0-9a-f]{12}|[0-9a-f]{40}|[0-9a-f]{64})$/;
 const RANK_REASON_RE = /^severity (?:FATAL|CRITICAL|ERROR|WARN); (?:no host data|\d+ hosts? hit); [a-z ,()-]+; count \d+; first seen (?:unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
 const CODES = new Set(("FATAL CRITICAL ERROR WARN baseline anomaly intermittent unclassified new spike escalating blast-radius severe-short burst new-in-schedule id-list-large line-truncated unknown-zone low-parsed-share file-skipped time-budget invalid-date syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled templates-without-words rate spike-in-schedule").split(' '));
-const ERROR_CODE_RE = /^(?:Z_|ERR_|E)[A-Z0-9_]{1,40}$/;
 const KEY_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,60}$/;
 const FIXED_TEXT = new Set([SCHEMA, 'time zone shift (whole hours)', 'clock skew or pipeline delay', 'no time range',
   'no timestamps in the logs and no since: the latest commits were used']);
 
 function allowedString(s) {
-  return ISO_OUT_RE.test(s) || GENERATED_RE.test(s) || CODES.has(s) || ERROR_CODE_RE.test(s) || FIXED_TEXT.has(s) || RANK_REASON_RE.test(s) || validTemplate(s);
+  return ISO_OUT_RE.test(s) || GENERATED_RE.test(s) || CODES.has(s) || KNOWN_ERROR_CODES.has(s) || FIXED_TEXT.has(s) || RANK_REASON_RE.test(s) || validTemplate(s);
 }
 
 // The last gate before output: object keys must be plain field names, strings must pass allowedString.
@@ -1328,7 +1333,12 @@ function validateProjection(value, counts) {
     }
     return out;
   }
-  return typeof value === 'number' || typeof value === 'boolean' || value === null ? value : null;
+  if (typeof value === 'number') {
+    if (Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER) return value;
+    counts.invalid_fields += 1;
+    return null;
+  }
+  return typeof value === 'boolean' || value === null ? value : null;
 }
 
 const NO_WORD_MIN_RECORDS = 10;
