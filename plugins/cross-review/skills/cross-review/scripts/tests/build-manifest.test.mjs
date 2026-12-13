@@ -2088,13 +2088,13 @@ test('D7: --run-dir lists an attempt whose CLI may have been charged but did not
   await write('phase2/B/result.attempt-1.json', call({ sessionId: 'sess-9', dispatch: { state: 'receipt' } }));
   await write('phase2/B/result.json', call({}, 'completed'));
   await write('phase2/A/result.attempt-1.json', call({ dispatch: { state: 'not-spawned' } }));
-  await write('phase3/redact-A/result.attempt-1.json', call({ sessionId: 'sess-8', dispatch: { state: 'receipt' } }, 'rate-limited'));
+  await write('phase3/redact-A/result.attempt-1.json', call({ dispatch: { state: 'spawned', childPid: 9 } }, 'rate-limited'));
   const manifest = await run(parseArgs(['--run-dir', runDir]));
   assert.deepEqual(manifest.unknown_outcomes, [{ actor: 'B', file: 'phase2/B/result.attempt-1.json', status: 'error', session_id: 'sess-9' }]);
   assert.ok(manifest.warnings.some((w) => /^UNKNOWN_OUTCOME: B \(phase2\/B\/result\.attempt-1\.json\) ended with an unknown outcome/.test(w)), manifest.warnings.join('\n'));
 });
 
-test('D7 F16: the unknown-outcome attempt of a seat replaced by switch-seat stays in unknown_outcomes, labelled as replaced; its completed or limited attempts add nothing', async (t) => {
+test('D7 F16: the unknown-outcome attempt of a seat replaced by switch-seat stays in unknown_outcomes, labelled as replaced; its completed attempts and a limit before any receipt add nothing, a limit after a receipt is listed', async (t) => {
   const { runDir } = await fixtureRun(t);
   const write = async (rel, obj) => {
     const f = path.resolve(runDir, rel);
@@ -2106,9 +2106,11 @@ test('D7 F16: the unknown-outcome attempt of a seat replaced by switch-seat stay
   await write('replaced/1-B/B/result.json', call({ sessionId: 'sess-7', dispatch: { state: 'receipt' } }));
   await write('replaced/1-B/B/result.attempt-1.json', call({ sessionId: 'sess-6', dispatch: { state: 'receipt' } }, 'rate-limited'));
   await write('replaced/2-A/A/result.json', call({ sessionId: 'sess-5', dispatch: { state: 'receipt' } }));
+  await write('replaced/2-A/A/result.attempt-1.json', call({ dispatch: { state: 'spawned', childPid: 9 } }, 'rate-limited'));
   const manifest = await run(parseArgs(['--run-dir', runDir]));
   assert.deepEqual(manifest.unknown_outcomes.filter((u) => /replaced/.test(u.actor)), [
     { actor: 'A (replaced)', file: 'replaced/2-A/A/result.json', status: 'error', session_id: 'sess-5' },
+    { actor: 'B (replaced)', file: 'replaced/1-B/B/result.attempt-1.json', status: 'rate-limited', session_id: 'sess-6' },
     { actor: 'B (replaced)', file: 'replaced/1-B/B/result.json', status: 'error', session_id: 'sess-7' },
   ]);
   assert.ok(manifest.warnings.some((w) => /^UNKNOWN_OUTCOME: .*B \(replaced\) \(replaced\/1-B\/B\/result\.json\)/.test(w)), manifest.warnings.join('\n'));

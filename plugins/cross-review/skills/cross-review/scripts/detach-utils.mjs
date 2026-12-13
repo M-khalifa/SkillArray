@@ -206,10 +206,13 @@ export function workerGone(record) {
 
 // What the CLIs (or the shell that starts them) print when they refuse a call before running it: a login or key problem, an unknown model, a bad flag, a CLI that is not installed.
 // The CLI's own refusals start a line or a reported item (after "error:", "stderr:", "codex reported:" or "claude reported <subtype>:"); loose words and bare status codes are not matched.
-const PRE_EXECUTION_REJECTION = /(?:^|\n|\| )[ \t]*(?:(?:error|stderr|codex reported|claude reported(?: [a-z_]+)?)[ \t]*:[ \t]*)*(?:not logged in|please run \/login|invalid api key|invalid x-api-key|not authenticated|authentication[ _](?:failed|error)|unknown model|invalid model|unsupported model|no such model|model\b[^\n]{0,60}(?:not found|does not exist|is not supported)|unknown (?:option|flag)|unrecognized (?:option|argument)|unexpected argument|invalid value for)|is not recognized as an internal or external command|: command not found/i;
+const PRE_EXECUTION_REJECTION = /(?:^|\n|\| )[ \t]*(?:(?:error|stderr|codex reported|claude reported(?: [a-z_]+)?)[ \t]*:[ \t]*)*(?:not logged in|please run \/login|invalid api key|invalid x-api-key|not authenticated|authentication[ _](?:failed|error)|unknown model|invalid model|unsupported model|no such model|model\b[^\n]{0,60}(?:not found|does not exist|is not supported)|the '[^'\n]{1,80}' model is not supported|http 40[13]:[ \t]*incorrect api key|api error:[ \t]*401\b[^\n]{0,300}?invalid x-api-key)|is not recognized as an internal or external command|: command not found/i;
+
+// A bad flag counts only as a CLI error line ("error: unknown option ..."), never as bare text that happens to start that way.
+const PRE_EXECUTION_OPTION = /(?:^|\n|\| )[ \t]*(?:(?:error|stderr|codex reported|claude reported(?: [a-z_]+)?)[ \t]*:[ \t]*)+(?:unknown (?:option|flag)|unrecognized (?:option|argument)|unexpected argument|invalid value for)/i;
 
 export function preExecutionRejection(text) {
-  return typeof text === 'string' && PRE_EXECUTION_REJECTION.test(text);
+  return typeof text === 'string' && (PRE_EXECUTION_REJECTION.test(text) || PRE_EXECUTION_OPTION.test(text));
 }
 
 // How far a dispatch got, from the record its worker left (dispatch.state: intent, spawned, receipt, not-spawned):

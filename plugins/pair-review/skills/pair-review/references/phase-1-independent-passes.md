@@ -226,7 +226,7 @@ seat ended badly (an error, or a detached worker that died), a call that never r
 session in the same worktree with a short continuation brief (`continue-brief.txt`), or dispatches the
 seat again as a new session when the failed call recorded no session id. Real Claude or Codex login or
 model errors usually arrive after a session or thread id, so they count as an UNKNOWN OUTCOME (the safe
-side) and need `--redispatch`; a usage limit after such an id does too, once its reset time has passed. A time-out stops the step, and a second failure of any kind stops it too;
+side) and need `--redispatch`; a usage limit after such an id does too, once its reset time has passed. The real CLIs issue the id before any API call, so practically every usage limit needs `--redispatch` after the reset (`--wait --limit-passed <seat> --redispatch` while the time is unknown or ahead; the `next:` line names the flags). A time-out stops the step, and a second failure of any kind stops it too;
 `--redispatch` starts the seat again. Both briefs carry review-protocol.md's "Web verification: reviewer
 rules" subsection unless `run.json` `flags.repoOnly` is true (`review-config seats --repo-only`) —
 both pair-review seats come from one vendor, so this capability is symmetric between seats by

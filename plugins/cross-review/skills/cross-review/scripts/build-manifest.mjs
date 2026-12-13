@@ -29,7 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { rolloutUsage, rolloutModel, rolloutCommands, findThreadRollout } from './rollout-utils.mjs';
 import { findAgentTranscripts, findSessionTranscripts, transcriptCommands } from './native-agent.mjs';
 import { readRunDescriptor } from './run-descriptor.mjs';
-import { dispatchOutcome, workerGone } from './detach-utils.mjs';
+import { dispatchOutcome, rateLimitedStarted, workerGone } from './detach-utils.mjs';
 import { comparablePath } from './path-utils.mjs';
 import { parseSeatFile } from './seat-file.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
@@ -345,7 +345,7 @@ async function collectFromRun(args) {
   // An attempt whose CLI may have run and been charged but did not complete (dispatch outcome unknown) is listed, so it is not lost.
   const noteUnknown = async (role, file) => {
     const record = await readJsonIfPresent(file);
-    if (!record || record.status === 'completed' || record.status === 'rate-limited' || (record.status === 'running' && !workerGone(record)) || dispatchOutcome(record) !== 'unknown') return;
+    if (!record || record.status === 'completed' || (record.status === 'rate-limited' && !rateLimitedStarted(record)) || (record.status === 'running' && !workerGone(record)) || dispatchOutcome(record) !== 'unknown') return;
     (args.unknownOutcomes ??= []).push({ actor: role, file: path.relative(runDir, file).split(path.sep).join('/'), status: record.status, session_id: record.sessionId ?? record.threadId ?? null });
   };
   const collect = async (role, file) => {

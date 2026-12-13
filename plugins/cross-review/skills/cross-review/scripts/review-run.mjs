@@ -368,13 +368,16 @@ function rateLimitGate(label, role, record, args, next, alt = '') {
   const deadline = retryDeadline(record.retryAfter, new Date(), { after: record.finishedAt ?? record.startedAt });
   const passed = Boolean(args.limitPassed?.has(role));
   const flag = role === 'auditor' ? '--limit-passed' : `--limit-passed ${role}`;
+  const started = rateLimitedStarted(record);
   if (deadline && Date.now() < deadline.getTime() && !passed) {
-    throw new StillRunning(`${label} hit a usage limit until ${record.retryAfter} (this machine's clock); rerun this command after that time, it dispatches a new session then (or now with ${flag}, if the user says the limit is over)`);
+    throw new StillRunning(started
+      ? `${label} hit a usage limit until ${record.retryAfter} (this machine's clock); its limited call had started, so after that time it needs --redispatch (a new session may be charged again: possible duplicate charge); rerun this command with --redispatch after that time (or now with ${flag} --redispatch, if the user says the limit is over)`
+      : `${label} hit a usage limit until ${record.retryAfter} (this machine's clock); rerun this command after that time, it dispatches a new session then (or now with ${flag}, if the user says the limit is over)`);
   }
   if (!deadline && !passed) {
     const printed = record.retryAfter ? ` (the CLI said it resets ${JSON.stringify(record.retryAfter)})` : '';
     throw Object.assign(new StepError(label, `${label} hit a usage limit with no reset time this script can read${printed}, so it is not dispatched again`),
-      { next: `once the limit is over, rerun ${next} ${flag}${alt}; or report the review incomplete (rule 4: review-run manifest, then report)` });
+      { next: `once the limit is over, rerun ${next} ${flag}${started ? ' --redispatch' : ''}${alt}; or report the review incomplete (rule 4: review-run manifest, then report)` });
   }
 }
 
@@ -433,6 +436,14 @@ async function completionEvidence(record, files, accept, receipts) {
   return partial ? { text: `${partial} exists but fails the format check, so it may be partial`, complete: false } : null;
 }
 
+// The --limit-passed a rerun of a usage-limited attempt still needs (none once its reset time is known and over), with its leading space.
+function limitFlagFor(label, record) {
+  if (record?.status !== 'rate-limited') return '';
+  const deadline = retryDeadline(record.retryAfter, new Date(), { after: record.finishedAt ?? record.startedAt });
+  if (deadline && Date.now() >= deadline.getTime()) return '';
+  return label.startsWith('seat ') ? ` --limit-passed ${label.slice(5)}` : ' --limit-passed';
+}
+
 // Without --redispatch an actor that timed out, failed a second time, or whose outcome is unknown (its CLI may have run and been
 // charged) is not started again: each start is a new paid session. Only an attempt that never reached the CLI, or one the CLI
 // refused before running, is started again by a plain rerun.
@@ -448,7 +459,7 @@ async function redispatchGate(label, dir, record, desc, args, next, alt = '', ev
     const limit = desc.flags.timeoutS > 0 ? `${desc.flags.timeoutS} seconds` : 'its time limit';
     const what = record.status === 'timed-out' ? `${label} stopped at the run's time limit (${limit}) and was not started again; UNKNOWN OUTCOME` : `${label} ended with an UNKNOWN OUTCOME (status ${endedAs(record)}) and was not started again`;
     const message = `${what}: its CLI may have run and been charged; the attempt is kept in ${path.join(dir, 'result.json')} (${receipts.text})${found ? `; ${found.complete ? 'completion evidence exists' : 'a file exists that may be partial'}: ${found.text}` : ''}. A new start may be charged again even if the first call finished (possible duplicate charge)`;
-    return stop(message, found?.complete ? `read what was found, it may be the finished answer; to start it again anyway rerun ${next} --redispatch (possible duplicate charge)` : `rerun ${next} --redispatch to start it again (possible duplicate charge)`);
+    return stop(message, found?.complete ? `read what was found, it may be the finished answer; to start it again anyway rerun ${next}${limitFlagFor(label, record)} --redispatch (possible duplicate charge)` : `rerun ${next}${limitFlagFor(label, record)} --redispatch to start it again (possible duplicate charge)`);
   }
   if (await failedAttempts(dir) >= 1) return stop(`${label} failed twice (this attempt ended with status ${endedAs(record)}) and was not started a third time`);
   return null;
@@ -459,7 +470,7 @@ async function rerunText(dir, record, who) {
   if (record?.status === 'timed-out') return 'rerunning this command stops: timed out; --redispatch starts it';
   if (record?.status === 'rate-limited') {
     const flag = who.startsWith('seat ') ? `--limit-passed ${who.slice(5)}` : '--limit-passed';
-    if (rateLimitedStarted(record)) return `rerunning this command does not start ${who} before the usage limit resets, and then stops: unknown outcome (the limited call had started and may have been charged); --redispatch starts it`;
+    if (rateLimitedStarted(record)) return `rerunning this command does not start ${who} before the usage limit resets, and then stops: unknown outcome (the limited call had started and may have been charged); ${flag} --redispatch starts it once the user says the limit is over, or --redispatch alone after the reset time`;
     if (!retryDeadline(record.retryAfter, new Date(), { after: record.finishedAt ?? record.startedAt })) {
       return `rerunning this command does not start ${who}: the usage limit has no reset time this script can read; ${flag} starts it once the user says the limit is over`;
     }
@@ -1076,8 +1087,15 @@ function requireFile(step, file, what) {
 
 // A CLI seat with a result.json was already started; --wait owns every retry.
 async function alreadyStarted(desc, role, phase) {
-  const record = await readResultAt(resultFile(desc, phase, role));
-  return record ? `result.json says ${record.status}` : null;
+  const file = resultFile(desc, phase, role);
+  const record = await readResultAt(file);
+  if (record !== null && typeof record === 'object' && !Array.isArray(record)) return `result.json says ${record.status}`;
+  // A result.json that exists but cannot be read may belong to a call that ran: it is held, never dispatched over.
+  if (await exists(file)) {
+    throw Object.assign(new StepError(`seat ${role}`, `seat ${role}'s ${file} exists but cannot be read, so whether its CLI ran is unknown and it is not dispatched`),
+      { next: `check ${file}; a worker may still be writing it (wait a minute, rerun review-run ${phase} --run-dir ${cmdPath(desc.runDir)} --start); if it is damaged, move it aside (a rerun then starts the seat, a new paid run), or report the review incomplete (rule 4: review-run manifest, then report)` });
+  }
+  return null;
 }
 
 const storedBrief = (desc, role) => (isCli(desc[`seat${role}`]) ? path.join(dispatchDir(desc, 'phase1', role), 'brief.txt') : path.join(desc.runDir, 'phase1', `brief-${role}.txt`));
@@ -1868,7 +1886,7 @@ async function dispatchAuditor(desc, args, report, briefPath, outputExists) {
   const answerLooksComplete = (text) => {
     try {
       const doc = JSON.parse(text);
-      return doc !== null && typeof doc === 'object' && !Array.isArray(doc) && Array.isArray(doc.findings) && doc.findings.length > 0
+      return doc !== null && typeof doc === 'object' && !Array.isArray(doc) && Array.isArray(doc.findings)
         && doc.findings.every((f) => f !== null && typeof f === 'object' && !Array.isArray(f) && Object.keys(f).length > 0);
     } catch {
       return false;
@@ -2182,7 +2200,7 @@ export async function seatStatusLines(desc, phase, nativeAgents = {}, nowMs = Da
         const failures = execFailureCount(live);
         lines.push(`seat ${role}: ${actor.runtime} running ${formatElapsed(nowMs - Date.parse(record.startedAt))}${failures > 0 ? `, ${failures} exec_command failure(s) so far` : ''}${actor.runtime === 'codex' ? await quietFor(liveFile, nowMs, Date.parse(record.startedAt), 'stderr') : ''}`);
       } else {
-        const unknown = record.status !== 'completed' && record.status !== 'rate-limited' && dispatchOutcome(record) === 'unknown';
+        const unknown = record.status !== 'completed' && (record.status !== 'rate-limited' || rateLimitedStarted(record)) && dispatchOutcome(record) === 'unknown';
         lines.push(`seat ${role}: ${actor.runtime} ${record.status}${Number.isFinite(record.durationMs) ? ` in ${formatElapsed(record.durationMs)}` : ''}${unknown ? '; unknown outcome: its CLI may have been charged, --redispatch starts it again (possible duplicate charge)' : ''}`);
       }
     } else if (nativeAgents[role]) {
@@ -2216,7 +2234,7 @@ async function auditorUnknownLine(desc) {
     record = await readResultAt(path.join(dir, 'result.json'));
     if (record) break;
   }
-  if (!record || record.status === 'completed' || record.status === 'rate-limited') return null;
+  if (!record || record.status === 'completed' || (record.status === 'rate-limited' && !rateLimitedStarted(record))) return null;
   if (record.status === 'running' && !workerGone(record)) return null;
   if (dispatchOutcome(record) !== 'unknown') return null;
   return `audit: auditor ${desc.auditor.runtime} unknown outcome: its ${record.status === 'running' ? `worker${record.workerPid ? ` (pid ${record.workerPid})` : ''} is gone without a final result` : `attempt ended with status ${record.status}`} and its CLI may have run and been charged; audit --finish stops; --redispatch starts it again (possible duplicate charge)`;
@@ -2249,7 +2267,7 @@ async function runStatusLine(dir) {
     }
     if (refusedLine) return `${refusedLine}; manifest.json is written (review-run report prints the report)`;
     const lost = Array.isArray(manifest?.unknown_outcomes) && manifest.unknown_outcomes.length > 0 ? `; ${manifest.unknown_outcomes.length} attempt(s) had an UNKNOWN OUTCOME and may have been charged (listed in manifest.json)` : '';
-    return status === 'completed' ? `finished: manifest.json is written${lost} (review-run report prints the report)` : `finished INCOMPLETE: manifest.json status is "${status}" (review-run report prints why)`;
+    return status === 'completed' ? `finished: manifest.json is written${lost} (review-run report prints the report)` : `finished INCOMPLETE: manifest.json status is "${status}"${lost} (review-run report prints why)`;
   }
   if (await finishedRecord(path.join(desc.runDir, 'phase3', 'findings.json'))) return 'audit finished; next: review-run manifest, then review-run report';
   const agents = (await readResultAt(path.join(desc.runDir, 'native-agents.json'))) ?? {};

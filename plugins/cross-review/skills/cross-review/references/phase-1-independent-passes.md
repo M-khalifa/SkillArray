@@ -367,7 +367,9 @@ yourself. In the manifest, record the interruption in that reviewer's entry as
 
 **A usage limit.** `status: "rate-limited"` means the account hit a usage limit. `review-run
 phase1 --wait` then exits 3 with the time in `retryAfter` (Codex's own text, in this machine's local
-time) until that time has passed, and dispatches the seat again after it. `retryAfter` can be days
+time) until that time has passed. A limit that hit before any session or thread id is dispatched again after it; but the real CLIs issue
+that id before any API call, so practically every usage limit is an UNKNOWN OUTCOME and needs `--redispatch` after the reset
+(`--wait --limit-passed <seat> --redispatch` while the time is unknown or ahead; the `next:` line names the flags). `retryAfter` can be days
 away (one run showed "Oct 3rd, 2026 1:51 PM"; a Claude weekly limit names a weekday or date). When
 it holds no time the script can read, `--wait` stops with exit 1 instead of dispatching into the same
 limit; when the user says the quota is back, rerun `--wait --limit-passed <seat>`, naming only the seats
