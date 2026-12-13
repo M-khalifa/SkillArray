@@ -72,6 +72,8 @@ also needs the [Codex CLI](https://github.com/openai/codex), installed and signe
    /pair-review adversarial -- check this design doc against the ticket
    ```
 
+   Both skills start only when you name them (`/cross-review` here, `$cross-review` on Codex). A plain request such as "please review x.js" does not start them. This is not a spending boundary: a named start can still spend what the review costs. With this setting Claude Code does not preload the skills into subagents, and a session-scoped scheduled task whose prompt is the skill will not start it: automation must type the explicit command (`/cross-review ...`). On Codex, `allow_implicit_invocation: false` in each skill's `agents/openai.yaml` is not yet tested on a live Codex host; if `$cross-review` stops working, remove that file (it holds only this setting) and type the skill name in lower case.
+
 ### Updates
 
 To get new versions automatically, turn on auto-update once: `/plugin`, Marketplaces, skillarray, Enable auto-update
