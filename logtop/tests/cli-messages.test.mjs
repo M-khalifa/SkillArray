@@ -7,6 +7,22 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withDir } from './_helpers.mjs';
+import { safeError } from '../digest.mjs';
+
+test('an unexpected failure prints its type and frame file names only, no folders or message', () => {
+  const err = new TypeError('zqmessage value');
+  err.stack = [
+    'TypeError: zqmessage value',
+    '    at scanFile (C:\\Users\\Zq Person\\zqdir\\digest.mjs:10:5)',
+    '    at file:///C:/Users/Zq%20Person/zqdir/digest.mjs:3:4',
+    '    at f (/home/zq person/zqdir/app.mjs:5:6)',
+    '    at async Promise.all (index 0)',
+    '    at zq weird ( C:\\zqdir\\x y\\a b.mjs:1:1)',
+  ].join('\n');
+  const text = safeError(err);
+  assert.equal(/zq/i.test(text), false, text);
+  assert.match(text, /^unexpected failure \(TypeError\)\n {4}at scanFile \(digest\.mjs:10:5\)\n {4}at digest\.mjs:3:4\n {4}at f \(app\.mjs:5:6\)/);
+});
 
 const DIGEST = fileURLToPath(new URL('../digest.mjs', import.meta.url));
 const run = (args, cwd) => spawnSync(process.execPath, [DIGEST, ...args], { encoding: 'utf8', cwd });

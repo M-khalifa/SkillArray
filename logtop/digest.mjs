@@ -1031,8 +1031,8 @@ async function scanFile(state, file, year, size) {
       else {
         found = detectLevel(line);
         if (!found && ts) {
-          // A <PRI> severity of notice, info or debug (5-7) is an explicit non-error level: only an upper-case level word overrides it.
-          found = ts.level ? { level: ts.level, index: -1, length: 0, lead: true } : ts.sev >= 5 ? null : leadLevel(restOf(), true);
+          // Under a <PRI> severity of notice, info or debug (5-7, `logger` sends 13) a leading level word needs a colon (`error:`).
+          found = ts.level ? { level: ts.level, index: -1, length: 0, lead: true } : leadLevel(restOf(), !(ts.sev >= 5));
           if (!found && PRI_LEVELS[ts.sev]) found = { level: PRI_LEVELS[ts.sev], index: -1, length: 0, lead: true };
         }
         else if (!found && !EXC_START_RE.test(line)) found = leadLevel(line, false) ?? looseLead(line);
@@ -1613,10 +1613,19 @@ async function main() {
 
 // Errors built by this tool name options, never their values; any other error is reported by its type and stack
 // frames (file names without folders), never by its message (a parser error message can quote the input).
+// One stack frame as `at <function> (<file name>:<line>:<col>)`: no folders (a folder can hold a user name, also with spaces).
+function safeFrame(l) {
+  const m = /^\s+at (?:(.+?) \()?(.+?)\)?$/.exec(l);
+  if (!m) return '    at <frame>';
+  const fn = m[1] && /^(?:async |new )?[\w$.<>]{1,80}$/.test(m[1]) ? m[1] : null;
+  const base = m[2].split(/[\\/]/).pop();
+  const loc = /^[\w.-]{1,80}(?::\d+){0,2}$/.test(base) ? base : '<file>';
+  return fn ? `    at ${fn} (${loc})` : `    at ${loc}`;
+}
+
 function safeError(err) {
   if (err instanceof DigestError || err instanceof CorrelateError) return err.message;
-  const frames = String(err && err.stack ? err.stack : '').split('\n').filter((l) => /^\s+at /.test(l)).slice(0, 8)
-    .map((l) => l.replace(/(?:file:\/\/)?[^\s()]*[\\/]/g, ''));
+  const frames = String(err && err.stack ? err.stack : '').split('\n').filter((l) => /^\s+at /.test(l)).slice(0, 8).map(safeFrame);
   const name = err && typeof err.name === 'string' && /^[A-Za-z]{1,40}$/.test(err.name) ? err.name : 'Error';
   return [`unexpected failure (${name}${err && KNOWN_ERROR_CODES.has(err.code) ? ` ${err.code}` : ''})`, ...frames].join('\n');
 }
@@ -1633,5 +1642,5 @@ if (isDirectRun) {
 
 export {
   parseArgs, parseTimestamp, detectLevel, parseFrame, templateOf, validTemplate,
-  scanLogs, finalizeDigest, buildDigest, evictionVictim, renderMarkdown, validateProjection, DigestError, SCHEMA,
+  scanLogs, finalizeDigest, buildDigest, evictionVictim, renderMarkdown, validateProjection, safeError, DigestError, SCHEMA,
 };

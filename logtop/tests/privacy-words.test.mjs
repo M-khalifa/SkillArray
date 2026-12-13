@@ -60,6 +60,13 @@ test('a token joined by . - _ : / is <*> whatever its parts', () => {
   assert.equal(validTemplate('open<*>table'), false);
 });
 
+test('a secret word inside a joined token hides the part before it', () => {
+  assert.equal(templateOf('user table-token here').text, 'user <*> token <redacted>');
+  assert.equal(templateOf('zone-key=abc').text, '<*> key <redacted>');
+  assert.equal(templateOf('admin-secret x').text, '<*> secret <redacted>');
+  assert.equal(templateOf('(password=x)').text, '(password <redacted>');
+});
+
 test('IPv6 addresses become <*> as a whole', () => {
   hidden('peer fe80::dead:beef refused', ['dead', 'beef']);
   hidden('route 2001:db8:cafe::1 down', ['cafe']);

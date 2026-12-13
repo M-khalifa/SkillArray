@@ -145,6 +145,16 @@ function templateOf(input) {
       }
     }
   }
+  // A hint inside a joined token (`table-token`, `dbPassword1`): the part before the hint becomes one <*>.
+  let joined = false;
+  if (cut > 0) {
+    let b = cut;
+    while (b > 0 && !isWs(s.charCodeAt(b - 1))) b--;
+    if (/[A-Za-z0-9]/.test(s.slice(b, cut))) {
+      joined = true;
+      cut = b;
+    }
+  }
   const head = cut >= 0 ? s.slice(0, cut) : s;
   const n = head.length;
   const toks = [];
@@ -211,7 +221,8 @@ function templateOf(input) {
   if (cut >= 0) {
     const last = toks[toks.length - 1];
     const space = cut > 0 && (isWs(s.charCodeAt(cut - 1)) || '_-$'.includes(s[cut - 1]) || (last !== undefined && last.t === PH));
-    push(allowedWord(hintRun) ? hintRun : PH, space);
+    if (joined) push(PH, space);
+    push(allowedWord(hintRun) ? hintRun : PH, joined || space);
     push(CUT, true);
   }
   let capped = toks;

@@ -136,8 +136,9 @@ MongoDB JSON logs give their level in `s` (`F`, `E`, `W`, `I`). A level word rig
 dotted date the parser cannot read (`10:00:04.123 error ...`, `01.03.26 10:00 ERROR ...`) gives a record without a time.
 A level word in any letter case right after a program tag also counts (`sshd[22]: error: ...` in syslog,
 `app[web.1]: error: ...` after an ISO time). A syslog 3164 line with `<PRI>` and no level word gets the level of
-the PRI severity (0-1 FATAL, 2 CRITICAL, 3 ERROR, 4 WARN; 5-7 are not errors and only an upper-case level word
-overrides them). A timed line whose text starts with an exception (`Exception in thread "main" x.Y: z`,
+the PRI severity (0-1 FATAL, 2 CRITICAL, 3 ERROR, 4 WARN; 5-7 are not errors, and only an upper-case level word
+or a leading level word with a colon, `<13>... app: error: x`, overrides them). A timed line whose text starts
+with an exception and has no PRI of 5-7 (`Exception in thread "main" x.Y: z`,
 `ValueError: ...`) and has no level is an ERROR record.
 
 ## Hosts and clocks
@@ -249,7 +250,8 @@ stdout, error messages) is built only from:
   `customer: <*>`; `Error: disk full` gives `Error: <*>`). The first secret-like word (`password`, `passwd`,
   `secret`, `token`, `cookie`, `session`, `auth`, `key`, `bearer`, `credential`, `signature` and the same words in
   13 other languages, also inside identifiers such as `dbPassword1` or `X-Api-Key`) ends the template: the word is
-  kept when it is a list word (else `<*>`) and the rest of the line becomes `<redacted>`. Example:
+  kept when it is a list word (else `<*>`; inside a joined token the part before it becomes `<*>`:
+  `table-token` gives `<*> token`) and the rest of the line becomes `<redacted>`. Example:
   `login failed for bob password=hunter2 retry` gives `login failed for <*> password <redacted>`.
 - Counts, times (ISO), levels and fixed codes (warning types, classes, reasons).
 - Generated ids: signatures `S001`, logs `L1`, `L2` (in `--log` order; no file names), bursts `B1`.
@@ -272,7 +274,8 @@ warning says that different errors may share one signature).
 A baseline file is read for keys, levels and counts only; its messages are kept only when they are valid
 templates, and a count or line total that is not a whole number from 0 to 10^12 reads as 0. The last check also
 replaces numbers that are not finite or are larger than 2^53, and accepts error codes only from a fixed list
-(`ENOENT`, `EACCES`, `Z_DATA_ERROR`, ...). A failure that is not a logtop error prints its error type and stack frames, never its message.
+(`ENOENT`, `EACCES`, `Z_DATA_ERROR`, ...). A failure that is not a logtop error prints its error type and, per stack frame, only the function name and the
+file name with line and column (no folders), never its message.
 
 `--no-mask` and `--max-sample-lines` were removed (exit 2): there are no samples and nothing to unmask.
 

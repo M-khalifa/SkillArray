@@ -37,8 +37,9 @@ test('syslog <PRI> severity gives the level when the message has none', async ()
     '<12>Mar  1 10:00:02 host1 app[1]: cache slow',
     '<14>Mar  1 10:00:03 host1 app[1]: error count normal',
     '<14>Mar  1 10:00:04 host1 app[1]: java.lang.IllegalStateException: logged at info',
+    '<13>Mar  1 10:00:05 host1 app[1]: error: queue full',
   ]);
-  assert.deepEqual(sigs(d), [['WARN', 'cache slow', 1], ['ERROR', 'disk write <*>', 1]]);
+  assert.deepEqual(sigs(d), [['WARN', 'cache slow', 1], ['ERROR', 'disk write <*>', 1], ['ERROR', 'queue full', 1]]);
   assert.equal(d.logs[0].error_token_lines, 0);
 });
 
