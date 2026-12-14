@@ -1,17 +1,22 @@
-# Logbook
+# SnapTrail
 
-Logbook writes the change paperwork for a change that was reviewed with SkillArray. One command, no network, no paid calls.
+SnapTrail records a change that was reviewed with SkillArray and writes its paperwork. Two subcommands, no network, no paid calls:
+
+- `node snaptrail.mjs capture --run-dir <dir> --out <dir>`: writes only `snaptrail.json`.
+- `node snaptrail.mjs report --run-dir <dir> --out <dir>`: writes the four paperwork files and `snaptrail.json`.
+
+No subcommand or an unknown one exits 2 with the usage text. `--help` works with or without a subcommand.
 
 ## What it writes
 
-Into the `--out` folder, never over an existing file:
+Into the `--out` folder, never over an existing file (`capture` checks only `snaptrail.json`). `report` writes all five files below, `capture` only the last:
 
 - `commit-message.txt`: the owner's commit format. Files come from `git diff --numstat -z` (base to working tree, renames and non-ASCII names intact) plus untracked files, changes from the findings the report groups as fixed (a withdrawn or refuted finding never counts), the test line from the PreFlight evidence file.
 - `pr.md`: title, Root cause, Fix summary, Testing evidence, Files changed (with the diff range, `base..working tree`, and the HEAD commit), Review, Caveats, Work item.
   Caveats are read from the report model: NOT FINAL or stale manifest, open blockers, ticket verdicts, fixes not re-reviewed.
 - `ado-comment.md`: a short work-item comment with link placeholders and the same caveats.
 - `before-after.md`: one row per fixed finding (file:line, the reviewer's failure text, the fix and test evidence).
-- `logbook.json`: schema `skillarray-logbook/1`, run folder, repo, base, `head` (`working tree`), `headCommit`, the range, and the existing source file of every field. Paths under the home folder are written with `~`.
+- `snaptrail.json`: schema `skillarray-snaptrail/1`, run folder, repo, base, `head` (`working tree`), `headCommit`, the range, and the existing source file of every field. Paths under the home folder are written with `~`.
 
 ## Inputs
 

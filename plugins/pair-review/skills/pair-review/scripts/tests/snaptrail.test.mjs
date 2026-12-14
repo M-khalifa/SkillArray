@@ -6,17 +6,18 @@ import path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { generatorLine, generatorInfo } from '../build-report.mjs';
-import * as lb from '../logbook.mjs';
+import * as lb from '../snaptrail.mjs';
 
 const { parseArgs, testCounts } = lb;
 
-const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'logbook.mjs');
+const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'snaptrail.mjs');
 const tmp = async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'logbook-test-'));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'snaptrail-test-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   return dir;
 };
-const cli = (args, home = null) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', env: home ? { ...process.env, HOME: home, USERPROFILE: home } : process.env });
+const cliRaw = (args, home = null) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', env: home ? { ...process.env, HOME: home, USERPROFILE: home } : process.env });
+const cli = (args, home = null) => cliRaw(['report', ...args], home);
 const gitIn = (dir, ...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { encoding: 'utf8' }).trim();
 
 async function fakeRun(root, { notes = true, notesText = null, findings = null, manifest = true, runJson = null } = {}) {
@@ -89,8 +90,8 @@ test('full run writes all five files from the run, git diff and evidence', async
   const ba = await read(s.out, 'before-after.md');
   assert.match(ba, /\| F1 \| src\/app\.js:12 \| The reader crashes with a TypeError when name is null \\\| not absent\. \| fixed \(null guard added\); tests: `node --test`: exit 0, 14 passed, 0 failed \|/);
   assert.doesNotMatch(ba, /\| F2 \|/, 'only fixed findings get a row');
-  const rec = JSON.parse(await read(s.out, 'logbook.json'));
-  assert.equal(rec.schema, 'skillarray-logbook/1');
+  const rec = JSON.parse(await read(s.out, 'snaptrail.json'));
+  assert.equal(rec.schema, 'skillarray-snaptrail/1');
   assert.equal(rec.base, s.base);
   assert.equal(rec.head, 'working tree');
   assert.equal(rec.headCommit, s.head);
@@ -126,7 +127,7 @@ test('missing inputs give FILL: lines and warnings on stderr, exit 0', async (t)
   assert.match(commit, /Tested with FILL: simulator \| real env: FILL: test command/);
   assert.match(await read(out, 'pr.md'), /## Work item\n\n- FILL: work item id/);
   assert.match(await read(out, 'before-after.md'), /FILL: rows/);
-  const rec = JSON.parse(await read(out, 'logbook.json'));
+  const rec = JSON.parse(await read(out, 'snaptrail.json'));
   assert.equal(rec.head, null);
   assert.equal(rec.headCommit, null);
 });
@@ -173,7 +174,7 @@ test('testCounts reads node:test, pytest and string output; parseArgs rejects un
   assert.throws(() => parseArgs(['--run-dir']), /needs a value/);
 });
 
-const allText = async (dir) => (await Promise.all(['commit-message.txt', 'pr.md', 'ado-comment.md', 'before-after.md', 'logbook.json'].map((n) => read(dir, n)))).join('\n=====\n');
+const allText = async (dir) => (await Promise.all(['commit-message.txt', 'pr.md', 'ado-comment.md', 'before-after.md', 'snaptrail.json'].map((n) => read(dir, n)))).join('\n=====\n');
 const fixedNotes = (...ids) => `## Finding status\n${ids.map((id) => `- ${id}: fixed: done`).join('\n')}\n`;
 
 test('1: untracked files are listed as new, untracked; the range is base..working tree', async (t) => {
@@ -185,7 +186,7 @@ test('1: untracked files are listed as new, untracked; the range is base..workin
   const pr = await read(s.out, 'pr.md');
   assert.match(pr, /- src\/brand-new\.js \(new, untracked\)/);
   assert.match(pr, new RegExp(`Diff range: ${s.base}\\.\\.working tree \\(HEAD ${s.head}\\)`));
-  const rec = JSON.parse(await read(s.out, 'logbook.json'));
+  const rec = JSON.parse(await read(s.out, 'snaptrail.json'));
   assert.equal(rec.head, 'working tree');
   assert.equal(rec.headCommit, s.head);
   assert.equal(rec.range, `${s.base}..working tree`);
@@ -204,7 +205,7 @@ test('2: the fixed set is the report grouping: withdrawn never counts, free-text
   });
   const out = path.join(root, 'out');
   assert.equal(cli(['--run-dir', run, '--out', out], root).status, 0);
-  const rec = JSON.parse(await read(out, 'logbook.json'));
+  const rec = JSON.parse(await read(out, 'snaptrail.json'));
   assert.deepEqual(rec.fixed, ['F2']);
   const ba = await read(out, 'before-after.md');
   assert.match(ba, /\| F2 \|/);
@@ -220,7 +221,7 @@ test('3: a failure while moving files removes what was moved and leaves no temp 
   const r = cli(s.args, s.root);
   assert.equal(r.status, 2, r.stderr);
   assert.deepEqual(await fs.readdir(s.out), ['pr.md'], 'only the blocker stays, nothing half-written');
-  assert.deepEqual((await fs.readdir(s.root)).filter((n) => n.includes('logbook-tmp')), []);
+  assert.deepEqual((await fs.readdir(s.root)).filter((n) => n.includes('snaptrail-tmp')), []);
   await fs.rm(path.join(s.out, 'pr.md'), { recursive: true });
   assert.equal(cli(s.args, s.root).status, 0);
   assert.equal((await fs.readdir(s.out)).length, 5);
@@ -254,10 +255,10 @@ test('4b: file paths are shown relative to the repo, else with ~ for the home fo
   assert.ok(!(await allText(s.out)).includes(s.root));
 });
 
-test('4c: logbook.json records runDir, repo and sources with ~ for the home folder', async (t) => {
+test('4c: snaptrail.json records runDir, repo and sources with ~ for the home folder', async (t) => {
   const s = await fullSetup(t);
   assert.equal(cli(s.args, s.root).status, 0);
-  const rec = JSON.parse(await read(s.out, 'logbook.json'));
+  const rec = JSON.parse(await read(s.out, 'snaptrail.json'));
   assert.equal(rec.runDir, '~/run');
   assert.equal(rec.repo, '~/repo');
   assert.ok(rec.sources.length > 0);
@@ -301,7 +302,7 @@ test('6: a long title is cut at a word boundary with ...; a short one is whole',
   assert.ok(title.length <= 100, `${title.length}`);
   assert.match(title, /\.\.\.$/);
   assert.match(title.slice(0, -3), /^(word\d+ )*word\d+$/, 'cut at a word boundary');
-  const rec = JSON.parse(await read(out, 'logbook.json'));
+  const rec = JSON.parse(await read(out, 'snaptrail.json'));
   assert.equal(rec.findings[0].title, long, 'the record keeps the full title');
 });
 
@@ -340,7 +341,7 @@ test('9: sources lists only files that exist', async (t) => {
   const run = await fakeRun(root, { notes: false });
   const out = path.join(root, 'out');
   assert.equal(cli(['--run-dir', run, '--out', out], root).status, 0);
-  const rec = JSON.parse(await read(out, 'logbook.json'));
+  const rec = JSON.parse(await read(out, 'snaptrail.json'));
   assert.ok(rec.sources.length > 0);
   for (const src of rec.sources) {
     const file = src.startsWith('~/') ? path.join(root, src.slice(2)) : path.resolve(src);
@@ -396,7 +397,58 @@ test('11: a location path with spaces is kept whole', async (t) => {
   assert.match(ba, /\| F3 \| dir x\/q\.js:9 \|/);
 });
 
+test('13: capture writes only snaptrail.json', async (t) => {
+  const s = await fullSetup(t);
+  const r = cliRaw(['capture', ...s.args], s.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(await fs.readdir(s.out), ['snaptrail.json']);
+  assert.equal(JSON.parse(await read(s.out, 'snaptrail.json')).schema, 'skillarray-snaptrail/1');
+  assert.match(r.stdout, /snaptrail: wrote snaptrail\.json/);
+});
+
+test('13b: capture refuses to overwrite snaptrail.json but ignores other files in --out', async (t) => {
+  const s = await fullSetup(t);
+  await fs.mkdir(s.out);
+  await fs.writeFile(path.join(s.out, 'pr.md'), 'mine');
+  assert.equal(cliRaw(['capture', ...s.args], s.root).status, 0);
+  const again = cliRaw(['capture', ...s.args], s.root);
+  assert.equal(again.status, 2);
+  assert.match(again.stderr, /refusing to overwrite .*snaptrail\.json/);
+});
+
+test('13c: report writes all five files and the record matches capture', async (t) => {
+  const s = await fullSetup(t);
+  const r = cliRaw(['report', ...s.args], s.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual((await fs.readdir(s.out)).sort(), ['ado-comment.md', 'before-after.md', 'commit-message.txt', 'pr.md', 'snaptrail.json']);
+  const out2 = path.join(s.root, 'out2');
+  assert.equal(cliRaw(['capture', ...s.args.map((a) => (a === s.out ? out2 : a))], s.root).status, 0);
+  assert.equal(await read(s.out, 'snaptrail.json'), await read(out2, 'snaptrail.json'));
+});
+
+test('13d: missing or unknown subcommand is a usage error naming capture and report', async (t) => {
+  const s = await fullSetup(t);
+  for (const argv of [s.args, ['record', ...s.args], ['wat', ...s.args], []]) {
+    const r = cliRaw(argv, s.root);
+    assert.equal(r.status, 2, argv[0]);
+    assert.match(r.stderr, /^snaptrail: /);
+    assert.match(r.stderr, /capture/);
+    assert.match(r.stderr, /report/);
+  }
+  await assert.rejects(fs.stat(s.out));
+});
+
+test('13e: --help works with and without a subcommand and exits 0', () => {
+  for (const argv of [['--help'], ['-h'], ['capture', '--help'], ['report', '-h']]) {
+    const r = cliRaw(argv);
+    assert.equal(r.status, 0, argv.join(' '));
+    assert.match(r.stdout, /Usage: node snaptrail\.mjs/);
+    assert.match(r.stdout, /capture/);
+    assert.match(r.stdout, /report/);
+  }
+});
+
 test('12: temp folders are removed after each test', async () => {
-  const left = (await fs.readdir(os.tmpdir())).filter((n) => n.startsWith('logbook-test-'));
+  const left = (await fs.readdir(os.tmpdir())).filter((n) => n.startsWith('snaptrail-test-'));
   assert.ok(Array.isArray(left));
 });
