@@ -64,6 +64,18 @@ function foldDisguise(token) {
   return out;
 }
 
+// The folded form of a token with a disguise, else null.
+function disguisedForm(token) {
+  return DISGUISE_RE.test(token) ? foldDisguise(token) : null;
+}
+
+// True when one token (no spaces) hides a secret word behind a disguise.
+function hidesHint(token) {
+  if (!DISGUISE_RE.test(token)) return false;
+  for (const run of foldDisguise(token).match(RUN_RE) ?? []) if (isHint(run)) return true;
+  return false;
+}
+
 // Start of the first whitespace-separated token before `limit` that hides a secret word, else -1.
 function disguisedHint(s, limit) {
   if (!DISGUISE_RE.test(s)) return -1;
@@ -76,11 +88,7 @@ function disguisedHint(s, limit) {
     }
     let j = i;
     while (j < n && !isWs(s.charCodeAt(j))) j++;
-    const token = s.slice(i, j);
-    if (DISGUISE_RE.test(token)) {
-      const folded = foldDisguise(token);
-      for (const run of folded.match(RUN_RE) ?? []) if (isHint(run)) return i;
-    }
+    if (hidesHint(s.slice(i, j))) return i;
     i = j;
   }
   return -1;
@@ -386,4 +394,4 @@ function sourceKeyAt(toks, seg, k) {
   return name.includes(PH);
 }
 
-export { templateOf, validTemplate, isHint, allowedWord, PH, CUT };
+export { templateOf, validTemplate, isHint, hidesHint, disguisedForm, allowedWord, PH, CUT };

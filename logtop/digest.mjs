@@ -14,7 +14,7 @@ import { correlate, CorrelateError } from './correlate.mjs';
 import { parseStructured, MAX_JSON_CHARS, PRI_LEVELS, isoOf, zoneOk } from './formats.mjs';
 import { newBuckets, addToBuckets, removeFromBuckets, noteLineBucket, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
 import { extractIds } from './ids.mjs';
-import { templateOf, validTemplate, isHint, PH } from './template.mjs';
+import { templateOf, validTemplate, isHint, hidesHint, disguisedForm, PH } from './template.mjs';
 
 const SCHEMA = 'logtop-digest/2';
 const MAX_SEVERITY = Math.max(...Object.values(SEVERITY));
@@ -569,12 +569,18 @@ function endsWithSecretKey(line) {
   if (i < 0) return false;
   if (line[i] !== '=' && line[i] !== ':' && line[i] !== '>') {
     const word = /[A-Za-z]{4,9}$/.exec(line.slice(Math.max(0, i - 8), i + 1));
-    return word !== null && DANGLING_SCHEMES.has(word[0].toLowerCase());
+    if (word !== null && DANGLING_SCHEMES.has(word[0].toLowerCase())) return true;
+    const last = /\S{4,40}$/.exec(line.slice(Math.max(0, i - 39), i + 1));
+    return last !== null && DANGLING_SCHEMES.has(disguisedForm(last[0]));
   }
   while (i >= 0 && '=:> \t"\''.includes(line[i])) i--;
   const end = i + 1;
   while (i >= 0 && end - i <= 80 && KEY_CHAR_RE.test(line[i])) i--;
-  return end - i > 1 && isHint(line.slice(i + 1, end));
+  if (end - i > 1 && isHint(line.slice(i + 1, end))) return true;
+  // a disguised key (pаssword, password, &#115;) is read as its whole token
+  let k = end;
+  while (k > 0 && end - k < 80 && !/[\s"'=:>]/.test(line[k - 1])) k--;
+  return k < end && hidesHint(line.slice(k, end));
 }
 
 // Id values never leave the parser: each distinct value becomes a run-local number.
