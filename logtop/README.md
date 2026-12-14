@@ -248,9 +248,10 @@ stdout, error messages) is built only from:
   (`key=value`, `key = value`, `key: value`) becomes one `<*>` up to the end of its field: the next `name=` pair, a
   `;` or `|`, a closing bracket the value did not open, or the end of the line (`customer: open table` gives
   `customer: <*>`; `Error: disk full` gives `Error: <*>`). A logger or source name before the message is not a key:
-  a dotted name or process number (`c.e.OrderService : order failed`, `123#0: connect() failed`, `app.db: disk full`,
-  `java.io.IOException: disk full`), or any name after a bracketed tag (`[main] Main: disk full`), with at most 6
-  bracketed or letter-free tokens before it; the message after it is templated word by word. The first secret-like word (`password`, `passwd`,
+  a dotted name, process number or dunder name (`c.e.OrderService : order failed`, `123#0: connect() failed`,
+  `app.db: disk full`, `java.io.IOException: disk full`, `[main] __main__: disk full`), with at most 6 bracketed or
+  letter-free tokens before it; the message after it is templated word by word. A plain word after a bracketed tag
+  is still a key (`[main] user: admin login failed` gives `[main] user: <*>`). The first secret-like word (`password`, `passwd`,
   `secret`, `token`, `cookie`, `session`, `auth`, `key`, `bearer`, `credential`, `signature` and the same words in
   13 other languages, also inside identifiers such as `dbPassword1` or `X-Api-Key`, and also when a token hides it
   with look-alike Cyrillic or Greek letters, fullwidth or accented forms, zero-width characters or `\uXXXX`, `&#NN;`,
@@ -299,7 +300,8 @@ Limits:
   and stays (`reason=open table status=x` gives `reason=<*> status=<*>`).
 - Over-redaction is accepted: different messages that differ only in non-list words, in values after a key, or
   only after a secret word, become one signature (`token: refreshed` and `token: revoked` are both
-  `token <redacted>`; `KeyError: x` and `ValueError: y` are both `<*>: <*>`). Exception class names, program names
+  `token <redacted>`; `KeyError: x` and `ValueError: y` are both `<*>: <*>`; a logger named by one plain word,
+  `[main] Main: disk full`, is read as a key and gives `[main] Main: <*>`). Exception class names, program names
   and dotted identifiers are always `<*>`. Non-English text keeps almost nothing. HTTP status codes and other numbers
   are `<*>`.
 - There is no opt-in mode with samples. To see the lines, open the log itself.

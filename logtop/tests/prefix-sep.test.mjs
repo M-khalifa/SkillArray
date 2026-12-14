@@ -1,4 +1,4 @@
-// A logger or source name before the message (`c.e.Svc : msg`, `123#0: msg`, `[main] Main: msg`) keeps the message
+// A logger or source name before the message (`c.e.Svc : msg`, `123#0: msg`, `[main] __main__: msg`) keeps the message
 // words under the word grammar; a real key: value pair still drops its value.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,16 +29,20 @@ test('nginx error lines keep distinct signatures', async () => {
 
 test('python logging and Logger: msg lines keep distinct signatures', async () => {
   const d = await digestOfText([
-    '2025-03-10 10:00:00,000 ERROR [main] Main: upstream timeout',
-    '2025-03-10 10:00:01,000 ERROR [main] Main: disk full',
+    '2025-03-10 10:00:00,000 ERROR [main] __main__: upstream timeout',
+    '2025-03-10 10:00:01,000 ERROR [main] __main__: disk full',
     '2025-03-10 10:00:02,000 ERROR app.db: connection refused',
     '2025-03-10 10:00:03,000 ERROR app.db: connection timeout',
     'ERROR:root:cache miss',
     'ERROR:root:disk full',
   ].join('\n'));
   assert.equal(d.signatures.length, 6, messages(d).join(' / '));
-  assert.ok(messages(d).includes('[main] Main: upstream timeout'), messages(d).join(' / '));
+  assert.ok(messages(d).includes('[main] <*>: upstream timeout'), messages(d).join(' / '));
   assert.ok(messages(d).includes('<*>: connection refused'), messages(d).join(' / '));
+});
+
+test('a plain word after a bracketed tag is a key, not a logger name', () => {
+  assert.equal(t('[main] Main: disk full'), '[main] Main: <*>');
 });
 
 test('a real key: value pair still drops its value', () => {
@@ -59,7 +63,8 @@ test('a secret key after a logger prefix is still cut', () => {
 
 test('the output gate keeps a key followed by words only at the start of a part', () => {
   assert.equal(validTemplate('[main] <*> : order failed'), true);
-  assert.equal(validTemplate('[main] Main: disk full'), true);
+  assert.equal(validTemplate('[main] <*>: disk full'), true);
+  assert.equal(validTemplate('[main] Main: disk full'), false);
   assert.equal(validTemplate('<*>: disk full :: <*>: order failed'), true);
   assert.equal(validTemplate('customer: open table'), false);
   assert.equal(validTemplate('Main: open table'), false);

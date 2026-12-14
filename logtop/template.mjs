@@ -184,17 +184,16 @@ function headerChunk(chunk) {
   return BRACKETED_RE.test(chunk) || !/[A-Za-z]/.test(chunk);
 }
 
-// A dotted name (`c.e.Svc`, `app.db`), a process number (`123`, `123#0`), or a word after a bracketed tag
-// (`[main] Main:`). A word, snake_case or camelCase key alone (`customer:`, `user_name:`) is a real key.
-const SOURCE_RE = /^(?:[\p{L}\p{N}_$-]+(?:\.[\p{L}\p{N}_$-]+)+|\d+(?:#\d+)?)$/u;
+// A dotted name (`c.e.Svc`, `app.db`), a process number (`123`, `123#0`) or a dunder name (`__main__`). A word,
+// snake_case or camelCase key (`customer:`, `user_name:`) is a real key, also after a bracketed tag (`[main] user:`).
+const SOURCE_RE = /^(?:[\p{L}\p{N}_$-]+(?:\.[\p{L}\p{N}_$-]+)+|\d+(?:#\d+)?|__[\p{L}\p{N}_]+__)$/u;
 
-function sourceName(name, bracket) {
+function sourceName(name) {
   let a = 0;
   let b = name.length;
   while (a < b && EDGE.has(name[a])) a++;
   while (b > a && EDGE.has(name[b - 1])) b--;
-  const core = name.slice(a, b);
-  return SOURCE_RE.test(core) || (bracket && /^[\p{L}\p{N}_$]+$/u.test(core));
+  return SOURCE_RE.test(name.slice(a, b));
 }
 
 // Returns { text, cut, variable }: cut = a secret-like key ended the template, variable = some token was replaced.
@@ -251,7 +250,6 @@ function templateOf(input) {
   // before a lone ` : `.
   let hdr = true;
   let hdrN = 0;
-  let bracket = false;
   let cand = false;
   let i = 0;
   while (i < n) {
@@ -278,7 +276,7 @@ function templateOf(input) {
     let b = chunk.length;
     if (eq < 0 && chunk.endsWith(':')) {
       while (b > 0 && chunk[b - 1] === ':') b--;
-      prefix = b === 0 ? cand : hdr && hdrN < MAX_HEADER && sourceName(chunk.slice(0, b), bracket);
+      prefix = b === 0 ? cand : hdr && hdrN < MAX_HEADER && sourceName(chunk.slice(0, b));
     }
     // a logger or source name and its separator: the message after it is templated word by word
     if (prefix) {
@@ -311,11 +309,9 @@ function templateOf(input) {
       if (k.variable) variable = true;
       push(k.t, sp);
       i = j;
-      cand = hdr && hdrN < MAX_HEADER && sourceName(chunk, bracket);
-      if (hdr && headerChunk(chunk)) {
-        hdrN++;
-        if (BRACKETED_RE.test(chunk)) bracket = true;
-      } else hdr = false;
+      cand = hdr && hdrN < MAX_HEADER && sourceName(chunk);
+      if (hdr && headerChunk(chunk)) hdrN++;
+      else hdr = false;
     }
     // a dropped value can end right before the next key, after the spaces between them
     sp = i > 0 && i < n && isWs(head.charCodeAt(i - 1));
@@ -371,8 +367,8 @@ function validTemplate(s) {
   return true;
 }
 
-// The key at k is a logger or source name (`<*>:`, `<*> :`, `[main] Main:`): at most MAX_HEADER header tokens (a
-// bracketed tag or no letters) precede it in its part.
+// The key at k is a logger or source name (`<*>:`, `<*> :`; a list word is never one): at most MAX_HEADER header
+// tokens (a bracketed tag or no letters) precede it in its part.
 function sourceKeyAt(toks, seg, k) {
   let key = k;
   let name = toks[k].replace(/:+$/, '');
@@ -382,14 +378,12 @@ function sourceKeyAt(toks, seg, k) {
     name = toks[key];
   }
   if (key - seg > MAX_HEADER) return false;
-  let bracket = false;
   for (let q = seg; q < key; q++) {
     const h = toks[q];
     if (h.endsWith(':') || h.includes('=')) return false;
-    if (BRACKETED_RE.test(h)) bracket = true;
-    else if (/[A-Za-z]/.test(h.split(PH).join(''))) return false;
+    if (!BRACKETED_RE.test(h) && /[A-Za-z]/.test(h.split(PH).join(''))) return false;
   }
-  return name.includes(PH) || bracket;
+  return name.includes(PH);
 }
 
 export { templateOf, validTemplate, isHint, allowedWord, PH, CUT };
