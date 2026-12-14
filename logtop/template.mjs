@@ -40,6 +40,52 @@ function isHint(run) {
   return false;
 }
 
+// Disguised secret words: look-alike letters, fullwidth or styled forms (NFKD), accents, zero-width and other format
+// characters, and \uXXXX, \u{X}, \xXX, &#N;, &#xX; and %XX escapes. Only a token with one of these is normalised.
+const DISGUISE_RE = /[^\x00-\x7f]|\\[ux]|&#|%[0-9a-fA-F]{2}/;
+const ESCAPE_RE = /\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})|&#[xX]([0-9a-fA-F]{1,6});?|&#(\d{1,7});?|%([0-9a-fA-F]{2})/g;
+const MARK_RE = /[\p{Cf}\p{Mn}\p{Me}]/gu;
+const CONFUSABLE = new Map(Object.entries({
+  а: 'a', в: 'b', е: 'e', ё: 'e', к: 'k', м: 'm', н: 'h', о: 'o', р: 'p', с: 'c', т: 't', у: 'y', х: 'x', ѕ: 's', і: 'i',
+  ї: 'i', ј: 'j', ԁ: 'd', ԛ: 'q', ԝ: 'w', һ: 'h', ӏ: 'l', ɡ: 'g', ı: 'i', ȷ: 'j',
+  α: 'a', β: 'b', ε: 'e', η: 'n', ι: 'i', κ: 'k', ν: 'v', ο: 'o', ρ: 'p', τ: 't', υ: 'u', χ: 'x', γ: 'y', ω: 'w',
+}));
+
+function unescapeCode(m, braced, u4, x2, hex, dec, pct) {
+  const code = parseInt(braced ?? u4 ?? x2 ?? hex ?? pct ?? dec, dec !== undefined ? 10 : 16);
+  return code <= 0x10ffff ? String.fromCodePoint(code) : m;
+}
+
+function foldDisguise(token) {
+  let out = '';
+  for (const ch of token.replace(ESCAPE_RE, unescapeCode).normalize('NFKD').replace(MARK_RE, '').toLowerCase()) {
+    out += CONFUSABLE.get(ch) ?? ch;
+  }
+  return out;
+}
+
+// Start of the first whitespace-separated token before `limit` that hides a secret word, else -1.
+function disguisedHint(s, limit) {
+  if (!DISGUISE_RE.test(s)) return -1;
+  const n = s.length;
+  let i = 0;
+  while (i < limit) {
+    if (isWs(s.charCodeAt(i))) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < n && !isWs(s.charCodeAt(j))) j++;
+    const token = s.slice(i, j);
+    if (DISGUISE_RE.test(token)) {
+      const folded = foldDisguise(token);
+      for (const run of folded.match(RUN_RE) ?? []) if (isHint(run)) return i;
+    }
+    i = j;
+  }
+  return -1;
+}
+
 function known(w) {
   if (NOT_WORDS.has(w)) return false;
   if (WORDS.has(w)) return true;
@@ -166,6 +212,11 @@ function templateOf(input) {
         break;
       }
     }
+  }
+  const hidden = disguisedHint(s, cut < 0 ? s.length : cut);
+  if (hidden >= 0) {
+    cut = hidden;
+    hintRun = '';
   }
   // A hint inside a joined token (`table-token`, `dbPassword1`): the part before the hint becomes one <*>.
   let joined = false;

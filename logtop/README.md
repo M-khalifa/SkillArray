@@ -252,7 +252,9 @@ stdout, error messages) is built only from:
   `java.io.IOException: disk full`), or any name after a bracketed tag (`[main] Main: disk full`), with at most 6
   bracketed or letter-free tokens before it; the message after it is templated word by word. The first secret-like word (`password`, `passwd`,
   `secret`, `token`, `cookie`, `session`, `auth`, `key`, `bearer`, `credential`, `signature` and the same words in
-  13 other languages, also inside identifiers such as `dbPassword1` or `X-Api-Key`) ends the template: the word is
+  13 other languages, also inside identifiers such as `dbPassword1` or `X-Api-Key`, and also when a token hides it
+  with look-alike Cyrillic or Greek letters, fullwidth or accented forms, zero-width characters or `\uXXXX`, `&#NN;`,
+  `%XX` escapes: the whole token becomes `<*>`) ends the template: the word is
   kept when it is a list word (else `<*>`; inside a joined token the part before it becomes `<*>`:
   `table-token` gives `<*> token`) and the rest of the line becomes `<redacted>`. Example:
   `login failed for bob password=hunter2 retry` gives `login failed for <*> password <redacted>`.
