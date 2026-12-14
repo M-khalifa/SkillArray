@@ -73,7 +73,7 @@ Usage:
 
 phase1 --start builds both Phase 1 briefs, starts every CLI seat detached and prints the brief of
 each native seat. With --forecast it first prints a token forecast from earlier runs of this repository and models under --runs-root
-(default: the folder holding the run folder); --max-tokens <n> (which turns the forecast on) refuses to start when the forecast is above n or cannot be made. --wait waits for every seat, publishes file-channel seat output, checks that a
+(default: the folder holding the run folder); --runs-root alone also turns it on; --max-tokens <n> (which turns the forecast on) refuses to start when the forecast is above n or cannot be made. --wait waits for every seat, publishes file-channel seat output, checks that a
 pair-review's seats are distinct, and runs blind-relabel validate.
 phase2 --start runs exchange prepare and resumes every CLI seat on its Phase 1 session.
 --wait waits, then runs exchange finish. Mode none (pair-review) skips Phase 2.

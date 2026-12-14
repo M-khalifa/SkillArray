@@ -5562,7 +5562,7 @@ test('phase1 --start prints the forecast, writes estimate.json and keeps it out 
   assert.equal(await fs.access(path.join(s.run, 'manifest.json')).then(() => true, () => false), false);
 });
 
-test('phase1 --start without --forecast prints no forecast line, writes no estimate.json and reads no history', async (t) => {
+test('phase1 --start without --forecast prints no forecast line, and writes no estimate.json', async (t) => {
   const s = await setup(t);
   await addHistoryRun(s);
   const r = await s.rr('phase1', '--run-dir', s.run, '--start');
@@ -5597,7 +5597,7 @@ test('phase1 --start over the cap refuses and starts no seat', async (t) => {
   assert.equal(await fs.access(path.join(s.run, 'phase1', 'seat-A', 'result.json')).then(() => true, () => false), false);
 });
 
-test('phase1 --start with --max-tokens and no history refuses; without it the forecast is none', async (t) => {
+test('phase1 --start with --max-tokens and no history refuses; with --forecast alone the forecast is none', async (t) => {
   const s = await setup(t);
   const refused = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-tokens', '5000');
   assert.equal(refused.code, 1);
