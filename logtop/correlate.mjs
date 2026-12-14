@@ -230,6 +230,12 @@ function correlate(signatures, { repo, since = null } = {}) {
   if (since !== null && since !== undefined) sinceMs = resolveSince(repo, since);
   else if (firsts.length) sinceMs = Math.min(...firsts) - 7 * DAY_MS;
   if (lasts.length) untilMs = Math.max(...lasts);
+  // a log time past now plus a day (a wrong clock) ends the window there: git reads a year past 2099 as no date
+  const untilCap = Date.now() + DAY_MS;
+  if (untilMs !== null && untilMs > untilCap) {
+    untilMs = untilCap;
+    if (sinceMs !== null && (since === null || since === undefined)) sinceMs = Math.min(sinceMs, untilMs - 7 * DAY_MS);
+  }
   if (sinceMs === null && untilMs === null) {
     note = `no timestamps in the logs and no --since: using the latest ${NO_TIME_COMMIT_CAP} commits`;
   }

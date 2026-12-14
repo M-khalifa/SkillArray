@@ -63,7 +63,8 @@ The schema is `logtop-digest/2`: samples, frames, file names, id lists and commi
   (candidates, `range_seconds`, `observed_seconds`, `baseline_seconds`, `min_baseline_seconds`), `periodic-activity`
   (`schedule` `P1`/`P2`, `windows`, `period_seconds`; one warning per schedule), `long-error-period` (`windows`, `window_seconds`,
   `observed_seconds`), `range-sparse` (`range_seconds`, `covered_seconds`), `baseline-incomplete`, `error-token-unclassified`
-  (`count`), `templates-without-words` (`records`, `of_records`: over half of 10+ records have a template with no list word).
+  (`count`), `templates-without-words` (`records`, `of_records`: over half of 10+ records have a template with no list word),
+  `future-time` (`signatures`: last seen more than a day after the time of the run).
 - `totals`, `options` (`max_signatures`, `time_budget_seconds`).
 - `truncation`: `max_signatures`, `dropped_signatures` (lower bound when the tracker is full), `dropped_occurrences`.
 - With `--baseline`: `baseline` (`new`, `rising`, `falling`, `resolved[]` with key, level, template and count,
@@ -221,7 +222,9 @@ kept, listed in time order.
 ## Correlation rules
 
 Window: `--since` (an ISO time or a commit) or 7 days before the earliest
-first_seen, up to the latest last_seen. Git filters on committer time. Order:
+first_seen, up to the latest last_seen. A last_seen more than a day after now (a wrong clock) ends the window a day
+after now (the start moves to 7 days before that if it was later) and adds a `future-time` warning. Git filters on
+committer time. Order:
 
 1. `file-in-stack`: the commit touched a file from the stack frames (path suffix match;
    a bare name that matches several files in one commit is `file-in-stack-weak`).

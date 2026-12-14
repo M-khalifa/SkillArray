@@ -1326,7 +1326,7 @@ function buildViews(signatures, withBaseline) {
 const ISO_OUT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const GENERATED_RE = /^(?:S\d{3,7}|B\d{1,2}|L\d{1,6}|P\d|HOST-[0-9a-f]{6}|[0-9a-f]{12}|[0-9a-f]{40}|[0-9a-f]{64})$/;
 const RANK_REASON_RE = /^severity (?:FATAL|CRITICAL|ERROR|WARN); (?:no host data|\d+ hosts? hit); [a-z ,()-]+; count \d+; first seen (?:unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
-const CODES = new Set(("FATAL CRITICAL ERROR WARN baseline anomaly intermittent unclassified new spike escalating blast-radius severe-short burst new-in-schedule id-list-large line-truncated unknown-zone low-parsed-share file-skipped time-budget invalid-date syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled templates-without-words rate spike-in-schedule").split(' '));
+const CODES = new Set(("FATAL CRITICAL ERROR WARN baseline anomaly intermittent unclassified new spike escalating blast-radius severe-short burst new-in-schedule id-list-large line-truncated unknown-zone low-parsed-share file-skipped time-budget invalid-date syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled templates-without-words rate spike-in-schedule future-time").split(' '));
 const KEY_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,60}$/;
 const FIXED_TEXT = new Set([SCHEMA, 'time zone shift (whole hours)', 'clock skew or pipeline delay', 'no time range',
   'no timestamps in the logs and no since: the latest commits were used']);
@@ -1402,6 +1402,9 @@ function finalizeDigest(raw, correlation = null) {
     return out;
   });
   const warnings = [...idWarnings];
+  const futureCap = Date.now() + 86400000;
+  const future = raw.signatures.filter((s) => typeof s.last_seen_ms === 'number' && s.last_seen_ms > futureCap).length;
+  if (future) warnings.push({ type: 'future-time', signatures: future });
   const logs = raw.logs.map((l) => {
     const log = l.label;
     if (l.truncated_lines) warnings.push({ type: 'line-truncated', log, count: l.truncated_lines, max_chars: MAX_RAW_LINE_CHARS });
@@ -1529,6 +1532,7 @@ function describeWarning(w) {
     case 'bucket-coarsened': return `time buckets widened to ${w.bucket_seconds} s`;
     case 'templates-without-words': return `${w.records} of ${w.of_records} records have a template with no readable word; different errors may share one signature`;
     case 'baseline-incomplete': return 'the baseline hit the signature cap; new may be wrong';
+    case 'future-time': return `${w.signatures} signatures were last seen more than a day after now (a wrong clock?); the git window ends a day after now`;
     default: return Object.entries(w).filter(([k]) => k !== 'type').map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
   }
 }
