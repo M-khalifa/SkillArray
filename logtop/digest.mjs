@@ -11,7 +11,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { correlate, CorrelateError } from './correlate.mjs';
-import { parseStructured, MAX_JSON_CHARS, PRI_LEVELS } from './formats.mjs';
+import { parseStructured, MAX_JSON_CHARS, PRI_LEVELS, isoOf } from './formats.mjs';
 import { newBuckets, addToBuckets, removeFromBuckets, noteLineBucket, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
 import { extractIds } from './ids.mjs';
 import { templateOf, validTemplate, isHint, PH } from './template.mjs';
@@ -1014,6 +1014,7 @@ async function scanFile(state, file, year, size) {
         fileStat.cov.structured += 1;
         fileStat.parsed_lines += 1;
         const stHost = hostAlias(state, st.host);
+        if (st.badTime) fileStat.invalid_dates += 1;
         if (st.ts !== null) noteLine(state, st.ts, stHost);
         trackIds(state, fileStat, line, st.ts);
         if (st.level) commitStructured(state, st, rawLine, file, fileStat, stHost);
@@ -1283,7 +1284,7 @@ async function scanLogs(files, options = {}) {
 // ---------- output ----------
 
 function isoOrNull(ms) {
-  return typeof ms === 'number' ? new Date(ms).toISOString() : null;
+  return isoOf(ms);
 }
 
 function baselineStatus(sig, raw) {

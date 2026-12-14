@@ -27,11 +27,24 @@ function levelFromValue(v) {
   return LEVEL_NAMES[v.trim().toLowerCase()] ?? null;
 }
 
+// Epoch times outside 1970-01-01 .. 9999-12-31 (the years an ISO line can carry) are not times.
+const MAX_TS_MS = Date.UTC(10000, 0, 1);
+
+function validMs(ms) {
+  return typeof ms === 'number' && ms >= 0 && ms < MAX_TS_MS;
+}
+
+// ISO text of a time the Date range can hold, else null.
+function isoOf(ms) {
+  return typeof ms === 'number' && Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : null;
+}
+
+// Epoch ms, null (no time) or NaN (a number out of range: an invalid date).
 function tsFromValue(v, parseIso) {
   if (typeof v === 'number' || (typeof v === 'string' && /^\d{9,16}(?:\.\d+)?$/.test(v))) {
     const n = Number(v);
-    if (n >= 1e14) return Math.round(n / 1000);
-    return Math.round(n >= 1e11 ? n : n * 1000);
+    const ms = Math.round(n >= 1e14 ? n / 1000 : n >= 1e11 ? n : n * 1000);
+    return validMs(ms) ? ms : NaN;
   }
   if (typeof v !== 'string') return null;
   const t = parseIso(v.trim());
@@ -67,7 +80,9 @@ function fromMap(map, line, deps, kind) {
   const level = levelFromValue(rawLevel);
   const rawTs = firstOf(map, TS_KEYS);
   let ts = rawTs === undefined ? null : tsFromValue(rawTs, deps.parseIso);
-  if (ts === null && kind === 'logfmt') {
+  const badTime = Number.isNaN(ts);
+  if (badTime) ts = null;
+  if (ts === null && !badTime && kind === 'logfmt') {
     const lead = deps.parseIso(line.slice(0, 64));
     if (lead) ts = lead.ms;
   }
@@ -78,7 +93,7 @@ function fromMap(map, line, deps, kind) {
   const hostRaw = firstOf(map, HOST_KEYS);
   const stackRaw = firstOf(map, STACK_KEYS) ?? (rawMsg && typeof rawMsg === 'object' ? rawMsg : undefined);
   return {
-    ts, level, message: (msg ?? '').replace(/\s+/g, ' ').trim(), kind,
+    ts, badTime, level, message: (msg ?? '').replace(/\s+/g, ' ').trim(), kind,
     host: typeof hostRaw === 'string' && hostRaw ? hostRaw : null,
     stack: stackRaw === undefined ? null : stackLines(stackRaw),
   };
@@ -95,7 +110,9 @@ function parseCutJson(line, deps) {
   if (!lv) return null;
   const level = levelFromValue(lv[1] ?? lv[2]);
   const t = CUT_TS_RE.exec(head);
-  const ts = t ? tsFromValue(t[1] ?? t[2], deps.parseIso) : null;
+  let ts = t ? tsFromValue(t[1] ?? t[2], deps.parseIso) : null;
+  const badTime = Number.isNaN(ts);
+  if (badTime) ts = null;
   const msg = CUT_MSG_RE.exec(head);
   if (!msg && ts === null) return null;
   let message = msg ? msg[1] : '';
@@ -104,7 +121,7 @@ function parseCutJson(line, deps) {
   } catch {
     // keep the raw escaped text
   }
-  return { ts, level, message: message.replace(/\s+/g, ' ').trim(), host: null, stack: null, kind: 'json-cut' };
+  return { ts, badTime, level, message: message.replace(/\s+/g, ' ').trim(), host: null, stack: null, kind: 'json-cut' };
 }
 
 function parseJson(line, deps) {
@@ -191,4 +208,4 @@ function parseStructured(line, deps) {
   return null;
 }
 
-export { parseStructured, MAX_JSON_CHARS, PRI_LEVELS };
+export { parseStructured, MAX_JSON_CHARS, PRI_LEVELS, validMs, isoOf };

@@ -3,6 +3,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { validMs, isoOf } from './formats.mjs';
 
 class CorrelateError extends Error {}
 
@@ -31,7 +32,7 @@ function assertGitRepo(repo) {
 }
 
 function toIso(ms) {
-  return new Date(ms).toISOString();
+  return isoOf(ms);
 }
 
 const FULL_ISO_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/;
@@ -59,7 +60,7 @@ function resolveSince(repo, since) {
   }
   const res = runGit(repo, ['log', '-1', '--format=%ct', since, '--']);
   const secs = Number(res.stdout.trim());
-  if (res.status !== 0 || !Number.isFinite(secs) || res.stdout.trim() === '') {
+  if (res.status !== 0 || !validMs(secs * 1000) || res.stdout.trim() === '') {
     throw new CorrelateError('--since is neither an ISO time nor a commit in the --repo folder');
   }
   return secs * 1000;
@@ -73,7 +74,7 @@ function parseCommits(stdout, marker) {
     const header = nl === -1 ? chunk : chunk.slice(0, nl);
     const rest = nl === -1 ? '' : chunk.slice(nl + 1);
     const [sha, at, ct, ...subject] = header.split(FIELD);
-    if (!sha || !/^[0-9a-f]{7,64}$/.test(sha)) continue;
+    if (!sha || !/^[0-9a-f]{7,64}$/.test(sha) || !validMs(Number(at) * 1000) || !validMs(Number(ct) * 1000)) continue;
     const files = rest.split('\n').map((s) => s.trim()).filter(Boolean);
     commits.push({
       sha,

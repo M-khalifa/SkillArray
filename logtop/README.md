@@ -113,7 +113,7 @@ RFC 1123 (`Sun, 01 Mar 2026 10:00:23 GMT`), klog (`E0301 10:00:15.123456`, year 
 level words in any letter case right after the timestamp (zap `\terror\t`), Serilog `[ERR]`/`[WRN]`/`[FTL]`, `level=`/`severity=` after a timestamp,
 and .NET console `fail:`/`crit:` at the start of a line (no time); RFC 5424 syslog (level from the
 PRI value or a level word, host from the header); JSON lines (time, level, message, host
-and stack under the usual key names; numeric pino/bunyan levels; epoch seconds or ms;
+and stack under the usual key names; numeric pino/bunyan levels; epoch seconds or ms (outside 1970 to 9999: no timestamp, counted in `invalid-date`);
 lines up to 32k characters; a longer or broken JSON line still gives its level, time and message when they appear in its first 4k characters); `key=value` lines with a `level=` word and `msg=`;
 Apache/Nginx access lines (5xx = ERROR, message `HTTP 500 GET /path`, query dropped, 4xx ignored).
 Lines end with LF, CRLF (also CR CR LF, one line end) or a lone CR. `.gz` is unpacked by its magic bytes; UTF-8 BOM and UTF-16 with BOM are read.

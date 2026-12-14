@@ -1,4 +1,5 @@
 // Post-scan analysis: time buckets, signature classes, ranking. Pure functions over scan state.
+import { isoOf } from './formats.mjs';
 
 const SEVERITY = { FATAL: 0, CRITICAL: 1, ERROR: 2, WARN: 3 };
 const BUCKET_MS = 60000;
@@ -405,7 +406,8 @@ function range(scan) {
 
 function rankReason(sig, totalHosts) {
   const hosts = totalHosts === 0 ? 'no host data' : `${sig.hosts_hit} host${sig.hosts_hit === 1 ? '' : 's'} hit`;
-  const first = sig.first_seen_ms === null ? 'first seen unknown' : `first seen ${new Date(sig.first_seen_ms).toISOString()}`;
+  const at = isoOf(sig.first_seen_ms);
+  const first = at === null ? 'first seen unknown' : `first seen ${at}`;
   return [`severity ${sig.level}`, hosts, classLabel(sig), `count ${sig.count}`, first].join('; ');
 }
 
@@ -421,7 +423,7 @@ function affectedIds(sig, bursts, knownIds) {
     if (!windows.some(([a, b]) => ts >= a && ts <= b)) continue;
     for (const id of ids) seen.add(id);
   }
-  const iso = (ms) => new Date(ms).toISOString();
+  const iso = isoOf;
   const total = seen.size;
   return {
     windows: windows.map(([a, b]) => ({ start: iso(a), end: iso(b) })),
@@ -459,7 +461,7 @@ function analyzeSignatures(sigs, scan) {
     s.rank_reason = rankReason(s, ctx.totalHosts);
   });
   for (const s of sigs) s.affected_ids = affectedIds(s, windows, scan.idIndex.size);
-  const iso = (ms) => new Date(ms).toISOString();
+  const iso = isoOf;
   const bursts = windows.map((w) => {
     const list = (pick) => w.perSig.filter(pick).sort((x, y) => y.during - x.during || y.before - x.before || x.sig.rank - y.sig.rank).slice(0, MAX_BURST_LIST);
     const ref = (x) => ({ id: x.sig.id, before: x.before, during: x.during });
@@ -490,7 +492,7 @@ function quietHosts(scan) {
     .filter(([, h]) => h.lines >= QUIET_MIN_LINES && end - h.last >= gap)
     .sort((a, b) => b[1].lines - a[1].lines)
     .slice(0, MAX_QUIET_HOSTS)
-    .map(([host, h]) => ({ host, last_seen: new Date(h.last).toISOString(), lines: h.lines }));
+    .map(([host, h]) => ({ host, last_seen: isoOf(h.last), lines: h.lines }));
 }
 
 // Compares first-seen times of ids that appear in more than one log file.
