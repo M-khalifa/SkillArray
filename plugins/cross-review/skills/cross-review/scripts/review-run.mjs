@@ -958,12 +958,13 @@ async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nati
     const nativePeer = otherRole ? `seat ${otherRole}` : null;
     if (isCli(actor)) {
       const prior = await recheckGone(resultFile(desc, phase, role), await readResult(desc, phase, role));
+      if (!prior) await holdIfUnreadable(desc, role, phase);
       const alt = phase === 'phase2' ? withoutSeat(desc, role) : '';
       rateLimitGate(`seat ${role}`, role, prior, args, again, alt);
       const brief = path.join(dispatchDir(desc, phase, role), phase === 'phase1' ? 'brief.txt' : 'delta-brief.txt');
       // No result.json and no dispatcher record: an earlier --start stopped before it started this seat, and a second
       // phase2 --start cannot help (exchange prepare refuses to run twice), so the seat is started here from its brief.
-      // Only an absent result.json: one that exists but cannot be read yet belongs to a seat that is running.
+      // Only an absent result.json: one that exists but cannot be read was held above.
       let neverStarted = false;
       if (!prior && !(await exists(resultFile(desc, phase, role)))) {
         const shared = briefOf(desc, role)[0];
@@ -1095,12 +1096,17 @@ async function alreadyStarted(desc, role, phase) {
   const file = resultFile(desc, phase, role);
   const record = await readRecordAt(file);
   if (record) return `result.json says ${record.status}`;
-  // A result.json that exists but cannot be read may belong to a call that ran: it is held, never dispatched over.
+  await holdIfUnreadable(desc, role, phase);
+  return null;
+}
+
+// A result.json that exists but cannot be read may belong to a call that ran: it is held, never dispatched over.
+async function holdIfUnreadable(desc, role, phase) {
+  const file = resultFile(desc, phase, role);
   if (await exists(file)) {
     throw Object.assign(new StepError(`seat ${role}`, `seat ${role}'s ${file} exists but cannot be read, so whether its CLI ran is unknown and it is not dispatched`),
       { next: `check ${file}; a worker may still be writing it (wait a minute, rerun review-run ${phase} --run-dir ${cmdPath(desc.runDir)} ${phase === 'phase2' ? '--wait' : '--start'}); if it is damaged, move it aside (a rerun then starts the seat, a new paid run), or report the review incomplete (rule 4: review-run manifest, then report)` });
   }
-  return null;
 }
 
 const storedBrief = (desc, role) => (isCli(desc[`seat${role}`]) ? path.join(dispatchDir(desc, 'phase1', role), 'brief.txt') : path.join(desc.runDir, 'phase1', `brief-${role}.txt`));
@@ -2190,7 +2196,7 @@ export async function seatStatusLines(desc, phase, nativeAgents = {}, nowMs = Da
         gone = vanished(record);
       }
       if (!record) {
-        lines.push(`seat ${role}: ${actor.runtime} cli, no status record yet`);
+        lines.push(`seat ${role}: ${actor.runtime} cli, ${(await exists(resultFile(desc, phase, role))) ? 'result.json exists but cannot be read (held, not dispatched)' : 'no status record yet'}`);
       } else if (gone && recordedChildMayRun(record)) {
         const second = await failedAttempts(dispatchDir(desc, phase, role)) >= 1;
         const unknown = dispatchOutcome(record) === 'unknown';

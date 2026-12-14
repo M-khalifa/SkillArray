@@ -1198,14 +1198,14 @@ test('a wait rerun after the exchange or the audit finished runs nothing and poi
   assert.deepEqual((await s.calls()).slice(before), []);
 });
 
-test('a CLI seat whose result.json exists but cannot be parsed yet is waited for, not dispatched a second time', async (t) => {
+test('a CLI seat whose result.json exists but cannot be parsed yet holds, not dispatched a second time', async (t) => {
   const s = await setup(t);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), '{"status":');
   await s.ctl({ codexWait: 3 });
   const before = (await s.calls()).length;
   const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
-  assert.equal(r.code, 3, r.out + r.err);
+  assert.equal(r.code, 1, r.out + r.err);
   assert.equal(names((await s.calls()).slice(before)).includes('codex-dispatch:start'), false, 'no second dispatch');
 });
 
@@ -5929,15 +5929,31 @@ test('D7: an auditor result.json with no status ({}) holds like an unreadable on
   }
 });
 
-test('D7: a CLI seat whose result.json has no status ({}) is waited for, never dispatched again', async (t) => {
-  for (const body of ['{}', '{"startedAt":"2026-01-01T00:00:00Z"}']) {
+test('D7: a CLI seat whose result.json has no status ({}) or is unreadable holds --wait with the hold message, never dispatched again', async (t) => {
+  for (const body of ['{}', '{"startedAt":"2026-01-01T00:00:00Z"}', '{"status": "runn']) {
     const s = await setup(t);
     assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
     await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), body);
     await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), { force: true });
+    await s.ctl({ claudeWait: 1 });
     const before = (await dispatches(s)).length;
-    await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+    const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+    assert.equal(r.code, 1, `${body}: ${r.out}`);
+    assert.match(r.out, /seat A's .*result\.json exists but cannot be read, so whether its CLI ran is unknown and it is not dispatched/, body);
+    assert.match(r.lines.at(-1), /^next: check .*result\.json; a worker may still be writing it \(wait a minute, rerun review-run phase1 .* --start\)/, body);
+    assert.doesNotMatch(r.out, /dispatches seat A again/, body);
     assert.equal((await dispatches(s)).length, before, `${body}: no second dispatch`);
+  }
+});
+
+test('D7: status says a seat result.json exists but cannot be read, not "no status record yet"', async (t) => {
+  for (const body of ['{}', '{"status": "runn']) {
+    const s = await setup(t);
+    assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+    await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), body);
+    const r = await s.rr('status', '--run-dir', s.run);
+    assert.match(r.out, /seat A: .* cli, result\.json exists but cannot be read/, `${body}: ${r.out}`);
+    assert.doesNotMatch(r.out, /seat A: .* no status record yet/, body);
   }
 });
 
