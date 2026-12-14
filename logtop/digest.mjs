@@ -11,7 +11,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { correlate, CorrelateError } from './correlate.mjs';
-import { parseStructured, MAX_JSON_CHARS, PRI_LEVELS, isoOf } from './formats.mjs';
+import { parseStructured, MAX_JSON_CHARS, PRI_LEVELS, isoOf, zoneOk } from './formats.mjs';
 import { newBuckets, addToBuckets, removeFromBuckets, noteLineBucket, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
 import { extractIds } from './ids.mjs';
 import { templateOf, validTemplate, isHint, PH } from './template.mjs';
@@ -173,6 +173,10 @@ function readIso(head) {
       end += z[0].length;
     }
   }
+  if (zone !== null && !zoneOk(zone)) {
+    unknownZone = zone;
+    zone = null;
+  }
   const close = /^[\])>]/.exec(head.slice(end));
   if (close) end += 1;
   const ms = Date.UTC(y, mo - 1, d, h, mi, s, frac) - zoneOffsetMs(zone);
@@ -293,8 +297,10 @@ function parseOtherDate(head, year) {
   if ((m = RFC1123_RE.exec(head))) {
     const mon = MONTHS[m[2].toLowerCase()];
     if (mon === undefined) return null;
-    const off = m[7] && /^[+-]/.test(m[7]) ? zoneOffsetMs(m[7]) : 0;
-    return partsTs(m[0], 'rfc1123', +m[3], mon + 1, +m[1], +m[4], +m[5], +m[6], null, off);
+    const bad = m[7] && !zoneOk(m[7]);
+    const off = m[7] && /^[+-]/.test(m[7]) && !bad ? zoneOffsetMs(m[7]) : 0;
+    const t = partsTs(m[0], 'rfc1123', +m[3], mon + 1, +m[1], +m[4], +m[5], +m[6], null, off);
+    return bad && !t.invalid ? { ...t, unknownZone: m[7] } : t;
   }
   return null;
 }
@@ -1017,7 +1023,10 @@ async function scanFile(state, file, year, size) {
         if (st.badTime) fileStat.invalid_dates += 1;
         if (st.ts !== null) noteLine(state, st.ts, stHost);
         trackIds(state, fileStat, line, st.ts);
-        if (st.level) commitStructured(state, st, rawLine, file, fileStat, stHost);
+        if (st.level) {
+          if (st.unknownZone) fileStat.unknown_zone_records += 1;
+          commitStructured(state, st, rawLine, file, fileStat, stHost);
+        }
         continue;
       }
       const ts = ts0;

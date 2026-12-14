@@ -39,6 +39,15 @@ function isoOf(ms) {
   return typeof ms === 'number' && Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : null;
 }
 
+// A UTC offset (`+05:30`, `-0800`, `+09`) is a zone only up to ±14:00 with minutes 0-59.
+function zoneOk(z) {
+  if (!z || z === 'Z') return true;
+  const digits = z.slice(1).replace(':', '');
+  const h = Number(digits.slice(0, 2));
+  const mi = Number(digits.slice(2, 4) || '0');
+  return mi <= 59 && h * 60 + mi <= 14 * 60;
+}
+
 // Epoch ms, null (no time) or NaN (a number out of range: an invalid date).
 function tsFromValue(v, parseIso) {
   if (typeof v === 'number' || (typeof v === 'string' && /^\d{9,16}(?:\.\d+)?$/.test(v))) {
@@ -167,12 +176,13 @@ function parseAccess(line) {
   const mon = MONTHS[m[3].toLowerCase()];
   if (mon === undefined) return null;
   const zone = m[8];
-  const off = (zone[0] === '-' ? -1 : 1) * (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(3, 5))) * 60000;
+  const unknownZone = zoneOk(zone) ? null : zone;
+  const off = unknownZone ? 0 : (zone[0] === '-' ? -1 : 1) * (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(3, 5))) * 60000;
   const ts = Date.UTC(Number(m[4]), mon, Number(m[2]), Number(m[5]), Number(m[6]), Number(m[7])) - off;
   const status = Number(m[10]);
   const req = /^(\S+) (\S+)/.exec(m[9]);
   const message = req ? `HTTP ${status} ${req[1]} ${req[2].split('?')[0]}` : `HTTP ${status}`;
-  return { ts, level: status >= 500 ? 'ERROR' : null, message, host: null, stack: null, kind: 'access' };
+  return { ts, unknownZone, level: status >= 500 ? 'ERROR' : null, message, host: null, stack: null, kind: 'access' };
 }
 
 const PRI_LEVELS = ['FATAL', 'FATAL', 'CRITICAL', 'ERROR', 'WARN'];
@@ -188,6 +198,7 @@ function parse5424(line, deps) {
   const text = word ? `${msg.slice(0, word.index)} ${msg.slice(word.index + word.length)}`.replace(/^[\s\-:|,]+/, '') : msg;
   return {
     ts: t ? t.ms : null,
+    unknownZone: t ? t.unknownZone : null,
     level: word ? word.level : PRI_LEVELS[sev] ?? null,
     message: text.trim(),
     host: m[3] === '-' ? null : m[3],
@@ -208,4 +219,4 @@ function parseStructured(line, deps) {
   return null;
 }
 
-export { parseStructured, MAX_JSON_CHARS, PRI_LEVELS, validMs, isoOf };
+export { parseStructured, MAX_JSON_CHARS, PRI_LEVELS, validMs, isoOf, zoneOk };
