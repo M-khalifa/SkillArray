@@ -5917,6 +5917,30 @@ test('D7 F15: an auditor result.json that exists but cannot be read is not treat
   assert.equal((await dispatches(s)).length, 0);
 });
 
+test('D7: an auditor result.json with no status ({}) holds like an unreadable one', async (t) => {
+  for (const body of ['{}', '{"startedAt":"2026-01-01T00:00:00Z"}']) {
+    const s = await auditorWithBrief(t, null, { output: false });
+    await fs.writeFile(path.join(auditDir(s), 'result.json'), body);
+    const r = await s.rr('audit', '--run-dir', s.run, '--finish');
+    assert.equal(r.code, 1, `${body}: ${r.out}`);
+    assert.match(r.out, /the auditor's .*result\.json exists but cannot be read, so whether its CLI ran is unknown/);
+    assert.match(r.lines.at(-1), /^next: check .*result\.json/);
+    assert.equal((await dispatches(s)).length, 0, `${body}: nothing dispatched`);
+  }
+});
+
+test('D7: a CLI seat whose result.json has no status ({}) is waited for, never dispatched again', async (t) => {
+  for (const body of ['{}', '{"startedAt":"2026-01-01T00:00:00Z"}']) {
+    const s = await setup(t);
+    assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+    await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), body);
+    await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), { force: true });
+    const before = (await dispatches(s)).length;
+    await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+    assert.equal((await dispatches(s)).length, before, `${body}: no second dispatch`);
+  }
+});
+
 test('D7 F17: status shows a CLI auditor whose attempt has an unknown outcome, and the finished line counts unknown outcomes', async (t) => {
   const gone = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: dispatchedAt(), dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } }, { output: false });
   const r = await gone.rr('status', '--run-dir', gone.run);
@@ -5959,7 +5983,7 @@ test('D7: the next: line after a refusal under --redispatch names --redispatch, 
 });
 
 test('D7 F1: a seat result.json that exists but cannot be read holds phase1 --start and phase2 --start: nothing is dispatched, next: names the check', async (t) => {
-  for (const body of ['{"status": "runn', '', 'null', '[]']) {
+  for (const body of ['{"status": "runn', '', 'null', '[]', '{}', '{"startedAt":"2026-01-01T00:00:00Z"}', '{"status":7}']) {
     const s = await setup(t);
     await fs.mkdir(path.join(s.run, 'phase1', 'A'), { recursive: true });
     await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), body);

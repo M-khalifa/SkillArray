@@ -345,10 +345,16 @@ async function readResultAt(file) {
   }
 }
 
+// A dispatcher result.json always carries a string status; any other shape is unreadable, so it holds and is never dispatched over.
+async function readRecordAt(file) {
+  const record = await readResultAt(file);
+  return record !== null && typeof record === 'object' && !Array.isArray(record) && typeof record.status === 'string' ? record : null;
+}
+
 // A worker that finished between the read and the liveness check looks gone; it wrote its final record before it exited, so
 // result.json is read once more before anything acts on a gone worker.
 async function recheckGone(file, record) {
-  return workerGone(record) ? (await readResultAt(file)) ?? record : record;
+  return workerGone(record) ? (await readRecordAt(file)) ?? record : record;
 }
 
 function endedBadly(record) {
@@ -360,7 +366,7 @@ function endedBadly(record) {
 // Returns that fresh record when the actor is to be dispatched again, else null.
 export async function endedBadlyNow(file, record) {
   if (!endedBadly(record)) return null;
-  const fresh = (await readResultAt(file)) ?? record;
+  const fresh = (await readRecordAt(file)) ?? record;
   return endedBadly(fresh) ? fresh : null;
 }
 
@@ -903,11 +909,7 @@ async function waitCli(desc, role, phase, maxWait) {
 }
 
 async function readResult(desc, phase, role) {
-  try {
-    return await readJson(resultFile(desc, phase, role));
-  } catch {
-    return null;
-  }
+  return readRecordAt(resultFile(desc, phase, role));
 }
 
 async function publishOnce(desc, phase, role) {
@@ -1091,8 +1093,8 @@ function requireFile(step, file, what) {
 // A CLI seat with a result.json was already started; --wait owns every retry.
 async function alreadyStarted(desc, role, phase) {
   const file = resultFile(desc, phase, role);
-  const record = await readResultAt(file);
-  if (record !== null && typeof record === 'object' && !Array.isArray(record)) return `result.json says ${record.status}`;
+  const record = await readRecordAt(file);
+  if (record) return `result.json says ${record.status}`;
   // A result.json that exists but cannot be read may belong to a call that ran: it is held, never dispatched over.
   if (await exists(file)) {
     throw Object.assign(new StepError(`seat ${role}`, `seat ${role}'s ${file} exists but cannot be read, so whether its CLI ran is unknown and it is not dispatched`),
@@ -1876,7 +1878,7 @@ async function dispatchAuditor(desc, args, report, briefPath, outputExists) {
   const dispatcher = dispatcherFor(auditor);
   const dir = path.dirname(briefPath);
   const result = path.join(dir, 'result.json');
-  const prior = await recheckGone(result, await readResultAt(result));
+  const prior = await recheckGone(result, await readRecordAt(result));
   const again = `review-run audit --run-dir ${cmdPath(desc.runDir)} --finish`;
   rateLimitGate('the auditor', 'auditor', prior, args, again);
   if (!prior && await exists(result)) {
@@ -2235,7 +2237,7 @@ async function runStatus(dir) {
 async function auditorUnknownLine(desc) {
   let record = null;
   for (const dir of [auditDispatchDir(desc), auditInputDir(desc)]) {
-    record = await readResultAt(path.join(dir, 'result.json'));
+    record = await readRecordAt(path.join(dir, 'result.json'));
     if (record) break;
   }
   if (!record || record.status === 'completed' || (record.status === 'rate-limited' && !rateLimitedStarted(record))) return null;
