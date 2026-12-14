@@ -238,6 +238,8 @@ function parseSyslog(head, yearArg) {
     }
     y = { year: ly, first: true };
   }
+  // --year past 9999 (or a year rolled past it): the line is a record whose time cannot be written
+  if (y.year > 9999) return { ms: null, text: m[0].trimStart(), kind: 'syslog', unknownZone: null, invalid: true };
   if (!validParts(y.year, mon + 1, +m[2], +m[3], +m[4], +m[5])) return null;
   // `<PRI>` before the date: its severity (PRI & 7) gives the level when the message has no level word.
   const lt = head.indexOf('<');
@@ -312,8 +314,16 @@ function parseTimestamp(line, year = new Date().getUTCFullYear()) {
   return t && t.invalid && t.kind !== 'syslog' ? null : t;
 }
 
-// Like parseTimestamp, but a date of a known shape that does not exist gives { ms: null, invalid: true }.
+// Like parseTimestamp, but a date of a known shape that does not exist, or a time past 9999-12-31T23:59:59Z (an
+// offset or --year moved it there), gives { ms: null, invalid: true }.
 function readTimestamp(line, year) {
+  const t = readAnyTimestamp(line, year);
+  if (t && !t.invalid && !(t.ms < ISO_END_MS)) return { ...t, ms: null, unknownZone: null, invalid: true };
+  return t;
+}
+const ISO_END_MS = Date.UTC(10000, 0, 1);
+
+function readAnyTimestamp(line, year) {
   const head = line.slice(0, 120);
   if (SYSLOG_START_RE.test(head)) {
     const s = parseSyslog(head, year);
