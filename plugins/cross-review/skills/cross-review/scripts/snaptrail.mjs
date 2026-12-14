@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Logbook: writes the change paperwork (commit message, PR text, work-item comment, before/after table, JSON record)
-// for a change reviewed with SkillArray, from files that already exist. Anything it cannot find becomes a "FILL:" line.
+// SnapTrail: `capture` writes the JSON record, `report` also writes the change paperwork (commit message, PR text,
+// work-item comment, before/after table) for a change reviewed with SkillArray, from files that already exist.
+// Anything it cannot find becomes a "FILL:" line.
 import { promises as fs, statSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,16 +10,22 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadRun, generatorLine, outcomeOf, evidenceLocations, groupFindings } from './build-report.mjs';
 
-const SCHEMA = 'skillarray-logbook/1';
+const SCHEMA = 'skillarray-snaptrail/1';
 const TYPES = ['fix', 'feat', 'refactor', 'docs', 'test', 'chore'];
-const OUTPUTS = ['commit-message.txt', 'pr.md', 'ado-comment.md', 'before-after.md', 'logbook.json'];
+const RECORD = 'snaptrail.json';
+const SUBCOMMANDS = ['capture', 'report'];
+const OUTPUTS = {
+  capture: [RECORD],
+  report: ['commit-message.txt', 'pr.md', 'ado-comment.md', 'before-after.md', RECORD],
+};
 const MAX_FILE_BULLETS = 20;
 
 class UsageError extends Error {}
 
-const USAGE = `Usage: node logbook.mjs --run-dir <review run dir> --out <dir> [--evidence <preflight evidence json>]
+const USAGE = `Usage: node snaptrail.mjs <${SUBCOMMANDS.join('|')}> --run-dir <review run dir> --out <dir> [--evidence <preflight evidence json>]
          [--repo <git repo> --base <commit>] [--ticket <id>] [--component <name>] [--type ${TYPES.join('|')}]
-Writes commit-message.txt, pr.md, ado-comment.md, before-after.md and logbook.json into --out (existing files are never overwritten;
+capture writes snaptrail.json only. report writes commit-message.txt, pr.md, ado-comment.md, before-after.md and snaptrail.json
+into --out (existing files are never overwritten;
 all files are written beside --out first and moved in together, so a failure leaves nothing behind).
 Missing inputs become "FILL:" lines and a warning on stderr (exit 0). A missing --run-dir or unreadable required file exits 2.`;
 
@@ -235,7 +242,7 @@ export function caveatLines(report) {
   return lines.map(oneLine);
 }
 
-export async function buildLogbook(args, warn) {
+export async function buildSnapTrail(args, warn) {
   const runDir = path.resolve(args.runDir);
   try {
     if (!(await fs.stat(runDir)).isDirectory()) throw new Error('not a directory');
@@ -293,7 +300,7 @@ export async function buildLogbook(args, warn) {
   else if (fixed.length === 0) warn('no finding is marked fixed in phase3/report-notes.md');
   const outcomeCounts = {};
   for (const f of report.findings) { const w = outcomeWord(f) ?? 'no outcome recorded'; outcomeCounts[w] = (outcomeCounts[w] ?? 0) + 1; }
-  if (report.status === 'NOT FINAL') warn('the review run is not final (NOT FINAL): the paperwork carries that caveat; run review-run manifest and the report again, then rerun logbook');
+  if (report.status === 'NOT FINAL') warn('the review run is not final (NOT FINAL): the paperwork carries that caveat; run review-run manifest and the report again, then rerun snaptrail');
 
   const fullTitle = (f) => oneLine(rawById.get(f.id)?.title?.trim?.() || rawById.get(f.id)?.summary || f.title);
   const titleOf = (f) => cutTitle(fullTitle(f));
@@ -424,7 +431,7 @@ async function writeAll(outDir, all) {
   const outExisted = existsSync(outDir);
   const parent = path.dirname(outDir);
   await fs.mkdir(parent, { recursive: true });
-  const stage = path.join(parent, `.logbook-tmp-${randomUUID()}`);
+  const stage = path.join(parent, `.snaptrail-tmp-${randomUUID()}`);
   await fs.mkdir(stage);
   const moved = [];
   try {
@@ -447,18 +454,25 @@ async function writeAll(outDir, all) {
 
 export async function main(argv, io = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) }) {
   try {
-    const args = parseArgs(argv);
+    const [first, ...rest] = argv;
+    if (argv.some((a) => a === '-h' || a === '--help')) { io.out(`${USAGE}\n`); return 0; }
+    const command = first;
+    if (!SUBCOMMANDS.includes(command)) {
+      throw new UsageError(first === undefined ? `a subcommand is required: ${SUBCOMMANDS.join(' or ')}` : `unknown subcommand "${first}": use ${SUBCOMMANDS.join(' or ')}`);
+    }
+    const args = parseArgs(rest);
     if (args.help) { io.out(`${USAGE}\n`); return 0; }
     const outDir = path.resolve(args.out);
-    const existing = OUTPUTS.filter((n) => existsFile(path.join(outDir, n)));
+    const names = OUTPUTS[command];
+    const existing = names.filter((n) => existsFile(path.join(outDir, n)));
     if (existing.length > 0) throw new UsageError(`refusing to overwrite ${existing.map((n) => path.join(outDir, n)).join(', ')}; choose another --out`);
-    const warn = (m) => io.err(`logbook: warning: ${m}\n`);
-    const { files, record } = await buildLogbook(args, warn);
-    await writeAll(outDir, { ...files, 'logbook.json': `${JSON.stringify(record, null, 2)}\n` });
-    io.out(`logbook: wrote ${OUTPUTS.join(', ')} in ${outDir}\n`);
+    const warn = (m) => io.err(`snaptrail: warning: ${m}\n`);
+    const { files, record } = await buildSnapTrail(args, warn);
+    await writeAll(outDir, { ...(command === 'report' ? files : {}), [RECORD]: `${JSON.stringify(record, null, 2)}\n` });
+    io.out(`snaptrail: wrote ${names.join(', ')} in ${outDir}\n`);
     return 0;
   } catch (err) {
-    io.err(`logbook: ${err instanceof UsageError ? '' : 'unexpected error: '}${err.message}\n${err instanceof UsageError ? `${USAGE}\n` : ''}`);
+    io.err(`snaptrail: ${err instanceof UsageError ? '' : 'unexpected error: '}${err.message}\n${err instanceof UsageError ? `${USAGE}\n` : ''}`);
     return 2;
   }
 }
