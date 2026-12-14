@@ -415,6 +415,9 @@ async function main() {
     }
     return;
   }
+  if (command === 'setup' && skill === 'cross-review' && config.mode === 'none') {
+    throw new Error('cross-review cannot save mode none as its default: lite is chosen per run with the lite word or seats --mode none; run reset first if a saved file holds it');
+  }
   if (command === 'setup') await writeConfig(file, config);
   process.stdout.write(JSON.stringify({ path: file, saved: command === 'setup', config }, null, 2) + '\n');
 }

@@ -4634,6 +4634,18 @@ test('switch-seat B to Claude fits pair-review only: the pair-review review-run 
   assert.deepEqual(names((await s.calls()).slice(before)), ['build-brief:--mode', 'claude-dispatch:start'], 'the new Claude seat B starts, A is kept');
 });
 
+test('switch-seat keeps mode none: a cross-review lite run stays none, and a pair-review none run moved to cross-review stays none', async (t) => {
+  const lite = await limitedB(t, { flags: { mode: 'none' } });
+  const r = await switchB(lite, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal((await runJson(lite)).flags.mode, 'none');
+  const pair = await limitedB(t, { skill: 'pair-review', flags: { mode: 'none' }, seatB: { provider: 'anthropic', runtime: 'claude', model: 'model-B' } });
+  pair.state.runAs = 'cross-review';
+  const moved = await switchB(pair, '--provider', 'openai', '--runtime', 'codex', '--model', 'gpt-6.2-sol');
+  assert.equal(moved.code, 0, moved.out + moved.err);
+  assert.deepEqual([(await runJson(pair)).skill, (await runJson(pair)).flags.mode], ['cross-review', 'none']);
+});
+
 test('switch-seat: a model outside the catalog needs --provider and --runtime, and a provider that contradicts the catalog is refused', async (t) => {
   const s = await limitedB(t);
   const unknown = await switchB(s, '--model', 'my-own-model');

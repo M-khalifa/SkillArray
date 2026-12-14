@@ -16,6 +16,9 @@
 - Resuming a native seat by hand
 - Extra tasks after the exchange
 
+Skip this phase when the mode is `none` (lite): the fresh auditor then compares the
+two independent findings sets without rebuttal data (SKILL.md, Invocation).
+
 Read both complete Phase 1 files before preparing exchange briefs. Exchange
 happens only now. Each seat sees the peer's initial findings, never its peer's
 same-round rebuttal.

@@ -166,6 +166,32 @@ test('CLI setup, resolve, reconfigure, show, reset preserve per-skill isolation 
   await assert.rejects(fs.stat(path.join(dir, skill + '.json')), { code: 'ENOENT' });
 });
 
+test('setup refuses to save mode none for cross-review, keeps it for pair-review; seats --mode none stays per run', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'review-config-none-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('../review-config.mjs', import.meta.url));
+  const env = { ...process.env, REVIEW_SKILLS_CONFIG_DIR: dir };
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
+  const pair = path.basename(path.resolve(path.dirname(script), '..')) === 'pair-review';
+  const seats = pair
+    ? ['--a-provider', 'openai', '--a-runtime', 'codex', '--a', 'gpt-5.6-terra', '--b-provider', 'openai', '--b-runtime', 'codex', '--b', 'gpt-6-sol']
+    : ['--a', 'opus', '--b-provider', 'openai', '--b-runtime', 'codex', '--b', 'gpt-6-sol'];
+  const none = run('setup', ...seats, '--mode', 'none');
+  if (pair) {
+    assert.equal(none.status, 0, none.stderr);
+    assert.equal(JSON.parse(run('show').stdout).config.mode, 'none');
+    return;
+  }
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /cannot save mode none as its default: lite is chosen per run/);
+  assert.equal(JSON.parse(run('show').stdout).configured, false, 'nothing was written');
+  assert.equal(run('setup', ...seats).status, 0);
+  const perRun = run('seats', '--host', 'claude-code', '--mode', 'none');
+  assert.equal(perRun.status, 0, perRun.stderr);
+  assert.equal(JSON.parse(perRun.stdout).flags.mode, 'none');
+  assert.equal(JSON.parse(run('show').stdout).config.mode, 'adversarial', 'the saved default is unchanged');
+});
+
 test('writeConfig rejects an undispatchable cross-review seat layout and writes nothing to disk', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'review-config-reject-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
