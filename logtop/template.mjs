@@ -60,16 +60,31 @@ function unescapeCode(m, braced, u4, x2, hex, dec, pct, oct) {
   return code <= 0x10ffff ? String.fromCodePoint(code) : m;
 }
 
+// Per-character fold (NFKD, marks dropped, lower case, look-alikes), remembered for the characters of this run.
+const CHAR_FOLD = new Map();
+const CHAR_FOLD_MAX = 8192;
+const NON_ASCII_G = /[^\x00-\x7f]/gu;
+
+function foldChar(ch) {
+  let f = CHAR_FOLD.get(ch);
+  if (f === undefined) {
+    f = '';
+    for (const c of ch.normalize('NFKD').replace(MARK_RE, '').toLowerCase()) f += CONFUSABLE.get(c) ?? c;
+    if (CHAR_FOLD.size < CHAR_FOLD_MAX) CHAR_FOLD.set(ch, f);
+  }
+  return f;
+}
+
 function foldDisguise(token) {
   let s = token;
-  for (let k = 0; k < MAX_UNESCAPE; k++) {
-    const next = s.replace(ESCAPE_RE, unescapeCode);
-    if (next === s) break;
-    s = next;
+  if (/[\\&%]/.test(s)) {
+    for (let k = 0; k < MAX_UNESCAPE; k++) {
+      const next = s.replace(ESCAPE_RE, unescapeCode);
+      if (next === s) break;
+      s = next;
+    }
   }
-  let out = '';
-  for (const ch of s.normalize('NFKD').replace(MARK_RE, '').toLowerCase()) out += CONFUSABLE.get(ch) ?? ch;
-  return out;
+  return s.replace(NON_ASCII_G, foldChar).toLowerCase();
 }
 
 // Digit and symbol swaps (p@ssword, pa55word, s3cret, t0ken): only a run of 5-24 letters, digits, @ and $ with at least
@@ -94,17 +109,36 @@ function leetHint(token) {
   return false;
 }
 
+// Answers for tokens with a disguise, remembered: words of non-English text repeat on most lines.
+const HIDES_CACHE = new Map();
+const FORM_CACHE = new Map();
+const HIDES_CACHE_MAX = 50000;
+
 // The folded form of a token with a disguise, else null.
 function disguisedForm(token) {
-  return DISGUISE_RE.test(token) ? foldDisguise(token) : null;
+  if (!DISGUISE_RE.test(token)) return null;
+  let f = FORM_CACHE.get(token);
+  if (f === undefined) {
+    f = foldDisguise(token);
+    if (FORM_CACHE.size >= HIDES_CACHE_MAX) FORM_CACHE.clear();
+    FORM_CACHE.set(token, f);
+  }
+  return f;
 }
 
 // True when one token (no spaces) hides a secret word behind a disguise.
 function hidesHint(token) {
   if (!DISGUISE_RE.test(token)) return leetHint(token);
-  const folded = foldDisguise(token);
-  for (const run of folded.match(RUN_RE) ?? []) if (isHint(run)) return true;
-  return leetHint(folded);
+  let hit = HIDES_CACHE.get(token);
+  if (hit === undefined) {
+    const folded = foldDisguise(token);
+    hit = false;
+    for (const run of folded.match(RUN_RE) ?? []) if (isHint(run)) hit = true;
+    if (!hit) hit = leetHint(folded);
+    if (HIDES_CACHE.size >= HIDES_CACHE_MAX) HIDES_CACHE.clear();
+    HIDES_CACHE.set(token, hit);
+  }
+  return hit;
 }
 
 // Start of the first whitespace-separated token before `limit` that hides a secret word, else -1.
