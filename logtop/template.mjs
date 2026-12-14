@@ -41,27 +41,57 @@ function isHint(run) {
 }
 
 // Disguised secret words: look-alike letters, fullwidth or styled forms (NFKD), accents, zero-width and other format
-// characters, and \uXXXX, \u{X}, \xXX, &#N;, &#xX; and %XX escapes. Only a token with one of these is normalised.
-const DISGUISE_RE = /[^\x00-\x7f]|\\[ux]|&#|%[0-9a-fA-F]{2}/;
-const ESCAPE_RE = /\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})|&#[xX]([0-9a-fA-F]{1,6});?|&#(\d{1,7});?|%([0-9a-fA-F]{2})/g;
+// characters, and \uXXXX, \u{X}, \xXX, \NNN (octal), &#N;, &#xX; and %XX escapes (also escaped twice, %2573). Only a
+// token with one of these is normalised.
+const DISGUISE_RE = /[^\x00-\x7f]|\\[ux0-3]|&#|%[0-9a-fA-F]{2}/;
+const ESCAPE_RE = /\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})|&#[xX]([0-9a-fA-F]{1,6});?|&#(\d{1,7});?|%([0-9a-fA-F]{2})|\\([0-3][0-7]{2})/g;
+const MAX_UNESCAPE = 4;
 const MARK_RE = /[\p{Cf}\p{Mn}\p{Me}]/gu;
 const CONFUSABLE = new Map(Object.entries({
   а: 'a', в: 'b', е: 'e', ё: 'e', к: 'k', м: 'm', н: 'h', о: 'o', р: 'p', с: 'c', т: 't', у: 'y', х: 'x', ѕ: 's', і: 'i',
-  ї: 'i', ј: 'j', ԁ: 'd', ԛ: 'q', ԝ: 'w', һ: 'h', ӏ: 'l', ɡ: 'g', ı: 'i', ȷ: 'j',
+  ї: 'i', ј: 'j', ԁ: 'd', ԛ: 'q', ԝ: 'w', һ: 'h', ӏ: 'l', ɡ: 'g', ı: 'i', ȷ: 'j', ɑ: 'a', ɩ: 'i',
   α: 'a', β: 'b', ε: 'e', η: 'n', ι: 'i', κ: 'k', ν: 'v', ο: 'o', ρ: 'p', τ: 't', υ: 'u', χ: 'x', γ: 'y', ω: 'w',
+  ᴀ: 'a', ʙ: 'b', ᴄ: 'c', ᴅ: 'd', ᴇ: 'e', ꜰ: 'f', ɢ: 'g', ʜ: 'h', ɪ: 'i', ᴊ: 'j', ᴋ: 'k', ʟ: 'l', ᴍ: 'm', ɴ: 'n',
+  ᴏ: 'o', ᴘ: 'p', ʀ: 'r', ꜱ: 's', ᴛ: 't', ᴜ: 'u', ᴠ: 'v', ᴡ: 'w', ʏ: 'y', ᴢ: 'z',
 }));
 
-function unescapeCode(m, braced, u4, x2, hex, dec, pct) {
-  const code = parseInt(braced ?? u4 ?? x2 ?? hex ?? pct ?? dec, dec !== undefined ? 10 : 16);
+function unescapeCode(m, braced, u4, x2, hex, dec, pct, oct) {
+  const code = oct !== undefined ? parseInt(oct, 8) : parseInt(braced ?? u4 ?? x2 ?? hex ?? pct ?? dec, dec !== undefined ? 10 : 16);
   return code <= 0x10ffff ? String.fromCodePoint(code) : m;
 }
 
 function foldDisguise(token) {
-  let out = '';
-  for (const ch of token.replace(ESCAPE_RE, unescapeCode).normalize('NFKD').replace(MARK_RE, '').toLowerCase()) {
-    out += CONFUSABLE.get(ch) ?? ch;
+  let s = token;
+  for (let k = 0; k < MAX_UNESCAPE; k++) {
+    const next = s.replace(ESCAPE_RE, unescapeCode);
+    if (next === s) break;
+    s = next;
   }
+  let out = '';
+  for (const ch of s.normalize('NFKD').replace(MARK_RE, '').toLowerCase()) out += CONFUSABLE.get(ch) ?? ch;
   return out;
+}
+
+// Digit and symbol swaps (p@ssword, pa55word, s3cret, t0ken): only a run of 5-24 letters, digits, @ and $ with at least
+// two letters is folded, and only these long secret words count, so ids and hex never match.
+const LEET_TOKEN_RE = /[A-Za-z][\d@$]|[\d@$][A-Za-z]/;
+const LEET_RUN_RE = /[A-Za-z\d@$]{5,24}/g;
+const LEET_WORDS = ['password', 'passwd', 'passwort', 'passphrase', 'passcode', 'secret', 'token', 'cookie', 'session',
+  'credential', 'bearer', 'apikey', 'privatekey', 'signature'];
+const LEET_I = { '@': 'a', 4: 'a', 3: 'e', 1: 'i', 0: 'o', 5: 's', $: 's', 7: 't' };
+const LEET_L = { ...LEET_I, 1: 'l' };
+
+function leetHint(token) {
+  if (!LEET_TOKEN_RE.test(token)) return false;
+  for (const run of token.match(LEET_RUN_RE) ?? []) {
+    if (!/[\d@$]/.test(run) || (run.match(/[A-Za-z]/g) ?? []).length < 2) continue;
+    const low = run.toLowerCase();
+    for (const map of [LEET_I, LEET_L]) {
+      const folded = low.replace(/[\d@$]/g, (c) => map[c] ?? c);
+      if (LEET_WORDS.some((w) => folded.includes(w))) return true;
+    }
+  }
+  return false;
 }
 
 // The folded form of a token with a disguise, else null.
@@ -71,14 +101,15 @@ function disguisedForm(token) {
 
 // True when one token (no spaces) hides a secret word behind a disguise.
 function hidesHint(token) {
-  if (!DISGUISE_RE.test(token)) return false;
-  for (const run of foldDisguise(token).match(RUN_RE) ?? []) if (isHint(run)) return true;
-  return false;
+  if (!DISGUISE_RE.test(token)) return leetHint(token);
+  const folded = foldDisguise(token);
+  for (const run of folded.match(RUN_RE) ?? []) if (isHint(run)) return true;
+  return leetHint(folded);
 }
 
 // Start of the first whitespace-separated token before `limit` that hides a secret word, else -1.
 function disguisedHint(s, limit) {
-  if (!DISGUISE_RE.test(s)) return -1;
+  if (!DISGUISE_RE.test(s) && !LEET_TOKEN_RE.test(s)) return -1;
   const n = s.length;
   let i = 0;
   while (i < limit) {
@@ -204,10 +235,16 @@ function sourceName(name) {
   return SOURCE_RE.test(name.slice(a, b));
 }
 
+// Fullwidth, small and ratio colons and equals signs are key separators like `:` and `=` (one UTF-16 unit each).
+const WIDE_SEP_RE = /[：﹕∶꞉＝﹦]/;
+const WIDE_SEP_G = new RegExp(WIDE_SEP_RE.source, 'g');
+const WIDE_EQ = new Set(['＝', '﹦']);
+
 // Returns { text, cut, variable }: cut = a secret-like key ended the template, variable = some token was replaced.
 function templateOf(input) {
   let s = String(input ?? '');
   if (s.length > MAX_INPUT) s = s.slice(0, MAX_INPUT);
+  if (WIDE_SEP_RE.test(s)) s = s.replace(WIDE_SEP_G, (c) => (WIDE_EQ.has(c) ? '=' : ':'));
   let cut = -1;
   let hintRun = null;
   if (HINT_ANY_RE.test(s.toLowerCase())) {

@@ -257,8 +257,9 @@ stdout, error messages) is built only from:
   is still a key (`[main] user: admin login failed` gives `[main] user: <*>`). The first secret-like word (`password`, `passwd`,
   `secret`, `token`, `cookie`, `session`, `auth`, `key`, `bearer`, `credential`, `signature` and the same words in
   13 other languages, also inside identifiers such as `dbPassword1` or `X-Api-Key`, and also when a token hides it
-  with look-alike Cyrillic or Greek letters, fullwidth or accented forms, zero-width characters or `\uXXXX`, `&#NN;`,
-  `%XX` escapes: the whole token becomes `<*>`) ends the template: the word is
+  with look-alike Cyrillic, Greek or Latin small-capital letters, fullwidth or accented forms, zero-width characters,
+  `\uXXXX`, `\xXX`, octal `\NNN`, `&#NN;` or `%XX` escapes (also URL-encoded twice), or digit and symbol swaps of a
+  long secret word (`p@ssword`, `pa55word`, `s3cret`, `t0ken`): the whole token becomes `<*>`) ends the template: the word is
   kept when it is a list word (else `<*>`; inside a joined token the part before it becomes `<*>`:
   `table-token` gives `<*> token`) and the rest of the line becomes `<redacted>`. Example:
   `login failed for bob password=hunter2 retry` gives `login failed for <*> password <redacted>`.
@@ -307,6 +308,10 @@ Limits:
   `[main] Main: disk full`, is read as a key and gives `[main] Main: <*>`). Exception class names, program names
   and dotted identifiers are always `<*>`. Non-English text keeps almost nothing. HTTP status codes and other numbers
   are `<*>`.
+- Disguises not caught: digit swaps of short secret words (`p4ss`, `k3y`, `p1n`), a secret word spelled with spaces
+  or other punctuation inside (`p a s s w o r d`, `pas+word`), and secret words in languages not in the list
+  (`clave`, `salasana`, `heslo`). A fullwidth `：` or `＝` (and `﹕`, `∶`, `꞉`, `﹦`) is read as `:` or `=`; an arrow
+  (`user -> admin`) is not a key separator, so a list word after it stays.
 - There is no opt-in mode with samples. To see the lines, open the log itself.
 
 ## Limits

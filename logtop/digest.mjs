@@ -560,6 +560,8 @@ function hostAlias(state, raw) {
 
 const DANGLING_SCHEMES = new Set(['bearer', 'basic', 'digest', 'negotiate', 'ntlm']);
 const KEY_CHAR_RE = /[\p{L}\p{N}_.-]/u;
+// = : > and their fullwidth, small and ratio forms
+const KEY_SEPS = '=:>＝：﹕∶꞉﹦';
 
 // True when the line ends with a secret-like key and its separator (password=, Cookie:, token =>) or an auth scheme
 // (Authorization: Bearer): its value is on the next line.
@@ -567,19 +569,19 @@ function endsWithSecretKey(line) {
   let i = line.length - 1;
   while (i >= 0 && (line[i] === ' ' || line[i] === '\t')) i--;
   if (i < 0) return false;
-  if (line[i] !== '=' && line[i] !== ':' && line[i] !== '>') {
+  if (!KEY_SEPS.includes(line[i])) {
     const word = /[A-Za-z]{4,9}$/.exec(line.slice(Math.max(0, i - 8), i + 1));
     if (word !== null && DANGLING_SCHEMES.has(word[0].toLowerCase())) return true;
     const last = /\S{4,40}$/.exec(line.slice(Math.max(0, i - 39), i + 1));
     return last !== null && DANGLING_SCHEMES.has(disguisedForm(last[0]));
   }
-  while (i >= 0 && '=:> \t"\''.includes(line[i])) i--;
+  while (i >= 0 && (KEY_SEPS.includes(line[i]) || ' \t"\''.includes(line[i]))) i--;
   const end = i + 1;
   while (i >= 0 && end - i <= 80 && KEY_CHAR_RE.test(line[i])) i--;
   if (end - i > 1 && isHint(line.slice(i + 1, end))) return true;
-  // a disguised key (pаssword, password, &#115;) is read as its whole token
+  // a disguised key (Cyrillic letters, pas%73word, &#115;) is read as its whole token
   let k = end;
-  while (k > 0 && end - k < 80 && !/[\s"'=:>]/.test(line[k - 1])) k--;
+  while (k > 0 && end - k < 80 && !/\s/.test(line[k - 1]) && !KEY_SEPS.includes(line[k - 1]) && !'"\''.includes(line[k - 1])) k--;
   return k < end && hidesHint(line.slice(k, end));
 }
 
