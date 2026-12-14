@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { promises as fs } from 'node:fs';
+import { promises as fs, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
@@ -11,9 +11,15 @@ import * as lb from '../snaptrail.mjs';
 const { parseArgs, testCounts } = lb;
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'snaptrail.mjs');
+const made = new Set();
+process.on('exit', () => { for (const d of made) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
 const tmp = async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'snaptrail-test-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  made.add(dir);
+  t.after(async () => {
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    made.delete(dir);
+  });
   return dir;
 };
 const cliRaw = (args, home = null) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', env: home ? { ...process.env, HOME: home, USERPROFILE: home } : process.env });
@@ -447,7 +453,8 @@ test('13e: --help works with and without a subcommand and exits 0', () => {
   }
 });
 
-test('12: temp folders are removed after each test', async () => {
-  const left = (await fs.readdir(os.tmpdir())).filter((n) => n.startsWith('snaptrail-test-'));
-  assert.ok(Array.isArray(left));
+test('12: temp folders are removed after each test', async (t) => {
+  assert.deepEqual([...made], []);
+  const d = await tmp(t);
+  assert.deepEqual([...made], [d]);
 });
