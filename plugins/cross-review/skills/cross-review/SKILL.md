@@ -5,7 +5,7 @@ description: >-
   cross-examines their findings. Supports Claude/Fable and OpenAI Codex,
   with first-run model setup, saved preferences, and changing models anytime.
   Use for cross-vendor review, Claude plus Codex review, or /cross-review.
-argument-hint: "[setup | config | reset] -- <what to review>"
+argument-hint: "[setup | config | reset | code | architecture | document] -- <what to review>"
 disable-model-invocation: true
 license: MIT
 compatibility: >-
@@ -187,8 +187,11 @@ stops working, remove that file (it holds only this setting), and type the skill
 /cross-review setup
 /cross-review config
 /cross-review reset
-/cross-review [reviewer-a] [reviewer-b] -- <task>
+/cross-review [code|architecture|document] [reviewer-a] [reviewer-b] -- <task>
 ```
+
+A first word `code`, `architecture` or `document` sets the packet's Profile line (Code, Architecture, Document); join two
+with `+` (`architecture+code`). Without it, pick the profile from the target as before (review-profiles.md).
 
 Use the delimiter when task text could look like a model selector. Existing
 positional calls remain supported when unambiguous. IDs containing colons must
