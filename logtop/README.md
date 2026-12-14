@@ -253,8 +253,20 @@ stdout, error messages) is built only from:
   `customer: <*>`; `Error: disk full` gives `Error: <*>`). A logger or source name before the message is not a key:
   a dotted name, process number or dunder name (`c.e.OrderService : order failed`, `123#0: connect() failed`,
   `app.db: disk full`, `java.io.IOException: disk full`, `[main] __main__: disk full`), with at most 6 bracketed or
-  letter-free tokens before it; the message after it is templated word by word. A plain word after a bracketed tag
-  is still a key (`[main] user: admin login failed` gives `[main] user: <*>`). The first secret-like word (`password`, `passwd`,
+  letter-free tokens before it; the message after it is templated word by word. After a bracketed tag (and at most
+  one level word such as `ERROR`), one more kind of name is a logger name: a class-like name (PascalCase with at least
+  two capitalised parts, `OrderService`, `Main$Inner`; one capitalised word ending in `Service`, `Controller`,
+  `Handler`, `Manager`, `Scheduler`, `Worker`, `Client`, `Server`, `Job`, `Task`, `Listener`, `Repository`,
+  `Exception` or `Error`, such as `Scheduler`; or a Java file and line, `Main.java:42`) or one of `error`, `exception`,
+  `warning`, `warn`, `fatal`, `failure` in any case (`[main] OrderService: payment declined` gives
+  `[main] <*>: payment declined`; `[main] error: disk full` stays as it is). It is never a logger name when, after the
+  look-alike and escape folding below, the whole name or its last capitalised part is an identity or secret word
+  (`user`, `username`, `customer`, `client` alone, `clientid`, `account`, `acct`, `login`, `email`, `mail`, `name`,
+  `owner`, `tenant`, `host`, `hostname`, `ip`, `addr`, `address`, `password`, `pass`, `pwd`, `secret`, `token`, `key`,
+  `apikey`, `auth`, `session`, `cookie`, `card`, `ssn`, `phone`, their plurals, any secret-like word below; as the
+  last part also `id`, `number`, `num`): `[main] Customer: Acme`, `[main] UserName: admin` and `[main] Usеr: admin`
+  (Cyrillic `е`) keep no value. Any other plain word after a bracketed tag is still a key
+  (`[main] user: admin login failed` gives `[main] user: <*>`; `[main] Main: disk full` gives `[main] Main: <*>`). The first secret-like word (`password`, `passwd`,
   `secret`, `token`, `cookie`, `session`, `auth`, `key`, `bearer`, `credential`, `signature` and the same words in
   13 other languages, also inside identifiers such as `dbPassword1` or `X-Api-Key`, and also when a token hides it
   with look-alike Cyrillic, Greek or Latin small-capital letters, fullwidth or accented forms, zero-width characters,
@@ -305,10 +317,13 @@ Limits:
   and stays (`reason=open table status=x` gives `reason=<*> status=<*>`).
 - Over-redaction is accepted: different messages that differ only in non-list words, in values after a key, or
   only after a secret word, become one signature (`token: refreshed` and `token: revoked` are both
-  `token <redacted>`; `KeyError: x` and `ValueError: y` are both `<*>: <*>`; a logger named by one plain word,
-  `[main] Main: disk full`, is read as a key and gives `[main] Main: <*>`). Exception class names, program names
-  and dotted identifiers are always `<*>`. Non-English text keeps almost nothing. HTTP status codes and other numbers
-  are `<*>`.
+  `token <redacted>`; `KeyError: x` and `ValueError: y` are both `<*>: <*>`; a logger named by one plain word
+  without a class suffix, `[main] Main: disk full`, is read as a key and gives `[main] Main: <*>`; two class-like
+  names merge, `[main] Main$Inner: disk full` and `[main] Main.java:42: disk full` are both `[main] <*>: disk full`).
+  Exception class names, program names and dotted identifiers are always `<*>`. Non-English text keeps almost
+  nothing. HTTP status codes and other numbers are `<*>`.
+- After a bracketed tag, a class-like or error-word name keeps the list words of its message, also when they are a
+  value (`[main] OrderService: admin root` gives `[main] <*>: admin root`); identity and secret names (above) do not.
 - Disguises not caught: digit swaps of short secret words (`p4ss`, `k3y`, `p1n`), a secret word spelled with spaces
   or other punctuation inside (`p a s s w o r d`, `pas+word`), and secret words in languages not in the list
   (`clave`, `salasana`, `heslo`). A fullwidth `：` or `＝` (and `﹕`, `∶`, `꞉`, `﹦`) is read as `:` or `=`; an arrow

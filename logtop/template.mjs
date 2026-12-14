@@ -261,12 +261,50 @@ function headerChunk(chunk) {
 // snake_case or camelCase key (`customer:`, `user_name:`) is a real key, also after a bracketed tag (`[main] user:`).
 const SOURCE_RE = /^(?:[\p{L}\p{N}_$-]+(?:\.[\p{L}\p{N}_$-]+)+|\d+(?:#\d+)?|__[\p{L}\p{N}_]+__)$/u;
 
-function sourceName(name) {
+// After a bracketed tag (and one level word) a name is also a logger name when it is class-like (two capitalised parts:
+// OrderService, Main$Inner; or one word ending in a class suffix: Scheduler; or Main.java:42) or an error word, and
+// it is not an identity or secret word: its whole folded form, or its last part, in IDENTITY_WORDS, or a secret hint.
+const CLASS_RE = /^[A-Z][A-Za-z0-9]*(?:\$[A-Za-z0-9]+)*$/;
+const CLASS_SUFFIX_RE = /(?:Service|Controller|Handler|Manager|Scheduler|Worker|Client|Server|Job|Task|Listener|Repository|Exception|Error)$/;
+const JAVA_LINE_RE = /^[A-Z][A-Za-z0-9$]*\.java:\d+$/;
+const ERROR_WORDS = new Set(['error', 'exception', 'warning', 'warn', 'fatal', 'failure']);
+const LEVEL_WORD_RE = /^(?:fatal|panic|critical|crit|severe|error|err|warn|warning|emerg|alert|info|notice|debug|trace)$/i;
+const IDENTITY_WORDS = new Set(['user', 'username', 'userid', 'customer', 'clientid', 'account', 'acct', 'login', 'email',
+  'mail', 'name', 'owner', 'tenant', 'host', 'hostname', 'ip', 'addr', 'address', 'password', 'pass', 'pwd', 'secret', 'token',
+  'key', 'apikey', 'auth', 'session', 'cookie', 'card', 'ssn', 'phone']);
+const IDENTITY_TAIL = new Set(['id', 'ids', 'number', 'num']);
+
+function identityWord(w) {
+  return IDENTITY_WORDS.has(w) || (w.length > 3 && w.endsWith('s') && IDENTITY_WORDS.has(w.slice(0, -1))) || isHint(w);
+}
+
+// `Client` alone is an identity key; as a class suffix (HttpClient) it is not.
+function identityName(core) {
+  const whole = foldDisguise(core).replace(/[^\p{L}\p{N}]/gu, '');
+  if (whole === 'client' || identityWord(whole)) return true;
+  const parts = core.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+/g) ?? [];
+  const last = parts.length > 1 ? foldDisguise(parts[parts.length - 1]) : '';
+  return last !== '' && (identityWord(last) || IDENTITY_TAIL.has(last));
+}
+
+function taggedLogger(core) {
+  if (core === '' || identityName(core)) return false;
+  if (ERROR_WORDS.has(core.toLowerCase()) || JAVA_LINE_RE.test(core)) return true;
+  if (!CLASS_RE.test(core)) return false;
+  return (core.match(/[A-Z][a-z]/g) ?? []).length >= 2 || CLASS_SUFFIX_RE.test(core);
+}
+
+function edgeCore(name) {
   let a = 0;
   let b = name.length;
   while (a < b && EDGE.has(name[a])) a++;
   while (b > a && EDGE.has(name[b - 1])) b--;
-  return SOURCE_RE.test(name.slice(a, b));
+  return name.slice(a, b);
+}
+
+function sourceName(name, tagged) {
+  const core = edgeCore(name);
+  return SOURCE_RE.test(core) || (tagged && taggedLogger(core));
 }
 
 // Fullwidth, small and ratio colons and equals signs are key separators like `:` and `=` (one UTF-16 unit each).
@@ -329,6 +367,8 @@ function templateOf(input) {
   // before a lone ` : `.
   let hdr = true;
   let hdrN = 0;
+  let bracket = false;
+  let level = false;
   let cand = false;
   let i = 0;
   while (i < n) {
@@ -355,7 +395,7 @@ function templateOf(input) {
     let b = chunk.length;
     if (eq < 0 && chunk.endsWith(':')) {
       while (b > 0 && chunk[b - 1] === ':') b--;
-      prefix = b === 0 ? cand : hdr && hdrN < MAX_HEADER && sourceName(chunk.slice(0, b));
+      prefix = b === 0 ? cand : hdr && hdrN < MAX_HEADER && sourceName(chunk.slice(0, b), bracket);
     }
     // a logger or source name and its separator: the message after it is templated word by word
     if (prefix) {
@@ -388,9 +428,14 @@ function templateOf(input) {
       if (k.variable) variable = true;
       push(k.t, sp);
       i = j;
-      cand = hdr && hdrN < MAX_HEADER && sourceName(chunk);
-      if (hdr && headerChunk(chunk)) hdrN++;
-      else hdr = false;
+      cand = hdr && hdrN < MAX_HEADER && sourceName(chunk, bracket);
+      if (hdr && headerChunk(chunk)) {
+        hdrN++;
+        if (BRACKETED_RE.test(chunk)) bracket = true;
+      } else if (hdr && bracket && !level && LEVEL_WORD_RE.test(chunk)) {
+        hdrN++;
+        level = true;
+      } else hdr = false;
     }
     // a dropped value can end right before the next key, after the spaces between them
     sp = i > 0 && i < n && isWs(head.charCodeAt(i - 1));
@@ -446,8 +491,8 @@ function validTemplate(s) {
   return true;
 }
 
-// The key at k is a logger or source name (`<*>:`, `<*> :`; a list word is never one): at most MAX_HEADER header
-// tokens (a bracketed tag or no letters) precede it in its part.
+// The key at k is a logger or source name (`<*>:`, `<*> :`; a list word only as a tagged logger name, `[main] error:`):
+// at most MAX_HEADER header tokens (a bracketed tag, no letters, or one level word after a tag) precede it in its part.
 function sourceKeyAt(toks, seg, k) {
   let key = k;
   let name = toks[k].replace(/:+$/, '');
@@ -457,12 +502,16 @@ function sourceKeyAt(toks, seg, k) {
     name = toks[key];
   }
   if (key - seg > MAX_HEADER) return false;
+  let bracket = false;
+  let level = false;
   for (let q = seg; q < key; q++) {
     const h = toks[q];
     if (h.endsWith(':') || h.includes('=')) return false;
-    if (!BRACKETED_RE.test(h) && /[A-Za-z]/.test(h.split(PH).join(''))) return false;
+    if (BRACKETED_RE.test(h)) bracket = true;
+    else if (bracket && !level && LEVEL_WORD_RE.test(h)) level = true;
+    else if (/[A-Za-z]/.test(h.split(PH).join(''))) return false;
   }
-  return name.includes(PH);
+  return name.includes(PH) || (bracket && taggedLogger(edgeCore(name)));
 }
 
 export { templateOf, validTemplate, isHint, hidesHint, disguisedForm, allowedWord, PH, CUT };
