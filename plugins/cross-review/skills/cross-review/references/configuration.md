@@ -91,7 +91,8 @@ not a promise of a particular reasoning level. Set `--a-effort default` or
 that seat's previous effort unless a replacement effort is provided.
 An omitted mode uses saved mode (initially collaborate for pair-review and
 adversarial for cross-review). Pair-review accepts `--mode collaborate`,
-`--mode adversarial`, or `--mode none`.
+`--mode adversarial`, or `--mode none`. Cross-review accepts `--mode adversarial` or
+`--mode none` (lite: blind passes plus the auditor, no exchange) and refuses `--mode collaborate`.
 
 Explicit run values > saved preferences > effort/mode defaults.
 There is no built-in model default. Cross-review first setup needs both complete

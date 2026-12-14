@@ -1122,7 +1122,7 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
     const confirmed = (t.findings ?? []).filter((id) => findings.some((f) => f.id === id && f.auditorCheck === 'CONFIRMED' && !WITHDRAWN_STATES.includes(f.state)));
     caveats.push(t.verdict === 'NO GO' && confirmed.length > 0
       ? `${split}; the auditor confirmed ${confirmed.join(' ')}, so the ticket stays NO GO until ${confirmed.length === 1 ? 'it is' : 'they are'} fixed.`
-      : `${split}; the exchange did not reconcile it, so read both seat files before you act.`);
+      : `${split}; ${m.mode === 'none' ? 'the auditor and seats did not agree on it' : 'the exchange did not reconcile it'}, so read both seat files before you act.`);
   }
   const splitHyp = (criteria?.rows ?? []).filter((r) => r.kind === 'hypothesis' && r.verdict === 'split').map((r) => r.tag);
   if (splitHyp.length > 0) caveats.push(splitHypCaveat(splitHyp));

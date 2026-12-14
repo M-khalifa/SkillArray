@@ -34,7 +34,7 @@ each with a Claude reviewer and an OpenAI reviewer.
 
 | Skill | Reviewers | Modes |
 |---|---|---|
-| `cross-review` | Two vendors: a Claude reviewer and a Codex reviewer | Adversarial |
+| `cross-review` | Two vendors: a Claude reviewer and a Codex reviewer | Adversarial (default), or lite per run (no exchange) |
 | `pair-review` | Two models of one vendor: two Claude models, or two OpenAI models through Codex | Collaborate (default), adversarial, or none (no exchange) |
 
 Both end with the same fresh audit and the same report. For high-stakes work, prefer `cross-review`: two models of one

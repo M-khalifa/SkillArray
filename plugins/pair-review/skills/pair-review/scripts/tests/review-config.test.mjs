@@ -34,7 +34,10 @@ test('cross-review accepts selectable providers and requires adversarial mode', 
   assert.equal(c.reviewers.A.provider, 'anthropic');
   assert.equal(c.reviewers.B.provider, 'openai');
   assert.equal(c.reviewers.B.runtime, 'codex');
-  assert.throws(() => resolveConfig(c, 'cross-review', { mode: 'none' }), /mode/);
+  assert.equal(c.mode, 'adversarial', 'the default stays the full run with the exchange');
+  assert.throws(() => resolveConfig(c, 'cross-review', { mode: 'collaborate' }), /mode/);
+  assert.equal(resolveConfig(c, 'cross-review', { mode: 'none' }).mode, 'none', 'lite mode: blind passes and the auditor, no exchange');
+  assert.equal(buildSeats(resolveConfig(c, 'cross-review', { mode: 'none' }), 'claude-code').flags.mode, 'none');
   assert.throws(() => resolveConfig(c, 'cross-review', { 'b-provider': 'openai', 'b-runtime': 'opencode', b: 'openai/x' }), /Invalid reviewer B/);
   assert.throws(() => resolveConfig(c, 'cross-review', { 'b-provider': 'google', b: 'google/example-model' }), /Invalid reviewer B/);
 });
@@ -161,6 +164,32 @@ test('CLI setup, resolve, reconfigure, show, reset preserve per-skill isolation 
   assert.equal(invoke('show').configured, false);
   assert.equal(await fs.readFile(other, 'utf8'), 'untouched');
   await assert.rejects(fs.stat(path.join(dir, skill + '.json')), { code: 'ENOENT' });
+});
+
+test('setup refuses to save mode none for cross-review, keeps it for pair-review; seats --mode none stays per run', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'review-config-none-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('../review-config.mjs', import.meta.url));
+  const env = { ...process.env, REVIEW_SKILLS_CONFIG_DIR: dir };
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
+  const pair = path.basename(path.resolve(path.dirname(script), '..')) === 'pair-review';
+  const seats = pair
+    ? ['--a-provider', 'openai', '--a-runtime', 'codex', '--a', 'gpt-5.6-terra', '--b-provider', 'openai', '--b-runtime', 'codex', '--b', 'gpt-6-sol']
+    : ['--a', 'opus', '--b-provider', 'openai', '--b-runtime', 'codex', '--b', 'gpt-6-sol'];
+  const none = run('setup', ...seats, '--mode', 'none');
+  if (pair) {
+    assert.equal(none.status, 0, none.stderr);
+    assert.equal(JSON.parse(run('show').stdout).config.mode, 'none');
+    return;
+  }
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /cannot save mode none as its default: lite is chosen per run/);
+  assert.equal(JSON.parse(run('show').stdout).configured, false, 'nothing was written');
+  assert.equal(run('setup', ...seats).status, 0);
+  const perRun = run('seats', '--host', 'claude-code', '--mode', 'none');
+  assert.equal(perRun.status, 0, perRun.stderr);
+  assert.equal(JSON.parse(perRun.stdout).flags.mode, 'none');
+  assert.equal(JSON.parse(run('show').stdout).config.mode, 'adversarial', 'the saved default is unchanged');
 });
 
 test('writeConfig rejects an undispatchable cross-review seat layout and writes nothing to disk', async (t) => {

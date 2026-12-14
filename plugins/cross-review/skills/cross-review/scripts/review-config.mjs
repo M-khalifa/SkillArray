@@ -111,7 +111,7 @@ function validateSeat(seat, role) {
 
 export function validateConfig(config, skill) {
   const normalized = normalizeConfig(config, skill);
-  if (!MODES.includes(normalized.mode) || (skill === 'cross-review' && normalized.mode !== 'adversarial')) {
+  if (!MODES.includes(normalized.mode) || (skill === 'cross-review' && normalized.mode === 'collaborate')) {
     throw new Error('Invalid review mode');
   }
   for (const role of ['A', 'B']) validateSeat(normalized.reviewers?.[role], role);
@@ -414,6 +414,9 @@ async function main() {
       process.stdout.write(text);
     }
     return;
+  }
+  if (command === 'setup' && skill === 'cross-review' && config.mode === 'none') {
+    throw new Error('cross-review cannot save mode none as its default: lite is chosen per run with the lite word or seats --mode none; run reset first if a saved file holds it');
   }
   if (command === 'setup') await writeConfig(file, config);
   process.stdout.write(JSON.stringify({ path: file, saved: command === 'setup', config }, null, 2) + '\n');

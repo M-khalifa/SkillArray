@@ -76,7 +76,7 @@ each native seat. With --forecast it first prints a token forecast from earlier 
 (default: the folder holding the run folder); --runs-root alone also turns it on; --max-tokens <n> (which turns the forecast on) refuses to start when the forecast is above n or cannot be made. --wait waits for every seat, publishes file-channel seat output, checks that a
 pair-review's seats are distinct, and runs blind-relabel validate.
 phase2 --start runs exchange prepare and resumes every CLI seat on its Phase 1 session.
---wait waits, then runs exchange finish. Mode none (pair-review) skips Phase 2.
+--wait waits, then runs exchange finish. Mode none (pair-review, cross-review lite) skips Phase 2.
 audit --prepare runs flip and audit-prep and stops, so verifiers can run. --finish builds the
 auditor brief, dispatches a CLI auditor (a native auditor is spawned by you: rerun --finish
 --native-done auditor once its agent replied written), then translate, scorecard, clear-cache and worktree cleanup.
@@ -1486,7 +1486,7 @@ async function phase1Wait(desc, args, report) {
   const firstWarning = validateWarnings[0]?.length > 160 ? `${validateWarnings[0].slice(0, 157)}...` : validateWarnings[0];
   report.lines.push(validateWarnings.length === 0 ? 'validate Phase 1: clean'
     : `validate Phase 1: clean, ${validateWarnings.length} warning(s), e.g. ${firstWarning}`);
-  report.next = skillName === 'pair-review' && desc.flags.mode === 'none'
+  report.next = desc.flags.mode === 'none'
     ? `mode none skips Phase 2: run review-run audit --run-dir ${cmdPath(desc.runDir)} --prepare`
     : `run: review-run phase2 --run-dir ${cmdPath(desc.runDir)} --start`;
   await assertDescriptorUnchanged(desc);
@@ -1499,7 +1499,7 @@ function phase1DoneFile(desc) {
 }
 
 function skipsPhase2(desc) {
-  return skillName === 'pair-review' && desc.flags.mode === 'none';
+  return desc.flags.mode === 'none';
 }
 
 function briefOf(desc, role) {
@@ -2957,7 +2957,7 @@ async function switchSeat(args, report, io) {
   }
   const old = desc[key];
   const other = skillName === 'cross-review' ? 'pair-review' : 'cross-review';
-  const mode = skillName === 'cross-review' ? 'adversarial' : desc.flags.mode;
+  const mode = skillName === 'cross-review' && desc.flags.mode !== 'none' ? 'adversarial' : desc.flags.mode;
   const record = await readResultAt(resultFile(desc, 'phase1', role));
   const findings = canonicalPath(desc, 'phase1', role);
   // A seat that stopped on a limit or an error may leave a partial findings file; only a completed result or a file with no such stop means the pass finished.

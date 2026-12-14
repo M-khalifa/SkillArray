@@ -464,7 +464,7 @@ Run one `review-run` command at a time per run folder. Rules:
   cross-review). It is the only command that accepts a run made by the other
   skill, and it then rewrites `skill` and `skillDir` in `run.json`. If the new
   pairing fits only the other skill, it refuses and names that skill. Moving to
-  cross-review sets the mode to `adversarial`.
+  cross-review keeps mode `none` and sets any other mode to `adversarial`.
 - The finished seat is kept. The switched seat always starts over. The command
   moves, and never deletes, that seat's dispatch folder, `seat-<role>` folder,
   findings file, brief and its warning records into `<run-dir>/replaced/<n>-<role>/`.

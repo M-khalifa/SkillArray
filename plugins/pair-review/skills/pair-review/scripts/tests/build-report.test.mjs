@@ -1513,6 +1513,12 @@ test('field feedback S3: a split ticket whose NO GO rests on a finding the audit
   assert.equal(settled, 'Ticket 6076: the seats disagree (A NO GO, B GO); the auditor confirmed F1, so the ticket stays NO GO until it is fixed.');
   const open = build('NOT_CHECKED').caveats.find((c) => c.startsWith('Ticket 6076'));
   assert.match(open, /the exchange did not reconcile it, so read both seat files before you act\.$/, 'no confirmed finding: both seat files');
+  const lite = buildReport({
+    findingsDoc: { findings: [finding({ id: 'F1', severity: 'HIGH', origins: ['A1'], auditor_check: { result: 'NOT_CHECKED' } })] },
+    manifest: { ...MANIFEST, mode: 'none' }, packetText: packet, seatTexts: { A: seatA, B: seatB },
+  }).caveats.find((c) => c.startsWith('Ticket 6076'));
+  assert.match(lite, /the auditor and seats did not agree on it, so read both seat files before you act\.$/, 'mode none ran no exchange');
+  assert.doesNotMatch(lite, /exchange/);
 });
 
 test('live run notes 4: the full recommended fix, a wrapped PARTIAL reason, SPLIT in the table, every flagged tag in the banner, findings next to a ticket verdict', () => {
