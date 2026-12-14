@@ -662,7 +662,7 @@ test('pair-review mode none skips Phase 2 entirely and audit-prep gets no --phas
   assert.equal(auditPrep.argv.includes('--phase2-dir'), false);
 });
 
-test('cross-review quick (mode none): phase1 --wait points at audit --prepare, phase2 is skipped, audit-prep gets no --phase2-dir; the default run still goes to phase2', async (t) => {
+test('cross-review lite (mode none): phase1 --wait points at audit --prepare, phase2 is skipped, audit-prep gets no --phase2-dir; the default run still goes to phase2', async (t) => {
   const s = await setup(t, { flags: { mode: 'none' }, phase1Done: false });
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   const w = await s.rr('phase1', '--run-dir', s.run, '--wait');

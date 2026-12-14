@@ -2076,13 +2076,13 @@ test('--init: a mode none run records no exchange even when a Phase 1 file holds
   assert.equal(JSON.parse(await fs.readFile(out, 'utf8')).exchange.blinded, false);
 });
 
-test('--init: a cross-review quick run (mode none) records mode none and no exchange', async (t) => {
+test('--init: a cross-review lite run (mode none) records mode none and no exchange', async (t) => {
   const { runDir } = await fixtureRun(t);
   const file = path.join(runDir, 'run.json');
   const desc = JSON.parse(await fs.readFile(file, 'utf8'));
   await fs.writeFile(file, JSON.stringify({ ...desc, flags: { ...desc.flags, mode: 'none' } }));
   await fs.writeFile(path.join(runDir, 'phase1', 'B-findings.md'), '## B1 x\n\n## Rebuttals (from A) of B claims\n\n### B1\nAction: CONCEDE\n');
-  const out = path.join(runDir, 'body-quick.json');
+  const out = path.join(runDir, 'body-lite.json');
   assert.equal(await run(parseArgs(['--init', '--run-dir', runDir, '--out', out])), null);
   const body = JSON.parse(await fs.readFile(out, 'utf8'));
   assert.equal(body.mode, 'none');

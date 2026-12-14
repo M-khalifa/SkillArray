@@ -5,7 +5,7 @@ description: >-
   cross-examines their findings. Supports Claude/Fable and OpenAI Codex,
   with first-run model setup, saved preferences, and changing models anytime.
   Use for cross-vendor review, Claude plus Codex review, or /cross-review.
-argument-hint: "[setup | config | reset | quick | code | architecture | document] -- <what to review>"
+argument-hint: "[setup | config | reset | lite | code | architecture | document] -- <what to review>"
 disable-model-invocation: true
 license: MIT
 compatibility: >-
@@ -187,13 +187,13 @@ stops working, remove that file (it holds only this setting), and type the skill
 /cross-review setup
 /cross-review config
 /cross-review reset
-/cross-review [quick] [code|architecture|document] [reviewer-a] [reviewer-b] -- <task>
+/cross-review [lite] [code|architecture|document] [reviewer-a] [reviewer-b] -- <task>
 ```
 
-`quick` runs the two seats blind (Phase 1), skips the Phase 2 exchange and goes to the auditor (Phase 3): cheaper, for small
+`lite` runs the two seats blind (Phase 1), skips the Phase 2 exchange and goes to the auditor (Phase 3): cheaper, for small
 changes and re-checks. Build the seats file with `review-config seats --mode none`; the run records mode `none`, and the
 manifest and report state that no exchange ran. Use the full run (the default, adversarial exchange) for designs and
-high-risk changes. `quick` is not `--preset quick`, which only lowers effort.
+high-risk changes. `lite` is not `--preset quick`, which only lowers effort.
 
 A first word `code`, `architecture` or `document` sets the packet's Profile line (Code, Architecture, Document); join two
 with `+` (`architecture+code`). Without it, pick the profile from the target as before (review-profiles.md).
@@ -211,7 +211,7 @@ The auditor re-checks every claim, also the ones the other reviewer conceded and
 
 Explicit choices override saved values for one run only. A changed provider,
 runtime, or model resets that seat's old effort to `default` unless effort is
-also supplied. Cross-review uses the adversarial exchange (or none, in quick
+also supplied. Cross-review uses the adversarial exchange (or none, in lite
 mode, never collaborate) and requires different providers. For two models from one vendor (Claude or OpenAI) or collaborative mode,
 use pair-review.
 

@@ -36,7 +36,7 @@ test('cross-review accepts selectable providers and requires adversarial mode', 
   assert.equal(c.reviewers.B.runtime, 'codex');
   assert.equal(c.mode, 'adversarial', 'the default stays the full run with the exchange');
   assert.throws(() => resolveConfig(c, 'cross-review', { mode: 'collaborate' }), /mode/);
-  assert.equal(resolveConfig(c, 'cross-review', { mode: 'none' }).mode, 'none', 'quick mode: blind passes and the auditor, no exchange');
+  assert.equal(resolveConfig(c, 'cross-review', { mode: 'none' }).mode, 'none', 'lite mode: blind passes and the auditor, no exchange');
   assert.equal(buildSeats(resolveConfig(c, 'cross-review', { mode: 'none' }), 'claude-code').flags.mode, 'none');
   assert.throws(() => resolveConfig(c, 'cross-review', { 'b-provider': 'openai', 'b-runtime': 'opencode', b: 'openai/x' }), /Invalid reviewer B/);
   assert.throws(() => resolveConfig(c, 'cross-review', { 'b-provider': 'google', b: 'google/example-model' }), /Invalid reviewer B/);
