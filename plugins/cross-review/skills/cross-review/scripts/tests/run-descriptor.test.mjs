@@ -357,7 +357,9 @@ test('the skill layout rules apply to run.json: vendor, runtime, distinct models
   await reject({ skill: 'pair-review' }, /one vendor/, 'pair-review mixing Claude and Codex');
   await reject({ skill: 'pair-review', seatB: actor(root, 'B', { model: 'model-one' }) }, /distinct/, 'pair-review with identical models');
   await reject({ skill: 'pair-review', seatA: actor(root, 'A', { runtime: 'codex' }), seatB: actor(root, 'B', { model: 'model-two' }) }, /not a supported pair/, 'anthropic provider with the codex runtime');
-  await reject({ flags: { auditDepth: 'light', falsification: false, mode: 'none' } }, /Invalid review mode/, 'cross-review in a mode other than adversarial');
+  await reject({ flags: { auditDepth: 'light', falsification: false, mode: 'collaborate' } }, /Invalid review mode/, 'cross-review in collaborate mode');
+  const lite = await setup(t, { flags: { auditDepth: 'light', falsification: false, mode: 'none' } });
+  assert.equal((await readRunDescriptor(lite.root)).flags.mode, 'none', 'cross-review lite (mode none) is a valid run.json');
   const pair = await setup(t, { skill: 'pair-review', seatA: codex(root, 'A', 'gpt-5.6-sol'), seatB: codex(root, 'B', 'gpt-5.6-terra'), flags: { auditDepth: 'light', falsification: false, mode: 'collaborate' } });
   assert.equal((await readRunDescriptor(pair.root)).seatB.model, 'gpt-5.6-terra');
 });
