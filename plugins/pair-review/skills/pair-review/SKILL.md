@@ -6,7 +6,7 @@ description: >-
   Supports collaborative, adversarial, and independent passes, first-run
   model setup, saved preferences, and changing models anytime.
   Use for pair review, two Claude or two OpenAI reviewers, or /pair-review.
-argument-hint: "[setup | config | reset | collaborate | adversarial | none] -- <what to review>"
+argument-hint: "[setup | config | reset | code | architecture | document | collaborate | adversarial | none] -- <what to review>"
 disable-model-invocation: true
 license: MIT
 compatibility: >-
@@ -176,8 +176,11 @@ also updates setup. These commands configure only; they do not launch a review.
 /pair-review setup
 /pair-review config
 /pair-review reset
-/pair-review [collaborate|adversarial|none] [modelA[:effort]] [modelB[:effort]] -- <task>
+/pair-review [code|architecture|document] [collaborate|adversarial|none] [modelA[:effort]] [modelB[:effort]] -- <task>
 ```
+
+A first word `code`, `architecture` or `document` sets the packet's Profile line (Code, Architecture, Document); join two
+with `+` (`architecture+code`). Without it, pick the profile from the target as before (review-profiles.md).
 
 The skill starts only when named: `/pair-review` on Claude Code, `$pair-review` on Codex. It is not chosen from
 a plain request, and the switch is not a spending boundary.

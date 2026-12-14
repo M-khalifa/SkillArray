@@ -6,6 +6,7 @@
 - A CLI seat or auditor whose call may have run and been charged (unknown outcome) is no longer dispatched again by `--wait`; it stops with its receipts and `--redispatch` starts it with a duplicate-charge warning.
 - A usage limit after a session or thread id is also an unknown outcome (practically every limit) and needs `--redispatch`; its `next:` line names `--limit-passed <seat> --redispatch`; status, the manifest and the report list it. A limit before any receipt still restarts after the reset.
 - An empty, unreadable or malformed dispatch lock, seat `result.json` (`--start`) or auditor `result.json` stops with a `next:` line; `--start` takes the dispatch lock; status and the manifest show unknown outcomes of the auditor and of replaced seats, also for an incomplete run; an auditor audit with zero findings counts as completion evidence.
+- A first word `code`, `architecture` or `document` (or two joined with `+`) after `/cross-review` or `/pair-review` sets the packet's Profile line.
 - `review-config seats --preset quick|standard|deep` sets seat effort and deep verify for one run; anything you set yourself is kept.
 - Optional `phase1 --start --forecast` prints a token forecast from earlier runs of the same repository and models; new `--max-tokens` (turns the forecast on, as does `--runs-root`) refuses to start above it.
 - Phase 2 writes `phase2/flip-log.json` (each CONCEDE and whether it cites new evidence); the manifest copies `exchange.flips` and the report notes a concession without new evidence.
