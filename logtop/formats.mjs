@@ -207,7 +207,14 @@ function parse5424(line, deps) {
   };
 }
 
+// A time at or past 10000-01-01 (an offset moved 9999-12-31 there) cannot be written as ISO: an invalid date.
 function parseStructured(line, deps) {
+  const r = parseAnyStructured(line, deps);
+  if (r && typeof r.ts === 'number' && !(r.ts < MAX_TS_MS)) return { ...r, ts: null, badTime: true, unknownZone: null };
+  return r;
+}
+
+function parseAnyStructured(line, deps) {
   const c = line.charCodeAt(0);
   if (c === 123) return parseJson(line, deps);
   if (c === 60) return parse5424(line, deps);
