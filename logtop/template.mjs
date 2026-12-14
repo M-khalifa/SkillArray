@@ -261,37 +261,50 @@ function headerChunk(chunk) {
 // snake_case or camelCase key (`customer:`, `user_name:`) is a real key, also after a bracketed tag (`[main] user:`).
 const SOURCE_RE = /^(?:[\p{L}\p{N}_$-]+(?:\.[\p{L}\p{N}_$-]+)+|\d+(?:#\d+)?|__[\p{L}\p{N}_]+__)$/u;
 
-// After a bracketed tag (and one level word) a name is also a logger name when it is class-like (two capitalised parts:
-// OrderService, Main$Inner; or one word ending in a class suffix: Scheduler; or Main.java:42) or an error word, and
-// it is not an identity or secret word: its whole folded form, or its last part, in IDENTITY_WORDS, or a secret hint.
+// After a bracketed tag (and one level word) a name is also a logger name when it is an error word, a Java file and
+// line (Main.java:42), a PascalCase name of 2+ parts whose last part is a class suffix (OrderService, Main$OrderHandler)
+// or one of SINGLE_CLASS (Scheduler); and no part of it is an identity, secret, abbreviation or key-tail word.
 const CLASS_RE = /^[A-Z][A-Za-z0-9]*(?:\$[A-Za-z0-9]+)*$/;
-const CLASS_SUFFIX_RE = /(?:Service|Controller|Handler|Manager|Scheduler|Worker|Client|Server|Job|Task|Listener|Repository|Exception|Error)$/;
-const JAVA_LINE_RE = /^[A-Z][A-Za-z0-9$]*\.java:\d+$/;
+const CLASS_SUFFIX = new Set(['service', 'controller', 'handler', 'manager', 'scheduler', 'worker', 'client', 'server', 'job', 'task',
+  'listener', 'repository', 'exception', 'error', 'gateway', 'provider', 'factory', 'processor', 'adapter', 'filter', 'dao', 'impl',
+  'helper', 'module', 'component', 'endpoint', 'consumer', 'producer', 'publisher', 'subscriber', 'executor', 'engine', 'application',
+  'context']);
+// a bare suffix word is most likely a key (`Service: x`, `Job: x`); these agent nouns alone are logger names
+const SINGLE_CLASS = new Set(['scheduler', 'controller', 'handler', 'listener', 'worker']);
+const JAVA_LINE_RE = /^([A-Z][A-Za-z0-9$]*)\.java:\d+$/;
 const ERROR_WORDS = new Set(['error', 'exception', 'warning', 'warn', 'fatal', 'failure']);
 const LEVEL_WORD_RE = /^(?:fatal|panic|critical|crit|severe|error|err|warn|warning|emerg|alert|info|notice|debug|trace)$/i;
 const IDENTITY_WORDS = new Set(['user', 'username', 'userid', 'customer', 'clientid', 'account', 'acct', 'login', 'email',
   'mail', 'name', 'owner', 'tenant', 'host', 'hostname', 'ip', 'addr', 'address', 'password', 'pass', 'pwd', 'secret', 'token',
   'key', 'apikey', 'auth', 'session', 'cookie', 'card', 'ssn', 'phone']);
-const IDENTITY_TAIL = new Set(['id', 'ids', 'number', 'num']);
+// as one part of a name: abbreviations, id/number tails and key tails (CreatedBy, RunAs, AccountNo, UserHandle)
+const IDENTITY_PART = new Set(['cust', 'usr', 'uid', 'id', 'ids', 'number', 'num', 'by', 'to', 'as', 'no', 'nr', 'ref', 'code',
+  'handle', 'holder', 'principal', 'contact', 'admin']);
+const NAME_PART_RE = /[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+/g;
 
 function identityWord(w) {
   return IDENTITY_WORDS.has(w) || (w.length > 3 && w.endsWith('s') && IDENTITY_WORDS.has(w.slice(0, -1))) || isHint(w);
 }
 
-// `Client` alone is an identity key; as a class suffix (HttpClient) it is not.
-function identityName(core) {
-  const whole = foldDisguise(core).replace(/[^\p{L}\p{N}]/gu, '');
-  if (whole === 'client' || identityWord(whole)) return true;
-  const parts = core.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+/g) ?? [];
-  const last = parts.length > 1 ? foldDisguise(parts[parts.length - 1]) : '';
-  return last !== '' && (identityWord(last) || IDENTITY_TAIL.has(last));
+// The folded parts of a class name (`$`-separated segments, then capitalised parts), or null when one is an identity part.
+function classParts(name) {
+  const whole = foldDisguise(name).replace(/[^\p{L}\p{N}]/gu, '');
+  if (whole === 'client' || identityWord(whole)) return null;
+  const parts = (name.match(NAME_PART_RE) ?? []).map((p) => foldDisguise(p));
+  for (const p of parts) if (identityWord(p) || IDENTITY_PART.has(p)) return null;
+  return parts;
 }
 
 function taggedLogger(core) {
-  if (core === '' || identityName(core)) return false;
-  if (ERROR_WORDS.has(core.toLowerCase()) || JAVA_LINE_RE.test(core)) return true;
+  if (core === '' || identityWord(foldDisguise(core))) return false;
+  if (ERROR_WORDS.has(core.toLowerCase())) return true;
+  const java = JAVA_LINE_RE.exec(core);
+  if (java) return classParts(java[1]) !== null;
   if (!CLASS_RE.test(core)) return false;
-  return (core.match(/[A-Z][a-z]/g) ?? []).length >= 2 || CLASS_SUFFIX_RE.test(core);
+  const parts = classParts(core);
+  if (parts === null || parts.length === 0) return false;
+  const last = parts[parts.length - 1];
+  return parts.length === 1 ? SINGLE_CLASS.has(last) : CLASS_SUFFIX.has(last);
 }
 
 function edgeCore(name) {

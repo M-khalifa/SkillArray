@@ -254,18 +254,28 @@ stdout, error messages) is built only from:
   a dotted name, process number or dunder name (`c.e.OrderService : order failed`, `123#0: connect() failed`,
   `app.db: disk full`, `java.io.IOException: disk full`, `[main] __main__: disk full`), with at most 6 bracketed or
   letter-free tokens before it; the message after it is templated word by word. After a bracketed tag (and at most
-  one level word such as `ERROR`), one more kind of name is a logger name: a class-like name (PascalCase with at least
-  two capitalised parts, `OrderService`, `Main$Inner`; one capitalised word ending in `Service`, `Controller`,
-  `Handler`, `Manager`, `Scheduler`, `Worker`, `Client`, `Server`, `Job`, `Task`, `Listener`, `Repository`,
-  `Exception` or `Error`, such as `Scheduler`; or a Java file and line, `Main.java:42`) or one of `error`, `exception`,
-  `warning`, `warn`, `fatal`, `failure` in any case (`[main] OrderService: payment declined` gives
-  `[main] <*>: payment declined`; `[main] error: disk full` stays as it is). It is never a logger name when, after the
-  look-alike and escape folding below, the whole name or its last capitalised part is an identity or secret word
-  (`user`, `username`, `customer`, `client` alone, `clientid`, `account`, `acct`, `login`, `email`, `mail`, `name`,
-  `owner`, `tenant`, `host`, `hostname`, `ip`, `addr`, `address`, `password`, `pass`, `pwd`, `secret`, `token`, `key`,
-  `apikey`, `auth`, `session`, `cookie`, `card`, `ssn`, `phone`, their plurals, any secret-like word below; as the
-  last part also `id`, `number`, `num`): `[main] Customer: Acme`, `[main] UserName: admin` and `[main] Usеr: admin`
-  (Cyrillic `е`) keep no value. Any other plain word after a bracketed tag is still a key
+  one level word such as `ERROR`), one more kind of name is a logger name:
+  - one of `error`, `exception`, `warning`, `warn`, `fatal`, `failure` in any case (`[main] error: disk full` stays
+    as it is);
+  - a class-like name: PascalCase (ASCII letters and digits, `$` between nested classes) of 2 or more capitalised
+    parts whose last part is a class suffix: `Service`, `Controller`, `Handler`, `Manager`, `Scheduler`, `Worker`,
+    `Client`, `Server`, `Job`, `Task`, `Listener`, `Repository`, `Exception`, `Error`, `Gateway`, `Provider`, `Factory`,
+    `Processor`, `Adapter`, `Filter`, `Dao`, `Impl`, `Helper`, `Module`, `Component`, `Endpoint`, `Consumer`,
+    `Producer`, `Publisher`, `Subscriber`, `Executor`, `Engine`, `Application`, `Context` (`[main] OrderService:
+    payment declined` gives `[main] <*>: payment declined`; `Main$OrderHandler` counts, `Main$Inner` does not); one
+    word alone only when it is `Scheduler`, `Controller`, `Handler`, `Listener` or `Worker` (`[main] Service: admin`,
+    `[main] Job: x` stay keys);
+  - a Java file and line, `Main.java:42`.
+
+  It is never a logger name when, after the look-alike and escape folding below, the whole name or any capitalised
+  part of it (of the class name for `X.java:N`) is an identity or secret word (`user`, `username`, `customer`,
+  `clientid`, `account`, `acct`, `login`, `email`, `mail`, `name`, `owner`, `tenant`, `host`, `hostname`, `ip`,
+  `addr`, `address`, `password`, `pass`, `pwd`, `secret`, `token`, `key`, `apikey`, `auth`, `session`, `cookie`,
+  `card`, `ssn`, `phone`, their plurals, any secret-like word below), `client` alone, an abbreviation (`cust`, `usr`,
+  `uid`), an id tail (`id`, `ids`, `number`, `num`) or a key tail (`by`, `to`, `as`, `no`, `nr`, `ref`, `code`,
+  `handle`, `holder`, `principal`, `contact`, `admin`): `[main] Customer: Acme`, `[main] UserService: admin`,
+  `[main] CreatedBy: admin`, `[main] AccountNo: x`, `[main] User.java:42: admin`, `[main] User$Inner: admin` and
+  `[main] Usеr: admin` (Cyrillic `е`) keep no value. Any other plain word after a bracketed tag is still a key
   (`[main] user: admin login failed` gives `[main] user: <*>`; `[main] Main: disk full` gives `[main] Main: <*>`). The first secret-like word (`password`, `passwd`,
   `secret`, `token`, `cookie`, `session`, `auth`, `key`, `bearer`, `credential`, `signature` and the same words in
   13 other languages, also inside identifiers such as `dbPassword1` or `X-Api-Key`, and also when a token hides it
@@ -318,8 +328,10 @@ Limits:
 - Over-redaction is accepted: different messages that differ only in non-list words, in values after a key, or
   only after a secret word, become one signature (`token: refreshed` and `token: revoked` are both
   `token <redacted>`; `KeyError: x` and `ValueError: y` are both `<*>: <*>`; a logger named by one plain word
-  without a class suffix, `[main] Main: disk full`, is read as a key and gives `[main] Main: <*>`; two class-like
-  names merge, `[main] Main$Inner: disk full` and `[main] Main.java:42: disk full` are both `[main] <*>: disk full`).
+  without a class suffix, `[main] Main: disk full`, is read as a key and gives `[main] Main: <*>`, and so is a
+  class name with an identity or key-tail part, `[main] UserService: disk full` gives `[main] <*>: <*>`; two
+  class-like names merge, `[main] OrderService: disk full` and `[main] Main.java:42: disk full` are both
+  `[main] <*>: disk full`).
   Exception class names, program names and dotted identifiers are always `<*>`. Non-English text keeps almost
   nothing. HTTP status codes and other numbers are `<*>`.
 - After a bracketed tag, a class-like or error-word name keeps the list words of its message, also when they are a
