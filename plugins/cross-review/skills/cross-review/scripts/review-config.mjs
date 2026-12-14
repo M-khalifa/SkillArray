@@ -111,7 +111,7 @@ function validateSeat(seat, role) {
 
 export function validateConfig(config, skill) {
   const normalized = normalizeConfig(config, skill);
-  if (!MODES.includes(normalized.mode) || (skill === 'cross-review' && normalized.mode !== 'adversarial')) {
+  if (!MODES.includes(normalized.mode) || (skill === 'cross-review' && normalized.mode === 'collaborate')) {
     throw new Error('Invalid review mode');
   }
   for (const role of ['A', 'B']) validateSeat(normalized.reviewers?.[role], role);

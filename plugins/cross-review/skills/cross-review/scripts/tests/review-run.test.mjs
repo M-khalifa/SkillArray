@@ -662,6 +662,27 @@ test('pair-review mode none skips Phase 2 entirely and audit-prep gets no --phas
   assert.equal(auditPrep.argv.includes('--phase2-dir'), false);
 });
 
+test('cross-review quick (mode none): phase1 --wait points at audit --prepare, phase2 is skipped, audit-prep gets no --phase2-dir; the default run still goes to phase2', async (t) => {
+  const s = await setup(t, { flags: { mode: 'none' }, phase1Done: false });
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const w = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  assert.equal(w.code, 0, w.out + w.err);
+  assert.match(w.lines.at(-1), /^next: mode none skips Phase 2: run review-run audit --run-dir .* --prepare$/);
+  const before = (await s.calls()).length;
+  for (const half of ['--start', '--wait']) {
+    const r = await s.rr('phase2', '--run-dir', s.run, half);
+    assert.equal(r.code, 0);
+    assert.equal(r.lines[0], 'mode none: Phase 2 skipped, no exchange');
+    assert.match(r.lines.at(-1), /^next: run: review-run audit --run-dir .* --prepare$/);
+  }
+  assert.equal((await s.calls()).length, before, 'no script ran for Phase 2');
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  assert.equal((await s.calls()).find((c) => c.argv[0] === 'audit-prep').argv.includes('--phase2-dir'), false);
+  const full = await setup(t, { phase1Done: false });
+  assert.equal((await full.rr('phase1', '--run-dir', full.run, '--start')).code, 0);
+  assert.match((await full.rr('phase1', '--run-dir', full.run, '--wait')).lines.at(-1), /^next: run: review-run phase2 --run-dir .* --start$/);
+});
+
 test('audit --prepare flips once, stages the auditor folder outside the run directory, prints the qualified claim count and stops', async (t) => {
   const s = await setup(t, { flags: { falsification: true } });
   await s.ctl({ qualified: 2 });

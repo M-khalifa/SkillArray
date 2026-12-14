@@ -2,6 +2,7 @@
 
 ## 1.3.0 - Unreleased
 
+- `/cross-review quick`: blind passes and the auditor, no exchange (mode `none`, as in pair-review); the full run stays the default.
 - Both skills start only when named (`/cross-review`, `$cross-review`): `disable-model-invocation: true` on Claude Code, `agents/openai.yaml` on Codex; not a spending boundary. Claude Code does not preload the skills into subagents or start them from a scheduled task (type `/cross-review ...`); the Codex setting is not yet tested live (remove `agents/openai.yaml` if `$cross-review` stops working).
 - A CLI seat or auditor whose call may have run and been charged (unknown outcome) is no longer dispatched again by `--wait`; it stops with its receipts and `--redispatch` starts it with a duplicate-charge warning.
 - A usage limit after a session or thread id is also an unknown outcome (practically every limit) and needs `--redispatch`; its `next:` line names `--limit-passed <seat> --redispatch`; status, the manifest and the report list it. A limit before any receipt still restarts after the reset.
