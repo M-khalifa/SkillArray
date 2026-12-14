@@ -58,3 +58,24 @@ test('log times in the future are warned about without --repo; past times are no
   const past = await digestOfText('2025-03-10 10:00:00 ERROR charge failed');
   assert.ok(!past.warnings.some((x) => x.type === 'future-time'));
 });
+
+test('the future-time text mentions the git window only with --repo', async () => {
+  const { renderMarkdown } = await import('../digest.mjs');
+  const noRepo = await digestOfText(['2025-03-10 10:00:00 ERROR charge failed', '3000-01-01 00:00:00 ERROR disk full'].join('\n'));
+  const mdNo = renderMarkdown(noRepo);
+  assert.ok(mdNo.includes('future-time'), mdNo);
+  assert.ok(!/git window/.test(mdNo) && !/git window/.test(JSON.stringify(noRepo.warnings)), mdNo);
+  await withRepo(async (dir, log) => {
+    const d = await buildDigest([log], { repo: dir, year: 2025 });
+    assert.ok(/git window/.test(renderMarkdown(d)));
+  });
+});
+
+test('the future-time JSON warning flags the git window only with --repo', async () => {
+  const noRepo = await digestOfText(['2025-03-10 10:00:00 ERROR charge failed', '3000-01-01 00:00:00 ERROR disk full'].join('\n'));
+  assert.equal(noRepo.warnings.find((x) => x.type === 'future-time').git_window, false);
+  await withRepo(async (dir, log) => {
+    const d = await buildDigest([log], { repo: dir, year: 2025 });
+    assert.equal(d.warnings.find((x) => x.type === 'future-time').git_window, true);
+  });
+});

@@ -1427,7 +1427,7 @@ function finalizeDigest(raw, correlation = null) {
   const warnings = [...idWarnings];
   const futureCap = Date.now() + 86400000;
   const future = raw.signatures.filter((s) => typeof s.last_seen_ms === 'number' && s.last_seen_ms > futureCap).length;
-  if (future) warnings.push({ type: 'future-time', signatures: future });
+  if (future) warnings.push({ type: 'future-time', signatures: future, git_window: Boolean(correlation) });
   const logs = raw.logs.map((l) => {
     const log = l.label;
     if (l.truncated_lines) warnings.push({ type: 'line-truncated', log, count: l.truncated_lines, max_chars: MAX_RAW_LINE_CHARS });
@@ -1567,7 +1567,7 @@ function describeWarning(w) {
     case 'bucket-coarsened': return `time buckets widened to ${w.bucket_seconds} s`;
     case 'templates-without-words': return `${w.records} of ${w.of_records} records have a template with no readable word; different errors may share one signature`;
     case 'baseline-incomplete': return 'the baseline hit the signature cap; new may be wrong';
-    case 'future-time': return `${w.signatures} signatures were last seen more than a day after now (a wrong clock?); the git window ends a day after now`;
+    case 'future-time': return `${w.signatures} signatures were last seen more than a day after now (a wrong clock?)${w.git_window ? '; the git window ends a day after now' : ''}`;
     default: return Object.entries(w).filter(([k]) => k !== 'type').map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
   }
 }
