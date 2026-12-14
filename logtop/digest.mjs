@@ -1494,7 +1494,18 @@ function finalizeDigest(raw, correlation = null) {
     const bl = raw.baseline;
     const now = new Set(raw.signatures.map((x) => x.hash));
     const reliable = raw.truncation.dropped_occurrences === 0;
-    const resolved = reliable ? [...bl.sigs.values()].filter((x) => !now.has(x.key)) : [];
+    const goneByKey = new Map();
+    if (reliable) {
+      for (const x of bl.sigs.values()) {
+        if (now.has(x.key)) continue;
+        const key = sigHash(`${x.level}|${x.message}`);
+        if (now.has(key)) continue;
+        const seen = goneByKey.get(key);
+        if (seen) seen.count += x.count;
+        else goneByKey.set(key, { key, level: x.level, message: x.message, count: x.count });
+      }
+    }
+    const resolved = [...goneByKey.values()];
     const stat = (name) => signatures.filter((x) => x.vs_baseline.status === name).length;
     if (bl.incomplete) warnings.push({ type: 'baseline-incomplete' });
     digest.baseline = {
@@ -1502,7 +1513,7 @@ function finalizeDigest(raw, correlation = null) {
       new_reliable: !bl.incomplete,
       resolved_reliable: reliable,
       // the key is recomputed from the checked level and template, never copied from the file
-      resolved: resolved.slice(0, MAX_RESOLVED_LISTED).map((x) => ({ key: sigHash(`${x.level}|${x.message}`), level: x.level, message: x.message, count: x.count })),
+      resolved: resolved.slice(0, MAX_RESOLVED_LISTED).map((x) => ({ key: x.key, level: x.level, message: x.message, count: x.count })),
       resolved_total: resolved.length,
     };
   }
