@@ -282,7 +282,8 @@ template has no list word at all (`no_word_templates`; when that is over half of
 warning says that different errors may share one signature).
 
 A baseline file is read for keys, levels and counts only; its messages are kept only when they are valid
-templates, and a count or line total that is not a whole number from 0 to 10^12 reads as 0. The last check also
+templates, the key of a `resolved` entry is computed again from the level and template written next to it (the
+file's key is only used for matching), and a count or line total that is not a whole number from 0 to 10^12 reads as 0. The last check also
 replaces numbers that are not finite or are larger than 2^53, and accepts error codes only from a fixed list
 (`ENOENT`, `EACCES`, `Z_DATA_ERROR`, ...). A failure that is not a logtop error prints its error type and, per stack frame, only the function name and the
 file name with line and column (no folders), never its message.

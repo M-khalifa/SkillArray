@@ -607,6 +607,11 @@ function internId(state, raw) {
   return state.idIndex.size - 1;
 }
 
+// The signature `key` in the output: 12 hex characters of the SHA-1 of `level|template`.
+function sigHash(key) {
+  return createHash('sha1').update(key).digest('hex').slice(0, 12);
+}
+
 function noteDropped(state, key, level, n) {
   state.droppedOccurrences += n;
   state.droppedByLevel[level] = (state.droppedByLevel[level] ?? 0) + n;
@@ -653,7 +658,7 @@ function commitRecord(state, rec, fileStat) {
     }
     state.dropped.delete(key);
     sig = {
-      key, hash: createHash('sha1').update(key).digest('hex').slice(0, 12), level: rec.level, message: sigText, count: 0, first_seen_ms: null, last_seen_ms: null,
+      key, hash: sigHash(key), level: rec.level, message: sigText, count: 0, first_seen_ms: null, last_seen_ms: null,
       no_timestamp_count: 0, after_non_error_count: 0, with_stack_count: 0, logs: [],
       buckets: new Map(), hosts: new Map(), idRecs: [], idRecsDropped: 0,
     };
@@ -1496,7 +1501,8 @@ function finalizeDigest(raw, correlation = null) {
       new: stat('new'), rising: stat('rising'), falling: stat('falling'),
       new_reliable: !bl.incomplete,
       resolved_reliable: reliable,
-      resolved: resolved.slice(0, MAX_RESOLVED_LISTED).map((x) => ({ key: x.key, level: x.level, message: x.message, count: x.count })),
+      // the key is recomputed from the checked level and template, never copied from the file
+      resolved: resolved.slice(0, MAX_RESOLVED_LISTED).map((x) => ({ key: sigHash(`${x.level}|${x.message}`), level: x.level, message: x.message, count: x.count })),
       resolved_total: resolved.length,
     };
   }
