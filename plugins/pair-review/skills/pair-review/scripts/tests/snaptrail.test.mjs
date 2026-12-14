@@ -431,15 +431,14 @@ test('13d: missing or unknown subcommand is a usage error naming capture and rep
   for (const argv of [s.args, ['record', ...s.args], ['wat', ...s.args], []]) {
     const r = cliRaw(argv, s.root);
     assert.equal(r.status, 2, argv[0]);
-    assert.match(r.stderr, /^snaptrail: /);
-    assert.match(r.stderr, /capture/);
-    assert.match(r.stderr, /report/);
+    const first = r.stderr.split('\n')[0];
+    assert.match(first, /^snaptrail: (a subcommand is required|unknown subcommand "[^"]+"): (use )?capture or report$/, first);
   }
   await assert.rejects(fs.stat(s.out));
 });
 
 test('13e: --help works with and without a subcommand and exits 0', () => {
-  for (const argv of [['--help'], ['-h'], ['capture', '--help'], ['report', '-h']]) {
+  for (const argv of [['--help'], ['-h'], ['capture', '--help'], ['report', '-h'], ['--help', 'capture'], ['--run-dir', 'x', '--help']]) {
     const r = cliRaw(argv);
     assert.equal(r.status, 0, argv.join(' '));
     assert.match(r.stdout, /Usage: node snaptrail\.mjs/);

@@ -455,7 +455,7 @@ async function writeAll(outDir, all) {
 export async function main(argv, io = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) }) {
   try {
     const [first, ...rest] = argv;
-    if (argv.length > 0 && argv.every((a) => a === '-h' || a === '--help')) { io.out(`${USAGE}\n`); return 0; }
+    if (argv.some((a) => a === '-h' || a === '--help')) { io.out(`${USAGE}\n`); return 0; }
     const command = first;
     if (!SUBCOMMANDS.includes(command)) {
       throw new UsageError(first === undefined ? `a subcommand is required: ${SUBCOMMANDS.join(' or ')}` : `unknown subcommand "${first}": use ${SUBCOMMANDS.join(' or ')}`);
