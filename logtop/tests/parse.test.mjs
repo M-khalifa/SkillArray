@@ -97,7 +97,7 @@ test('fixtures: java caused-by, syslog year, java frames', async () => {
   const d = await digestOf([path.join(FIX, 'java-syslog.log')]);
   const pay = d.signatures.find((x) => x.message.includes('process payment'));
   assert.equal(pay.count, 2);
-  assert.ok(pay.message.endsWith(' | caused by: <*>: <*>'), pay.message);
+  assert.ok(pay.message.endsWith(' :: <*>: <*> closed for account <*> | caused by: <*>: connection reset by <*>'), pay.message);
   assert.equal(JSON.stringify(d).includes('LedgerService.java'), false);
   assert.equal(JSON.stringify(d).includes('SQLException'), false);
   assert.equal(pay.first_seen, '2025-03-12T08:10:05.000Z');

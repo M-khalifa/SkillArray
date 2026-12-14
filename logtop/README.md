@@ -247,7 +247,10 @@ stdout, error messages) is built only from:
   `ledger-storm-glitch-brand`, `java.lang.Error`, `fe80::1`). Runs of `<*>` collapse to one. The value after a key
   (`key=value`, `key = value`, `key: value`) becomes one `<*>` up to the end of its field: the next `name=` pair, a
   `;` or `|`, a closing bracket the value did not open, or the end of the line (`customer: open table` gives
-  `customer: <*>`; `Error: disk full` gives `Error: <*>`). The first secret-like word (`password`, `passwd`,
+  `customer: <*>`; `Error: disk full` gives `Error: <*>`). A logger or source name before the message is not a key:
+  a dotted name or process number (`c.e.OrderService : order failed`, `123#0: connect() failed`, `app.db: disk full`,
+  `java.io.IOException: disk full`), or any name after a bracketed tag (`[main] Main: disk full`), with at most 6
+  bracketed or letter-free tokens before it; the message after it is templated word by word. The first secret-like word (`password`, `passwd`,
   `secret`, `token`, `cookie`, `session`, `auth`, `key`, `bearer`, `credential`, `signature` and the same words in
   13 other languages, also inside identifiers such as `dbPassword1` or `X-Api-Key`) ends the template: the word is
   kept when it is a list word (else `<*>`; inside a joined token the part before it becomes `<*>`:
