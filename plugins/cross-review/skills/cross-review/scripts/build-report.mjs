@@ -12,6 +12,7 @@ import { parseSeatFile, stripCtl } from './seat-file.mjs';
 import { compareVersions, isInsidePath } from './path-utils.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
 import { isCodeProfile, packetProfile } from './ready.mjs';
+import { deprecationFor } from './review-config.mjs';
 
 // Which skill wrote a report or scorecard: its name and version from this copy's SKILL.md (the version that ran, from the
 // manifest, wins) and the project's home page. Printed as one line at the end of each output.
@@ -1053,6 +1054,9 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
   if (Array.isArray(m.unknown_outcomes) && m.unknown_outcomes.length > 0) {
     caveats.push(`UNKNOWN_OUTCOME: ${m.unknown_outcomes.map((u) => `${u?.actor} (${String(u?.file).slice(0, 80)})`).join(', ')} ended without a completed result and its CLI may still have run and been charged, so the cost may be higher than shown.`);
   }
+  if (Array.isArray(m.late_results) && m.late_results.length > 0) {
+    caveats.push(`LATE_RESULT: ${m.late_results.map((l) => `${l?.actor} (${String(l?.file).slice(0, 80)})`).join(', ')} arrived after a newer attempt began; it is kept, not merged, and its cost is not counted again.`);
+  }
   for (const seat of Array.isArray(m.blocked_no_findings) ? m.blocked_no_findings : []) {
     caveats.push(`Seat ${seat} wrote "No findings" but says it was blocked, so its pass is not a clean result and this is not a two-seat review.`);
   }
@@ -1180,6 +1184,7 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
 
   return cleanText({
     generator: generatorInfo(m.skill_version),
+    deprecation: deprecationFor(generatorInfo().skill),
     ...(update?.newer === true && ['published', 'installed', 'plugin', 'marketplace'].every((k) => typeof update[k] === 'string' && update[k] !== '') && compareVersions(update.published, update.installed) > 0 ? { update } : {}),
     round,
     status,
@@ -1267,7 +1272,7 @@ export function renderText(report, { color = false } = {}) {
     return n > 0 ? paint([SEV_COLOR[s], 'bold'], `${n} ${SEV_KEY[s]}`) : paint(['dim'], `${n} ${SEV_KEY[s]}`);
   }).join('  ') + (report.counts.other > 0 ? `  ${paint(['yellow', 'bold'], `${report.counts.other} other`)}` : '') + (report.counts.withdrawn > 0 ? `  ${paint(['dim'], `${report.counts.withdrawn} withdrawn`)}` : '');
   out.push(`${paint(statusStyle, `STATUS ${report.status}`)}   ${paint(report.blockers.length > 0 ? ['red', 'bold'] : ['green'], `Blockers: ${report.blockers.length}`)}   ${plural(report.total, 'finding')}: ${sevSummary}`);
-  const meta = [report.topology, report.mode && `${report.mode} mode`, report.round && `round ${report.round}`, report.runId && `run ${String(report.runId).slice(0, 8)}`].filter(Boolean).join(' | ');
+  const meta = [report.topology === 'same-vendor' ? 'same vendor, two distinct models' : report.topology, report.mode && `${report.mode} mode`, report.round && `round ${report.round}`, report.runId && `run ${String(report.runId).slice(0, 8)}`].filter(Boolean).join(' | ');
   if (meta) out.push(paint(['dim'], meta));
   out.push(`Why: ${report.why ?? paint(['dim'], '(not written; add "## Why" to report-notes.md)')}`);
   out.push('');
@@ -1346,6 +1351,7 @@ export function renderText(report, { color = false } = {}) {
   }
   const fileList = Object.values(report.files).filter(Boolean);
   if (fileList.length > 0) out.push(paint(['dim'], `FILES  ${fileList.join(' | ')}`));
+  if (report.deprecation) out.push(report.deprecation);
   out.push(paint(['dim'], generatorLine(report.generator ?? undefined)));
   if (report.update) out.push(updateNote(report.update));
   return `${out.join('\n').replace(/\n+$/, '')}\n`;
@@ -1411,6 +1417,7 @@ export function renderMarkdown(report) {
     for (const r of report.cost.filter((x) => x.perCall)) out.push('', `${r.seat} new input per call: ${r.perCall.map(compactTokens).join(', ')}`);
     out.push('');
   }
+  if (report.deprecation) out.push('', mdEsc(report.deprecation));
   out.push('', `_${mdEsc(generatorLine(report.generator))}_`);
   if (report.update) out.push('', mdEsc(updateNote(report.update)));
   return `${out.join('\n').replace(/\n+$/, '')}\n`;
@@ -1468,7 +1475,7 @@ export function renderHtml(report) {
     const calls = report.cost.filter((x) => x.perCall).map((r) => `<p class="meta">${esc(r.seat)} new input per call: ${esc(r.perCall.map(compactTokens).join(', '))}</p>`).join('');
     parts.push(`<section><h2>Cost (tokens)</h2><table><thead><tr><th>Seat</th><th>New input</th>${hasWrite ? '<th>Cache write</th>' : ''}<th>Cache read</th><th>Output</th><th>Calls</th>${hasCmds ? '<th>Commands</th>' : ''}</tr></thead><tbody>${rows}</tbody></table>${note}${calls}</section>`);
   }
-  return `<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Review report</title><style>${HTML_CSS}</style></head><body><main>${parts.join('')}<footer class="meta">${esc(generatorLine({ ...gen, url: '' }).replace(/: $/, ':'))} <a href="${esc(gen.url)}">${esc(gen.url)}</a>${report.update ? `<p>${esc(updateNote(report.update))}</p>` : ''}</footer></main></body></html>\n`;
+  return `<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Review report</title><style>${HTML_CSS}</style></head><body><main>${parts.join('')}<footer class="meta">${esc(generatorLine({ ...gen, url: '' }).replace(/: $/, ':'))} <a href="${esc(gen.url)}">${esc(gen.url)}</a>${report.deprecation ? `<p>${esc(report.deprecation)}</p>` : ''}${report.update ? `<p>${esc(updateNote(report.update))}</p>` : ''}</footer></main></body></html>\n`;
 }
 
 // ---- chat format: plain markdown that a chat window draws (quote, table, bars, a red/green diff block) ----
@@ -1766,6 +1773,7 @@ export function renderChat(report, { all = false } = {}) {
   for (const caveat of report.caveats) if (!minorTexts.has(caveat)) out.push(`> Caveat: ${mdLine(caveat)}`, '');
   if (!all) out.push(closingLine(report, groups));
   else out.push('---', '', renderMarkdown(report).trimEnd());
+  if (!all && report.deprecation) out.push('', report.deprecation);
   if (!all) out.push('', generatorLine(report.generator));
   if (!all && report.update) out.push('', updateNote(report.update));
   return `${out.join('\n').replace(/\n+$/, '')}\n`;

@@ -20,6 +20,9 @@ metadata:
 
 # Pair Review
 
+Pair-Review is deprecated and still works in this release. For new reviews use Cross-Array (`/cross-review`) and pick two
+different models from the same vendor. The notice is in `review-config` output and the report footer; existing reports stay readable.
+
 Two distinct models from one vendor independently review the same target, then exchange
 findings. The vendor is Anthropic (two Claude models, the default) or OpenAI (two Codex
 models); a pair never mixes vendors. The orchestrator coordinates and verifies; it never fills

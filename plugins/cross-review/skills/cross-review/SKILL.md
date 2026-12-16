@@ -18,11 +18,16 @@ metadata:
 
 # Cross Review
 
-Reviewer A and B use two different providers. The orchestrator is neither
-reviewer. Seat A always runs as a Claude reviewer, on either host; seat B runs
-through Codex (the CLI on Claude Code, a native Codex agent on a Codex host), never as a Claude reviewer — no other layout
-has a defined dispatch path, and `review-config.mjs`
-enforces this. State the resolved provider, runtime, model, and effort before
+Reviewer A and B use two different providers by default (the product name is Cross-Array; `cross-array` is accepted
+wherever the skill name is read). The orchestrator is neither
+reviewer. In the two-vendor layout seat A always runs as a Claude reviewer, on either host; seat B runs
+through Codex (the CLI on Claude Code, a native Codex agent on a Codex host), never as a Claude reviewer.
+The second layout is two distinct models of one vendor (two Claude models, or two OpenAI models through Codex),
+adversarial by default; its report says "same vendor, two distinct models". Two aliases of one model (`opus` and
+`claude-opus-5-5`) are one model, and a model that resolves to no catalog model or family alias is refused before any
+dispatch. No other layout has a defined dispatch path, and `review-config.mjs`
+enforces this. A run records `recipients`, the vendors that may receive any part of the target; `switch-seat` or an edited
+`run.json` that adds a vendor stops before any dispatch (start a new run to add one). State the resolved provider, runtime, model, and effort before
 dispatch. Do not change authentication or provider configuration during setup.
 
 ## Rules that apply throughout

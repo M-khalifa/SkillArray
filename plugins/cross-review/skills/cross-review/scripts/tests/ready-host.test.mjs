@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 const SCRIPTS = fileURLToPath(new URL('../', import.meta.url));
 const SKILL = path.basename(path.dirname(path.resolve(SCRIPTS)));
 const LEAN = [
-  '--restricted', '--setting-sources', '--settings', '--strict-mcp-config', '--disable-slash-commands', '--tools', '--add-dir',
+  '--restricted', '--disallowedTools', '--settings', '--strict-mcp-config', '--disable-slash-commands', '--tools', '--add-dir',
   '--allowedTools', '--permission-mode', '--append-system-prompt', '--resume', '--output-format', '--model',
 ];
 const HELP = `Usage: claude [options]\n${LEAN.map((flag) => `  ${flag} <value>  option`).join('\n')}\n`;
@@ -40,8 +40,8 @@ const FAKE = [
 ].join('\n');
 
 // A pair-review run needs two seats of one vendor; cross-review needs a Claude seat A and a Codex seat B.
-const DEFAULT_SEAT_B = SKILL === 'pair-review' ? { model: 'sonnet' } : { provider: 'openai', runtime: 'codex', model: 'gpt-5.5' };
-const CROSS_SEAT_B = { provider: 'openai', runtime: 'codex', model: 'gpt-5.5' };
+const DEFAULT_SEAT_B = SKILL === 'pair-review' ? { model: 'sonnet' } : { provider: 'openai', runtime: 'codex', model: 'gpt-5.6-sol' };
+const CROSS_SEAT_B = { provider: 'openai', runtime: 'codex', model: 'gpt-5.6-sol' };
 // A host layout with Codex seats the skill accepts: Claude seat A plus Codex seat B, or two Codex models for a pair.
 const CODEX_SEATS = SKILL === 'pair-review'
   ? { seatA: { provider: 'openai', runtime: 'codex', model: 'gpt-5.6-sol', transport: 'cli' }, seatB: { provider: 'openai', runtime: 'codex', model: 'gpt-5.6-terra', transport: 'cli' }, auditor: { provider: 'openai', runtime: 'codex', model: 'gpt-5.6-sol', transport: 'cli' } }
@@ -68,6 +68,7 @@ async function harness(t, { help = HELP, scriptsDir = SCRIPTS, seatA = {}, seatB
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'path'));
   env.PATH = bin + path.delimiter + gitDir;
   env.REVIEW_SKILLS_CONFIG_DIR = path.join(dir, 'config');
+  env.REVIEW_SKILLS_HOME = path.join(dir, 'home');
   const run = path.join(dir, 'run');
   const actor = (role, extra = {}) => ({
     provider: 'anthropic', runtime: 'claude', model: 'opus', transport: 'cli', ...extra, role,
@@ -85,8 +86,44 @@ async function harness(t, { help = HELP, scriptsDir = SCRIPTS, seatA = {}, seatB
     { encoding: 'utf8', env },
   );
   const calls = async () => (await fs.readFile(path.join(bin, 'calls.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean);
-  return { dir, bin, target, run, seats, seatsFile, launch, calls };
+  return { dir, bin, target, run, seats, seatsFile, launch, calls, env };
 }
+
+test('--host freezes recipients in run.json, and refuses a model that is no catalog id or alias before writing anything [slow]', async (t) => {
+  const h = await harness(t);
+  const bad = path.join(h.dir, 'bad-seats.json');
+  await fs.writeFile(bad, JSON.stringify({ ...h.seats, seatA: { ...h.seats.seatA, model: 'opuss' } }));
+  const refused = h.launch([], { seatsPath: bad });
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /refused: seat A model "opuss" is no catalog model and no known alias.*nothing was run/);
+  await assert.rejects(fs.access(path.join(h.run, 'run.json')));
+  const ok = h.launch([]);
+  assert.equal(ok.status, 0, ok.stderr);
+  const desc = await readRunDescriptor(h.run);
+  assert.deepEqual(desc.recipients, SKILL === 'pair-review' ? ['anthropic'] : ['anthropic', 'openai']);
+});
+
+test('Codex duplicate copies: a plugin copy plus a manual copy refuses the ready check until --use-copy names one [slow]', async (t) => {
+  const h = await harness(t);
+  const home = path.join(h.dir, 'home');
+  const mk = async (rel) => {
+    const dir = path.join(home, ...rel.split('/'));
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'SKILL.md'), `---\nname: ${SKILL}\n---\n`);
+    return dir;
+  };
+  const plugin = await mk(`.codex/plugins/cache/m/${SKILL}/1.0.0/skills/${SKILL}`);
+  const manual = await mk(`.agents/skills/${SKILL}`);
+  const launch = (extra) => spawnSync(process.execPath, [path.join(SCRIPTS, 'ready.mjs'), '--host', 'codex', '--cd', h.target, '--run-dir', h.run, '--seats', h.seatsFile, ...extra], { encoding: 'utf8', env: h.env });
+  const refused = launch([]);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, new RegExp(`${SKILL} is installed twice for Codex`));
+  assert.ok(refused.stderr.includes(plugin) && refused.stderr.includes(manual), refused.stderr);
+  assert.match(launch(['--use-copy', plugin]).stderr, /is not the copy running this command/);
+  assert.match(launch(['--use-copy', path.join(h.dir, 'elsewhere')]).stderr, /is not one of the copies found/);
+  const claudeHost = h.launch([]);
+  assert.doesNotMatch(claudeHost.stderr, /installed twice/, 'only a Codex host checks for copies');
+});
 
 test('resolveHost: both families present is ambiguous, a non-contradicting --host wins, one family decides, none is ambiguous', () => {
   const pick = (args) => resolveHost({ interactive: true, env: {}, ...args });
@@ -719,7 +756,7 @@ test('a skill folder without the dispatcher the seats need is refused with the f
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const scripts = path.join(root, 'cross-review', 'scripts');
   await fs.mkdir(scripts, { recursive: true });
-  for (const name of ['ready.mjs', 'env-filter.mjs', 'snapshot-utils.mjs', 'spawn-utils.mjs', 'run-descriptor.mjs', 'provider-catalog.mjs', 'review-config.mjs', 'host-support.mjs', 'path-utils.mjs', 'native-agent.mjs', 'rollout-utils.mjs']) {
+  for (const name of ['ready.mjs', 'env-filter.mjs', 'snapshot-utils.mjs', 'spawn-utils.mjs', 'run-descriptor.mjs', 'provider-catalog.mjs', 'review-config.mjs', 'host-support.mjs', 'path-utils.mjs', 'native-agent.mjs', 'rollout-utils.mjs', 'model-identity.mjs', 'copy-detect.mjs', 'dispatch-gate.mjs', 'detach-utils.mjs']) {
     await fs.copyFile(path.join(SCRIPTS, name), path.join(scripts, name));
   }
   const h = await harness(t, { scriptsDir: scripts, seatB: CROSS_SEAT_B });
@@ -808,19 +845,12 @@ test('every audit re-checks every claim: a seats file that still names flags.aud
   await assert.rejects(fs.access(path.join(h.run, 'run.json')));
 });
 
-test('--host with no Claude actor: an OpenAI pair skips the Claude help check; cross-review refuses two OpenAI seats before run.json', async (t) => {
+test('--host with no Claude actor: an OpenAI pair skips the Claude help check, in pair-review and in cross-review (same-vendor layout)', async (t) => {
   const h = await harness(t);
   const codex = (role, model) => ({ provider: 'openai', runtime: 'codex', model, transport: 'cli', role });
   const seatsPath = path.join(h.dir, 'openai-seats.json');
   await fs.writeFile(seatsPath, JSON.stringify({ seatA: codex('A', 'gpt-5.6-sol'), seatB: codex('B', 'gpt-5.6-terra'), auditor: codex('auditor', 'gpt-5.6-sol') }));
   const r = h.launch([], { seatsPath });
-  if (SKILL !== 'pair-review') {
-    assert.equal(r.status, 1);
-    assert.match(r.stderr, /Cross review requires seat A to run on the Claude harness/);
-    await assert.rejects(fs.access(path.join(h.run, 'run.json')));
-    assert.deepEqual(await h.calls(), [], 'nothing is called before the layout is refused');
-    return;
-  }
   assert.equal(r.status, 0, r.stderr);
   assert.equal(JSON.parse(r.stdout).leanFlags, 'not needed');
   assert.deepEqual(await h.calls(), [], 'claude is never called');
@@ -1115,7 +1145,7 @@ test('host ready.mjs --probe-reach: refused without --yes-paid; with it, one cod
 test('F14: a native actor on a runtime the host cannot start natively is refused before run.json: an OpenAI seat on Claude Code, a Claude seat on Codex [slow]', async (t) => {
   const h = await harness(t);
   const nativeCodex = path.join(h.dir, 'native-codex.json');
-  await fs.writeFile(nativeCodex, JSON.stringify({ ...h.seats, auditor: { ...h.seats.auditor, provider: 'openai', runtime: 'codex', model: 'gpt-5.5', transport: 'native' } }));
+  await fs.writeFile(nativeCodex, JSON.stringify({ ...h.seats, auditor: { ...h.seats.auditor, provider: 'openai', runtime: 'codex', model: 'gpt-5.6-sol', transport: 'native' } }));
   const onClaudeCode = h.launch([], { seatsPath: nativeCodex });
   assert.equal(onClaudeCode.status, 1);
   assert.match(onClaudeCode.stderr, /native codex agent, but host claude-code can only start native claude agents; use transport cli/);

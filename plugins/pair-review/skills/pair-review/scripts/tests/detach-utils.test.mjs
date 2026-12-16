@@ -534,7 +534,8 @@ test('stopRecordedChild reports a failed stop through outcome and keeps its retu
 test('D7 dispatchOutcome: no intent or a never-started CLI is never-sent, a refusal before any session is rejected, everything else that did not complete is unknown', async () => {
   const { dispatchOutcome, preExecutionRejection } = await import('../detach-utils.mjs');
   const at = '2026-12-12T00:00:00.000Z';
-  assert.equal(dispatchOutcome({ status: 'running', workerPid: 1 }), 'never-sent', 'killed before the intent write');
+  assert.equal(dispatchOutcome({ status: 'running', workerPid: 1, dispatchProtocol: 2 }), 'never-sent', 'killed before the intent write');
+  assert.equal(dispatchOutcome({ status: 'running', workerPid: 1 }), 'unknown', 'legacy-worker-pid-only: an older worker may have spawned the CLI');
   assert.equal(dispatchOutcome({ status: 'error', error: 'x', dispatch: { state: 'not-spawned', at } }), 'never-sent');
   assert.equal(dispatchOutcome({ status: 'running', dispatch: { state: 'intent', at } }), 'unknown');
   assert.equal(dispatchOutcome({ status: 'running', dispatch: { state: 'spawned', childPid: 5, at } }), 'unknown');
@@ -555,6 +556,15 @@ test('D7 F10: a record from before the dispatch field with a child pid, a cost o
   assert.equal(dispatchOutcome({ status: 'error', error: 'x', costUsd: 0.12 }), 'unknown');
   assert.equal(dispatchOutcome({ status: 'error', error: 'x', usage: { source: 'provider', output_tokens: 3 } }), 'unknown');
   assert.equal(dispatchOutcome({ status: 'error', error: 'x', usage: { source: 'unavailable' }, costUsd: null }), 'never-sent', 'no evidence the CLI ran');
+});
+
+test('D7 cost-plus-401-text: a record with cost or provider usage is unknown before any login-error text test', async () => {
+  const { dispatchOutcome } = await import('../detach-utils.mjs');
+  const dispatch = { state: 'spawned', childPid: 5, at: '2026-12-12T00:00:00.000Z' };
+  assert.equal(dispatchOutcome({ status: 'error', error: 'Not logged in', dispatch }), 'rejected', 'control: no cost, no usage');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'Not logged in', costUsd: 0.1, dispatch }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'Not logged in', usage: { source: 'provider', output_tokens: 3 }, dispatch }), 'unknown');
+  assert.equal(dispatchOutcome({ status: 'error', error: 'x', costUsd: 0.1, dispatch: { state: 'not-spawned', at: dispatch.at } }), 'unknown');
 });
 
 test('D7 F11: a refusal text counts only as the CLI wrote it; a bare 401 or Unauthorized elsewhere in the error does not', async () => {

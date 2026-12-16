@@ -69,6 +69,16 @@ A reviewer's `provider` is one of the keys in `provider-catalog.mjs`'s `PROVIDER
 that entry's runtime (`claude`, `codex`). Anything else is refused, and a JavaScript object-prototype key
 (`constructor`, `toString`, ...) never crashes the helper: `isSupportedPair` uses `Object.hasOwn`.
 
+A saved cross-review file with mode `none` is refused on read (lite is chosen per run, never saved). `review-config.mjs` also takes `cross-array` as the name of cross-review. Two models are compared by identity: `opus` and `claude-opus-5-5` are one model, and `ready.mjs --host` and `switch-seat` refuse a model that is no catalog id and no family alias (`fable`, `opus`, `sonnet`, `haiku` and their dated or `claude-` forms).
+
+## Recipients and duplicate copies
+
+`run.json` carries `recipients`: the vendors (`anthropic`, `openai`) that may receive any part of the target, set by the ready check from the seats, auditor and verifiers. Any script that reads a `run.json` whose actor runs on another vendor stops with "not authorized to send the target to"; `switch-seat` to a new vendor stops the same way. To add a vendor start a new run (`review-config seats`, then the ready check). A `run.json` written before this field existed is held to the vendors its actors use.
+
+On a Codex host the skill may be installed as a plugin and as a manual copy (`~/.agents/skills/<skill>` or `~/.codex/skills/<skill>`). `review-config setup` and `show` list the copies (`duplicateCopies`), and `ready.mjs --host codex` stops until `--use-copy <skill folder>` names the copy that runs (the one whose scripts you run). Tests point `REVIEW_SKILLS_HOME` at a folder in place of the home directory.
+
+The Pair-Review deprecation notice is printed by `review-config setup` and `show` (stdout JSON field `deprecation`), in the report footer and in the report JSON; it is never written to stderr.
+
 ## Helper commands
 
 All commands work in PowerShell, bash, or zsh after substituting the quoted path

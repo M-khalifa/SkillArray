@@ -39,7 +39,23 @@
 - `snaptrail.mjs export --dir <folder> --format csv|json|md --out <file>`: one flat table of all records, secrets masked, never overwrites (copies when the drive has no hard links).
 - SnapTrail views: `changes` shows unknown line counts as `?`; `compare` warns on missing or repeated finding ids and marks a changed title as a different finding; the folder walk reads 3 levels below `--dir` and warns about deeper ones; one warning at the 5000-record cap; read errors show the error code, not the path.
 - New change-plan template (`references/change-plan-template.md`) for infrastructure change reviews.
+- `run.json` records `recipients` (the vendors that may see the target); `switch-seat` or an edited `run.json` that adds a vendor stops before any dispatch and names the way to re-authorize.
+- Model names are compared by identity (`opus` equals `claude-opus-5-5`): the same model twice is refused at setup, and `ready.mjs --host` and `switch-seat` refuse a model that resolves to no catalog model or family alias.
+- `review-config` refuses a saved cross-review config with mode `none` on read (lite stays per run); `cross-array` is accepted as a name for cross-review in config and `run.json`; old `run.json` files are never rewritten.
+- `/cross-review` accepts two distinct models of one vendor (two Claude, or two OpenAI through Codex), adversarial by default; the report says "same vendor, two distinct models".
+- Pair-Review is deprecated (still works): the notice is in the report footer, the report JSON `deprecation` field and `review-config setup/show` output, never on stderr.
+- On a Codex host, `ready.mjs --host` stops when the skill is installed as a plugin and as a manual `~/.agents/skills` or `~/.codex/skills` copy, until `--use-copy <skill folder>` names the one that runs; `review-config setup/show` list the copies.
+- Claude CLI seats of a review whose packet Profile has no Code run without Bash (`--no-shell`, `--disallowedTools Bash`); Code reviews keep it.
+- Claude CLI seats no longer pass `--setting-sources project` (it contradicts `--restricted`, which already ignores project hooks and settings); the ready check no longer requires that flag and now requires `--disallowedTools`.
+- Codex seats run with `-c web_search=disabled` unless web verification is on.
 - Preflight recheck: auditor stage 2 is told what `earlier-findings.md` is (context, not evidence), and findings read from an unpublished `audit-result.json` carry a "Not verified" line there.
+- `phase1 --start` writes `auth.json` in the run folder (request digest, recipients, call and token limit, expiry; new `--max-calls`); every launcher (seats, auditor, verifier, `switch-seat`) refuses to start without it, after it expired, or when the packet, seats or snapshot changed.
+- Every launch is written to `attempts.jsonl` before it starts (run, phase, role, generation); the same launch again attaches instead of starting a second CLI, a different payload under the same key is refused.
+- Hand-started verifiers (`claude-dispatch` and `codex-dispatch` with `--run-dir`) and `switch-seat` use the same gate; a seat or verifier with an unknown outcome needs `--redispatch` there too.
+- A running record with only `workerPid` (no dispatch step recorded), or with cost or usage, is an unknown outcome; cost or usage is checked before any login-error text.
+- A result that arrives after a redispatch is kept as `result.late-<n>.json`, listed as `late_results` in the manifest and report, and earns no second credit.
+- `run.json` records the creating package (skill and engine path digest); another install refuses to dispatch the run without `--adopt`; older run folders without the field stay owned by the canonical skill and are never rewritten.
+- Setup commands take the skill from `run.json` or `--skill cross-review|pair-review`; a folder not named cross-review or pair-review (such as `engine`) without the flag is refused and the flag is named.
 
 ## 1.2.4 - 2026-12-11
 

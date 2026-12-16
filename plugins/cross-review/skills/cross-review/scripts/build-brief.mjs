@@ -548,7 +548,15 @@ async function stampVersion(args) {
   } catch (err) {
     io.err(`build-brief: WARNING: could not read this skill's version: ${err.message}\n`);
   }
-  const line = JSON.stringify({ phase: PHASE_OF_MODE[args.mode], mode: args.mode, seat: args.seat ?? null, skill: path.basename(skillDir), version, at: new Date().toISOString() });
+  // run.json names the skill; the folder name is the fallback for a run folder without one.
+  let skill = path.basename(skillDir);
+  try {
+    const named = JSON.parse(await fs.readFile(path.join(runDir, 'run.json'), 'utf8')).skill;
+    if (typeof named === 'string' && named.length > 0) skill = named;
+  } catch {
+    // no readable run.json: keep the folder name
+  }
+  const line = JSON.stringify({ phase: PHASE_OF_MODE[args.mode], mode: args.mode, seat: args.seat ?? null, skill, version, at: new Date().toISOString() });
   try {
     await fs.appendFile(path.join(runDir, 'skill-versions.jsonl'), `${line}\n`, 'utf8');
   } catch (err) {

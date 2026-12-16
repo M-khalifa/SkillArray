@@ -353,7 +353,8 @@ test('the skill layout rules apply to run.json: vendor, runtime, distinct models
   };
   const codex = (root, role, model) => actor(root, role, { provider: 'openai', runtime: 'codex', model, transport: 'cli' });
   const root = '/r';
-  await reject({ seatA: codex(root, 'A', 'gpt-5.6-sol') }, /Cross review requires seat A to run on the Claude harness/, 'cross-review with two OpenAI seats');
+  await reject({ seatA: codex(root, 'A', 'gpt-5.6-sol'), seatB: actor(root, 'B', { model: 'sonnet' }) }, /Cross review requires seat A to run on the Claude harness/, 'cross-review with Codex as seat A and Claude as seat B');
+  await reject({ seatA: codex(root, 'A', 'gpt-5.6-sol'), seatB: codex(root, 'B', 'gpt-5.6-sol') }, /Cross review requires two distinct models/, 'cross-review with one OpenAI model twice');
   await reject({ skill: 'pair-review' }, /one vendor/, 'pair-review mixing Claude and Codex');
   await reject({ skill: 'pair-review', seatB: actor(root, 'B', { model: 'model-one' }) }, /distinct/, 'pair-review with identical models');
   await reject({ skill: 'pair-review', seatA: actor(root, 'A', { runtime: 'codex' }), seatB: actor(root, 'B', { model: 'model-two' }) }, /not a supported pair/, 'anthropic provider with the codex runtime');

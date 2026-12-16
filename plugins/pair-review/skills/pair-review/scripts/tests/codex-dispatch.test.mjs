@@ -6,6 +6,7 @@ import { assertWin32Safe, posixKillTree } from '../spawn-utils.mjs';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { promises as fs } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -283,24 +284,24 @@ test('fresh and resumed argument vectors forward selections without resume sandb
   const options = { cd: '/target', sandbox: 'read-only', model: 'gpt-test', effort: 'high', userExtensions: true };
   assert.deepEqual(buildCodexArgs(options), [
     'exec', '-C', '/target', '-s', 'read-only', '--model', 'gpt-test',
-    '-c', 'model_reasoning_effort=high', '--json', '-',
+    '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', '--json', '-',
   ]);
   assert.deepEqual(buildCodexArgs({ ...options, session: 'thread-123' }), [
     'exec', 'resume', 'thread-123', '--model', 'gpt-test',
-    '-c', 'model_reasoning_effort=high', '--json', '-',
+    '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', '--json', '-',
   ]);
   const defaults = buildCodexArgs({ cd: '.', sandbox: 'read-only', userExtensions: true });
   assert.equal(defaults.includes('--model'), false);
-  assert.equal(defaults.includes('-c'), false);
+  assert.deepEqual(defaults.filter((_, i) => defaults[i - 1] === '-c'), ['web_search=disabled']);
 });
 
 test('buildCodexArgs: a seat runs without sub-agents, plugins, apps or the skills catalog on fresh AND resumed calls unless --keep-user-extensions', () => {
   const overrides = SEAT_CONFIG_OVERRIDES.flatMap((o) => ['-c', o]);
   assert.ok(SEAT_CONFIG_OVERRIDES.includes('agents.enabled=false'));
   assert.deepEqual(buildCodexArgs({ cd: '/t', sandbox: 'read-only', effort: 'high' }), [
-    'exec', '-C', '/t', '-s', 'read-only', '-c', 'model_reasoning_effort=high', ...overrides, '--json', '-',
+    'exec', '-C', '/t', '-s', 'read-only', '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', ...overrides, '--json', '-',
   ]);
-  assert.deepEqual(buildCodexArgs({ cd: '/t', sandbox: 'read-only', session: 'th-1' }), ['exec', 'resume', 'th-1', ...overrides, '--json', '-']);
+  assert.deepEqual(buildCodexArgs({ cd: '/t', sandbox: 'read-only', session: 'th-1' }), ['exec', 'resume', 'th-1', '-c', 'web_search=disabled', ...overrides, '--json', '-']);
   assert.equal(buildCodexArgs({ cd: '/t', sandbox: 'read-only', userExtensions: true }).includes('agents.enabled=false'), false);
   assert.equal(parseArgs(['--brief', 'b', '--cd', 'c']).userExtensions, false);
   assert.equal(parseArgs(['--brief', 'b', '--cd', 'c', '--keep-user-extensions']).userExtensions, true);
@@ -350,6 +351,22 @@ test('buildCodexArgs: --web prepends --search BEFORE "exec" (a global codex flag
 
   const withoutWeb = buildCodexArgs({ cd: '/target', sandbox: 'read-only' });
   assert.equal(withoutWeb.includes('--search'), false);
+});
+
+// codex-hosted-search: with web verification off the seat must not carry the hosted search tool.
+test('buildCodexArgs: hosted web search is turned off with -c web_search=disabled whenever --web is not given, fresh and resumed, with or without user extensions', () => {
+  for (const userExtensions of [false, true]) {
+    for (const session of [undefined, 'th-9']) {
+      const args = buildCodexArgs({ cd: '/t', sandbox: 'read-only', session, userExtensions });
+      const at = args.indexOf('web_search=disabled');
+      assert.ok(at > 0 && args[at - 1] === '-c', args.join(' '));
+      assert.equal(args.includes('--search'), false);
+      assert.ok(at > args.indexOf('exec'), 'the override follows exec like every other -c');
+    }
+  }
+  const live = buildCodexArgs({ cd: '/t', sandbox: 'read-only', web: true });
+  assert.equal(live.includes('web_search=disabled'), false, 'a run that asked for web keeps --search and no disabling override');
+  assert.equal(live[0], '--search');
 });
 
 test('spawnCli: the POSIX branch passes detached:true and shell:false to spawn(), the load-bearing options for posixKillTree\'s process-group kill', () => {
@@ -766,6 +783,32 @@ test('flake fix: retryDeadline on the 23-hour spring DST day does not move a pas
     assert.equal(retryDeadline('4:00 AM', new Date('2026-03-08T06:05:00.000Z'), { after }).toISOString(), '2026-03-08T09:00:00.000Z', 'a reset after the change is that morning, in daylight time');
   } finally {
     if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+  }
+});
+
+test('M2 --run-dir and --redispatch are accepted, and a hand launch without the run authorization stops before any codex call', async () => {
+  const parsed = parseArgs(['--brief', 'b.txt', '--cd', 'c', '--model', 'gpt-x', '--run-dir', 'r', '--redispatch']);
+  assert.equal(parsed.runDir, 'r');
+  assert.equal(parsed.redispatch, true);
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'codex gate '));
+  try {
+    const { writeRunDescriptor } = await import('../run-descriptor.mjs');
+    const { evaluateSupport } = await import('../host-support.mjs');
+    const runDir = path.join(base, 'run');
+    const actor = (role, extra = {}) => ({ role, provider: 'anthropic', runtime: 'claude', model: `m-${role}`, effort: null, transport: 'cli', sessionId: null, outputDir: path.join(runDir, role), resultPath: null, worktreePath: null, ...extra });
+    const desc = { skill: 'cross-review', skillDir: base, targetDir: base, host: 'claude-code', flags: { falsification: false, mode: 'adversarial' }, fingerprint: null, seatA: actor('A'), seatB: actor('B', { provider: 'openai', runtime: 'codex', model: 'gpt-5.5' }), auditor: actor('auditor'), verifiers: [actor('verifier-1', { provider: 'openai', runtime: 'codex', model: 'gpt-5.5' })] };
+    desc.support = evaluateSupport(desc).map(({ role, runtime, transport, status }) => ({ role, runtime, transport, status }));
+    await writeRunDescriptor(runDir, desc);
+    const brief = path.join(runDir, 'phase3', 'verifier-1', 'brief.txt');
+    await fs.mkdir(path.dirname(brief), { recursive: true });
+    await fs.writeFile(brief, 'brief');
+    const script = new URL('../codex-dispatch.mjs', import.meta.url);
+    const r = spawnSync(process.execPath, [script.pathname.replace(/^\/([A-Za-z]:)/, '$1'), '--brief', brief, '--cd', base, '--model', 'gpt-5.5', '--run-dir', runDir], { encoding: 'utf8' });
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /no authorization record/);
+    await assert.rejects(fs.stat(path.join(path.dirname(brief), 'result.json')), { code: 'ENOENT' });
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
   }
 });
 

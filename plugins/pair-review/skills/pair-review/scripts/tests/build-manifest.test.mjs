@@ -2107,6 +2107,23 @@ test('D7: --run-dir lists an attempt whose CLI may have been charged but did not
   assert.ok(manifest.warnings.some((w) => /^UNKNOWN_OUTCOME: B \(phase2\/B\/result\.attempt-1\.json\) ended with an unknown outcome/.test(w)), manifest.warnings.join('\n'));
 });
 
+test('M2 a late result is listed in late_results with its ledger key, and its cost is not counted again', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  const write = async (rel, obj) => {
+    const f = path.resolve(runDir, rel);
+    await fs.mkdir(path.dirname(f), { recursive: true });
+    await fs.writeFile(f, JSON.stringify(obj));
+  };
+  const call = (extra, status = 'completed') => ({ status, modelRequested: 'opus', usageSemantics: 'per-call', usage: { input_tokens: 1 }, durationMs: 1, ...extra });
+  await write('phase1/A/result.json', call({ costUsd: 0.5 }));
+  await write('phase1/A/result.late-1.json', call({ costUsd: 9.99, usage: { input_tokens: 99999, source: 'provider' } }));
+  await fs.writeFile(path.join(runDir, 'attempts.jsonl'), `${JSON.stringify({ event: 'late', key: 'auth:phase1:A:1', phase: 'phase1', role: 'A', file: 'result.late-1.json', at: '2026-12-16T00:00:00.000Z' })}\n`);
+  const manifest = await run(parseArgs(['--run-dir', runDir]));
+  assert.deepEqual(manifest.late_results, [{ actor: 'A', file: 'phase1/A/result.late-1.json', key: 'auth:phase1:A:1' }]);
+  assert.ok(manifest.warnings.some((w) => /^LATE_RESULT: A \(phase1\/A\/result\.late-1\.json\)/.test(w)), manifest.warnings.join('\n'));
+  assert.ok(!JSON.stringify(manifest).includes('99999'), 'the late call earns no second credit');
+});
+
 test('D7 F16: the unknown-outcome attempt of a seat replaced by switch-seat stays in unknown_outcomes, labelled as replaced; its completed attempts and a limit before any receipt add nothing, a limit after a receipt is listed', async (t) => {
   const { runDir } = await fixtureRun(t);
   const write = async (rel, obj) => {
