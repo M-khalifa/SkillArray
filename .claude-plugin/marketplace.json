@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "skillarray",
-      "description": "Entry skills for the SkillArray engineering lifecycle: /preflight reviews a plan before anyone runs it, /snaptrail writes the change paperwork for a reviewed change. They use the review engine from the cross-review or pair-review plugin.",
+      "description": "Skills for the SkillArray engineering lifecycle: /blueprint turns an approved design into a traced plan, /preflight reviews a plan before anyone runs it, /snaptrail writes the change paperwork for a reviewed change (these three use the review engine from the cross-review or pair-review plugin), and /logtop ranks the errors in log files with no model call.",
       "source": "./plugins/skillarray"
     },
     {
@@ -19,11 +19,6 @@
       "name": "cross-review",
       "description": "Two reviewers from different vendors review the same code, design or document blind, cross-examine each other's findings, and a fresh auditor settles each one: execution-gated, identity-blinded, refutation-asymmetric.",
       "source": "./plugins/cross-review"
-    },
-    {
-      "name": "logtop",
-      "description": "Reads log files and writes a ranked digest of the errors that matter most, with candidate git commits for each: no model calls, no network, no original log text in the output.",
-      "source": "./plugins/logtop"
     }
   ]
 }

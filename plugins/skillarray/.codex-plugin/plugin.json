@@ -1,7 +1,7 @@
 {
   "name": "skillarray",
   "version": "1.2.4",
-  "description": "Entry skills for the SkillArray engineering lifecycle: /preflight reviews a plan before anyone runs it, /snaptrail writes the change paperwork for a reviewed change. They use the review engine from the cross-review or pair-review plugin.",
+  "description": "Skills for the SkillArray engineering lifecycle: /blueprint turns an approved design into a traced plan, /preflight reviews a plan before anyone runs it, /snaptrail writes the change paperwork for a reviewed change (these three use the review engine from the cross-review or pair-review plugin), and /logtop ranks the errors in log files with no model call.",
   "author": {
     "name": "Mahmoud Khalifa"
   },
@@ -9,13 +9,15 @@
   "keywords": [
     "preflight",
     "snaptrail",
+    "blueprint",
+    "logtop",
     "plan-review"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "SkillArray",
-    "shortDescription": "Review a plan before it runs, and write the paperwork for a reviewed change",
-    "longDescription": "skillarray holds the entry skills of the SkillArray lifecycle. preflight reviews a plan with two blind reviewers and a fresh auditor. snaptrail writes the commit message, PR text and before/after table for a change that was reviewed. Both run scripts of the cross-review or pair-review plugin, which must be installed too.",
+    "shortDescription": "Plan a change, review the plan before it runs, write the change paperwork, and rank log errors",
+    "longDescription": "skillarray holds the skills of the SkillArray lifecycle. blueprint turns an approved design into a plan whose steps trace to its requirements. preflight reviews a plan with two blind reviewers and a fresh auditor. snaptrail writes the commit message, PR text and before/after table for a change that was reviewed. These three run scripts of the cross-review or pair-review plugin, which must be installed too. logtop reads log files and ranks the errors that matter most, with candidate git commits for each; it needs no other plugin and makes no model call.",
     "developerName": "Mahmoud Khalifa",
     "category": "Developer Tools",
     "capabilities": [

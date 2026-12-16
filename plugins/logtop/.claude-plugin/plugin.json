@@ -1,8 +1,0 @@
-{
-  "name": "logtop",
-  "description": "Reads log files and writes a ranked digest of the errors that matter most, with candidate git commits for each. Deterministic: no model calls, no network, no original log text in the output.",
-  "version": "1.2.4",
-  "author": {
-    "name": "Mahmoud Khalifa"
-  }
-}
