@@ -54,6 +54,7 @@ async function main() {
   assert(Array.isArray(marketplace.plugins), "marketplace plugins must be an array");
 
   const expectedPlugins = new Map([
+    ["skillarray", "./plugins/skillarray"],
     ["pair-review", "./plugins/pair-review"],
     ["cross-review", "./plugins/cross-review"],
     ["logtop", "./plugins/logtop"],
@@ -69,7 +70,7 @@ async function main() {
   const codexMarketplace = await readJson(".agents/plugins/marketplace.json");
   assert(Array.isArray(codexMarketplace.plugins), "Codex marketplace plugins must be an array");
   let reviews = null;
-  for (const skill of ["pair-review", "cross-review", "logtop"]) {
+  for (const skill of ["skillarray", "pair-review", "cross-review", "logtop"]) {
     const plugin = await readJson(`plugins/${skill}/.claude-plugin/plugin.json`);
     assert(plugin.name === skill, `plugins/${skill}: unexpected plugin name ${plugin.name}`);
     assert(typeof plugin.version === "string" && plugin.version.length > 0, `${skill} plugin.json must declare a version`);
@@ -119,17 +120,20 @@ async function main() {
   const logtopVersion = await readSkillVersion("plugins/logtop/skills/logtop/SKILL.md", "logtop");
   assert(logtopVersion === reviews.version, "logtop version differs from plugin version");
 
-  // The /preflight front door ships in the cross-review plugin, starts only when named, and carries the plugin's version.
-  const preflightVersion = await readSkillVersion("plugins/cross-review/skills/preflight/SKILL.md", "preflight");
-  assert(preflightVersion === reviews.version, "preflight version differs from plugin version");
-  assert(
-    /^disable-model-invocation: true$/m.test(await readFile(await requireFile("plugins/cross-review/skills/preflight/SKILL.md"), "utf8")),
-    "preflight SKILL.md must set disable-model-invocation: true",
-  );
-  assert(
-    /allow_implicit_invocation: false/.test(await readFile(await requireFile("plugins/cross-review/skills/preflight/agents/openai.yaml"), "utf8")),
-    "preflight agents/openai.yaml must set allow_implicit_invocation: false",
-  );
+  // The /preflight and /snaptrail entry skills ship in the skillarray plugin, start only when named, and carry the plugin's version.
+  for (const entry of ["preflight", "snaptrail"]) {
+    const dir = `plugins/skillarray/skills/${entry}`;
+    assert((await readSkillVersion(`${dir}/SKILL.md`, entry)) === reviews.version, `${entry} version differs from plugin version`);
+    assert(
+      /^disable-model-invocation: true$/m.test(await readFile(await requireFile(`${dir}/SKILL.md`), "utf8")),
+      `${entry} SKILL.md must set disable-model-invocation: true`,
+    );
+    assert(
+      /allow_implicit_invocation: false/.test(await readFile(await requireFile(`${dir}/agents/openai.yaml`), "utf8")),
+      `${entry} agents/openai.yaml must set allow_implicit_invocation: false`,
+    );
+  }
+  for (const file of ["scripts/locate-engine.mjs", "scripts/tests/locate-engine.test.mjs", "LICENSE"]) await requireFile(`plugins/skillarray/${file}`);
   assert(
     !/Forwarding file/.test(await readFile(await requireFile("plugins/cross-review/skills/cross-review/scripts/preflight.mjs"), "utf8")),
     "scripts/preflight.mjs must be the Preflight front door, not the old ready.mjs forwarder",
@@ -404,7 +408,7 @@ async function main() {
   if (ignored.status !== 1) console.log(`SkillArray: note: git check-ignore could not run (${String(ignored.stderr || ignored.error?.message || ignored.status).trim()}); fixture ignore rules not checked`);
 
   // A shipped skill file git does not track (not even staged) is left out of a commit and missing from the release.
-  const untracked = spawnSync("git", ["-C", root, "ls-files", "--others", "--exclude-standard", "--", "plugins/*/skills/*/scripts/*", "plugins/*/skills/*/references/*", "plugins/*/skills/*/SKILL.md"], { encoding: "utf8" });
+  const untracked = spawnSync("git", ["-C", root, "ls-files", "--others", "--exclude-standard", "--", "plugins/*/scripts/*", "plugins/*/skills/*/scripts/*", "plugins/*/skills/*/references/*", "plugins/*/skills/*/SKILL.md"], { encoding: "utf8" });
   if (untracked.status === 0 && untracked.stdout.trim()) throw new Error(`shipped skill files not tracked by git (git add them): ${untracked.stdout.trim().split("\n").slice(0, 5).join(", ")}`);
   if (untracked.status !== 0) console.log(`SkillArray: note: git ls-files could not run (${String(untracked.stderr || untracked.error?.message || untracked.status).trim()}); untracked skill files not checked`);
 

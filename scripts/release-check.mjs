@@ -24,6 +24,12 @@ const steps = [
     args: ["--test", "scripts/tests/compare-baseline.test.mjs", "scripts/tests/install-check.test.mjs"],
   },
   {
+    label: "skillarray plugin locator tests",
+    cwd: root,
+    cmd: node,
+    args: ["--test", "plugins/skillarray/scripts/tests/locate-engine.test.mjs"],
+  },
+  {
     label: "pair-review package validation",
     cwd: path.join(root, "plugins/pair-review/skills/pair-review"),
     cmd: node,

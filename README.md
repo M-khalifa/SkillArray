@@ -53,6 +53,10 @@ also needs the [Codex CLI](https://github.com/openai/codex), installed and signe
    /plugin install cross-review@skillarray
    ```
 
+   Add `/plugin install skillarray@skillarray` for the entry skills `/preflight` (plan review) and `/snaptrail` (change
+   paperwork). They run the review engine of `cross-review` or `pair-review`, so install at least one of those too.
+   Claude Code may show them as `/skillarray:preflight` and `/skillarray:snaptrail`.
+
    Then turn on auto-update once, so new versions arrive by themselves: `/plugin`, Marketplaces, skillarray, Enable
    auto-update. Claude Code leaves it off for this marketplace; see [updates](#updates) below for the settings-file way.
 
@@ -189,7 +193,10 @@ The quickest way is the plugin marketplace (tested with Codex CLI 0.165.0 on Win
 codex plugin marketplace add M-khalifa/SkillArray
 codex plugin add cross-review@skillarray
 codex plugin add pair-review@skillarray
+codex plugin add skillarray@skillarray
 ```
+
+`skillarray` holds `/preflight` and `/snaptrail`; it needs `cross-review` or `pair-review` installed beside it.
 
 `codex plugin list` then shows both as installed and enabled. Codex has no auto-update setting for this marketplace. To
 update, run `codex plugin marketplace upgrade skillarray` (both plugins load from that marketplace copy), then start a
@@ -304,6 +311,7 @@ each skill's `references/hosts/codex.md`.
 
 ```text
 SkillArray/
+|-- plugins/skillarray/skills/                  the /preflight and /snaptrail entry skills
 |-- plugins/cross-review/skills/cross-review/   the cross-review skill
 |-- plugins/pair-review/skills/pair-review/    the pair-review skill
 |-- bench/                                 benchmark tooling (not installed)
