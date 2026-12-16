@@ -43,6 +43,17 @@ Into the `--out` folder, never over an existing file (`capture` checks only `sna
 - Never leaves a partial result: files are written to a folder beside `--out` and moved in; on a failure what was moved is removed.
 - Prints a warning on stderr when the review run is NOT FINAL.
 
+## Reading records back
+
+Four read-only commands work on a folder of `snaptrail.json` records (found up to 3 levels under `--dir`, links not followed, at most 5000 records, 5 MB each). A file that is not valid JSON or not schema `skillarray-snaptrail/1` is skipped with a warning. Exit 2 for a missing or unreadable `--dir`, a bad option, or an `export` target that exists.
+
+- `history --dir <folder> [--oldest-first] [--limit N] [--ticket <id>] [--component <name>]`: one line per record: time the record file was written (UTC), ticket, component, type, review status, fixed count, file count, path relative to `--dir`. Newest first; `--oldest-first` is the timeline view.
+- `compare --a <record or folder> --b <record or folder>`: review status, base, head commit, ticket, component, fixed ids added or dropped, finding outcome, severity and title changes (findings match by id, so use it for reruns of one change), files added or dropped and line-count changes, test lines. Prints `no differences` when nothing moved.
+- `changes --dir <folder> [--top N]`: files ranked by how many records changed them, with lines added and deleted; also the count of records with no file list.
+- `export --dir <folder> --format csv|json|md --out <file>`: one row per record with fixed columns (path, recorded, ticket, component, type, review_status, base, head_commit, fixed, fixed_ids, files, tests). Never overwrites `--out`.
+
+Privacy: every printed or exported string is flattened to one line, secrets are masked as `<redacted>`, and the home folder shows as `~`, exactly as in `report`. The run folder, `sources` and other free-form record fields are never printed or exported. CSV cells that start with `=`, `+`, `-` or `@` get a leading apostrophe. Paths are shown relative to `--dir`.
+
 ## Ideas for v2
 
 - Before/after state snapshots from PreFlight pre and post checks, so the "before" column shows measured state instead of the reviewer's text.

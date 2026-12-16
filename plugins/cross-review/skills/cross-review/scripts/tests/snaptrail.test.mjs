@@ -438,7 +438,7 @@ test('13d: missing or unknown subcommand is a usage error naming capture and rep
     const r = cliRaw(argv, s.root);
     assert.equal(r.status, 2, argv[0]);
     const first = r.stderr.split('\n')[0];
-    assert.match(first, /^snaptrail: (a subcommand is required|unknown subcommand "[^"]+"): (use )?capture or report$/, first);
+    assert.match(first, /^snaptrail: (a subcommand is required|unknown subcommand "[^"]+"): (use )?capture, report, compare, history, changes or export$/, first);
   }
   await assert.rejects(fs.stat(s.out));
 });
@@ -451,6 +451,166 @@ test('13e: --help works with and without a subcommand and exits 0', () => {
     assert.match(r.stdout, /capture/);
     assert.match(r.stdout, /report/);
   }
+});
+
+const rec = (over = {}) => ({
+  schema: 'skillarray-snaptrail/1', runDir: '~/runs/r1', repo: null, base: 'abc1234', head: null, headCommit: 'def5678', range: null,
+  ticket: '6103', component: 'Parser', type: 'fix', reviewStatus: 'FINAL', fixed: ['F1'],
+  findings: [{ id: 'F1', severity: 'HIGH', title: 'Null crash', outcome: 'fixed' }, { id: 'F2', severity: 'LOW', title: 'Nit', outcome: 'wrong' }],
+  fields: { files: { value: [{ file: 'src/a.js', from: null, added: 2, deleted: 1, note: null }], source: [] }, tests: { value: ['`node --test`: exit 0, 14 passed, 0 failed'], source: [] } },
+  sources: ['~/private/run/findings.json'], ...over,
+});
+async function putRec(root, name, over, when = null) {
+  const dir = path.join(root, 'trail', name);
+  await fs.mkdir(dir, { recursive: true });
+  const file = path.join(dir, 'snaptrail.json');
+  await fs.writeFile(file, JSON.stringify(rec(over)));
+  if (when) await fs.utimes(file, when, when);
+  return dir;
+}
+const viewer = (cmd, args) => cliRaw([cmd, ...args]);
+
+test('14: history lists records newest first with relative paths; --oldest-first, --limit and filters work', async (t) => {
+  const root = await tmp(t);
+  await putRec(root, 'a-old', { ticket: '100', component: 'Pure' }, new Date('2026-12-01T10:00:00Z'));
+  await putRec(root, 'b-new', { ticket: '200', component: 'Unity', reviewStatus: 'NOT FINAL' }, new Date('2026-12-10T10:00:00Z'));
+  const dir = path.join(root, 'trail');
+  const r = viewer('history', ['--dir', dir]);
+  assert.equal(r.status, 0, r.stderr);
+  const lines = r.stdout.trim().split('\n');
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /^2026-12-10 10:00  200  Unity  fix  NOT FINAL  fixed 1  files 1  b-new$/);
+  assert.match(lines[1], /^2026-12-01 10:00  100  Pure  fix  FINAL  fixed 1  files 1  a-old$/);
+  assert.ok(!r.stdout.includes(root), 'no absolute path');
+  assert.match(viewer('history', ['--dir', dir, '--oldest-first']).stdout.split('\n')[0], /a-old$/);
+  assert.equal(viewer('history', ['--dir', dir, '--limit', '1']).stdout.trim().split('\n').length, 1);
+  assert.match(viewer('history', ['--dir', dir, '--ticket', '100']).stdout, /^2026-12-01.*a-old\n$/);
+  assert.match(viewer('history', ['--dir', dir, '--component', 'Unity']).stdout, /b-new\n$/);
+});
+
+test('14b: history skips a bad or foreign record with a warning and exits 2 for a missing --dir', async (t) => {
+  const root = await tmp(t);
+  await putRec(root, 'good', {});
+  const bad = path.join(root, 'trail', 'bad');
+  await fs.mkdir(bad);
+  await fs.writeFile(path.join(bad, 'snaptrail.json'), '{"schema":"other/1"}');
+  const broken = path.join(root, 'trail', 'broken');
+  await fs.mkdir(broken);
+  await fs.writeFile(path.join(broken, 'snaptrail.json'), '{nope');
+  const r = viewer('history', ['--dir', path.join(root, 'trail')]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim().split('\n').length, 1);
+  assert.match(r.stderr, /warning: bad[\\/]snaptrail\.json: not a skillarray-snaptrail\/1 record/);
+  assert.match(r.stderr, /warning: broken[\\/]snaptrail\.json: not valid JSON/);
+  assert.equal(viewer('history', ['--dir', path.join(root, 'nope')]).status, 2);
+  assert.equal(viewer('history', []).status, 2);
+  assert.equal(viewer('history', ['--dir', root, '--limit', 'x']).status, 2);
+});
+
+test('14c: history prints "no records" for an empty folder and masks secrets in a hand-edited record', async (t) => {
+  const root = await tmp(t);
+  await fs.mkdir(path.join(root, 'trail'));
+  assert.match(viewer('history', ['--dir', path.join(root, 'trail')]).stdout, /^no snaptrail records under /);
+  await putRec(root, 'x', { component: 'Parser sk-abcdefghijklmnopqrstuvwxyz\nLine2', ticket: 'token=abcdefghijklmnopqrstuvwxyz1234' });
+  const r = viewer('history', ['--dir', path.join(root, 'trail')]);
+  assert.doesNotMatch(r.stdout, /abcdefghijklmnop/);
+  assert.match(r.stdout, /<redacted>/);
+  assert.equal(r.stdout.trim().split('\n').length, 1);
+});
+
+test('15: compare shows what moved between two records', async (t) => {
+  const root = await tmp(t);
+  const a = await putRec(root, 'a', {});
+  const b = await putRec(root, 'b', {
+    reviewStatus: 'NOT FINAL', headCommit: '9999999', fixed: ['F1', 'F3'],
+    findings: [{ id: 'F1', severity: 'HIGH', title: 'Null crash', outcome: 'fixed' }, { id: 'F2', severity: 'LOW', title: 'Other thing', outcome: 'fixed' }, { id: 'F3', severity: 'MEDIUM', title: 'Drops', outcome: 'fixed' }],
+    fields: { files: { value: [{ file: 'src/a.js', from: null, added: 5, deleted: 1, note: null }, { file: 'src/new.js', from: null, added: 1, deleted: 0, note: null }], source: [] }, tests: { value: ['`node --test`: exit 1, 10 passed, 4 failed'], source: [] } },
+  });
+  const r = viewer('compare', ['--a', a, '--b', path.join(b, 'snaptrail.json')]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^review status: FINAL -> NOT FINAL$/m);
+  assert.match(r.stdout, /^head commit: def5678 -> 9999999$/m);
+  assert.match(r.stdout, /^base: abc1234 \(same\)$/m);
+  assert.match(r.stdout, /^fixed: \+F3$/m);
+  assert.match(r.stdout, /^F2: wrong -> fixed; title changed: "Nit" -> "Other thing"$/m);
+  assert.match(r.stdout, /^F3: added \(fixed\)$/m);
+  assert.match(r.stdout, /^files: \+src\/new\.js$/m);
+  assert.match(r.stdout, /^src\/a\.js: \+2\/-1 -> \+5\/-1$/m);
+  assert.match(r.stdout, /^tests: .*exit 0.*->.*exit 1/m);
+  assert.ok(!r.stdout.includes(root));
+  const same = viewer('compare', ['--a', a, '--b', a]);
+  assert.match(same.stdout, /^no differences$/m);
+});
+
+test('15b: compare needs two valid records', async (t) => {
+  const root = await tmp(t);
+  const a = await putRec(root, 'a', {});
+  const foreign = path.join(root, 'f.json');
+  await fs.writeFile(foreign, '{"schema":"x"}');
+  for (const argv of [[], ['--a', a], ['--a', a, '--b', path.join(root, 'missing')], ['--a', a, '--b', foreign]]) {
+    const r = viewer('compare', argv);
+    assert.equal(r.status, 2, argv.join(' '));
+    assert.match(r.stderr, /^snaptrail: /);
+  }
+});
+
+test('16: changes ranks files by how many records touched them', async (t) => {
+  const root = await tmp(t);
+  const f = (file, added, deleted) => ({ file, from: null, added, deleted, note: null });
+  const mk = (files) => ({ fields: { files: { value: files, source: [] }, tests: { value: [], source: [] } } });
+  await putRec(root, 'r1', mk([f('conf/a.yaml', 2, 1), f('src/b.js', 1, 0)]));
+  await putRec(root, 'r2', mk([f('conf/a.yaml', 3, 0)]));
+  await putRec(root, 'r3', { fields: { files: { value: null, source: [] }, tests: { value: [], source: [] } } });
+  const r = viewer('changes', ['--dir', path.join(root, 'trail')]);
+  assert.equal(r.status, 0, r.stderr);
+  const lines = r.stdout.trim().split('\n');
+  assert.equal(lines[0], '2 records  +5/-1  conf/a.yaml');
+  assert.equal(lines[1], '1 record  +1/-0  src/b.js');
+  assert.match(lines[2], /3 records scanned, 1 without a file list/);
+  assert.equal(viewer('changes', ['--dir', path.join(root, 'trail'), '--top', '1']).stdout.trim().split('\n').length, 2);
+});
+
+test('17: export csv has fixed columns, guards formulas, masks secrets and leaves out run folders and sources', async (t) => {
+  const root = await tmp(t);
+  await putRec(root, 'a', { component: '=cmd|calc', ticket: 'gh' + 'p_' + 'a'.repeat(30), runDir: 'C:/Users/secret/run' });
+  const out = path.join(root, 'out', 'trail.csv');
+  const r = viewer('export', ['--dir', path.join(root, 'trail'), '--format', 'csv', '--out', out]);
+  assert.equal(r.status, 0, r.stderr);
+  const text = await fs.readFile(out, 'utf8');
+  const [head, row] = text.trim().split(/\r?\n/);
+  assert.equal(head, 'path,recorded,ticket,component,type,review_status,base,head_commit,fixed,fixed_ids,files,tests');
+  assert.match(row, /^a,2\d{3}-\d\d-\d\dT[\d:]+Z,<redacted>,'=cmd\|calc,fix,FINAL,abc1234,def5678,1,F1,1,/);
+  assert.doesNotMatch(text, /secret|private|runDir|a{30}/);
+  const again = viewer('export', ['--dir', path.join(root, 'trail'), '--format', 'csv', '--out', out]);
+  assert.equal(again.status, 2);
+  assert.match(again.stderr, /refusing to overwrite/);
+});
+
+test('17b: export json and md use the same columns; bad format is a usage error', async (t) => {
+  const root = await tmp(t);
+  await putRec(root, 'a', {});
+  const dir = path.join(root, 'trail');
+  const j = path.join(root, 'o.json');
+  assert.equal(viewer('export', ['--dir', dir, '--format', 'json', '--out', j]).status, 0);
+  const rows = JSON.parse(await fs.readFile(j, 'utf8'));
+  assert.deepEqual(Object.keys(rows[0]), ['path', 'recorded', 'ticket', 'component', 'type', 'review_status', 'base', 'head_commit', 'fixed', 'fixed_ids', 'files', 'tests']);
+  assert.ok(!('sources' in rows[0]) && !('runDir' in rows[0]));
+  const m = path.join(root, 'o.md');
+  assert.equal(viewer('export', ['--dir', dir, '--format', 'md', '--out', m]).status, 0);
+  const md = await fs.readFile(m, 'utf8');
+  assert.match(md, /^\| path \| recorded \|/);
+  assert.match(md, /\| a \| /);
+  const bad = viewer('export', ['--dir', dir, '--format', 'xml', '--out', path.join(root, 'o.xml')]);
+  assert.equal(bad.status, 2);
+  await assert.rejects(fs.stat(path.join(root, 'o.xml')));
+});
+
+test('18: --help lists every subcommand', () => {
+  const r = cliRaw(['--help']);
+  for (const c of ['capture', 'report', 'compare', 'history', 'changes', 'export']) assert.ok(r.stdout.includes(c), c);
+  const h = cliRaw(['history', '--help']);
+  assert.equal(h.status, 0);
+  assert.match(h.stdout, /Usage: node snaptrail\.mjs/);
 });
 
 test('12: temp folders are removed after each test', async (t) => {
