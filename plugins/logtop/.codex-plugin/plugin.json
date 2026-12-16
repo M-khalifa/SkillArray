@@ -1,0 +1,26 @@
+{
+  "name": "logtop",
+  "version": "1.2.4",
+  "description": "Reads log files and writes a ranked digest of the errors that matter most, with candidate git commits for each. Deterministic: no model calls, no network, no original log text in the output.",
+  "author": {
+    "name": "Mahmoud Khalifa"
+  },
+  "license": "MIT",
+  "keywords": [
+    "logs",
+    "log-analysis",
+    "digest"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Logtop",
+    "shortDescription": "Rank the errors in log files and list candidate commits, with no log text kept",
+    "longDescription": "logtop streams log files, groups repeated errors into signatures, ranks them, finds bursts and quiet hosts, and with a git repository lists candidate commits for each signature. It writes a JSON and Markdown digest that holds no original log text. It makes no model call and no network call.",
+    "developerName": "Mahmoud Khalifa",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ]
+  }
+}

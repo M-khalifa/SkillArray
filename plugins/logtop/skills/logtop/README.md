@@ -33,15 +33,15 @@ digest to a SkillArray review.
 ## Usage
 
 ```
-node logtop/digest.mjs --log app.log [--log other.log] --out digest.json \
+node scripts/digest.mjs --log app.log [--log other.log] --out digest.json \
   [--md digest.md] [--repo <git repo> [--since <ISO time or commit>]] \
   [--max-signatures 200] [--year 2025] [--time-budget 540] [--baseline earlier-digest.json]
 ```
 
-Example: `node logtop/digest.mjs --log web.log.gz --log app.log --repo . --out digest.json --md digest.md`.
+Example: `node scripts/digest.mjs --log web.log.gz --log app.log --repo . --out digest.json --md digest.md`.
 Exit 0 ok, 1 runtime error (unreadable log, a directory as `--log`, not a git repo, bad
 `--since`, bad `--baseline`), 2 bad arguments (also the removed `--no-mask` and `--max-sample-lines`). `--since`: full ISO time (no zone = UTC), a date, or a git ref.
-Tests: `node --test logtop/tests/*.test.mjs` (run the files one at a time if the machine is slow).
+Tests: `node --test scripts/tests/*.test.mjs` (run the files one at a time if the machine is slow).
 
 ## Output (`logtop-digest/2`)
 
@@ -243,7 +243,7 @@ stdout, error messages) is built only from:
 
 - **Templates.** A signature `message` is made of the line's space-separated tokens. A token is kept only when,
   without the punctuation at its two ends, it is one word of a fixed list of ordinary operational English words
-  (`logtop/words.mjs`) of 2 or more letters, written in lower case, Capitalised or ALL CAPS (`error`, `Error`,
+  (`scripts/words.mjs`) of 2 or more letters, written in lower case, Capitalised or ALL CAPS (`error`, `Error`,
   `ERROR`). Every other token becomes `<*>`: single letters, numbers, hex, ids, names, host names, addresses, paths,
   URLs, quoted text, camelCase or PascalCase joins (`OrderService`, `ServiceNow`, `NullPointerException`) and any
   token with `.`, `-`, `_`, `:`, `/` or other punctuation inside it (`connection_pool`, `api.service.local`,

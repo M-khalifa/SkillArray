@@ -2,6 +2,7 @@
 
 ## 1.3.0 - Unreleased
 
+- New `logtop` plugin: ranked error digest from log files with candidate commits, no model call and no log text in the output (`plugins/logtop`).
 - `ready.mjs` warns when a document target names the seats' AI tools (a paraphrase of them is not exempt from the blinding scan); the report adds a caveat to a finding that holds a `[redacted: <what>, line N]` placeholder.
 - `/cross-review lite`: blind passes and the auditor, no exchange (mode `none`, as in pair-review); the full run stays the default.
 - Both skills start only when named (`/cross-review`, `$cross-review`): `disable-model-invocation: true` on Claude Code, `agents/openai.yaml` on Codex; not a spending boundary. Claude Code does not preload the skills into subagents or start them from a scheduled task (type `/cross-review ...`); the Codex setting is not yet tested live (remove `agents/openai.yaml` if `$cross-review` stops working).

@@ -1,5 +1,5 @@
 // Rank candidate git commits for each error signature. Deterministic: only
-// `git log` (argument arrays, no shell) and string matching. Design: logtop/README.md.
+// `git log` (argument arrays, no shell) and string matching. Design: ../README.md.
 
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';

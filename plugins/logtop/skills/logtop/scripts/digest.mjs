@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Deterministic log digest: streams logs, groups errors into signatures and (with --repo) lists candidate git
 // commits. Raw log text stays inside the parser: the output holds templates of allowlisted words, counts, times and
-// generated ids only. No model calls, no network. Design: logtop/README.md.
+// generated ids only. No model calls, no network. Design: ../README.md.
 
 import { createReadStream } from 'node:fs';
 import { stat, writeFile, mkdir, readFile, open } from 'node:fs/promises';
@@ -56,7 +56,7 @@ function errorCode(err) {
 
 function printUsageAndExit(code) {
   process.stderr.write(
-    `Usage: node logtop/digest.mjs --log <file> [--log <file>...] --out <digest.json>\n` +
+    `Usage: node scripts/digest.mjs --log <file> [--log <file>...] --out <digest.json>\n` +
       `  [--md <digest.md>] [--repo <git repo> [--since <ISO time or commit>]]\n` +
       `  [--max-signatures N] [--year YYYY] [--time-budget SECONDS] [--baseline <earlier digest.json>]\n\n` +
       `The digest holds no original log text: messages become templates of common words, values and names are removed.\n` +

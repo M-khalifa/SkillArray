@@ -56,6 +56,7 @@ async function main() {
   const expectedPlugins = new Map([
     ["pair-review", "./plugins/pair-review"],
     ["cross-review", "./plugins/cross-review"],
+    ["logtop", "./plugins/logtop"],
   ]);
   assert(marketplace.plugins.length === expectedPlugins.size, "unexpected plugin count");
   for (const plugin of marketplace.plugins) {
@@ -68,7 +69,7 @@ async function main() {
   const codexMarketplace = await readJson(".agents/plugins/marketplace.json");
   assert(Array.isArray(codexMarketplace.plugins), "Codex marketplace plugins must be an array");
   let reviews = null;
-  for (const skill of ["pair-review", "cross-review"]) {
+  for (const skill of ["pair-review", "cross-review", "logtop"]) {
     const plugin = await readJson(`plugins/${skill}/.claude-plugin/plugin.json`);
     assert(plugin.name === skill, `plugins/${skill}: unexpected plugin name ${plugin.name}`);
     assert(typeof plugin.version === "string" && plugin.version.length > 0, `${skill} plugin.json must declare a version`);
@@ -115,6 +116,8 @@ async function main() {
   );
   assert(pairVersion === reviews.version, "pair-review version differs from plugin version");
   assert(crossVersion === reviews.version, "cross-review version differs from plugin version");
+  const logtopVersion = await readSkillVersion("plugins/logtop/skills/logtop/SKILL.md", "logtop");
+  assert(logtopVersion === reviews.version, "logtop version differs from plugin version");
 
   // The /preflight front door ships in the cross-review plugin, starts only when named, and carries the plugin's version.
   const preflightVersion = await readSkillVersion("plugins/cross-review/skills/preflight/SKILL.md", "preflight");
@@ -407,8 +410,10 @@ async function main() {
 
   // Each installed skill folder ships the release notes, so a user can see what changed.
   const rootChangelog = await readFile(await requireFile("CHANGELOG.md"));
-  const skillChangelog = await readFile(await requireFile("plugins/cross-review/skills/cross-review/CHANGELOG.md"));
-  assert(rootChangelog.equals(skillChangelog), "plugins/*/skills/*/CHANGELOG.md must be a copy of CHANGELOG.md");
+  for (const skill of ["cross-review", "pair-review", "logtop"]) {
+    const skillChangelog = await readFile(await requireFile(`plugins/${skill}/skills/${skill}/CHANGELOG.md`));
+    assert(rootChangelog.equals(skillChangelog), `plugins/${skill}/skills/${skill}/CHANGELOG.md must be a copy of CHANGELOG.md`);
+  }
 
   console.log("SkillArray: repository metadata and shared review files passed");
 }
