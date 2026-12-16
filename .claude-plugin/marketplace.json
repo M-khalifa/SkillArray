@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "skillarray",
-      "description": "Skills for the SkillArray engineering lifecycle: /blueprint turns an approved design into a traced plan, /preflight reviews a plan before anyone runs it, /snaptrail writes the change paperwork for a reviewed change, /verify replays a review's reproducers before and after a fix (these four use the review engine from the cross-review or pair-review plugin), and /logtop ranks the errors in log files with no model call.",
+      "description": "Skills for the SkillArray engineering lifecycle: /blueprint turns an approved design into a traced plan, /preflight reviews a plan before anyone runs it, /snaptrail writes the change paperwork for a reviewed change, /verify replays a review's reproducers before and after a fix (these four run from the engine bundled in this plugin), and /logtop ranks the errors in log files with no model call.",
       "source": "./plugins/skillarray"
     },
     {

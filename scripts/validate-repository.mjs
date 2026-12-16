@@ -134,6 +134,11 @@ async function main() {
     );
   }
   for (const file of ["scripts/locate-engine.mjs", "scripts/tests/locate-engine.test.mjs", "LICENSE"]) await requireFile(`plugins/skillarray/${file}`);
+  {
+    // The engine bundled in the skillarray plugin is generated from the shared review files; drift fails here.
+    const bundled = spawnSync(process.execPath, [path.join(root, "scripts/build-packages.mjs"), "--check", "--root", root], { encoding: "utf8" });
+    assert(bundled.status === 0, `plugins/skillarray/engine is not in sync with the shared engine:\n${(bundled.stderr || bundled.stdout || String(bundled.error)).trim()}`);
+  }
   assert(
     !/Forwarding file/.test(await readFile(await requireFile("plugins/cross-review/skills/cross-review/scripts/preflight.mjs"), "utf8")),
     "scripts/preflight.mjs must be the Preflight front door, not the old ready.mjs forwarder",
@@ -411,7 +416,7 @@ async function main() {
   if (ignored.status !== 1) console.log(`SkillArray: note: git check-ignore could not run (${String(ignored.stderr || ignored.error?.message || ignored.status).trim()}); fixture ignore rules not checked`);
 
   // A shipped skill file git does not track (not even staged) is left out of a commit and missing from the release.
-  const untracked = spawnSync("git", ["-C", root, "ls-files", "--others", "--exclude-standard", "--", "plugins/*/scripts/*", "plugins/*/skills/*/scripts/*", "plugins/*/skills/*/references/*", "plugins/*/skills/*/SKILL.md"], { encoding: "utf8" });
+  const untracked = spawnSync("git", ["-C", root, "ls-files", "--others", "--exclude-standard", "--", "plugins/*/scripts/*", "plugins/*/skills/*/scripts/*", "plugins/*/skills/*/references/*", "plugins/*/skills/*/SKILL.md", "plugins/skillarray/engine"], { encoding: "utf8" });
   if (untracked.status === 0 && untracked.stdout.trim()) throw new Error(`shipped skill files not tracked by git (git add them): ${untracked.stdout.trim().split("\n").slice(0, 5).join(", ")}`);
   if (untracked.status !== 0) console.log(`SkillArray: note: git ls-files could not run (${String(untracked.stderr || untracked.error?.message || untracked.status).trim()}); untracked skill files not checked`);
 

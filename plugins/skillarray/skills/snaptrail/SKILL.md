@@ -9,8 +9,8 @@ argument-hint: "<capture | report | history | compare | changes | export | snaps
 disable-model-invocation: true
 license: MIT
 compatibility: >-
-  Requires Node.js 22+ and the cross-review or pair-review plugin (or skills
-  folder) installed.
+  Requires Node.js 22+. The engine scripts ship inside this plugin; no
+  other plugin is needed.
 metadata:
   version: 1.2.4
 ---
@@ -28,7 +28,7 @@ Reads a finished review run and writes the paperwork for the change. It makes no
 /snaptrail check --snapshot <snapshot> --target <dir>
 ```
 
-1. Find the engine. On Claude Code run `node "${CLAUDE_PLUGIN_ROOT}/scripts/locate-engine.mjs" --need snaptrail.mjs`. On Codex run `node ../../scripts/locate-engine.mjs --need snaptrail.mjs` from this skill's folder (use the full path to this folder). It prints one JSON line with `script`. The route is not known here, so no `--route` is passed (cross-review is preferred, then pair-review). If it exits 2, show its message to the user and stop: it names the plugin to install or update.
+1. Find the engine. On Claude Code run `node "${CLAUDE_PLUGIN_ROOT}/scripts/locate-engine.mjs" --need snaptrail.mjs`. On Codex run `node ../../scripts/locate-engine.mjs --need snaptrail.mjs` from this skill's folder (use the full path to this folder). It prints one JSON line with `script`, from the engine folder bundled in this plugin (checked against its `MANIFEST.json`; `SKILLARRAY_ENGINE_DIR` overrides it). If it exits 2, show its message to the user and stop: it names what to reinstall or update.
 2. Run `node <script> --help` and use its options. `capture` writes `snaptrail.json` only. `report` also writes `commit-message.txt`, `pr.md`, `ado-comment.md` and `before-after.md`. Existing files are never overwritten.
 3. Ask the user for the review run folder and the output folder if they did not give them. Add `--ticket`, `--component`, `--type`, and `--repo` with `--base` when the user has them.
 4. Show the output. Every `FILL:` line is a value SnapTrail could not find: the user fills it, you do not invent it.

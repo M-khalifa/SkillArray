@@ -1,7 +1,7 @@
 {
   "name": "skillarray",
   "version": "1.2.4",
-  "description": "Skills for the SkillArray engineering lifecycle: /blueprint turns an approved design into a traced plan, /preflight reviews a plan before anyone runs it, /snaptrail writes the change paperwork for a reviewed change, /verify replays a review's reproducers before and after a fix (these four use the review engine from the cross-review or pair-review plugin), and /logtop ranks the errors in log files with no model call.",
+  "description": "Skills for the SkillArray engineering lifecycle: /blueprint turns an approved design into a traced plan, /preflight reviews a plan before anyone runs it, /snaptrail writes the change paperwork for a reviewed change, /verify replays a review's reproducers before and after a fix (these four run from the engine bundled in this plugin), and /logtop ranks the errors in log files with no model call.",
   "author": {
     "name": "Mahmoud Khalifa"
   },
@@ -18,7 +18,7 @@
   "interface": {
     "displayName": "SkillArray",
     "shortDescription": "Plan a change, review the plan before it runs, write the change paperwork, and rank log errors",
-    "longDescription": "skillarray holds the skills of the SkillArray lifecycle. blueprint turns an approved design into a plan whose steps trace to its requirements. preflight reviews a plan with two blind reviewers and a fresh auditor. snaptrail writes the commit message, PR text and before/after table for a change that was reviewed. verify replays a review's reproducers on a before and an after snapshot and reports each as fixed, still failing, regressed or inconclusive. These four run scripts of the cross-review or pair-review plugin, which must be installed too. logtop reads log files and ranks the errors that matter most, with candidate git commits for each; it needs no other plugin and makes no model call.",
+    "longDescription": "skillarray holds the skills of the SkillArray lifecycle. blueprint turns an approved design into a plan whose steps trace to its requirements. preflight reviews a plan with two blind reviewers and a fresh auditor. snaptrail writes the commit message, PR text and before/after table for a change that was reviewed. verify replays a review's reproducers on a before and an after snapshot and reports each as fixed, still failing, regressed or inconclusive. These four run the engine scripts bundled in this plugin, so skillarray works from one install; the two-reviewer review in preflight also needs reviewer seats configured. logtop reads log files and ranks the errors that matter most, with candidate git commits for each; it makes no model call.",
     "developerName": "Mahmoud Khalifa",
     "category": "Developer Tools",
     "capabilities": [

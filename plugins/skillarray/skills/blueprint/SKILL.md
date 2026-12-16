@@ -9,8 +9,8 @@ argument-hint: "<plan | revise | discover | design | challenge | compare | diagr
 disable-model-invocation: true
 license: MIT
 compatibility: >-
-  Requires Node.js 22+ and the cross-review or pair-review plugin installed
-  next to this one (its scripts are the engine).
+  Requires Node.js 22+. The engine scripts ship inside this plugin; no
+  other plugin is needed.
 metadata:
   version: 1.2.4
 ---
@@ -39,7 +39,7 @@ Plan writer. Approved design in, traceable plan out, structure checks clean, inp
 
 ## Setup
 
-1. Find the engine. On Claude Code run `node "${CLAUDE_PLUGIN_ROOT}/scripts/locate-engine.mjs" --need blueprint.mjs`. On Codex run `node ../../scripts/locate-engine.mjs --need blueprint.mjs` from this skill's folder (use the full path to this folder). It prints one JSON line; `skillDir` is the cross-review or pair-review skill folder (the files are the same in both). The route is not known here, so no `--route` is passed (cross-review is preferred, then pair-review). If it exits 2, show its message to the user and stop: it names the plugin to install or update. Below, `scripts/` and `references/` mean those folders in `skillDir`. Read `references/blueprint.md` and the template `references/plan-templates/<kind>.md` there.
+1. Find the engine. On Claude Code run `node "${CLAUDE_PLUGIN_ROOT}/scripts/locate-engine.mjs" --need blueprint.mjs`. On Codex run `node ../../scripts/locate-engine.mjs --need blueprint.mjs` from this skill's folder (use the full path to this folder). It prints one JSON line; `skillDir` is the engine folder bundled in this plugin (`<plugin>/engine`, checked against its `MANIFEST.json`; `SKILLARRAY_ENGINE_DIR` overrides it). No other plugin is needed. If it exits 2, show its message to the user and stop: it names what to reinstall or update. Below, `scripts/` and `references/` mean those folders in `skillDir`. Read `references/blueprint.md` and the template `references/plan-templates/<kind>.md` there.
 2. Ask the user for: the approved design file (and who approved it: you cannot prove approval), the plan kind (`implementation`, `change` or `recovery`), the repository path (implementation plans), the folder for `blueprint-run/` (outside the owner's inputs folder), the owner's inputs folder, and your own model id for `--writer-model` (self-reported). Optional: the design's own review report.
 
 ## /blueprint plan
