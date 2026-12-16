@@ -42,6 +42,13 @@
 - Claude CLI seats no longer pass `--setting-sources project` (it contradicts `--restricted`, which already ignores project hooks and settings); the ready check no longer requires that flag and now requires `--disallowedTools`.
 - Codex seats run with `-c web_search=disabled` unless web verification is on.
 - Preflight recheck: auditor stage 2 is told what `earlier-findings.md` is (context, not evidence), and findings read from an unpublished `audit-result.json` carry a "Not verified" line there.
+- `phase1 --start` writes `auth.json` in the run folder (request digest, recipients, call and token limit, expiry; new `--max-calls`); every launcher (seats, auditor, verifier, `switch-seat`) refuses to start without it, after it expired, or when the packet, seats or snapshot changed.
+- Every launch is written to `attempts.jsonl` before it starts (run, phase, role, generation); the same launch again attaches instead of starting a second CLI, a different payload under the same key is refused.
+- Hand-started verifiers (`claude-dispatch` and `codex-dispatch` with `--run-dir`) and `switch-seat` use the same gate; a seat or verifier with an unknown outcome needs `--redispatch` there too.
+- A running record with only `workerPid` (no dispatch step recorded), or with cost or usage, is an unknown outcome; cost or usage is checked before any login-error text.
+- A result that arrives after a redispatch is kept as `result.late-<n>.json`, listed as `late_results` in the manifest and report, and earns no second credit.
+- `run.json` records the creating package (skill and engine path digest); another install refuses to dispatch the run without `--adopt`; older run folders without the field stay owned by the canonical skill and are never rewritten.
+- Setup commands take the skill from `run.json` or `--skill cross-review|pair-review`; a folder not named cross-review or pair-review (such as `engine`) without the flag is refused and the flag is named.
 
 ## 1.2.4 - 2026-12-11
 

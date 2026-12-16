@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeRunDescriptor } from '../run-descriptor.mjs';
+import { writeAuthorization } from '../dispatch-gate.mjs';
 import { computeSnapshotHash } from '../ready.mjs';
 import { psBinary } from '../spawn-utils.mjs';
 import { dispatchOutcome } from '../detach-utils.mjs';
@@ -386,6 +387,42 @@ test('the running result.json names the worktree before claude is launched [slow
   assert.equal(early.worktreePath, (await h.record(s)).worktreePath);
 });
 
+test('M2 a verifier started by hand needs the run authorization, is recorded before it starts, and an unknown-outcome verifier needs --redispatch [slow]', async t => {
+  const h = await harness(t);
+  const runDir = path.join(h.dir, 'descriptor');
+  const actor = (role, extra = {}) => ({
+    role, provider: 'anthropic', runtime: 'claude', model: 'claude-fixture', effort: null, transport: 'cli', sessionId: null,
+    outputDir: path.join(runDir, role), resultPath: null, worktreePath: null, ...extra,
+  });
+  const descriptor = {
+    skill: 'pair-review', skillDir: path.join(h.dir, 'skill'), targetDir: h.target, host: 'claude-code',
+    flags: { falsification: true, mode: 'adversarial' }, fingerprint: null,
+    seatA: actor('A'), seatB: actor('B', { model: 'claude-fixture-b' }), auditor: actor('auditor'), verifiers: [actor('verifier-1')],
+  };
+  await writeRunDescriptor(runDir, descriptor);
+  const v = await h.seat('verifier-1');
+  const noAuth = h.launch([...v.args, '--run-dir', runDir]);
+  assert.equal(noAuth.status, 2, noAuth.stderr);
+  assert.match(noAuth.stderr, /no authorization record/);
+  await assert.rejects(fs.stat(v.result), { code: 'ENOENT' });
+  await writeAuthorization({ ...descriptor, runDir }, {});
+  const first = h.launch([...v.args, '--run-dir', runDir]);
+  assert.equal(first.status, 0, first.stderr);
+  const events = (await fs.readFile(path.join(runDir, 'attempts.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(events.map((e) => e.event), ['begin', 'launched']);
+  assert.match(events[0].key, /:verify:verifier-1:1$/);
+  // An attempt that may have run and been charged is not launched again without consent.
+  await fs.writeFile(v.result, JSON.stringify({ status: 'error', error: 'boom', threadId: null, sessionId: 's-1', dispatch: { state: 'receipt', at: new Date().toISOString() } }));
+  const again = h.launch([...v.args, '--run-dir', runDir]);
+  assert.equal(again.status, 2, again.stderr);
+  assert.match(again.stderr, /UNKNOWN OUTCOME/);
+  assert.equal((await fs.readFile(path.join(runDir, 'attempts.jsonl'), 'utf8')).trim().split('\n').length, 2, 'the refusal recorded nothing');
+  const forced = h.launch([...v.args, '--run-dir', runDir, '--redispatch']);
+  assert.equal(forced.status, 0, forced.stderr);
+  const after = (await fs.readFile(path.join(runDir, 'attempts.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+  assert.match(after.at(-2).key, /:verify:verifier-1:2$/);
+});
+
 test('--run-dir refuses a target that no longer matches the Phase 1 fingerprint before any worktree is built [slow]', async t => {
   const h = await harness(t, { repository: true });
   const runDir = path.join(h.dir, 'descriptor');
@@ -393,12 +430,14 @@ test('--run-dir refuses a target that no longer matches the Phase 1 fingerprint 
     role, provider: 'anthropic', runtime: 'claude', model: 'claude-fixture', effort: null, transport: 'cli', sessionId: null,
     outputDir: path.join(runDir, role), resultPath: null, worktreePath: null, ...extra,
   });
-  await writeRunDescriptor(runDir, {
+  const descriptor = {
     skill: 'pair-review', skillDir: path.join(h.dir, 'skill'), targetDir: h.target, host: 'claude-code',
     flags: { auditDepth: 'light', falsification: true, mode: 'adversarial' },
     fingerprint: { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(h.target) },
     seatA: actor('A'), seatB: actor('B', { model: 'claude-fixture-b' }), auditor: actor('auditor'), verifiers: [actor('verifier-1')],
-  });
+  };
+  await writeRunDescriptor(runDir, descriptor);
+  await writeAuthorization({ ...descriptor, runDir }, {});
   const same = await h.seat('verifier same');
   assert.equal(h.launch([...same.args, '--run-dir', runDir]).status, 0);
   assert.equal((await h.record(same)).isolated, true, 'an unchanged target is dispatched');

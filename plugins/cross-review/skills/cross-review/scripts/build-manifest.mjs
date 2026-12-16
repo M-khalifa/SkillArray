@@ -369,6 +369,18 @@ async function collectFromRun(args) {
       for (const name of (await readdir(dir).catch(() => [])).filter((n) => /^result(\.attempt-\d+)?\.json$/.test(n)).sort()) await noteUnknown(`${role} (replaced)`, path.join(dir, name));
     }
   }
+  // A late result (kept as result.late-<n>.json by review-run, named in attempts.jsonl) is listed; it is never read as a result, so it adds no cost or findings.
+  for (const line of (await readFile(path.join(runDir, 'attempts.jsonl'), 'utf8').catch(() => '')).split('\n')) {
+    let event = null;
+    try {
+      event = line.trim() === '' ? null : JSON.parse(line);
+    } catch {
+      event = null;
+    }
+    if (event?.event !== 'late' || typeof event.file !== 'string') continue;
+    const dir = event.phase === 'phase1' || event.phase === 'phase2' ? path.join(event.phase, event.role) : path.join(`phase3`, String(event.role));
+    (args.lateResults ??= []).push({ actor: event.role, file: path.join(dir, event.file).split(path.sep).join('/'), key: event.key });
+  }
   await collectDir('auditor', path.join(path.dirname(runDir), `${path.basename(runDir)}-audit-dispatch`));
   for (const entry of (await readdir(phase3).catch(() => [])).filter((name) => /^verifier-\d+$/.test(name)).sort()) await collectDir(entry, path.join(phase3, entry));
   if (!args.out) args.out = args.init ? path.join(phase3, 'manifest-body.json') : path.join(runDir, 'manifest.json');
@@ -1081,6 +1093,10 @@ async function run(args) {
   if (args.unknownOutcomes?.length > 0) {
     manifest.unknown_outcomes = args.unknownOutcomes;
     warnings.push(`UNKNOWN_OUTCOME: ${args.unknownOutcomes.map((u) => `${u.actor} (${u.file})`).join(', ')} ended with an unknown outcome: the CLI may have run and been charged although no completed result exists, so the cost may be higher than this manifest shows`);
+  }
+  if (args.lateResults?.length > 0) {
+    manifest.late_results = args.lateResults;
+    warnings.push(`LATE_RESULT: ${args.lateResults.map((l) => `${l.actor} (${l.file})`).join(', ')} arrived after a newer attempt began; it is kept, not merged, and its cost is not counted again.`);
   }
   if (Object.keys(seats).length > 0) manifest.reviewers = await fillReviewers(manifest, seats, warnings);
   if (Object.keys(actors).length > 0) manifest.actors = await fillReviewers(manifest, actors, warnings, 'actors');

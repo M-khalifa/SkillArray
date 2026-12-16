@@ -336,7 +336,7 @@ export function parseOptions(argv) {
   const [command = 'show', ...rest] = argv;
   if (!['show', 'setup', 'resolve', 'reset', 'catalog', 'seats', 'checklists', '--help'].includes(command)) throw new Error('Unknown command');
   const options = {};
-  const allowed = ['a', 'b', 'a-effort', 'b-effort', 'a-provider', 'b-provider', 'a-runtime', 'b-runtime', 'mode'];
+  const allowed = ['a', 'b', 'a-effort', 'b-effort', 'a-provider', 'b-provider', 'a-runtime', 'b-runtime', 'mode', 'skill'];
   if (command === 'checklists') allowed.push('name');
   if (command === 'seats') allowed.push('host', 'transport', 'out', 'auditor', 'auditor-effort', 'env', 'env-mode', 'use-api-key', 'preset');
   const repeatable = command === 'seats' ? ['env', 'env-mode', 'use-api-key'] : [];
@@ -361,8 +361,15 @@ export function parseOptions(argv) {
     options[key] = rest[i + 1];
   }
   if (options.preset !== undefined && !Object.hasOwn(PRESETS, options.preset)) throw new Error(`Unknown preset: ${options.preset}; use quick, standard or deep`);
-  if (!['setup', 'resolve', 'seats', 'checklists'].includes(command) && rest.length) throw new Error(`${command} takes no options`);
+  if (!['setup', 'resolve', 'seats', 'checklists'].includes(command) && Object.keys(options).some((key) => key !== 'skill')) throw new Error(`${command} takes no options`);
   return { command, options };
+}
+
+// The skill a command acts for: --skill, else the folder this script sits in when that is cross-review or pair-review.
+export function skillFor(options, folder) {
+  const skill = options.skill ?? folder;
+  if (!SKILLS.includes(canonicalSkill(skill))) throw new Error(`this folder is named "${folder}", not cross-review or pair-review: pass --skill cross-review or --skill pair-review`);
+  return skill;
 }
 
 // Notices printed on stdout (never stderr: Windows PowerShell 5.1 treats stderr output as a failure): the Pair-Review
@@ -378,8 +385,11 @@ async function noticeFields(skill, env = process.env) {
 }
 
 async function main() {
-  const skill = path.basename(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
+  const folder = path.basename(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
   const { command, options } = parseOptions(process.argv.slice(2));
+  const needsSkill = !['--help', 'catalog', 'checklists'].includes(command);
+  const skill = needsSkill ? skillFor(options, folder) : folder;
+  delete options.skill;
   if (command === '--help') {
     process.stdout.write('review-config.mjs show|catalog|setup|resolve|seats|checklists|reset\n' +
       'checklists [--name NAME]: lists your own bug checklists (<config dir>/checklists/NAME.md, one "- item" per line, never in the repository), or prints one so its items can go into the task packet as hypotheses.\n' +

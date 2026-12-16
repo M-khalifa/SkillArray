@@ -6,6 +6,7 @@ import { assertWin32Safe, posixKillTree } from '../spawn-utils.mjs';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { promises as fs } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -782,6 +783,32 @@ test('flake fix: retryDeadline on the 23-hour spring DST day does not move a pas
     assert.equal(retryDeadline('4:00 AM', new Date('2026-03-08T06:05:00.000Z'), { after }).toISOString(), '2026-03-08T09:00:00.000Z', 'a reset after the change is that morning, in daylight time');
   } finally {
     if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+  }
+});
+
+test('M2 --run-dir and --redispatch are accepted, and a hand launch without the run authorization stops before any codex call', async () => {
+  const parsed = parseArgs(['--brief', 'b.txt', '--cd', 'c', '--model', 'gpt-x', '--run-dir', 'r', '--redispatch']);
+  assert.equal(parsed.runDir, 'r');
+  assert.equal(parsed.redispatch, true);
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'codex gate '));
+  try {
+    const { writeRunDescriptor } = await import('../run-descriptor.mjs');
+    const { evaluateSupport } = await import('../host-support.mjs');
+    const runDir = path.join(base, 'run');
+    const actor = (role, extra = {}) => ({ role, provider: 'anthropic', runtime: 'claude', model: `m-${role}`, effort: null, transport: 'cli', sessionId: null, outputDir: path.join(runDir, role), resultPath: null, worktreePath: null, ...extra });
+    const desc = { skill: 'cross-review', skillDir: base, targetDir: base, host: 'claude-code', flags: { falsification: false, mode: 'adversarial' }, fingerprint: null, seatA: actor('A'), seatB: actor('B', { provider: 'openai', runtime: 'codex', model: 'gpt-5.5' }), auditor: actor('auditor'), verifiers: [actor('verifier-1', { provider: 'openai', runtime: 'codex', model: 'gpt-5.5' })] };
+    desc.support = evaluateSupport(desc).map(({ role, runtime, transport, status }) => ({ role, runtime, transport, status }));
+    await writeRunDescriptor(runDir, desc);
+    const brief = path.join(runDir, 'phase3', 'verifier-1', 'brief.txt');
+    await fs.mkdir(path.dirname(brief), { recursive: true });
+    await fs.writeFile(brief, 'brief');
+    const script = new URL('../codex-dispatch.mjs', import.meta.url);
+    const r = spawnSync(process.execPath, [script.pathname.replace(/^\/([A-Za-z]:)/, '$1'), '--brief', brief, '--cd', base, '--model', 'gpt-5.5', '--run-dir', runDir], { encoding: 'utf8' });
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /no authorization record/);
+    await assert.rejects(fs.stat(path.join(path.dirname(brief), 'result.json')), { code: 'ENOENT' });
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
   }
 });
 

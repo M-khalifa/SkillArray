@@ -3,7 +3,8 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { allowedRecipients } from './run-descriptor.mjs';
+import { allowedRecipients, readRunDescriptor } from './run-descriptor.mjs';
+import { dispatchOutcome, rateLimitedStarted, workerIsLive } from './detach-utils.mjs';
 
 export const AUTH_FILE = 'auth.json';
 export const ATTEMPTS_FILE = 'attempts.jsonl';
@@ -19,15 +20,17 @@ export class GateError extends Error {
 const sha = (data) => createHash('sha256').update(data).digest('hex');
 const cmd = (p) => (/^[A-Za-z0-9_./:\\-]+$/.test(p) ? p : `"${p}"`);
 
-// What the user authorized: the packet, the vendor of each actor, the snapshot and the recipients. A model changed inside
-// the same vendors (switch-seat) is the same request.
+// What the user authorized: the packet, the snapshot, the recipients and any actor on a vendor outside them. A seat moved
+// by switch-seat to another model or to a vendor already in the recipients is the same request.
 export async function requestDigest(desc) {
   const packet = await fs.readFile(path.join(desc.runDir, 'task-packet.md')).catch(() => Buffer.alloc(0));
+  const recipients = Array.isArray(desc.recipients) ? [...desc.recipients].sort() : null;
+  const actors = [desc.seatA, desc.seatB, desc.auditor, ...(desc.verifiers ?? [])];
   return sha(JSON.stringify({
     packet: sha(packet),
-    seats: { A: desc.seatA.provider, B: desc.seatB.provider, auditor: desc.auditor.provider },
     snapshot: desc.fingerprint?.snapshotHash ?? null,
-    recipients: [...allowedRecipients(desc)].sort(),
+    recipients,
+    outside: recipients === null ? [] : [...new Set(actors.map((a) => a.provider).filter((p) => !recipients.includes(p)))].sort(),
   }));
 }
 
@@ -159,6 +162,25 @@ export async function recordLate(desc, { phase, role, dir, record, key }) {
       n += 1;
     }
   }
+}
+
+// A dispatcher started by hand for a run (a verifier: --run-dir, its brief in phase3/verifier-<n>/) takes the same gate as review-run's
+// own launches. An earlier attempt of the same verifier that did not complete needs consent unless it provably never reached the CLI.
+export async function gateHandLaunch({ runDir, brief, model, redispatch = false }) {
+  const desc = await readRunDescriptor(runDir);
+  const dir = path.dirname(path.resolve(brief));
+  const role = path.basename(dir);
+  const record = await fs.readFile(path.join(dir, 'result.json'), 'utf8').then((t) => JSON.parse(t), () => null);
+  if (record?.status === 'running' && Number.isInteger(record.workerPid) && workerIsLive(record.workerPid, record.workerStartedAt, { recordedToken: record.workerStartToken })) {
+    throw new GateError(`${role} is still running (worker pid ${record.workerPid}); nothing was dispatched`, 'wait for it: rerun the dispatcher with --wait <result.json>');
+  }
+  if (record && record.status !== 'completed' && !redispatch && !(record.status === 'rate-limited' && !rateLimitedStarted(record)) && dispatchOutcome(record) === 'unknown') {
+    throw new GateError(`${role} has an earlier attempt with an UNKNOWN OUTCOME (status ${record.status}): its CLI may have run and been charged, and a new launch is another paid call (possible duplicate charge); nothing was dispatched`, 'rerun the same command with --redispatch to launch it again');
+  }
+  const payload = sha(JSON.stringify({ brief: sha(await fs.readFile(brief).catch(() => Buffer.alloc(0))), model }));
+  const begun = await beginLaunch(desc, { phase: 'verify', role, dir, payload, kind: 'hand', redispatch });
+  if (!begun.attached) await endLaunch(desc, begun.key, 'launched');
+  return begun;
 }
 
 // Which engine installation wrote or last adopted this run folder: the skill name and a digest of the scripts folder.
