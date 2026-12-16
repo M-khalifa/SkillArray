@@ -2,10 +2,10 @@
 name: blueprint
 description: >-
   Turns an approved design into a traceable plan that Preflight can review
-  (implementation, change or recovery), and revises it after a Preflight
-  review. It writes the plan; it never reviews or approves it.
-  Use for plan writing or /blueprint.
-argument-hint: "<plan | revise> -- <design file>"
+  (implementation, change or recovery), revises it after a Preflight review,
+  and grounds, drafts, compares, diagrams and freezes designs and plans.
+  It writes; it never reviews or approves. Use for plan writing or /blueprint.
+argument-hint: "<plan | revise | discover | design | challenge | compare | diagram | freeze> -- <files>"
 disable-model-invocation: true
 license: MIT
 compatibility: >-
@@ -22,9 +22,9 @@ Plan writer. Approved design in, traceable plan out, structure checks clean, inp
 ```text
 /blueprint plan -- <design file>
 /blueprint revise -- <plan> <earlier Preflight run folder>
+/blueprint discover|diagram|compare|freeze ...   (scripts, no model)
+/blueprint design|challenge ...                  (procedures for you, below)
 ```
-
-`discover`, `design`, `compare`, `challenge`, `diagram` and `freeze` are not built. If asked, say so; do not improvise them.
 
 ## Never
 
@@ -34,6 +34,7 @@ Plan writer. Approved design in, traceable plan out, structure checks clean, inp
 - Run a plan step or touch a live system.
 - Invent a fact about a live system (window, owner, abort authority, RPO). A missing fact stays a placeholder and goes into `questions.md`.
 - Edit a check, a template column or a policy row to make a check pass.
+- Let `challenge` output stand as a review verdict: it is advisory. Never run `freeze` as the approver or pass `--i-am-the-approver` yourself.
 - Call the writer human. The writer is you: say which model you are.
 
 ## Setup
@@ -62,3 +63,19 @@ The coverage claim and `requirements.json` stay in `blueprint-run/`. Never put t
 3. Set each finding's disposition: `fixed` (name the step), `disputed` or `needs-owner`, each with a reason. Never `accepted`, `approved` or `waived`: that is the owner's act.
 4. `node scripts/blueprint.mjs check-dispositions --file <dispositions.json> --plan <plan>`, then run step 6 of `plan`.
 5. `node scripts/blueprint.mjs handoff ... --previous <earlier plan> --recheck-from <earlier run>`. It prints the `preflight.mjs recheck` command with the earlier writer models carried forward (it reads the earlier plan record); never drop one. Show the dispositions and stop.
+
+## Other commands
+
+Run the script with the engine located as in Setup. None calls a model.
+
+- `discover --repo <dir> --design <file> --out <report.md>`: which backticked paths and symbols of the design exist in the repository (exact match, `git ls-files`) and which are missing; also writes `<report>.json`. Use it before `plan` and put each MISSING name in `questions.md`.
+- `diagram --plan <plan> --out <file.md>`: Mermaid flowchart of steps, dependencies and the requirements each serves, from the plan tables.
+- `compare --plan <older> --plan <newer> [--out <report.md>] [--json]`: requirements and steps added, removed or changed.
+- `freeze --plan <plan> --approver "<name>" --approval-note <file> [--writer-model <id>]`: appends the human owner's approval of this exact plan digest to `<plan>.approvals.jsonl`. Only the owner runs it, in their own terminal. It refuses a missing approver, the writer model as approver, and a non-terminal run unless the owner passes `--i-am-the-approver`. `freeze --plan <plan> --check` says fresh or stale (exit 1): any plan change makes the approval stale. Never run it for the owner.
+
+## /blueprint design and /blueprint challenge
+
+These need a model, so they are your procedures, not scripts. Read `references/design-template.md` or `references/challenge-template.md` first.
+
+- `design -- <brief>`: write `design.md` from the owner's brief with the template's sections, numbered lines so requirements can cite `design.md:12-14`. Every unknown stays an open question; invent no fact. The owner approves the design; you cannot.
+- `challenge -- <design or plan>`: write `challenge.md` listing assumptions, gaps and risks, each with a quote and a question for the owner. It is advisory, never a verdict, never "ready" or "approved"; a real review is `/cross-review` or `/preflight`.

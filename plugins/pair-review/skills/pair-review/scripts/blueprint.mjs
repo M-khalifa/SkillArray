@@ -9,6 +9,7 @@ import { traceBlueprint, compareToPrevious, formatText as formatTrace } from './
 import { isInsidePath, isMainModule } from './path-utils.mjs';
 import { packetFields } from './preflight-gate.mjs';
 import { PLAN_ID_RE, plansDir, readPlanRecord } from './plan-record.mjs';
+import { LaterUsageError, discover, diagram, comparePlans, freeze } from './blueprint-later.mjs';
 
 class UsageError extends Error {}
 
@@ -16,13 +17,19 @@ export const DISPOSITIONS = ['fixed', 'disputed', 'needs-owner'];
 const FORBIDDEN_DISPOSITION = /accept|approv|ready|waiv|won'?t|ignore/i;
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:+/-]*$/;
 const WORD_OF_KIND = { implementation: 'implementation', change: 'change', recovery: 'recovery' };
-const VALUE_FLAGS = new Set(['--plan', '--design', '--out', '--inputs', '--repo', '--writer-model', '--previous', '--recheck-from', '--from-run', '--file']);
-const BOOL_FLAGS = new Set(['--human-edited']);
+const VALUE_FLAGS = new Set(['--plan', '--design', '--out', '--inputs', '--repo', '--writer-model', '--previous', '--recheck-from', '--from-run', '--file', '--approver', '--approval-note']);
+const BOOL_FLAGS = new Set(['--human-edited', '--i-am-the-approver', '--check', '--json']);
 
 export const USAGE = `usage:
   node blueprint.mjs handoff --plan <plan.md> --design <design file> --out <blueprint-run folder> --inputs <the owner's inputs folder> --writer-model <model> [--repo <dir>] [--human-edited] [--previous <earlier plan.md> --recheck-from <earlier run dir>]
   node blueprint.mjs findings --from-run <earlier Preflight run dir> --out <dispositions.json>
   node blueprint.mjs check-dispositions --file <dispositions.json> --plan <plan.md> [--from-run <earlier Preflight run dir>]
+  node blueprint.mjs discover --repo <dir> --design <file> --out <report.md>
+  node blueprint.mjs diagram --plan <plan.md> --out <diagram.md>
+  node blueprint.mjs compare --plan <older plan.md> --plan <newer plan.md> [--out <report.md>] [--json]
+  node blueprint.mjs freeze --plan <plan.md> --approver "<name>" --approval-note <file> [--writer-model <id>] [--i-am-the-approver]
+  node blueprint.mjs freeze --plan <plan.md> --check
+design and challenge need a model: they are procedures in SKILL.md, not scripts.
 Blueprint writes the plan and checks it. It does not review, approve or accept anything, and never writes the Preflight packet or basis/.`;
 
 function parseArgs(argv) {
@@ -32,8 +39,9 @@ function parseArgs(argv) {
     if (VALUE_FLAGS.has(tok)) {
       const v = argv[++i];
       if (v === undefined || v.startsWith('--')) throw new UsageError(`${tok} requires a value`);
-      if (args.values[tok] !== undefined) throw new UsageError(`${tok} was given more than once`);
-      args.values[tok] = v;
+      if (tok === '--plan') (args.plans ??= []).push(v);
+      if (args.values[tok] !== undefined && tok !== '--plan') throw new UsageError(`${tok} was given more than once`);
+      args.values[tok] ??= v;
     } else if (BOOL_FLAGS.has(tok)) args.flags.add(tok);
     else if (tok.startsWith('--')) throw new UsageError(`unknown option ${tok}`);
     else args.positional.push(tok);
@@ -250,18 +258,33 @@ async function checkDispositions(args, io) {
   return problems.length === 0 ? 0 : 1;
 }
 
-export async function run(argv, { stdout = process.stdout, stderr = process.stderr, env = process.env } = {}) {
+export async function run(argv, { stdout = process.stdout, stderr = process.stderr, env = process.env, stdin = process.stdin } = {}) {
   const io = { stdout, stderr, env };
   try {
     if (argv.includes('--help') || argv.includes('-h')) { stdout.write(`${USAGE}\n`); return 0; }
     const args = parseArgs(argv);
     const sub = args.positional[0];
+    if (['design', 'challenge'].includes(sub)) throw new UsageError(`${sub} needs a model, so no script runs it: follow the "${sub}" procedure in the Blueprint SKILL.md`);
+    if (sub === 'compare') {
+      if ((args.plans ?? []).length !== 2) throw new UsageError('compare needs --plan twice: the older plan, then the newer plan');
+      const r = await comparePlans({ plans: args.plans, out: args.values['--out'], json: args.flags.has('--json') });
+      stdout.write(r.summary);
+      return 0;
+    }
+    if ((args.plans ?? []).length > 1) throw new UsageError('--plan was given more than once');
+    if (sub === 'discover') { stdout.write((await discover({ repo: need(args, '--repo'), design: need(args, '--design'), out: need(args, '--out') })).summary); return 0; }
+    if (sub === 'diagram') { stdout.write((await diagram({ plan: need(args, '--plan'), out: need(args, '--out') })).summary); return 0; }
+    if (sub === 'freeze') {
+      const r = await freeze({ plan: need(args, '--plan'), approver: args.values['--approver'], note: args.values['--approval-note'], writerModel: args.values['--writer-model'], iAmTheApprover: args.flags.has('--i-am-the-approver'), check: args.flags.has('--check') }, { stdin });
+      stdout.write(r.summary);
+      return r.code;
+    }
     if (sub === 'handoff') return await handoff(args, io);
     if (sub === 'findings') return await findings(args, io);
     if (sub === 'check-dispositions') return await checkDispositions(args, io);
-    throw new UsageError(sub === undefined ? 'give a subcommand: handoff, findings or check-dispositions' : `unknown subcommand "${sub}"`);
+    throw new UsageError(sub === undefined ? 'give a subcommand: handoff, findings, check-dispositions, discover, diagram, compare or freeze' : `unknown subcommand "${sub}"`);
   } catch (err) {
-    if (!(err instanceof UsageError)) throw err;
+    if (!(err instanceof UsageError || err instanceof LaterUsageError)) throw err;
     stderr.write(`blueprint: ${err.message}\n${USAGE}\n`);
     return 2;
   }
