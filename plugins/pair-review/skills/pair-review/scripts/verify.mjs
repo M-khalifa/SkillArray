@@ -1,0 +1,335 @@
+#!/usr/bin/env node
+// Verify: replays the reproducers and regression checks of a verify spec on a before and an after snapshot and reports
+// fixed / still-failing / regressed / inconclusive per case. It makes no model call and never changes the target.
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
+import { hashInventory } from './snapshot-utils.mjs';
+import { screenText, screenProblem } from './secret-screen.mjs';
+import { buildChildEnv } from './env-filter.mjs';
+import { isInsidePath, realPath, isMainModule } from './path-utils.mjs';
+import { generatorInfo } from './build-report.mjs';
+
+const SCHEMA = 'verify/1';
+const SPEC_SCHEMA = 'verify-spec/1';
+const KINDS = ['reproducer', 'regression'];
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const DEFAULT_TIMEOUT_SEC = 120;
+const MAX_TIMEOUT_SEC = 3600;
+const EXCERPT_BYTES = 2048;
+const KEEP_BYTES = 4 * 1024 * 1024;
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe']);
+const SHELL_FLAG_RE = /^(?:-[A-Za-z]*c|\/[cCkK]|-command|-encodedcommand)$/i;
+const RANK = { regressed: 4, 'still-failing': 3, inconclusive: 2, held: 0, fixed: 0 };
+
+class UsageError extends Error {}
+
+const USAGE = `Usage: node verify.mjs run --spec <verify-spec.json> --before <dir|git ref> --after <dir|git ref> --out <new run dir>
+                          [--repo <git repo, for refs; default: current folder>] [--timeout <seconds, default ${DEFAULT_TIMEOUT_SEC}>]
+       node verify.mjs init --from-run <review run dir> --out <new spec file>
+run replays each case on both snapshots (copies; the target is never touched) and writes verify.json and verify.md into --out.
+A --before/--after value that is an existing folder is copied; anything else is read as a git ref of --repo.
+Exit 0: fixed. 1: still-failing or regressed. 2: inconclusive, or a usage error.
+init writes a spec skeleton (ids and labels from the review's findings; every command is a "FILL:" placeholder you must replace).`;
+
+const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
+const flat = (text) => String(text ?? '').replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, ' ').trim();
+
+export function parseArgs(argv) {
+  const [command, ...rest] = argv;
+  const args = { command, spec: null, before: null, after: null, out: null, repo: null, timeout: DEFAULT_TIMEOUT_SEC, fromRun: null, help: false };
+  const flags = { '--spec': 'spec', '--before': 'before', '--after': 'after', '--out': 'out', '--repo': 'repo', '--timeout': 'timeout', '--from-run': 'fromRun' };
+  for (let i = 0; i < rest.length; i++) {
+    const key = flags[rest[i]];
+    if (!key) throw new UsageError(`unknown argument "${rest[i]}"`);
+    const value = rest[++i];
+    if (value === undefined || (value.startsWith('--') && key !== 'before' && key !== 'after')) throw new UsageError(`${rest[i - 1]} needs a value`);
+    args[key] = value;
+  }
+  if (command === 'run') {
+    for (const [flag, key] of [['--spec', 'spec'], ['--before', 'before'], ['--after', 'after'], ['--out', 'out']]) if (!args[key]) throw new UsageError(`${flag} is required`);
+    const t = Number(args.timeout);
+    if (!Number.isFinite(t) || t <= 0 || t > MAX_TIMEOUT_SEC) throw new UsageError(`--timeout must be a number of seconds from 1 to ${MAX_TIMEOUT_SEC}`);
+    args.timeout = t;
+  } else if (command === 'init') {
+    if (!args.fromRun) throw new UsageError('--from-run <review run dir> is required');
+    if (!args.out) throw new UsageError('--out <new spec file> is required');
+  }
+  return args;
+}
+
+function lexicallyInside(cwd) {
+  if (typeof cwd !== 'string') return false;
+  if (path.isAbsolute(cwd) || /^[A-Za-z]:/.test(cwd) || cwd.startsWith('\\\\')) return false;
+  const rel = path.relative('/x', path.resolve('/x', cwd.replace(/\\/g, '/')));
+  return rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel);
+}
+
+// Checks the spec text; returns { spec, sha256 }. Every problem is a UsageError naming the case.
+export function parseSpec(text) {
+  let doc;
+  try { doc = JSON.parse(text); } catch (err) { throw new UsageError(`the spec is not valid JSON: ${err.message}`); }
+  if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) throw new UsageError('the spec must be a JSON object with a "cases" list');
+  if (doc.schema !== undefined && doc.schema !== SPEC_SCHEMA) throw new UsageError(`the spec schema must be "${SPEC_SCHEMA}"`);
+  if (!Array.isArray(doc.cases) || doc.cases.length === 0) throw new UsageError('the spec needs a non-empty "cases" list');
+  const seen = new Set();
+  const placeholders = [];
+  const cases = doc.cases.map((raw, i) => {
+    const where = `case ${i + 1}`;
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new UsageError(`${where} must be an object`);
+    if (typeof raw.id !== 'string' || !ID_RE.test(raw.id)) throw new UsageError(`${where}: id must be letters, digits, ".", "_" or "-" (for example F3)`);
+    if (seen.has(raw.id)) throw new UsageError(`duplicate case id "${raw.id}"`);
+    seen.add(raw.id);
+    const label = `case ${raw.id}`;
+    const kind = raw.kind ?? 'reproducer';
+    if (!KINDS.includes(kind)) throw new UsageError(`${label}: kind must be ${KINDS.join(' or ')}`);
+    if (!Array.isArray(raw.command)) throw new UsageError(`${label}: command must be an argv array such as ["node", "test.js"], never a shell string`);
+    if (raw.command.length === 0 || raw.command.some((a) => typeof a !== 'string' || a === '')) throw new UsageError(`${label}: command must be a non-empty argv array of non-empty strings`);
+    if (raw.command.some((a) => a.startsWith('FILL:'))) placeholders.push(raw.id);
+    const exe = path.basename(raw.command[0].replace(/\\/g, '/')).toLowerCase();
+    if (SHELLS.has(exe) && raw.command.slice(1).some((a) => SHELL_FLAG_RE.test(a))) throw new UsageError(`${label}: a shell with a command string is not allowed; give the program and its arguments directly`);
+    const cwd = raw.cwd ?? '.';
+    if (!lexicallyInside(cwd)) throw new UsageError(`${label}: cwd must be a relative folder inside the target, got "${cwd}"`);
+    const expect = raw.expect ?? { exit: 0 };
+    if (expect === null || typeof expect !== 'object' || Array.isArray(expect)) throw new UsageError(`${label}: expect must be an object`);
+    for (const key of Object.keys(expect)) if (!['exit', 'stdoutIncludes', 'stdoutExcludes'].includes(key)) throw new UsageError(`${label}: unknown expect key "${key}"`);
+    if (expect.exit !== undefined && !Number.isInteger(expect.exit)) throw new UsageError(`${label}: expect.exit must be an integer`);
+    for (const key of ['stdoutIncludes', 'stdoutExcludes']) {
+      if (expect[key] !== undefined && (!Array.isArray(expect[key]) || expect[key].some((s) => typeof s !== 'string' || s === ''))) throw new UsageError(`${label}: expect.${key} must be a list of non-empty strings`);
+    }
+    return { id: raw.id, source: flat(raw.source ?? ''), kind, command: raw.command, cwd, expect: { exit: expect.exit ?? 0, stdoutIncludes: expect.stdoutIncludes ?? [], stdoutExcludes: expect.stdoutExcludes ?? [] } };
+  });
+  if (placeholders.length > 0) throw new UsageError(`replace the "FILL:" command placeholders first (case ${placeholders.join(', ')}); Verify never invents a command`);
+  const problem = screenProblem(JSON.stringify(cases), 'the spec');
+  if (problem) throw new UsageError(problem);
+  return { cases, sha256: sha256(Buffer.from(text)) };
+}
+
+function git(args, cwd) {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  return { code: r.status, stdout: (r.stdout ?? '').trim(), stderr: (r.stderr ?? '').trim() };
+}
+
+// Copies a folder (without .git) or checks a git ref out of a clone of --repo into dest; the source is only read.
+async function materialize(input, dest, repo) {
+  const asDir = await fs.stat(input).then((s) => s.isDirectory()).catch(() => false);
+  if (asDir) {
+    await fs.cp(path.resolve(input), dest, { recursive: true, filter: (src) => path.basename(src) !== '.git' });
+    return { kind: 'directory', input };
+  }
+  if (input.startsWith('-')) throw new UsageError(`"${input}" is neither a folder nor a git ref`);
+  const repoDir = path.resolve(repo ?? '.');
+  const top = git(['rev-parse', '--show-toplevel'], repoDir);
+  if (top.code !== 0) throw new UsageError(`"${input}" is not a folder, and ${repoDir} is not a git repository to read it from (use --repo)`);
+  const commit = git(['rev-parse', '--verify', '--end-of-options', `${input}^{commit}`], repoDir);
+  if (commit.code !== 0) throw new UsageError(`"${input}" is neither a folder nor a git ref of ${repoDir}`);
+  const clone = git(['clone', '--quiet', '--no-checkout', top.stdout, dest], path.dirname(dest));
+  if (clone.code !== 0) throw new Error(`git clone failed: ${clone.stderr}`);
+  const checkout = git(['checkout', '--quiet', '--detach', commit.stdout], dest);
+  if (checkout.code !== 0) throw new Error(`git checkout failed: ${checkout.stderr}`);
+  await fs.rm(path.join(dest, '.git'), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  return { kind: 'git-ref', input, commit: commit.stdout };
+}
+
+function redact(text) {
+  const hits = new Map(screenText(text).map((h) => [h.line, h.rule]));
+  if (hits.size === 0) return text;
+  return text.split(/\r?\n/).map((line, i) => (hits.has(i + 1) ? `<redacted: ${hits.get(i + 1)}>` : line)).join('\n');
+}
+
+function excerptOf(stdout, stderr) {
+  const parts = [];
+  if (stdout) parts.push(redact(stdout));
+  if (stderr) parts.push(`[stderr]\n${redact(stderr)}`);
+  const buf = Buffer.from(parts.join('\n'), 'utf8');
+  if (buf.length <= EXCERPT_BYTES) return buf.toString('utf8');
+  return `${buf.subarray(0, EXCERPT_BYTES - 16).toString('utf8').replace(/�+$/, '')}...[cut]`;
+}
+
+function killTree(child) {
+  try {
+    if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+    else process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+  }
+}
+
+function runCommand(command, cwd, timeoutSec) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const exe = command[0] === 'node' ? process.execPath : command[0];
+    const out = { exit: null, signal: null, timedOut: false, startError: null, durationMs: 0, stdout: '', stderr: '', stdoutSha256: sha256(''), stderrSha256: sha256('') };
+    let child;
+    try {
+      child = spawn(exe, command.slice(1), { cwd, env: buildChildEnv({ envMode: 'filtered' }), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      out.startError = err.message;
+      resolve(out);
+      return;
+    }
+    const sinks = { stdout: { hash: createHash('sha256'), chunks: [], size: 0 }, stderr: { hash: createHash('sha256'), chunks: [], size: 0 } };
+    for (const name of ['stdout', 'stderr']) {
+      child[name].on('data', (chunk) => {
+        const s = sinks[name];
+        s.hash.update(chunk);
+        if (s.size < KEEP_BYTES) { s.chunks.push(chunk); s.size += chunk.length; }
+      });
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      out.durationMs = Date.now() - started;
+      for (const name of ['stdout', 'stderr']) {
+        out[name] = Buffer.concat(sinks[name].chunks).subarray(0, KEEP_BYTES).toString('utf8');
+        out[`${name}Sha256`] = sinks[name].hash.digest('hex');
+      }
+      resolve(out);
+    };
+    const timer = setTimeout(() => {
+      out.timedOut = true;
+      killTree(child);
+      setTimeout(finish, 2000).unref();
+    }, timeoutSec * 1000);
+    child.on('error', (err) => { out.startError = err.code === 'ENOENT' ? `${command[0]} was not found` : err.message; finish(); });
+    child.on('close', (code, signal) => { out.exit = code; out.signal = signal; finish(); });
+  });
+}
+
+function passes(res, expect) {
+  if (res.timedOut || res.startError !== null || res.exit !== expect.exit) return false;
+  if (expect.stdoutIncludes.some((s) => !res.stdout.includes(s))) return false;
+  return !expect.stdoutExcludes.some((s) => res.stdout.includes(s));
+}
+
+export function classify(kind, before, after) {
+  const trouble = (side, r) => (r.timedOut ? `${side}: timed out` : r.startError !== null ? `${side}: could not start (${r.startError})` : null);
+  const why = [trouble('before', before), trouble('after', after)].filter(Boolean);
+  if (why.length > 0) return { outcome: 'inconclusive', reason: why.join('; ') };
+  const b = before.passed;
+  const a = after.passed;
+  if (kind === 'reproducer') {
+    if (b) return { outcome: 'inconclusive', reason: 'not-reproduced: the reproducer already passes on the before snapshot' };
+    return { outcome: a ? 'fixed' : 'still-failing' };
+  }
+  if (!b) return { outcome: 'inconclusive', reason: 'the regression check already fails on the before snapshot' };
+  return { outcome: a ? 'held' : 'regressed' };
+}
+
+export function overall(cases) {
+  let worst = 'fixed';
+  for (const c of cases) if (RANK[c.outcome] > RANK[worst]) worst = c.outcome;
+  if (worst === 'held') worst = 'fixed';
+  if (worst === 'fixed' && !cases.some((c) => c.kind === 'reproducer')) return { verdict: 'inconclusive', reason: 'the spec has no reproducer case' };
+  return { verdict: worst };
+}
+
+const cell = (text) => flat(text).replace(/\|/g, '\\|');
+const WORDS = {
+  fixed: 'The reproducer failed before and passes now.',
+  'still-failing': 'The reproducer fails on both snapshots: the problem is still there.',
+  regressed: 'The check passed before and fails now: the change broke it.',
+  held: 'The check passes on both snapshots.',
+  inconclusive: 'No answer.',
+};
+function renderMarkdown(doc) {
+  const lines = [
+    '# Verify result', '',
+    `Verdict: **${doc.verdict}**${doc.verdictReason ? ` (${doc.verdictReason})` : ''}`, '',
+    `Before: ${cell(doc.before.input)}${doc.before.commit ? ` (commit ${doc.before.commit.slice(0, 12)})` : ''}, snapshot ${doc.before.snapshotHash.slice(0, 12)}`,
+    `After: ${cell(doc.after.input)}${doc.after.commit ? ` (commit ${doc.after.commit.slice(0, 12)})` : ''}, snapshot ${doc.after.snapshotHash.slice(0, 12)}`,
+    `Spec: ${doc.specSha256.slice(0, 12)}. Per-case time limit: ${doc.timeoutSec} s.`, '',
+    '| Case | Source | Kind | Before | After | Outcome | What it means |',
+    '|---|---|---|---|---|---|---|',
+  ];
+  const side = (r) => (r.timedOut ? 'timed out' : r.startError !== null ? 'did not start' : `${r.passed ? 'passed' : 'failed'} (exit ${r.exit})`);
+  for (const c of doc.cases) {
+    lines.push(`| ${cell(c.id)} | ${cell(c.source)} | ${c.kind} | ${side(c.before)} | ${side(c.after)} | ${c.outcome} | ${cell(c.reason ?? WORDS[c.outcome])} |`);
+  }
+  lines.push('', 'Output excerpts (secrets removed, 2 KB at most) and output digests are in verify.json. Nothing in the target was changed.', '');
+  return lines.join('\n');
+}
+
+const trim = (r, passed) => ({ passed, exit: r.exit, signal: r.signal, timedOut: r.timedOut, startError: r.startError, durationMs: r.durationMs, stdoutSha256: r.stdoutSha256, stderrSha256: r.stderrSha256, excerpt: excerptOf(r.stdout, r.stderr) });
+
+async function replay(snapshotDir, c, timeoutSec) {
+  const root = realPath(snapshotDir);
+  const cwd = path.resolve(snapshotDir, c.cwd);
+  const stat = await fs.stat(cwd).catch(() => null);
+  if (stat === null || !stat.isDirectory() || !isInsidePath(realPath(cwd), root)) {
+    return { exit: null, signal: null, timedOut: false, startError: `cwd "${c.cwd}" is not a folder inside the snapshot`, durationMs: 0, stdout: '', stderr: '', stdoutSha256: sha256(''), stderrSha256: sha256('') };
+  }
+  return runCommand(c.command, cwd, timeoutSec);
+}
+
+async function runMain(args, io) {
+  const specText = await fs.readFile(args.spec, 'utf8').catch((err) => { throw new UsageError(`cannot read --spec: ${err.message}`); });
+  const { cases, sha256: specSha256 } = parseSpec(specText);
+  const out = path.resolve(args.out);
+  const existing = await fs.readdir(out).catch(() => null);
+  if (existing !== null && existing.length > 0) throw new UsageError(`refusing to overwrite ${out}: it is not empty; choose another --out`);
+  await fs.mkdir(path.join(out, 'snapshots'), { recursive: true });
+  const sides = {};
+  for (const name of ['before', 'after']) {
+    const dest = path.join(out, 'snapshots', name);
+    const info = await materialize(args[name], dest, args.repo);
+    const inv = await hashInventory(dest);
+    sides[name] = { ...info, snapshotHash: inv.snapshotHash, fileCount: Object.keys(inv.files).length };
+  }
+  const results = [];
+  for (const c of cases) {
+    const b = await replay(path.join(out, 'snapshots', 'before'), c, args.timeout);
+    const a = await replay(path.join(out, 'snapshots', 'after'), c, args.timeout);
+    const before = trim(b, passes(b, c.expect));
+    const after = trim(a, passes(a, c.expect));
+    results.push({ id: c.id, source: c.source, kind: c.kind, command: c.command, cwd: c.cwd, expect: c.expect, ...classify(c.kind, before, after), before, after });
+  }
+  const { verdict, reason } = overall(results);
+  const doc = { schema: SCHEMA, toolVersion: generatorInfo().version, createdAt: new Date().toISOString(), specSha256, timeoutSec: args.timeout, before: sides.before, after: sides.after, verdict, ...(reason ? { verdictReason: reason } : {}), cases: results };
+  await fs.writeFile(path.join(out, 'verify.json'), `${JSON.stringify(doc, null, 2)}\n`);
+  await fs.writeFile(path.join(out, 'verify.md'), renderMarkdown(doc));
+  io.out(`verify: ${verdict}${reason ? ` (${reason})` : ''}\n${results.map((c) => `  ${c.id} ${c.kind}: ${c.outcome}${c.reason ? ` - ${c.reason}` : ''}`).join('\n')}\nverify: wrote verify.json and verify.md in ${out}\n`);
+  return verdict === 'fixed' ? 0 : verdict === 'inconclusive' ? 2 : 1;
+}
+
+async function initMain(args, io) {
+  const findingsFile = path.join(path.resolve(args.fromRun), 'phase3', 'findings.json');
+  const text = await fs.readFile(findingsFile, 'utf8').catch(() => { throw new UsageError(`no phase3/findings.json in ${path.resolve(args.fromRun)}: is it a finished review run folder?`); });
+  let findings;
+  try { findings = JSON.parse(text).findings; } catch (err) { throw new UsageError(`findings.json is not valid JSON: ${err.message}`); }
+  if (!Array.isArray(findings)) throw new UsageError('findings.json has no findings list');
+  const cases = findings.filter((f) => f && typeof f.id === 'string' && ID_RE.test(f.id)).map((f) => {
+    const summary = flat(f.summary ?? f.title ?? '');
+    const label = screenText(summary).length > 0 ? '(text withheld: the secret screen matched)' : summary.slice(0, 120);
+    return { id: f.id, source: label ? `${f.id}: ${label}` : f.id, kind: 'reproducer', command: ['FILL: program', 'FILL: arguments'], cwd: '.', expect: { exit: 0 } };
+  });
+  if (cases.length === 0) throw new UsageError('the review has no findings to build cases from');
+  const doc = { schema: SPEC_SCHEMA, note: 'Replace every FILL: command with the argv of the reproducer; expect describes the correct (fixed) behavior. Use kind "regression" for a check that must keep passing.', cases };
+  const target = path.resolve(args.out);
+  try {
+    await fs.writeFile(target, `${JSON.stringify(doc, null, 2)}\n`, { flag: 'wx' });
+  } catch (err) {
+    if (err.code === 'EEXIST') throw new UsageError(`refusing to overwrite ${target}; choose another --out`);
+    throw err;
+  }
+  io.out(`verify: wrote a skeleton with ${cases.length} case(s) to ${target}; fill in each command, nothing was invented\n`);
+  return 0;
+}
+
+export async function main(argv, io = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) }) {
+  try {
+    if (argv.includes('-h') || argv.includes('--help')) { io.out(`${USAGE}\n`); return 0; }
+    const [first] = argv;
+    if (first !== 'run' && first !== 'init') throw new UsageError(first === undefined ? 'a subcommand is required: run or init' : `unknown subcommand "${first}": use run or init`);
+    const args = parseArgs(argv);
+    return args.command === 'run' ? await runMain(args, io) : await initMain(args, io);
+  } catch (err) {
+    io.err(`verify: ${err instanceof UsageError ? '' : 'unexpected error: '}${err.message}\n${err instanceof UsageError ? `${USAGE}\n` : ''}`);
+    return 2;
+  }
+}
+
+if (isMainModule(import.meta.url)) process.exitCode = await main(process.argv.slice(2));

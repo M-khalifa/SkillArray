@@ -2,6 +2,7 @@
 
 ## 1.3.0 - Unreleased
 
+- New `/verify` skill in the skillarray plugin (`verify.mjs`): replays the reproducers and regression checks of a spec on a before and an after snapshot (folders or git refs) and reports each case as fixed, still-failing, regressed or inconclusive in `verify.json` and `verify.md`; `verify init --from-run` builds the spec skeleton from a review. It runs argv commands only, never edits the target and makes no model call.
 - New `skillarray` plugin with the entry skills `/preflight` (moved from the cross-review plugin), `/snaptrail` and `/blueprint`; they find the installed cross-review or pair-review engine.
 - New `/blueprint plan` and `/blueprint revise`: an approved design becomes a plan whose steps trace to its requirements, checked by `blueprint-trace.mjs` and `plan-check.mjs`, then handed to Preflight; it never approves or accepts a risk. Plan templates gain a Requirements table and a `Serves` column.
 - `/blueprint` review fixes: `handoff` never writes into a Preflight run folder, a revision carries the earlier writer models forward, the trace rejects a second Requirements table, stray requirement ids and an empty table, `check-dispositions` compares against the earlier findings, staging refuses the coverage claim files, and `locate-engine.mjs` refuses a 1.2.4 engine, follows links, and takes `--route cross|pair`.
