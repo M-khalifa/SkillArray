@@ -47,11 +47,11 @@ const UPDATE = { plugin: 'pair-review', marketplace: 'skillarray', installed: '1
 
 test('report: the HTML footer carries the update line after the credit link; none when not newer or absent', () => {
   const html = renderHtml(buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, seatTexts: {}, update: UPDATE }));
-  assert.match(html, /<footer class="meta">Reviewed with [^<]*<a href="[^"]*">[^<]*<\/a><p>A newer SkillArray \(1\.2\.2\) is published; this run used 1\.2\.1\. Update: [^<]*<\/p><\/footer>/);
+  assert.match(html, /<footer class="meta">Reviewed with [^<]*<a href="[^"]*">[^<]*<\/a>(?:<p>[^<]*<\/p>)?<p>A newer SkillArray \(1\.2\.2\) is published; this run used 1\.2\.1\. Update: [^<]*<\/p><\/footer>/);
   for (const update of [null, { ...UPDATE, newer: false }]) {
     const quiet = renderHtml(buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, seatTexts: {}, update }));
     assert.doesNotMatch(quiet, /newer SkillArray/);
-    assert.match(quiet, /<\/a><\/footer>/);
+    assert.match(quiet, /<\/a>(?:<p>[^<]*<\/p>)?<\/footer>/);
   }
 });
 

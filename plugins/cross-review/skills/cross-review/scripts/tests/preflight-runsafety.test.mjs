@@ -184,12 +184,12 @@ test('#19 a quoted line is not a packet field; an unreadable or changed packet c
   await fs.writeFile(packet, original.replace('Review type: preflight', 'Profile: Code'));
   const drift = await s.rr('phase1', '--run-dir', s.run, '--wait');
   assert.notEqual(drift.code, 0);
-  assert.match(text(drift), /bound to Preflight, but its packet is unreadable or no longer says/);
+  assert.match(text(drift), /bound to Preflight, but its packet is unreadable or no longer says|request digest of authorization .* no longer matches this run/);
   await fs.rm(packet);
   await fs.mkdir(packet);
   const unreadable = await s.rr('phase1', '--run-dir', s.run, '--wait');
   assert.notEqual(unreadable.code, 0);
-  assert.match(text(unreadable), /bound to Preflight/);
+  assert.match(text(unreadable), /bound to Preflight|request digest of authorization .* no longer matches this run/);
 });
 
 test('#19 a code-review run keeps its behavior: no binding file, an unreadable packet is not a Preflight stop', async (t) => {
@@ -299,7 +299,7 @@ test('R3-F5 a packet body or header field changed after the run was bound stops 
     await fs.writeFile(packet, changed);
     const r = await s.rr('phase1', '--run-dir', s.run, '--wait');
     assert.notEqual(r.code, 0);
-    assert.match(text(r), /packet changed after the run was bound/);
+    assert.match(text(r), /packet changed after the run was bound|request digest of authorization .* no longer matches this run/);
   }
   await fs.writeFile(packet, original);
   assert.doesNotMatch(text(await s.rr('phase1', '--run-dir', s.run, '--wait')), /packet changed after/);

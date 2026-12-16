@@ -56,7 +56,9 @@ function normalizer(tmp) {
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, '<UUID>')
     .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, '<TIME>')
     // The line each output ends with names the skill (pair-review or cross-review) and its version.
-    .replace(/^(_?)Reviewed with \S+ \S+ \(SkillArray, MIT license\): \S+?(_?)$/gm, '$1<GENERATOR>$2');
+    .replace(/^(_?)Reviewed with \S+ \S+ \(SkillArray, MIT license\): \S+?(_?)$/gm, '$1<GENERATOR>$2')
+    // Only pair-review's report carries its deprecation notice, just before the generator line.
+    .replace(/^_?Pair-Review is deprecated and still works in this release\.[^\n]*\n\n?/gm, '');
 }
 
 // A step's own "build-brief: wrote <path> (N bytes)" line: the count holds the replay path's length. Step output only,
