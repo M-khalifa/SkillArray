@@ -2063,6 +2063,35 @@ export function isCodeProfile(profile) {
   return profile.split(/[+,/&]|\band\b/i).some((p) => p.trim().toLowerCase() === 'code');
 }
 
+// The blinding scan's vendor words; a name glued to a following - . _ / word (codex-dispatch.mjs) is a file or model ID, not a tool.
+const SEAT_TOOL_RE = /\b(claude|anthropic|codex|openai|opencode|fable|opus|sonnet|haiku)\b(?![-._/]\w)|\bgpt-[\w.]+/gi;
+const TARGET_TEXT_RE = /\.(md|markdown|txt|rst|adoc|html?)$/i;
+
+// A warning when a document target's text names the seat vendors' tools (a paraphrase of them is not exempt from the blinding scan), else null.
+export async function targetVendorWarning(dir) {
+  const names = new Set();
+  let first = null;
+  let scanned = 0;
+  const walk = async (rel) => {
+    for (const e of await readdir(path.join(dir, rel), { withFileTypes: true }).catch(() => [])) {
+      if (e.name === '.git' || e.name === 'node_modules' || scanned >= 200) continue;
+      const sub = path.join(rel, e.name);
+      if (e.isDirectory()) { await walk(sub); continue; }
+      if (!e.isFile() || !TARGET_TEXT_RE.test(e.name)) continue;
+      const info = await stat(path.join(dir, sub)).catch(() => null);
+      if (!info || info.size > 2 * 1024 * 1024) continue;
+      scanned++;
+      const text = await readFile(path.join(dir, sub), 'utf8').catch(() => '');
+      const hits = [...text.matchAll(SEAT_TOOL_RE)].map((m) => m[0].toLowerCase());
+      for (const h of hits) names.add(h);
+      if (hits.length > 0 && first === null) first = sub;
+    }
+  };
+  await walk('');
+  if (names.size === 0) return null;
+  return `the target text names ${[...names].sort().join(', ')} (first in ${first}); a seat must refer to such text by line number or exact quote, never paraphrase it, because a paraphrase of it is not exempt from the blinding scan and costs a redaction round`;
+}
+
 // The bytes of a regular file; null when it is missing, unreadable, or a link, folder or other non-file (a link could point outside the repository).
 export async function readRegularFile(file) {
   const info = await lstat(file).catch(() => null);
@@ -2248,6 +2277,10 @@ async function hostReady(args) {
   const skipRules = !isCodeProfile(profile);
   if (skipRules) process.stderr.write(`ready: REVIEW.md not read: the packet's profile is ${profile}; REVIEW.md rules are for code reviews${nl}`);
   else if (packetText && profile === null) process.stderr.write(`ready: WARNING: the task packet has no Profile line, so REVIEW.md was read as for a code review${nl}`);
+  if (skipRules) {
+    const vendorWarning = await targetVendorWarning(cdAbs);
+    if (vendorWarning) process.stderr.write(`ready: WARNING: ${vendorWarning}${nl}`);
+  }
   const rulesWarnings = [];
   const rules = skipRules ? null : await readReviewRules(onlyDirs.length === 0 ? ruleDirs : ruleDirs.filter((dir) => onlyDirs.includes(comparablePath(dir))), args.reviewRules ?? 'head', rulesWarnings);
   for (const w of rulesWarnings) process.stderr.write(`ready: WARNING: ${w}${nl}`);

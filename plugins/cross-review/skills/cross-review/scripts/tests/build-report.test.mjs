@@ -121,6 +121,14 @@ test('buildCriteria: issue found beats checked beats NOT VERIFIED; a tag nobody 
   assert.equal(buildCriteria(new Map(), [], new Map(), {}), null);
 });
 
+test('buildReport: a hand-written redaction placeholder in a finding is a caveat naming the finding', () => {
+  const doc = (fix) => ({ audit_depth: 'full', findings: [finding({ id: 'F4', recommended_fix: fix })] });
+  const hit = buildReport({ findingsDoc: doc('Remove [redacted: the two AI coding tools, line 7] from the summary.'), manifest: MANIFEST, packetText: '', seatTexts: {} });
+  assert.ok(hit.caveats.some((c) => /^F4's text holds a redaction placeholder \(\[redacted: the two AI coding tools, line 7\]\); read it against the target's line 7\.$/.test(c)), hit.caveats.join('\n'));
+  const clean = buildReport({ findingsDoc: doc('Remove the redacted section.'), manifest: MANIFEST, packetText: '', seatTexts: {} });
+  assert.ok(!clean.caveats.some((c) => /redaction placeholder/.test(c)));
+});
+
 test('buildReport: a withdrawn HIGH is counted as withdrawn, not in the HIGH bar or header; an accepted drift is a caveat', () => {
   const report = buildReport({
     findingsDoc: { audit_depth: 'full', findings: [finding({ id: 'F1', severity: 'HIGH', final_state: 'settled-refuted' }), finding({ id: 'F2', severity: 'HIGH', origins: ['B1'] })] },

@@ -1141,6 +1141,11 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
   }
   // A finding the author marked wrong (with a reason, when it is a blocker) is withdrawn: it leaves the blockers and the severity counts.
   if (markedWrong.length > 0) caveats.push(`${markedWrong.map((f) => f.id).join(', ')} ${markedWrong.length === 1 ? 'is' : 'are'} marked wrong in the report notes, so ${markedWrong.length === 1 ? 'it is' : 'they are'} counted as withdrawn, not under ${markedWrong.length === 1 ? 'its' : 'their'} severity or as a blocker; the auditor's result is unchanged.`);
+  // The redaction-round convention `[redacted: <what>, line N]` stands in for text the scan removed; the fix may need the target's own words.
+  for (const f of findings) {
+    const hit = /\[redacted: [^\]\n]*?, line (\d+)\]/i.exec(`${f.title ?? ''}\n${f.summary ?? ''}\n${f.fix ?? ''}`);
+    if (hit) caveats.push(`${f.id}'s text holds a redaction placeholder (${hit[0].slice(0, 100)}); read it against the target's line ${hit[1]}.`);
+  }
   // A refuted or dropped finding is not counted under its severity; it is counted as withdrawn.
   const standing = findings.filter((f) => f.state !== 'settled-refuted' && f.state !== 'dropped-speculative' && !f.authorWithdrawn);
   const counts = Object.fromEntries(SEV_ORDER.map((s) => [SEV_KEY[s], standing.filter((f) => f.severity === s).length]));
