@@ -1,5 +1,5 @@
 // Alias-aware model identity and the Preflight identity check: seat A, seat B, the auditor and the plan's writer are all different models.
-import { PROVIDERS } from './provider-catalog.mjs';
+import { PROVIDERS, isSupportedPair } from './provider-catalog.mjs';
 
 const ANTHROPIC_FAMILIES = ['fable', 'opus', 'sonnet', 'haiku'];
 const WRITER_KINDS = ['ai', 'human', 'mixed', 'unknown'];
@@ -117,7 +117,8 @@ export function aliasChanges(requested, resolved) {
 // Roles whose model name resolves to no known identity (a name that is no catalog id and no family alias): a typo or an
 // alias the catalog does not know cannot be shown distinct, so the route is blocked before any dispatch.
 export function unresolvedModels(actors) {
-  return ROLE_ORDER.filter((role) => actors[role] !== undefined && actors[role] !== null)
+  // An empty model or an unknown provider is the descriptor check's error to name, not an alias problem.
+  return ROLE_ORDER.filter((role) => typeof actors[role]?.model === 'string' && actors[role].model.trim() !== '' && isSupportedPair(actors[role].provider, actors[role].runtime))
     .map((role) => ({ role, model: actors[role].model, id: modelIdentity(actors[role].model, actors[role].provider ?? null) }))
     .filter((r) => !r.id.known)
     .map(({ role, model, id }) => ({ role, model, identity: id.id }));

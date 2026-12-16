@@ -200,21 +200,20 @@ test('writeConfig rejects an undispatchable cross-review seat layout and writes 
     version: 2, skill: 'cross-review', mode: 'adversarial',
     reviewers: {
       A: { provider: 'openai', runtime: 'codex', model: 'gpt-6-astra', effort: 'default' },
-      B: { provider: 'openai', runtime: 'codex', model: 'gpt-5.6-sol', effort: 'default' },
+      B: { provider: 'anthropic', runtime: 'claude', model: 'sonnet', effort: 'default' },
     },
   };
   await assert.rejects(() => writeConfig(file, bad), /seat A to run on the Claude harness/);
   await assert.rejects(fs.stat(file), { code: 'ENOENT' });
 });
 
-test('cross review rejects seat B on the claude runtime and seat A on anything but the claude harness', () => {
-  assert.throws(() => resolveConfig(null, 'cross-review', {
-    a: 'opus', 'b-provider': 'anthropic', 'b-runtime': 'claude', b: 'sonnet',
-  }), /seat B to run through codex-dispatch/);
+test('cross review rejects a mixed layout with Codex as seat A or Claude as seat B; one vendor with two distinct models is the same-vendor layout', () => {
   assert.throws(() => resolveConfig(null, 'cross-review', {
     'a-provider': 'openai', 'a-runtime': 'codex', a: 'gpt-6-astra',
-    'b-provider': 'openai', b: 'gpt-5.6-sol',
+    'b-provider': 'anthropic', b: 'sonnet',
   }), /seat A to run on the Claude harness/);
+  assert.equal(resolveConfig(null, 'cross-review', { a: 'opus', 'b-provider': 'anthropic', 'b-runtime': 'claude', b: 'sonnet' }).reviewers.B.runtime, 'claude');
+  assert.equal(resolveConfig(null, 'cross-review', { 'a-provider': 'openai', a: 'gpt-6-astra', 'b-provider': 'openai', b: 'gpt-5.6-sol' }).reviewers.A.runtime, 'codex');
 });
 
 test('a garbage-shaped or prototype-chain provider name is rejected and never crashes', () => {

@@ -1348,8 +1348,8 @@ export function renderText(report, { color = false } = {}) {
   }
   const fileList = Object.values(report.files).filter(Boolean);
   if (fileList.length > 0) out.push(paint(['dim'], `FILES  ${fileList.join(' | ')}`));
-  out.push(paint(['dim'], generatorLine(report.generator ?? undefined)));
   if (report.deprecation) out.push(report.deprecation);
+  out.push(paint(['dim'], generatorLine(report.generator ?? undefined)));
   if (report.update) out.push(updateNote(report.update));
   return `${out.join('\n').replace(/\n+$/, '')}\n`;
 }
@@ -1414,8 +1414,8 @@ export function renderMarkdown(report) {
     for (const r of report.cost.filter((x) => x.perCall)) out.push('', `${r.seat} new input per call: ${r.perCall.map(compactTokens).join(', ')}`);
     out.push('');
   }
-  out.push('', `_${mdEsc(generatorLine(report.generator))}_`);
   if (report.deprecation) out.push('', mdEsc(report.deprecation));
+  out.push('', `_${mdEsc(generatorLine(report.generator))}_`);
   if (report.update) out.push('', mdEsc(updateNote(report.update)));
   return `${out.join('\n').replace(/\n+$/, '')}\n`;
 }
@@ -1770,8 +1770,8 @@ export function renderChat(report, { all = false } = {}) {
   for (const caveat of report.caveats) if (!minorTexts.has(caveat)) out.push(`> Caveat: ${mdLine(caveat)}`, '');
   if (!all) out.push(closingLine(report, groups));
   else out.push('---', '', renderMarkdown(report).trimEnd());
-  if (!all) out.push('', generatorLine(report.generator));
   if (!all && report.deprecation) out.push('', report.deprecation);
+  if (!all) out.push('', generatorLine(report.generator));
   if (!all && report.update) out.push('', updateNote(report.update));
   return `${out.join('\n').replace(/\n+$/, '')}\n`;
 }

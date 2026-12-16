@@ -75,7 +75,7 @@ test('Cross-Array same-vendor mode: two distinct models of one vendor are accept
 });
 
 test('alias resolution: an unresolved model name is reported, a catalog name or a family alias resolves', () => {
-  const seats = (a, b) => ({ A: { model: a, provider: 'anthropic' }, B: { model: b, provider: 'openai' } });
+  const seats = (a, b) => ({ A: { model: a, provider: 'anthropic', runtime: 'claude' }, B: { model: b, provider: 'openai', runtime: 'codex' } });
   assert.deepEqual(unresolvedModels(seats('opus', 'gpt-6.2-sol')), []);
   assert.deepEqual(unresolvedModels(seats('claude-opus-5-5', 'gpt-6.2-sol')), []);
   const bad = unresolvedModels(seats('opuss', 'gpt-9-future'));
@@ -115,7 +115,7 @@ test('the report carries the Pair-Review notice in its footer and as a deprecati
   const report = { ...own, generator: { ...own.generator, skill: 'pair-review' }, deprecation: PAIR_REVIEW_DEPRECATION };
   for (const text of [renderText(report), renderMarkdown(report), renderHtml(report), renderChat(report)]) assert.ok(text.includes('Pair-Review is deprecated and still works in this release'), text.slice(-400));
   assert.match(renderText(report), /same vendor, two distinct models \| adversarial mode/);
-  assert.doesNotMatch(renderText({ ...report, topology: 'cross-vendor' }), /same vendor/);
+  assert.doesNotMatch(renderText({ ...report, topology: 'cross-vendor' }), /same vendor, two distinct models/);
   const none = { ...report, deprecation: null };
   for (const text of [renderText(none), renderMarkdown(none), renderHtml(none), renderChat(none)]) assert.ok(!text.includes('deprecated'));
 });
