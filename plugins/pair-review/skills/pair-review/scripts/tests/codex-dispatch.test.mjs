@@ -283,24 +283,24 @@ test('fresh and resumed argument vectors forward selections without resume sandb
   const options = { cd: '/target', sandbox: 'read-only', model: 'gpt-test', effort: 'high', userExtensions: true };
   assert.deepEqual(buildCodexArgs(options), [
     'exec', '-C', '/target', '-s', 'read-only', '--model', 'gpt-test',
-    '-c', 'model_reasoning_effort=high', '--json', '-',
+    '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', '--json', '-',
   ]);
   assert.deepEqual(buildCodexArgs({ ...options, session: 'thread-123' }), [
     'exec', 'resume', 'thread-123', '--model', 'gpt-test',
-    '-c', 'model_reasoning_effort=high', '--json', '-',
+    '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', '--json', '-',
   ]);
   const defaults = buildCodexArgs({ cd: '.', sandbox: 'read-only', userExtensions: true });
   assert.equal(defaults.includes('--model'), false);
-  assert.equal(defaults.includes('-c'), false);
+  assert.deepEqual(defaults.filter((_, i) => defaults[i - 1] === '-c'), ['web_search=disabled']);
 });
 
 test('buildCodexArgs: a seat runs without sub-agents, plugins, apps or the skills catalog on fresh AND resumed calls unless --keep-user-extensions', () => {
   const overrides = SEAT_CONFIG_OVERRIDES.flatMap((o) => ['-c', o]);
   assert.ok(SEAT_CONFIG_OVERRIDES.includes('agents.enabled=false'));
   assert.deepEqual(buildCodexArgs({ cd: '/t', sandbox: 'read-only', effort: 'high' }), [
-    'exec', '-C', '/t', '-s', 'read-only', '-c', 'model_reasoning_effort=high', ...overrides, '--json', '-',
+    'exec', '-C', '/t', '-s', 'read-only', '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', ...overrides, '--json', '-',
   ]);
-  assert.deepEqual(buildCodexArgs({ cd: '/t', sandbox: 'read-only', session: 'th-1' }), ['exec', 'resume', 'th-1', ...overrides, '--json', '-']);
+  assert.deepEqual(buildCodexArgs({ cd: '/t', sandbox: 'read-only', session: 'th-1' }), ['exec', 'resume', 'th-1', '-c', 'web_search=disabled', ...overrides, '--json', '-']);
   assert.equal(buildCodexArgs({ cd: '/t', sandbox: 'read-only', userExtensions: true }).includes('agents.enabled=false'), false);
   assert.equal(parseArgs(['--brief', 'b', '--cd', 'c']).userExtensions, false);
   assert.equal(parseArgs(['--brief', 'b', '--cd', 'c', '--keep-user-extensions']).userExtensions, true);
@@ -350,6 +350,22 @@ test('buildCodexArgs: --web prepends --search BEFORE "exec" (a global codex flag
 
   const withoutWeb = buildCodexArgs({ cd: '/target', sandbox: 'read-only' });
   assert.equal(withoutWeb.includes('--search'), false);
+});
+
+// codex-hosted-search: with web verification off the seat must not carry the hosted search tool.
+test('buildCodexArgs: hosted web search is turned off with -c web_search=disabled whenever --web is not given, fresh and resumed, with or without user extensions', () => {
+  for (const userExtensions of [false, true]) {
+    for (const session of [undefined, 'th-9']) {
+      const args = buildCodexArgs({ cd: '/t', sandbox: 'read-only', session, userExtensions });
+      const at = args.indexOf('web_search=disabled');
+      assert.ok(at > 0 && args[at - 1] === '-c', args.join(' '));
+      assert.equal(args.includes('--search'), false);
+      assert.ok(at > args.indexOf('exec'), 'the override follows exec like every other -c');
+    }
+  }
+  const live = buildCodexArgs({ cd: '/t', sandbox: 'read-only', web: true });
+  assert.equal(live.includes('web_search=disabled'), false, 'a run that asked for web keeps --search and no disabling override');
+  assert.equal(live[0], '--search');
 });
 
 test('spawnCli: the POSIX branch passes detached:true and shell:false to spawn(), the load-bearing options for posixKillTree\'s process-group kill', () => {

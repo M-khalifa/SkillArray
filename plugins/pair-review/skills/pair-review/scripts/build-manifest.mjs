@@ -273,7 +273,7 @@ export async function initBody(descriptor, runDir) {
   return {
     source_write: null,
     falsification: { requested: descriptor.flags.falsification === true, verifiers_run: verifications.length },
-    topology: descriptor.skill === 'cross-review' ? 'cross-vendor' : 'same-vendor',
+    topology: descriptor.seatA.provider !== descriptor.seatB.provider ? 'cross-vendor' : 'same-vendor',
     mode: descriptor.flags.mode,
     status: finished && incompleteSeats.length === 0 && missingSeatFiles.length === 0 && blockedNoFindings.length === 0 && !formatRefused ? 'completed' : 'incomplete',
     ...(missingSeatFiles.length > 0 ? { missing_seat_files: missingSeatFiles } : {}),

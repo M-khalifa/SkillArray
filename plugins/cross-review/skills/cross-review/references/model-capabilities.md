@@ -69,7 +69,7 @@ Run local CLI help before dispatch; no release-specific model default is assumed
 
 ## Snapshot worktree (Claude CLI seats)
 
-A Claude CLI seat has no enforced read-only shell, so `claude-dispatch.mjs` runs it in a disposable `git worktree`
+A Claude CLI seat of a Code review has no enforced read-only shell (an Architecture or Document review runs it without Bash: `--no-shell`), so `claude-dispatch.mjs` runs it in a disposable `git worktree`
 snapshot of the target: edits land there rather than in the reviewed source, and `touchedFiles` is a second check on
 top of that. Treat any non-empty `touchedFiles` as a real incident. `git worktree add` still writes bookkeeping under
 the target's own `.git/worktrees/`: housekeeping, not a source write, and never visible in the target's `git status`;

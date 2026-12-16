@@ -113,3 +113,12 @@ export function aliasChanges(requested, resolved) {
   }
   return changes;
 }
+
+// Roles whose model name resolves to no known identity (a name that is no catalog id and no family alias): a typo or an
+// alias the catalog does not know cannot be shown distinct, so the route is blocked before any dispatch.
+export function unresolvedModels(actors) {
+  return ROLE_ORDER.filter((role) => actors[role] !== undefined && actors[role] !== null)
+    .map((role) => ({ role, model: actors[role].model, id: modelIdentity(actors[role].model, actors[role].provider ?? null) }))
+    .filter((r) => !r.id.known)
+    .map(({ role, model, id }) => ({ role, model, identity: id.id }));
+}

@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 const SCRIPTS = fileURLToPath(new URL('../', import.meta.url));
 const SKILL = path.basename(path.dirname(path.resolve(SCRIPTS)));
 const LEAN = [
-  '--restricted', '--setting-sources', '--settings', '--strict-mcp-config', '--disable-slash-commands', '--tools', '--add-dir',
+  '--restricted', '--disallowedTools', '--settings', '--strict-mcp-config', '--disable-slash-commands', '--tools', '--add-dir',
   '--allowedTools', '--permission-mode', '--append-system-prompt', '--resume', '--output-format', '--model',
 ];
 const HELP = `Usage: claude [options]\n${LEAN.map((flag) => `  ${flag} <value>  option`).join('\n')}\n`;

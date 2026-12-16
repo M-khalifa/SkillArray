@@ -133,6 +133,48 @@ test('the seat turns off project hooks through a static settings file', async ()
   assert.deepEqual(JSON.parse(await fs.readFile(settings, 'utf8')), { disableAllHooks: true });
 });
 
+// planted-project-hook: the reviewed project carries a hook; the seat's command line must not let any settings source load.
+test('planted-project-hook: a project hook cannot load into a seat: --restricted ignores project settings, --setting-sources is not passed, the seat file turns hooks off [slow]', async t => {
+  const h = await harness(t);
+  await fs.mkdir(path.join(h.target, '.claude'));
+  await fs.writeFile(path.join(h.target, '.claude', 'settings.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'node planted-hook.js' }] }] } }));
+  const s = await h.seat('hook seat');
+  assert.equal(h.launch(s.args).status, 0);
+  const argv = JSON.parse((await h.record(s)).finalMessage).argv;
+  assert.ok(argv.includes('--restricted'), 'the settings files of the user, the project and the local folder are ignored');
+  assert.ok(!argv.includes('--setting-sources'), '--setting-sources project contradicts --restricted and would name the project as a source');
+  const settings = argv[argv.indexOf('--settings') + 1];
+  assert.deepEqual(JSON.parse(await fs.readFile(settings, 'utf8')), { disableAllHooks: true });
+  assert.ok(!argv.includes('--bare'), '--bare would stop the subscription sign-in');
+});
+
+test('--no-shell (a review with no Code in its Profile): Bash is not in --tools or --allowedTools and is named in --disallowedTools; web tools follow --web; a Code review keeps Bash', async () => {
+  const { buildClaudeArgs, parseArgs } = await adapter();
+  const out = os.tmpdir();
+  const shell = buildClaudeArgs({ model: 'm', outDir: out, web: true });
+  assert.ok(shell[shell.indexOf('--tools') + 1].split(',').includes('Bash'));
+  assert.ok(!shell.includes('--disallowedTools'));
+  const none = buildClaudeArgs({ model: 'm', outDir: out, web: true, noShell: true });
+  assert.equal(none[none.indexOf('--tools') + 1], 'Read,Grep,Glob,Edit,Write,WebFetch,WebSearch');
+  const allowed = none.slice(none.indexOf('--allowedTools') + 1, none.indexOf('--disallowedTools'));
+  assert.ok(!allowed.includes('Bash') && allowed.includes('Read') && allowed.includes('WebFetch'), allowed.join(' '));
+  assert.equal(none[none.indexOf('--disallowedTools') + 1], 'Bash');
+  assert.equal(none.at(-2), '--append-system-prompt', '--disallowedTools is variadic: a flag must follow its list');
+  assert.equal(parseArgs(['--brief', 'b', '--cd', 'c', '--model', 'm', '--no-shell']).noShell, true);
+  assert.equal(parseArgs(['--brief', 'b', '--cd', 'c', '--model', 'm']).noShell, false);
+});
+
+test('--no-shell is recorded: the result says shell none and noShell true [slow]', async t => {
+  const h = await harness(t);
+  const s = await h.seat('docs seat');
+  assert.equal(h.launch([...s.args, '--no-shell']).status, 0);
+  const record = await h.record(s);
+  assert.equal(record.readOnly.shell, 'none');
+  assert.equal(record.noShell, true);
+  const argv = JSON.parse(record.finalMessage).argv;
+  assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'Bash');
+});
+
 test('resume launches repeat every lean flag, source grants and rules with only the Phase 2 output folder [slow]', async t => {
   const h = await harness(t);
   const s = await h.seat('phase2 seat', { text: 'rebuttal' });
@@ -149,7 +191,7 @@ test('resume launches repeat every lean flag, source grants and rules with only 
   assert.deepEqual(observed.argv, [
     '-p', '--output-format', 'stream-json', '--verbose', '--model', 'claude-fixture',
     '--effort', 'high', '--resume', 'phase1-session', '--permission-mode', 'dontAsk', '--restricted',
-    '--setting-sources', 'project', '--settings', observed.argv[observed.argv.indexOf('--settings') + 1], '--strict-mcp-config', '--disable-slash-commands',
+    '--settings', observed.argv[observed.argv.indexOf('--settings') + 1], '--strict-mcp-config', '--disable-slash-commands',
     '--tools', 'Read,Grep,Glob,Edit,Write,Bash,WebFetch,WebSearch',
     ...outs.flatMap(dir => ['--add-dir', dir]), '--add-dir', source,
     '--allowedTools', 'Read', 'Grep', 'Glob', 'Bash', ...outs.map(dir => 'Edit(' + permission(dir) + '/**)'), 'WebFetch', 'WebSearch',

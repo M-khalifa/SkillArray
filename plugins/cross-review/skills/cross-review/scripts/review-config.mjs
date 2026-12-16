@@ -7,18 +7,35 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { catalog, isSupportedPair, PROVIDERS } from './provider-catalog.mjs';
 import { isMainModule } from './path-utils.mjs';
+import { modelIdentity } from './model-identity.mjs';
+import { findCopies, duplicateCopyProblem } from './copy-detect.mjs';
 
 const SKILLS = ['pair-review', 'cross-review'];
+// Every name a run.json or a saved config may carry: the product name Cross-Array is cross-review.
+const SKILL_ALIASES = Object.freeze({ 'cross-array': 'cross-review' });
+export const HISTORICAL_SKILLS = Object.freeze([...SKILLS, ...Object.keys(SKILL_ALIASES)]);
 const MODES = ['collaborate', 'adversarial', 'none'];
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const EFFORT = /^[a-z][a-z0-9_-]*$/;
 
+export const PAIR_REVIEW_DEPRECATION = 'Pair-Review is deprecated and still works in this release. For new reviews use Cross-Array and pick two different models from the same vendor. Existing reports stay readable. Removal will be announced before a future major release.';
+
+// The notice for a skill name; only Pair-Review has one.
+export function deprecationFor(skill) {
+  return canonicalSkill(skill) === 'pair-review' ? PAIR_REVIEW_DEPRECATION : null;
+}
+
+export function canonicalSkill(skill) {
+  return Object.hasOwn(SKILL_ALIASES, skill) ? SKILL_ALIASES[skill] : skill;
+}
+
 export function configPath(skill, env = process.env, home = os.homedir()) {
-  if (!SKILLS.includes(skill)) throw new Error('Unknown review skill');
+  const name = canonicalSkill(skill);
+  if (!SKILLS.includes(name)) throw new Error('Unknown review skill');
   const root = env.REVIEW_SKILLS_CONFIG_DIR ||
     path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'review-skills');
   if (!path.isAbsolute(root)) throw new Error('Configuration directory must be absolute');
-  return path.join(root, `${skill}.json`);
+  return path.join(root, `${name}.json`);
 }
 
 // A user's own bug checklists live next to the saved choices, never in the repository: <config dir>/checklists/<NAME>.md, one "- item" per line.
@@ -88,11 +105,12 @@ export function defaultRuntimeOf(provider) {
 }
 
 function normalizeConfig(config, skill) {
-  if (!config || config.skill !== skill) throw new Error('Unsupported configuration version or wrong skill');
-  if (config.version === 2) return structuredClone(config);
+  if (!config || typeof config.skill !== 'string' || canonicalSkill(config.skill) !== canonicalSkill(skill)) throw new Error('Unsupported configuration version or wrong skill');
+  if (config.version === 2) return { ...structuredClone(config), skill: canonicalSkill(skill) };
   if (config.version !== 1) throw new Error('Unsupported configuration version or wrong skill');
   const migrated = structuredClone(config);
   migrated.version = 2;
+  migrated.skill = canonicalSkill(skill);
   for (const seat of Object.values(migrated.reviewers || {})) {
     if (seat && !seat.runtime) seat.runtime = defaultRuntime(seat.provider);
   }
@@ -109,19 +127,29 @@ function validateSeat(seat, role) {
   }
 }
 
-export function validateConfig(config, skill) {
-  const normalized = normalizeConfig(config, skill);
-  if (!MODES.includes(normalized.mode) || (skill === 'cross-review' && normalized.mode === 'collaborate')) {
+// saved: the config is a saved default; cross-review cannot keep lite (mode none) as one, a run may still be lite.
+export function validateConfig(config, skill, { saved = false } = {}) {
+  const name = canonicalSkill(skill);
+  const normalized = normalizeConfig(config, name);
+  if (!MODES.includes(normalized.mode) || (name === 'cross-review' && normalized.mode === 'collaborate')) {
     throw new Error('Invalid review mode');
+  }
+  if (saved && name === 'cross-review' && normalized.mode === 'none') {
+    throw new Error('Invalid review mode: cross-review cannot keep mode none as a saved default; lite is chosen per run');
   }
   for (const role of ['A', 'B']) validateSeat(normalized.reviewers?.[role], role);
   const { A, B } = normalized.reviewers;
-  if (skill === 'pair-review') {
+  const sameVendor = A.provider === B.provider;
+  if (name === 'pair-review' || sameVendor) {
+    // Two distinct models of one vendor: Pair-Review's rules, also taken by Cross-Array in its same-vendor mode.
+    const label = name === 'pair-review' ? 'Pair review' : 'Cross review';
     const vendors = { anthropic: 'claude', openai: 'codex' };
-    if (A.provider !== B.provider || vendors[A.provider] === undefined || A.runtime !== vendors[A.provider] || B.runtime !== vendors[B.provider]) {
-      throw new Error('Pair review requires two reviewers from one vendor: both anthropic/claude or both openai/codex');
+    if (!sameVendor || vendors[A.provider] === undefined || A.runtime !== vendors[A.provider] || B.runtime !== vendors[B.provider]) {
+      throw new Error(`${label} requires two reviewers from one vendor: both anthropic/claude or both openai/codex`);
     }
-    if (A.model === B.model) throw new Error('Pair review requires two distinct models');
+    if (modelIdentity(A.model, A.provider).id === modelIdentity(B.model, B.provider).id) {
+      throw new Error(`${label} requires two distinct models${name === 'pair-review' ? '' : ' when both seats use one vendor'} (aliases of one model count as one)`);
+    }
   } else {
     // Seat A is a Claude reviewer and seat B a Codex one; no other layout has a defined dispatch path.
     if (A.provider !== 'anthropic' || A.runtime !== 'claude') {
@@ -130,7 +158,6 @@ export function validateConfig(config, skill) {
     if (B.runtime !== 'codex') {
       throw new Error('Cross review requires seat B to run through codex-dispatch.mjs (provider openai, runtime codex)');
     }
-    if (A.provider === B.provider) throw new Error('Cross review requires two different providers');
   }
   return normalized;
 }
@@ -143,7 +170,7 @@ export async function readConfig(file, skill) {
   try { parsed = JSON.parse(raw.replace(/^\uFEFF/, '')); }
   catch (err) { throw new SyntaxError(`${file} is not valid JSON (${err.message}); fix it or run reset`); }
   // A file saved by an older version (an OpenCode seat, say) no longer validates: name it and the way out.
-  try { return validateConfig(parsed, skill); }
+  try { return validateConfig(parsed, skill, { saved: true }); }
   catch (err) { throw new Error(`${file} holds saved choices this version cannot use (${err.message}); run reset, then setup`); }
 }
 
@@ -294,7 +321,7 @@ export function buildSeats(config, host, { transport = null, repoOnly = false, f
 }
 
 export async function writeConfig(file, config) {
-  const normalized = validateConfig(config, config.skill);
+  const normalized = validateConfig(config, config.skill, { saved: true });
   await fs.mkdir(path.dirname(file), { recursive: true });
   const temp = `${file}.${randomUUID()}.tmp`;
   try {
@@ -338,6 +365,18 @@ export function parseOptions(argv) {
   return { command, options };
 }
 
+// Notices printed on stdout (never stderr: Windows PowerShell 5.1 treats stderr output as a failure): the Pair-Review
+// deprecation and, on a machine holding two copies of this skill, the duplicate-copy report.
+async function noticeFields(skill, env = process.env) {
+  const out = {};
+  const deprecation = deprecationFor(skill);
+  if (deprecation !== null) out.deprecation = deprecation;
+  const running = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+  const problem = duplicateCopyProblem(await findCopies({ skill, home: env.REVIEW_SKILLS_HOME || os.homedir() }), { running });
+  if (problem !== null) out.duplicateCopies = problem;
+  return out;
+}
+
 async function main() {
   const skill = path.basename(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
   const { command, options } = parseOptions(process.argv.slice(2));
@@ -368,7 +407,7 @@ async function main() {
   }
   const saved = await readConfig(file, skill);
   if (command === 'show') {
-    process.stdout.write(JSON.stringify({ path: file, configured: saved !== null, config: saved }, null, 2) + '\n');
+    process.stdout.write(JSON.stringify({ path: file, configured: saved !== null, config: saved, ...(await noticeFields(skill)) }, null, 2) + '\n');
     return;
   }
   let config = resolveConfig(saved, skill, options);
@@ -419,7 +458,7 @@ async function main() {
     throw new Error('cross-review cannot save mode none as its default: lite is chosen per run with the lite word or seats --mode none; run reset first if a saved file holds it');
   }
   if (command === 'setup') await writeConfig(file, config);
-  process.stdout.write(JSON.stringify({ path: file, saved: command === 'setup', config }, null, 2) + '\n');
+  process.stdout.write(JSON.stringify({ path: file, saved: command === 'setup', config, ...(command === 'setup' ? await noticeFields(skill) : {}) }, null, 2) + '\n');
 }
 
 if (isMainModule(import.meta.url)) {

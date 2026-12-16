@@ -4,8 +4,8 @@
 import { promises as fs, constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { RUNTIMES, isSupportedPair } from './provider-catalog.mjs';
-import { validateConfig } from './review-config.mjs';
+import { PROVIDERS, RUNTIMES, isSupportedPair } from './provider-catalog.mjs';
+import { validateConfig, HISTORICAL_SKILLS } from './review-config.mjs';
 import { validateSupport } from './host-support.mjs';
 import { isInsidePath } from './path-utils.mjs';
 
@@ -21,7 +21,7 @@ const SEAT_KEYS = { A: 'seatA', B: 'seatB' };
 const TOP_STRINGS = ['skill', 'skillDir', 'targetDir', 'host'];
 const FLAG_KEYS = ['falsification', 'mode'];
 const AUDIT_DEPTHS = ['light', 'full'];
-const REVIEW_SKILLS = ['cross-review', 'pair-review'];
+const REVIEW_SKILLS = HISTORICAL_SKILLS;
 const ACTOR_STRINGS = ['role', 'provider', 'runtime', 'transport', 'outputDir'];
 const ACTOR_NULLABLE = ['effort', 'sessionId', 'resultPath', 'worktreePath'];
 const ABSOLUTE_PATHS = ['outputDir', 'resultPath', 'worktreePath'];
@@ -100,6 +100,33 @@ function validateLayout(data, file) {
   }
 }
 
+// The vendors of every actor that may see the target: seats, auditor and verifiers.
+function actorProviders(desc) {
+  return [...new Set([desc.seatA, desc.seatB, desc.auditor, ...(desc.verifiers ?? [])].map((a) => a?.provider).filter((p) => typeof p === 'string'))].sort();
+}
+
+// The vendors this run may send the target to: frozen in run.json when the ready check wrote it; an older run.json
+// without the field is held to the vendors its actors use now.
+function allowedRecipients(desc) {
+  return Array.isArray(desc.recipients) ? [...desc.recipients] : actorProviders(desc);
+}
+
+const REAUTHORIZE = 'start a new run: review-config seats, then ready check, with the seats you want';
+
+// An actor on a vendor outside the frozen list stops every script that reads run.json, before any dispatch.
+function validateRecipients(data, file) {
+  if (!present(data.recipients)) return;
+  if (!Array.isArray(data.recipients) || data.recipients.length === 0 || data.recipients.some((p) => typeof p !== 'string' || !Object.hasOwn(PROVIDERS, p))) {
+    throw new RunDescriptorError(`run descriptor ${file}: "recipients" must be a non-empty list of providers (${Object.keys(PROVIDERS).join(', ')})`);
+  }
+  const labelled = [['seatA', data.seatA], ['seatB', data.seatB], ['auditor', data.auditor], ...data.verifiers.map((v, i) => [`verifiers[${i}]`, v])];
+  for (const [label, actor] of labelled) {
+    if (!data.recipients.includes(actor.provider)) {
+      throw new RunDescriptorError(`run descriptor ${file}: actor "${label}" runs on provider "${actor.provider}", which this run was not authorized to send the target to (recipients: ${data.recipients.join(', ')}); nothing was dispatched. To add a vendor, ${REAUTHORIZE}`);
+    }
+  }
+}
+
 function validate(data, file) {
   if (data === null || typeof data !== 'object' || Array.isArray(data)) {
     throw new RunDescriptorError(`run descriptor ${file} must hold one JSON object`);
@@ -146,6 +173,7 @@ function validate(data, file) {
     if (seen.has(verifier.role)) throw new RunDescriptorError(`run descriptor ${file}: duplicate verifier role "${verifier.role}"`);
     seen.add(verifier.role);
   });
+  validateRecipients(data, file);
   if (present(data.support) && (!Array.isArray(data.support) || data.support.some((row) => row === null || typeof row !== 'object' || typeof row.role !== 'string' || !['supported', 'trial'].includes(row.status)))) {
     throw new RunDescriptorError(`run descriptor ${file}: "support" must be a list of { role, runtime, transport, status } rows with status supported or trial`);
   }
@@ -363,5 +391,5 @@ async function assertGrantsIsolated(desc) {
 
 export {
   DEFAULT_TIMEOUT_S, RunDescriptorError, readRunDescriptor, writeRunDescriptor, rewriteRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
-  assertGrantsIsolated, seatTable, grantedFolders,
+  assertGrantsIsolated, seatTable, grantedFolders, actorProviders, allowedRecipients, REAUTHORIZE,
 };

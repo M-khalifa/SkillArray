@@ -10,8 +10,9 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import {
   RunDescriptorError, readRunDescriptor, rewriteRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
-  assertGrantsIsolated, DEFAULT_TIMEOUT_S,
+  assertGrantsIsolated, DEFAULT_TIMEOUT_S, allowedRecipients, REAUTHORIZE,
 } from './run-descriptor.mjs';
+import { unresolvedModels } from './model-identity.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { actorWithDefaults, runFolderInRepo, computeSnapshotHash, snapshotMatches, driftedFiles, fingerprintFiles, isCodeProfile, isGitRepo, outsideReadWarning, packetProfile, packetReach, readReviewRules } from './ready.mjs';
 import { approvedRulesFile, defaultRuntimeOf, inferProvider, readApprovedRules, validateConfig } from './review-config.mjs';
@@ -924,8 +925,11 @@ async function startSeat(desc, role, phase, brief, { resume = phase !== 'phase1'
   let argv;
   if (actor.runtime === 'claude') {
     const evidenceOnly = preflightContext(desc) !== null;
+    // A packet whose Profile has no Code (an Architecture or Document review) needs no shell; one with no Profile line reads as Code.
+    const packet = await fs.readFile(path.join(desc.runDir, 'task-packet.md'), 'utf8').catch(() => '');
+    const noShell = !evidenceOnly && !isCodeProfile(packetProfile(packet));
     argv = ['--brief', brief, '--cd', seatCwd(desc, role), '--model', actor.model, ...effortFlags(actor), ...envFlags(actor), '--out-dir', seatOutputDir(desc, phase, role),
-      ...sourceFlags(desc), ...repoSourceFlags(desc, actor), ...(session ? ['--session', session] : []), ...(worktree ? ['--worktree', worktree] : []), ...(web && !evidenceOnly ? ['--web'] : []), ...(evidenceOnly ? ['--evidence-only'] : []), ...timeoutFlags(desc),
+      ...sourceFlags(desc), ...repoSourceFlags(desc, actor), ...(session ? ['--session', session] : []), ...(worktree ? ['--worktree', worktree] : []), ...(web && !evidenceOnly ? ['--web'] : []), ...(evidenceOnly ? ['--evidence-only'] : []), ...(noShell ? ['--no-shell'] : []), ...timeoutFlags(desc),
       ...(channelFor(actor, desc.host) === 'final-message' ? ['--final-message-out', raw] : []), '--detach'];
   } else if (actor.runtime === 'codex') {
     argv = ['--brief', brief, '--cd', seatCwd(desc, role), ...(session ? ['--session', session, '--previous-result', previous] : ['--sandbox', 'read-only']),
@@ -3365,6 +3369,15 @@ async function switchSeat(args, report, io) {
     provider, runtime, model: args.model, effort: args.effort && args.effort !== 'default' ? args.effort : null, transport: 'cli',
     ...(old.env && runtime === old.runtime ? { env: old.env } : {}), ...(old.grantDirs ? { grantDirs: old.grantDirs } : {}), selectionSource: 'switch',
   }, role, old.outputDir);
+  // The vendors that may see the target were frozen when the run was written; a switch cannot add one.
+  const recipients = allowedRecipients(desc);
+  if (!recipients.includes(actor.provider)) {
+    throw refusal(`${who} on ${routeText(actor)} would send the target to ${actor.provider}, which this run was not authorized to (recipients: ${recipients.join(', ')}); nothing was changed or dispatched`,
+      `${REAUTHORIZE}, naming ${actor.provider}; or pick a model of ${recipients.join(' or ')}`);
+  }
+  // An effort-only switch keeps the model that already ran; only a new model name has to resolve.
+  const unresolved = actor.model === old.model ? [] : unresolvedModels({ [role]: actor });
+  if (unresolved.length > 0) throw refusal(`${who} model "${actor.model}" is no catalog model and no known alias, so it cannot be shown distinct from the other seat`, 'pick a model from review-config catalog or its family alias (opus, sonnet, haiku, fable, claude-opus-5-5)');
   if (sameRoute(actor, old)) throw refusal(`${who} already runs ${old.model}; nothing to switch`, 'pick another --model, or the same model with another --effort');
   const skillDir = io.skillDir ?? path.dirname(SCRIPTS);
   const next = { ...desc, skill: skillName, skillDir, flags: { ...desc.flags, mode }, [key]: actor };
@@ -3372,7 +3385,7 @@ async function switchSeat(args, report, io) {
   const problem = layoutProblem(skillName, mode, next);
   if (problem) {
     const fitsOther = layoutProblem(other, other === 'cross-review' ? 'adversarial' : desc.flags.mode, next) === null && !(follows(desc) && !follows(next));
-    const distinct = /^Pair review requires two distinct models/.test(problem);
+    const distinct = /^(Pair|Cross) review requires two distinct models/.test(problem);
     const pairing = /^(Pair|Cross) review requires/.test(problem);
     const peer = desc[role === 'A' ? 'seatB' : 'seatA'];
     throw refusal(`${who} on ${routeText(actor)} does not fit ${skillName}: ${problem}`, fitsOther

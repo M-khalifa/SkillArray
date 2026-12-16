@@ -4612,14 +4612,19 @@ test('switch-seat B in Phase 1: B is replaced and moved aside, A is untouched, t
   assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'seat-switches.json'), 'utf8')).map((e) => path.basename(e.movedTo)).join(), '1-B,2-B');
 });
 
-test('switch-seat B to Claude fits pair-review only: the pair-review review-run switches it, cross-review names that and changes nothing', async (t) => {
-  const refused = await limitedB(t, { seatB: { env: { mode: 'inherit' } } });
-  const no = await switchB(refused, '--model', 'fable');
+test('switch-seat B to Claude: cross-review takes it as the same-vendor layout and stays cross-review; the pair-review review-run moves the run to pair-review', async (t) => {
+  const same = await limitedB(t, { seatB: { env: { mode: 'inherit' } } });
+  const yes = await switchB(same, '--model', 'fable');
+  assert.equal(yes.code, 0, yes.out + yes.err);
+  const kept = await runJson(same);
+  assert.deepEqual([kept.skill, kept.flags.mode, kept.seatA.provider, kept.seatB.provider, kept.seatB.model], ['cross-review', 'adversarial', 'anthropic', 'anthropic', 'fable']);
+  const sameModel = await limitedB(t, { seatA: { model: 'opus' }, seatB: { env: { mode: 'inherit' } } });
+  const no = await switchB(sameModel, '--model', 'claude-opus-5-5', '--provider', 'anthropic', '--runtime', 'claude');
   assert.equal(no.code, 1, no.out);
-  assert.match(no.out, /FAILED switch-seat: seat B on fable \(anthropic\/claude, cli, effort default\) does not fit cross-review/);
-  assert.match(no.lines.at(-1), /^next: this pairing fits only pair-review: run the same command with pair-review's review-run\.mjs$/);
-  assert.equal((await runJson(refused)).seatB.model, 'gpt-5.5');
-  await assert.rejects(fs.access(path.join(refused.run, 'replaced')));
+  assert.match(no.out, /FAILED switch-seat: seat B on claude-opus-5-5 \(anthropic\/claude, cli, effort default\) does not fit cross-review: Cross review requires two distinct models when both seats use one vendor/);
+  assert.match(no.lines.at(-1), /^next: pick a model different from seat A's \(opus\)$/);
+  assert.equal((await runJson(sameModel)).seatB.model, 'gpt-5.5');
+  await assert.rejects(fs.access(path.join(sameModel.run, 'replaced')));
   const s = await limitedB(t, { seatB: { env: { mode: 'inherit' } } });
   s.state.runAs = 'pair-review';
   const r = await switchB(s, '--model', 'fable');
@@ -4639,11 +4644,54 @@ test('switch-seat keeps mode none: a cross-review lite run stays none, and a pai
   const r = await switchB(lite, '--model', 'gpt-6.2-sol');
   assert.equal(r.code, 0, r.out + r.err);
   assert.equal((await runJson(lite)).flags.mode, 'none');
+  // A pair run moves to Cross-Array only inside the vendors it was authorized for: two Claude models stay two Claude models.
   const pair = await limitedB(t, { skill: 'pair-review', flags: { mode: 'none' }, seatB: { provider: 'anthropic', runtime: 'claude', model: 'model-B' } });
   pair.state.runAs = 'cross-review';
-  const moved = await switchB(pair, '--provider', 'openai', '--runtime', 'codex', '--model', 'gpt-6.2-sol');
+  const moved = await switchB(pair, '--model', 'sonnet');
   assert.equal(moved.code, 0, moved.out + moved.err);
   assert.deepEqual([(await runJson(pair)).skill, (await runJson(pair)).flags.mode], ['cross-review', 'none']);
+});
+
+// pair-then-switch-to-codex: the run was authorized for one vendor; a Codex seat would send the target to another.
+test('pair-then-switch-to-codex: a pair run switched to a Codex seat stops before any change or dispatch, under either skill, and says how to re-authorize', async (t) => {
+  for (const runAs of ['pair-review', 'cross-review']) {
+    const pair = await limitedB(t, { skill: 'pair-review', flags: { mode: 'adversarial' }, seatB: { provider: 'anthropic', runtime: 'claude', model: 'model-B' } });
+    pair.state.runAs = runAs;
+    const before = (await pair.calls()).length;
+    const r = await switchB(pair, '--provider', 'openai', '--runtime', 'codex', '--model', 'gpt-6.2-sol');
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /FAILED switch-seat: seat B on gpt-6\.2-sol \(openai\/codex, cli, effort default\) would send the target to openai, which this run was not authorized to \(recipients: anthropic\); nothing was changed or dispatched/, runAs);
+    assert.match(r.lines.at(-1), /^next: start a new run: review-config seats, then ready check, with the seats you want, naming openai; or pick a model of anthropic$/);
+    assert.equal((await runJson(pair)).seatB.model, 'model-B');
+    assert.equal((await pair.calls()).length, before, 'no script ran');
+    await assert.rejects(fs.access(path.join(pair.run, 'replaced')));
+  }
+  // A run that froze both vendors may switch inside them; a frozen list is read from run.json.
+  const both = await limitedB(t, {});
+  const frozen = await runJson(both);
+  assert.equal(frozen.recipients, undefined, 'the fixture is a run from before recipients existed: its vendors are the ones its actors use');
+  assert.equal((await switchB(both, '--model', 'gpt-6.2-sol')).code, 0);
+});
+
+test('switch-seat: a model that resolves to no catalog model or alias is refused before any change', async (t) => {
+  const s = await limitedB(t);
+  const r = await switchB(s, '--model', 'my-own-model', '--provider', 'openai', '--runtime', 'codex');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /FAILED switch-seat: seat B model "my-own-model" is no catalog model and no known alias/);
+  assert.equal((await runJson(s)).seatB.model, 'gpt-5.5');
+});
+
+test('phase1 --start: a Claude CLI seat of a review whose packet Profile has no Code runs with --no-shell; a Code or profile-less packet keeps the shell', async (t) => {
+  const profiles = [['Profile: Architecture', true], ['Profile: Document + Architecture', true], ['Profile: Code', false], ['Profile: Architecture + Code', false], ['# packet (no Profile line)', false]];
+  for (const [line, expected] of profiles) {
+    const s = await setup(t);
+    await fs.writeFile(path.join(s.run, 'task-packet.md'), `# packet\n${line}\n\n## Scope\nx\n`);
+    assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+    const start = (await s.calls()).find((c) => names([c])[0] === 'claude-dispatch:start');
+    assert.equal(start.argv.includes('--no-shell'), expected, line);
+    const codex = (await s.calls()).find((c) => names([c])[0] === 'codex-dispatch:start');
+    assert.equal(codex.argv.includes('--no-shell'), false, 'only the Claude dispatcher takes the flag');
+  }
 });
 
 test('switch-seat: a model outside the catalog needs --provider and --runtime, and a provider that contradicts the catalog is refused', async (t) => {
@@ -4652,9 +4700,12 @@ test('switch-seat: a model outside the catalog needs --provider and --runtime, a
   assert.match(unknown.out, /FAILED switch-seat: model my-own-model is not listed under exactly one provider in the catalog/);
   const conflict = await switchB(s, '--model', 'gpt-6.2-sol', '--provider', 'anthropic');
   assert.match(conflict.out, /FAILED switch-seat: Model gpt-6\.2-sol is listed under provider openai in the catalog, not anthropic/);
+  // A name that is no catalog model and no family alias cannot be shown distinct, so it is refused even with a provider and runtime.
   const given = await switchB(s, '--model', 'my-own-model', '--provider', 'openai', '--runtime', 'codex', '--effort', 'high');
-  assert.equal(given.code, 0, given.out + given.err);
-  assert.deepEqual([(await runJson(s)).seatB.model, (await runJson(s)).seatB.effort], ['my-own-model', 'high']);
+  assert.match(given.out, /FAILED switch-seat: seat B model "my-own-model" is no catalog model and no known alias/);
+  const ok = await switchB(s, '--model', 'gpt-6.2-astra', '--provider', 'openai', '--runtime', 'codex', '--effort', 'high');
+  assert.equal(ok.code, 0, ok.out + ok.err);
+  assert.deepEqual([(await runJson(s)).seatB.model, (await runJson(s)).seatB.effort], ['gpt-6.2-astra', 'high']);
 });
 
 test('switch-seat refuses after the exchange started, whatever marks it', async (t) => {
@@ -4785,9 +4836,9 @@ test('switch-seat: when only a switch of seat A breaks the auditor pairing, the 
   const s = await setup(t, { phase1Done: false });
   const r = await switchAs(s, 'A', '--model', 'gpt-6.2-sol');
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /FAILED switch-seat: seat A on gpt-6\.2-sol .* does not fit cross-review/);
+  assert.match(r.out, /FAILED switch-seat: after the switch the auditor or a verifier no longer runs on seat A's provider \(openai\)/);
   assert.doesNotMatch(r.lines.at(-1), /fits only pair-review/);
-  assert.match(r.lines.at(-1), /^next: seat letters never change/);
+  assert.match(r.lines.at(-1), /^next: one switch cannot move seat A to another provider .*start a new run/);
   assert.equal((await runJson(s)).seatA.model, 'model-A');
 });
 
@@ -4830,8 +4881,8 @@ test('switch-seat keeps seat letters: an OpenAI pair-review pair whose B moves t
     s.state.runAs = runAs;
     const r = await switchB(s, '--model', 'fable');
     assert.equal(r.code, 1, r.out);
-    assert.match(r.out, new RegExp(`FAILED switch-seat: seat B on fable \\(anthropic/claude, cli, effort default\\) does not fit ${runAs}`));
-    assert.match(r.lines.at(-1), /^next: seat letters never change/);
+    assert.match(r.out, /FAILED switch-seat: seat B on fable \(anthropic\/claude, cli, effort default\) would send the target to anthropic, which this run was not authorized to \(recipients: openai\)/, runAs);
+    assert.match(r.lines.at(-1), /^next: start a new run: review-config seats, then ready check/);
   }
   assert.equal((await runJson(s)).seatB.model, 'gpt-6.2-sol');
 });
@@ -4966,8 +5017,8 @@ test('moving seat A of an OpenAI pair-review run to Claude says to start a new r
   s.state.runAs = 'cross-review';
   const r = await switchAs(s, 'A', '--model', 'fable');
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /FAILED switch-seat: after the switch the auditor or a verifier no longer runs on seat A's provider/);
-  assert.match(r.lines.at(-1), /^next: one switch cannot move seat A to another provider .*start a new run/);
+  assert.match(r.out, /FAILED switch-seat: seat A on fable .* would send the target to anthropic, which this run was not authorized to \(recipients: openai\)/);
+  assert.match(r.lines.at(-1), /^next: start a new run: review-config seats, then ready check/);
 });
 
 test('switch-seat removes only a worktree the dispatcher marked, and warns about the others', async (t) => {

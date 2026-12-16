@@ -37,10 +37,12 @@ import { afterJobSettles, hasExited, isDriveOrUncPath, jobSpawn, killGroupOnExit
 
 // An exited child is not signalled again: its pid may belong to another process by now.
 const killTree = (child, options) => (hasExited(child) ? Promise.resolve() : killTreeShared(child, options));
-import { readRunDescriptor, RunDescriptorError, writeRunDescriptor, seatOutputDir } from './run-descriptor.mjs';
+import { readRunDescriptor, RunDescriptorError, writeRunDescriptor, seatOutputDir, actorProviders } from './run-descriptor.mjs';
 import { evaluateSupport, hostStatusOf } from './host-support.mjs';
 import { projectsDir } from './native-agent.mjs';
 import { approvedRulesFile, readApprovedRules } from './review-config.mjs';
+import { unresolvedModels } from './model-identity.mjs';
+import { findCopies, duplicateCopyProblem } from './copy-detect.mjs';
 import { compareVersions, comparablePath, realPath, expandPathVars, expandWorkingFolderForms, probeFoldsCase, setFoldsCase, decodeFileUrls, DIFF_PLAIN, entryKey, entryPath, entrySha256, GIT_C_LOCALE, gitNames, GIT_PLAIN, gitRepoFromProbe, isInsidePath, isMainModule, nameBytes } from './path-utils.mjs';
 
 class RelayError extends Error {}
@@ -58,7 +60,7 @@ function assertNodeVersion(version = process.versions.node) {
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const HOSTS = ['claude-code', 'codex'];
 const LEAN_FLAGS = [
-  '--restricted', '--setting-sources', '--settings', '--strict-mcp-config', '--disable-slash-commands', '--tools', '--add-dir',
+  '--restricted', '--disallowedTools', '--settings', '--strict-mcp-config', '--disable-slash-commands', '--tools', '--add-dir',
   '--allowedTools', '--permission-mode', '--append-system-prompt', '--resume', '--output-format', '--model',
 ];
 const PROBE_MODEL = 'haiku';
@@ -107,7 +109,7 @@ Usage:
                  [--repo <path>]... [--fetch] [--watch-file <path>]...
                  [--source-snapshot <folder>=<repo>@<ref>]...
   node ready.mjs --host claude-code|codex --cd <path> --run-dir <dir> --seats <seats.json>
-                 [--matched-tools "<text>"] [--allow-trial] [--skip-codex-doctor] [--probe-claude-session] [--probe-reach] [--keep-target-copy] [--probe-dispatch [--yes-paid]]
+                 [--matched-tools "<text>"] [--allow-trial] [--skip-codex-doctor] [--probe-claude-session] [--probe-reach] [--keep-target-copy] [--use-copy <skill folder>] [--probe-dispatch [--yes-paid]]
 
 --cd <path>          Target directory. Required.
 --exec "<command>"   Opt in to Tier 2: run this shell command against --cd. May
@@ -250,6 +252,8 @@ ${SAMPLE_SEATS}
 --keep-target-copy   Copy the target's files as the seats will review them to <run-dir>-target-copy (git: tracked and
                      untracked files git does not ignore; a plain folder: every file except .git, node_modules and
                      caches), so the run can become a bench case later. Over 20000 files or 1 GB it is skipped.
+--use-copy <path>    On a Codex host that holds this skill both as a plugin and as a manual copy (~/.agents/skills or
+                     ~/.codex/skills), the check stops until you name the copy that runs: this one's skill folder.
 --probe-dispatch     Print the one paid probe dispatch this check would run (cheapest model,
                      lean flags). Nothing is run, and nothing is spent, without --yes-paid.
 --probe-claude-session  A Claude CLI seat on a Codex host is usable only if its session survives the call, which depends on how
@@ -328,6 +332,7 @@ function parseArgs(argv) {
     probeClaudeSession: false,
     probeReach: false,
     keepTargetCopy: false,
+    useCopy: null,
     reviewRules: null,
     reviewRulesOnly: [],
   };
@@ -383,6 +388,7 @@ function parseArgs(argv) {
     else if (tok === '--probe-claude-session') args.probeClaudeSession = true;
     else if (tok === '--probe-reach') args.probeReach = true;
     else if (tok === '--keep-target-copy') args.keepTargetCopy = true;
+    else if (tok === '--use-copy') args.useCopy = takeValue();
     else if (tok === '--review-rules') {
       args.reviewRules = takeValue();
       if (!['head', 'worktree'].includes(args.reviewRules)) throw new RelayError(`--review-rules must be head or worktree, got "${args.reviewRules}"`);
@@ -395,8 +401,8 @@ function parseArgs(argv) {
   }
   if (!args.cd) throw new RelayError('--cd <path> is required');
   if (args.host === null) {
-    const stray = ['runDir', 'seats', 'matchedTools', 'reviewRules'].filter((k) => args[k] !== null).concat(args.reviewRulesOnly.length > 0 ? ['reviewRulesOnly'] : [],args.probeDispatch ? ['probeDispatch'] : [], args.yesPaid ? ['yesPaid'] : [], args.allowTrial ? ['allowTrial'] : [], args.skipCodexDoctor ? ['skipCodexDoctor'] : [], args.probeClaudeSession ? ['probeClaudeSession'] : [], args.probeReach ? ['probeReach'] : [], args.keepTargetCopy ? ['keepTargetCopy'] : []);
-    if (stray.length > 0) throw new RelayError('--run-dir, --seats, --matched-tools, --review-rules, --review-rules-only, --probe-dispatch, --probe-claude-session, --probe-reach, --keep-target-copy, --yes-paid, --allow-trial and --skip-codex-doctor are only accepted with --host');
+    const stray = ['runDir', 'seats', 'matchedTools', 'reviewRules'].filter((k) => args[k] !== null).concat(args.reviewRulesOnly.length > 0 ? ['reviewRulesOnly'] : [],args.probeDispatch ? ['probeDispatch'] : [], args.yesPaid ? ['yesPaid'] : [], args.allowTrial ? ['allowTrial'] : [], args.skipCodexDoctor ? ['skipCodexDoctor'] : [], args.probeClaudeSession ? ['probeClaudeSession'] : [], args.probeReach ? ['probeReach'] : [], args.keepTargetCopy ? ['keepTargetCopy'] : [], args.useCopy !== null ? ['useCopy'] : []);
+    if (stray.length > 0) throw new RelayError('--run-dir, --seats, --matched-tools, --review-rules, --review-rules-only, --probe-dispatch, --probe-claude-session, --probe-reach, --keep-target-copy, --use-copy, --yes-paid, --allow-trial and --skip-codex-doctor are only accepted with --host');
   } else {
     if (args.execIn.length > 0 || args.exec.length > 0) throw new RelayError('--exec, --exec-file, --exec-in and --exec-in-file are not used with --host; run them in a separate ready check call without --host');
     if (args.base) throw new RelayError('--base is not used with --host; give it to the evidence ready check (without --host)');
@@ -2205,6 +2211,14 @@ async function hostReady(args) {
   }
   if (await access(runFile).then(() => true, () => false)) throw new RelayError(`${runFile} already exists; refusing to overwrite a run descriptor`);
   const seats = await readSeatsFile(args.seats);
+  if (host === 'codex') {
+    const copies = duplicateCopyProblem(await findCopies({ skill, home: process.env.REVIEW_SKILLS_HOME || homedir() }), { running: path.dirname(SCRIPTS_DIR), useCopy: args.useCopy });
+    if (copies !== null) throw new RelayError(`host ${host} refused: ${copies}; nothing was run`);
+  }
+  const unresolved = unresolvedModels({ A: seats.seatA, B: seats.seatB, auditor: seats.auditor });
+  if (unresolved.length > 0) {
+    throw new RelayError(`host ${host} refused: ${unresolved.map((u) => `${u.role === 'auditor' ? 'the auditor' : `seat ${u.role}`} model "${u.model}" is no catalog model and no known alias`).join('; ')}; an alias that cannot be resolved cannot be shown distinct from the other seats. Use a model from review-config catalog or its family alias (opus, sonnet, haiku, fable, claude-opus-5-5); nothing was run`);
+  }
   const missing = missingDispatchers(seats, SCRIPTS_DIR);
   if (missing.length > 0) throw new RelayError(`host ${host} refused: ${skill}'s scripts folder lacks ${missing.join(', ')}`);
   // A --cd whose files git neither tracks nor lists (its repository ignores them) has a snapshot hash that never changes, and a
@@ -2308,6 +2322,8 @@ async function hostReady(args) {
     auditor: actorWithDefaults(seats.auditor, 'auditor', `${runDir}-audit-input`),
     verifiers: (seats.verifiers ?? []).map((v, i) => actorWithDefaults(v, `verifier-${i + 1}`, path.join(runDir, 'phase3', `verifier-${i + 1}`))),
   };
+  // The vendors that may receive any part of the target, frozen here: a later switch or a hand-edited run.json adding one stops.
+  descriptor.recipients = actorProviders(descriptor);
   const support = evaluateSupport(descriptor);
   const refused = support.filter((row) => row.status === 'unsupported');
   if (refused.length > 0) {

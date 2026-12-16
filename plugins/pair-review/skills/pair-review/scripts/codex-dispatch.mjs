@@ -598,6 +598,8 @@ function buildCodexArgs({ cd, session, sandbox, skipGitRepoCheck, forceSkipGitCh
   }
   if (model) args.push('--model', model);
   if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
+  // Hosted web search stays off unless the run asked for web (--search above). The installed CLI validates this key: web_search = disabled | cached | indexed | live.
+  if (!web) args.push('-c', 'web_search=disabled');
   if (!userExtensions) for (const o of [...SEAT_CONFIG_OVERRIDES, ...mcpOverrides]) args.push('-c', o);
   if (skipGitRepoCheck || forceSkipGitCheck) args.push('--skip-git-repo-check');
   args.push('--json', '-');
