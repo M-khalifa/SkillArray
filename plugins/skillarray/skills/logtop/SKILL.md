@@ -27,8 +27,8 @@ From this skill's folder:
 node scripts/digest.mjs --log app.log [--log other.log] --out digest.json [--md digest.md] [--repo <git repo> [--since <ISO time or commit>]] [--baseline earlier-digest.json]
 ```
 
-Exit 0 ok, 1 runtime error, 2 bad arguments. Read `digest.md` (or `digest.json`) and report the top signatures, their
-bursts and candidate commits. Do not claim a cause the digest does not show.
+Exit 0 ok, 1 runtime error, 2 bad arguments. Read `digest.md` (headline, worst pattern, one table, "where to look" per
+pattern, and a Limits section; it needs `--md`) or `digest.json`, and report the top patterns, their bursts and candidate commits. Do not claim a cause the digest does not show.
 
 ## Privacy rules
 

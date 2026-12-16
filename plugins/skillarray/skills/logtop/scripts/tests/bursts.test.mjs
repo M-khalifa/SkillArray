@@ -55,7 +55,7 @@ test('bursts are listed in the Markdown output', async () => {
   const { renderMarkdown } = await import('../digest.mjs');
   const md = renderMarkdown(await digestOfText(burstLog()));
   assert.match(md, /## Bursts/);
-  assert.match(md, /B1 2025-03-10T01:30:00/);
+  assert.match(md, /B1 2025-03-10 01:30:00/);
 });
 
 test('a burst is found when it is the only error activity in the log', async () => {

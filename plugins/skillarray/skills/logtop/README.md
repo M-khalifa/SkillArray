@@ -83,6 +83,47 @@ The schema is `logtop-digest/2`: samples, frames, file names, id lists and commi
   `candidates[]` (`sha`, `author_time`, `reason`, `matched_files`: a count).
 - `correlation` (with `--repo`): `since`, `until`, `commits_considered`, `note`.
 
+## The Markdown report (`--md`)
+
+The report is built from the validated digest only (no log text, no file names, no values). The JSON is not changed by it.
+
+```
+# Logtop: 4 error patterns, 97 records, 3 logs
+
+**Worst:** CRITICAL `duplicated record in table <*> = <*>`: 94 times in 11 ms (2026-08-13 05:07:40 UTC), log L3.
+
+| # | Level | Count | When (UTC) | Log | Pattern |
+|---|---|---|---|---|---|
+| S001 | CRITICAL | 94 | 2026-08-13 05:07:40, all within 11 ms | L3 | `duplicated record in table <*> = <*>` |
+| S004 | WARN | 1 | no time on the line | L2 | `<*> map is empty while ...` |
+
+## Logs read
+| Log | From | Lines | Read | Error records |
+|---|---|---|---|---|
+| L1 | Z1 | 46 | 98% | 1 |
+
+## S001 CRITICAL: duplicated record in table <*> = <*>
+- 94 records from 05:07:40.568 to 05:07:40.579 UTC (11 ms), log L3.
+- Ranked first: highest level; appeared late in the log; sudden spike; severe and short-lived.
+- Where to look: search L3 for "duplicated record in table" near 05:07:40 UTC.
+
+## Limits of this report
+- L1: 1 line cut at 2,000 characters (`line-truncated`)
+- Privacy: no log lines or values; patterns keep only common words. Host names are random per run.
+```
+
+- Table rows are in rank order. A single record shows its one time; a longer span shows its length (ms, s, min, h, d).
+- "Read" is the share of lines parsed. "From" is the zip id (`Z1`) or `-` for a plain file.
+- Ranking reasons are plain words (`new` reads "appeared late in the log", `spike` "sudden spike"). The search phrase in
+  "Where to look" is the longest run of literal words of the template, never a `<*>` slot or redacted token.
+- Only when given: `Changes since baseline` per pattern and a `## Baseline` summary with the gone list (`--baseline`);
+  `Possible commits` per pattern and a `Git window` line (`--repo`; "time match only" is a guess from the commit time);
+  `## Bursts`, `## Hosts and clocks`, `Widest impact` and `New since baseline` lines when the digest has them.
+- `## Limits of this report` has one line per warning (its code in brackets), the patterns beyond `--max-signatures`
+  ("N more patterns not shown") and the privacy note.
+- The terminal prints one line: `Logtop: 4 patterns, 97 records; worst CRITICAL '<template>' x94 in L3. Report: the --md file.`
+  It never prints a path or a file name.
+
 ## Ranking
 
 Signatures are ordered by these keys, in this order:

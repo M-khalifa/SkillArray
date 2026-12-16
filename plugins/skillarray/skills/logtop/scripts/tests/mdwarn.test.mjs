@@ -22,14 +22,14 @@ const WARNINGS = [
 
 test('every warning kind prints readable text, never undefined', () => {
   const d = {
-    logs: [{ id: 'L1', lines: 1 }], totals: { signatures: 0, records: 0 },
+    logs: [{ id: 'L1', archive: null, lines: 1, records: 0, parsed_share: 1 }], totals: { signatures: 0, records: 0 },
     truncation: { dropped_signatures: 0, dropped_occurrences: 0, max_signatures: 1 },
     warnings: WARNINGS, bursts: [], hosts: { quiet: [] }, clock_offsets: [], signatures: [],
   };
   const md = renderMarkdown(d);
   assert.ok(!/undefined|NaN|\[object/.test(md), md);
-  const lines = md.split('\n').filter((l) => l.startsWith('- Warning:'));
-  assert.equal(lines.length, WARNINGS.length);
+  const limits = md.slice(md.indexOf('## Limits of this report')).split('\n').filter((l) => l.startsWith('- ') && !l.startsWith('- Privacy:'));
+  assert.equal(limits.length, WARNINGS.length);
   assert.match(md, /Z_DATA_ERROR/);
   assert.match(md, /brand-new-kind/);
 });

@@ -40,7 +40,7 @@ test('a successful run prints no output path', async () => {
     const r = run(['--log', log, '--out', path.join(dir, 'zqoutdir', 'zqoutname.json'), '--md', path.join(dir, 'zqmdname.md')]);
     assert.equal(r.status, 0, r.stderr);
     clean(r, ['zqlogname', 'zqoutdir', 'zqoutname', 'zqmdname', dir]);
-    assert.match(r.stdout, /wrote the --out file/);
+    assert.match(r.stdout, /Report: the --md file/);
     const blocker = path.join(dir, 'zqblocker');
     await fs.writeFile(blocker, 'x');
     const w = run(['--log', log, '--out', path.join(blocker, 'zqsub', 'o.json')]);

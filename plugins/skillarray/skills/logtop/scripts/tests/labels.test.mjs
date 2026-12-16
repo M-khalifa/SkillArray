@@ -32,12 +32,14 @@ test('insufficient-baseline carries bucket_seconds and the message explains whol
 
 test('no host data: widest-impact line says so; one host and one record use singular', async () => {
   const none = renderMarkdown(await digestOfText('ERROR a b c\n'));
-  assert.match(none, /\(no host data, 1 record\)/);
-  assert.ok(!/0 hosts/.test(none), none);
+  assert.match(none, /^- 1 record, no time on the line/m);
+  assert.ok(!/0 hosts|Hosts hit/.test(none), none);
   const one = renderMarkdown(await digestOfText(`${sys(1, 0, 'h1', 'ERROR boom')}\n`));
-  assert.match(one, /\(1 host hit, 1 record\)/);
+  assert.match(one, /^- Hosts hit: 1 \(/m);
+  assert.match(one, /^- 1 record at /m);
   const many = renderMarkdown(await digestOfText(`${[sys(1, 0, 'h1', 'ERROR boom'), sys(1, 1, 'h2', 'ERROR boom')].join('\n')}\n`));
-  assert.match(many, /\(2 hosts hit, 2 records\)/);
+  assert.match(many, /^- Hosts hit: 2 \(/m);
+  assert.match(many, /^- 2 records from /m);
 });
 
 test('unclassified label tells a missing timestamp from a too-short time range', async () => {

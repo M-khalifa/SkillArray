@@ -15,6 +15,7 @@ import { parseStructured, MAX_JSON_CHARS, PRI_LEVELS, isoOf, zoneOk } from './fo
 import { newBuckets, addToBuckets, removeFromBuckets, noteLineBucket, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
 import { extractIds } from './ids.mjs';
 import { templateOf, validTemplate, isHint, hidesHint, disguisedForm, PH } from './template.mjs';
+import { renderMarkdown, summaryLine } from './report.mjs';
 import { hasZipMagic, readZipDirectory, openZipEntry, ZipFormatError } from './zip.mjs';
 
 const SCHEMA = 'logtop-digest/2';
@@ -1582,99 +1583,6 @@ async function buildDigest(files, options = {}) {
   return finalizeDigest(raw, correlation);
 }
 
-const pct = (x) => `${Math.round(x * 1000) / 10}%`;
-
-// One readable sentence per warning kind; an unknown kind prints its fields as key=value.
-function describeWarning(w) {
-  switch (w.type) {
-    case 'id-list-large': return `${w.signature} has ${w.total} distinct ids of ${w.known_ids} seen; it probably hit everything`;
-    case 'line-truncated': return `${w.log}: ${w.count} lines cut at ${w.max_chars} characters`;
-    case 'unknown-zone': return `${w.log}: ${w.count} records with an unknown time zone, read as UTC`;
-    case 'low-parsed-share': return `${w.log}: only ${pct(w.parsed_share)} of lines parsed (min ${pct(w.min)}), ${w.unparsed_lines} unparsed; the format is probably not supported`;
-    case 'file-skipped': return `${w.log}: skipped (${w.reason})`;
-    case 'zip-entries-skipped': {
-      const labels = { not_log: 'not a log', encrypted: 'encrypted', unsupported_method: 'unsupported method', zip64: 'ZIP64', damaged: 'damaged' };
-      const parts = Object.entries(labels).filter(([k]) => w[k] > 0).map(([k, label]) => `${w[k]} ${label}`);
-      return `${w.archive}: skipped ${Object.keys(labels).reduce((n, k) => n + w[k], 0)} entries (${parts.join(', ')})`;
-    }
-    case 'time-budget': return w.unread_bytes === null ? `${w.log}: stopped after ${w.lines_read} lines; unread size unknown (gzip, ${w.bytes_total} compressed bytes)` : `${w.log}: stopped after ${w.lines_read} lines; ${w.unread_bytes} of ${w.bytes_total} bytes unread`;
-    case 'invalid-date': return `${w.log}: ${w.count} lines have a date that does not exist (Feb 30, month 13, Feb 29 in a non-leap year) or cannot be read; kept without a timestamp`;
-    case 'error-token-unclassified': return `${w.log}: ${w.count} lines with an error word were not read as records (no error level found); check the log format`;
-    case 'read-error': return `${w.log}: read error (${w.code})`;
-    case 'syslog-year-inferred': return `${w.log}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;
-    case 'insufficient-baseline': return `${w.candidate_windows} burst candidate(s) not reported: ${w.baseline_seconds} s of observed quiet time, ${w.min_baseline_seconds} s needed (${w.observed_seconds} s observed, counted in whole ${w.bucket_seconds} s buckets, over a ${w.range_seconds} s log range)`;
-    case 'periodic-activity': return `${w.schedule ? `schedule ${w.schedule}: ` : ''}${w.windows} equally spaced error windows (about every ${w.period_seconds} s) look like a schedule; its usual runs are not listed as bursts`;
-    case 'long-error-period': return `${w.windows} burst candidate(s) not reported: they cover ${w.window_seconds} s of ${w.observed_seconds} s observed, too long to stand out from the rest of the log`;
-    case 'range-sparse': return `time range is ${w.range_seconds} s but lines cover only ${w.covered_seconds} s`;
-    case 'signatures-capped': return `cap ${w.max_signatures}; ${w.dropped_signatures}${w.dropped_signatures_is_lower_bound ? '+' : ''} signatures dropped (${w.dropped_occurrences} occurrences)`;
-    case 'hosts-capped': return `host tracking stopped at ${w.max_hosts}`;
-    case 'ids-capped': return `id tracking stopped at ${w.max_ids}`;
-    case 'bucket-coarsened': return `time buckets widened to ${w.bucket_seconds} s`;
-    case 'templates-without-words': return `${w.records} of ${w.of_records} records have a template with no readable word; different errors may share one signature`;
-    case 'baseline-incomplete': return 'the baseline hit the signature cap; new may be wrong';
-    case 'future-time': return `${w.signatures} signatures were last seen more than a day after now (a wrong clock?)${w.git_window ? '; the git window ends a day after now' : ''}`;
-    default: return Object.entries(w).filter(([k]) => k !== 'type').map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
-  }
-}
-
-// Renders only fields of the validated digest.
-function renderMarkdown(d) {
-  const out = [];
-  out.push('# Log digest', '');
-  out.push('- Privacy: no original log text (templates of allowlisted words; values, ids and names removed; host names are random per run)');
-  out.push(`- Logs: ${d.logs.map((l) => `${l.id} (${l.lines} lines)`).join(', ')}`);
-  out.push(`- Signatures: ${d.totals.signatures} from ${d.totals.records} error/warning records`);
-  const t = d.truncation;
-  out.push(`- Truncated: ${t.dropped_signatures}${t.dropped_signatures_is_lower_bound ? '+' : ''} signatures dropped (${t.dropped_occurrences} occurrences, cap ${t.max_signatures})`);
-  for (const w of d.warnings) out.push(`- Warning: ${w.type}: ${describeWarning(w)}`);
-  if (d.correlation) {
-    const c = d.correlation;
-    out.push(`- Git window: ${c.since ?? 'open'} to ${c.until ?? 'open'}, ${c.commits_considered} commits${c.note ? ` (${c.note})` : ''}`);
-  }
-  out.push('');
-  if (d.baseline) {
-    const b = d.baseline;
-    out.push(`- Baseline: ${b.new} new, ${b.rising} rising, ${b.falling} falling, ${b.resolved_reliable ? `${b.resolved_total} gone` : 'gone list not reliable (signatures were capped)'}`);
-    for (const r of b.resolved) out.push(`  - gone: [${r.level}] ${r.message} (was ${r.count})`);
-    out.push('');
-  }
-  if (d.hosts.quiet.length) out.push(`- Quiet hosts (stopped logging early): ${d.hosts.quiet.map((h) => `${h.host} (last ${h.last_seen})`).join(', ')}`, '');
-  for (const c of d.clock_offsets) out.push(`- Clock offset ${c.logs.join(' vs ')}: ${c.offset_seconds} s over ${c.shared_ids} shared ids (${c.likely})`);
-  if (d.clock_offsets.length) out.push('');
-  if (d.bursts.length) {
-    out.push('## Bursts', '');
-    for (const b of d.bursts) {
-      const fmt = (list) => list.map((x) => `${x.id} ${x.before}->${x.during}`).join(', ') || 'none';
-      out.push(`- ${b.id} ${b.start} to ${b.end}: ${b.records} records${b.schedule ? ` (${b.reason} during schedule ${b.schedule})` : ''}; top ${b.top_signatures.map((x) => `${x.id} (${x.count})`).join(', ')}; rose ${fmt(b.rose)}; fell silent ${fmt(b.fell_silent)}`);
-    }
-    out.push('');
-  }
-  const viewLine = (id) => {
-    const s = d.signatures.find((x) => x.id === id);
-    const hostText = d.hosts && d.hosts.known === 0 ? 'no host data' : `${s.hosts_hit} host${s.hosts_hit === 1 ? '' : 's'} hit`;
-    return `- ${s.id} [${s.level}] ${s.message} (${hostText}, ${s.count} record${s.count === 1 ? '' : 's'})`;
-  };
-  if (d.views && d.views.widest_impact.length) out.push('## Widest impact', '', ...d.views.widest_impact.slice(0, 5).map(viewLine), '');
-  if (d.views && d.views.new_since_baseline && d.views.new_since_baseline.length) out.push('## New since baseline', '', ...d.views.new_since_baseline.slice(0, 5).map(viewLine), '');
-  for (const s of d.signatures) {
-    out.push(`## ${s.id} [${s.level}] ${s.message}`, '');
-    out.push(`- Rank ${s.rank}: ${s.rank_reason}${s.vs_baseline ? `; vs baseline: ${s.vs_baseline.status} (was ${s.vs_baseline.previous_count})` : ''}`);
-    out.push(`- Count: ${s.count}; first seen ${s.first_seen ?? 'unknown'}; last seen ${s.last_seen ?? 'unknown'}${s.no_timestamp_count ? `; ${s.no_timestamp_count} without timestamp` : ''}${s.with_stack ? `; ${s.with_stack} with a stack trace` : ''}`);
-    if (s.hosts.length) out.push(`- Hosts: ${s.hosts.map((h) => `${h.host} (${h.count})`).join(', ')}`);
-    if (s.affected_ids && typeof s.affected_ids.total === 'number') out.push(`- Distinct ids in its unusual window: ${s.affected_ids.total}${s.affected_ids.capped ? '+' : ''}`);
-    out.push(`- Logs: ${s.logs.join(', ')}`, '');
-    if (s.candidates) {
-      if (s.candidates.length === 0) out.push('Candidate commits: none found in the window.', '');
-      else {
-        out.push('Candidate commits:', '');
-        for (const c of s.candidates) out.push(`- ${c.sha.slice(0, 10)} ${c.author_time} [${c.reason}]${c.matched_files ? ` ${c.matched_files} matched files` : ''}`);
-        out.push('');
-      }
-    }
-  }
-  return `${out.join('\n')}\n`;
-}
-
 async function writeOut(file, text, option) {
   try {
     await mkdir(path.dirname(path.resolve(file)), { recursive: true });
@@ -1699,7 +1607,7 @@ async function main() {
     });
     await writeOut(args.out, `${JSON.stringify(digest, null, 2)}\n`, '--out');
     if (args.md) await writeOut(args.md, renderMarkdown(digest), '--md');
-    process.stdout.write(`digest.mjs: ${digest.totals.signatures} signatures from ${digest.totals.records} records; wrote the --out file${args.md ? ' and the --md file' : ''}\n`);
+    process.stdout.write(`${summaryLine(digest, Boolean(args.md))}\n`);
   } catch (err) {
     process.stderr.write(`digest.mjs: ${safeError(err)}\n`);
     process.exit(err instanceof DigestError || err instanceof CorrelateError ? 1 : 3);
@@ -1737,5 +1645,5 @@ if (isDirectRun) {
 
 export {
   parseArgs, parseTimestamp, detectLevel, parseFrame, templateOf, validTemplate,
-  scanLogs, finalizeDigest, buildDigest, evictionVictim, renderMarkdown, validateProjection, safeError, DigestError, SCHEMA,
+  scanLogs, finalizeDigest, buildDigest, evictionVictim, renderMarkdown, summaryLine, validateProjection, safeError, DigestError, SCHEMA,
 };

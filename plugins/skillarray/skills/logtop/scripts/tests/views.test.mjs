@@ -23,7 +23,7 @@ test('views.widest_impact orders by hosts hit then count; rank order is unchange
     assert.equal(first.level, 'WARN');
     assert.equal(first.hosts_hit, 3);
     assert.equal(d.views.new_since_baseline, undefined);
-    assert.match(renderMarkdown(d), /## Widest impact/);
+    assert.match(renderMarkdown(d), /^\*\*Widest impact:\*\* /m);
   });
 });
 
@@ -40,6 +40,6 @@ test('views.new_since_baseline appears only with --baseline and lists new signat
     assert.ok(ids.length >= 2);
     assert.ok(ids.every((id) => d.signatures.find((s) => s.id === id).vs_baseline.status === 'new'));
     assert.equal(d.signatures.find((s) => s.id === ids[0]).hosts_hit, 3);
-    assert.match(renderMarkdown(d), /## New since baseline/);
+    assert.match(renderMarkdown(d), /^\*\*New since baseline:\*\* /m);
   });
 });
