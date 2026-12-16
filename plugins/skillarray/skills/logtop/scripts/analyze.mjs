@@ -303,7 +303,7 @@ function vetWindows(scan, windows, sigs) {
   if (baseline < minBase) {
     scan.burstSuppressed = {
       type: 'insufficient-baseline', candidate_windows: windows.length, range_seconds: Math.round((scan.lineRange.end - scan.lineRange.start) / 1000),
-      observed_seconds: seconds(scan.covered), baseline_seconds: seconds(Math.max(0, baseline)), min_baseline_seconds: seconds(minBase),
+      observed_seconds: seconds(scan.covered), bucket_seconds: seconds(1), baseline_seconds: seconds(Math.max(0, baseline)), min_baseline_seconds: seconds(minBase),
     };
     return [];
   }
@@ -395,8 +395,8 @@ function compareRank(a, b) {
 
 function classLabel(sig) {
   if (sig.new_since_baseline) return 'new since the baseline run';
-  if (sig.class === 'unclassified') return 'no usable time range';
-  if (sig.class === 'anomaly') return `anomaly (${sig.reasons.join(', ')})`;
+  if (sig.class === 'unclassified') return sig.first_seen_ms == null ? 'no timestamp' : 'log time range too short to classify';
+  if (sig.class === 'anomaly') return `anomaly (${sig.reasons.map((r) => (r === 'new' ? 'first seen late in the log' : r)).join(', ')})`;
   return sig.class === 'baseline' ? 'baseline noise' : 'intermittent';
 }
 

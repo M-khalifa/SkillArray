@@ -83,7 +83,7 @@ test('no timestamps: no class by time, order is severity then rarity then count'
   const d = await digestOfText('ERROR a b c\nERROR a b c\nFATAL z\nWARN w\n');
   assert.deepEqual(d.signatures.map((s) => s.level), ['FATAL', 'ERROR', 'WARN']);
   assert.equal(d.signatures[1].class, 'unclassified');
-  assert.match(d.signatures[1].rank_reason, /no usable time range/);
+  assert.match(d.signatures[1].rank_reason, /no timestamp/);
 });
 
 test('digest shape: schema is logtop-digest/2', async () => {

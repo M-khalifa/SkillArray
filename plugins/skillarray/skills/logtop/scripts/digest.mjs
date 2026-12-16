@@ -394,6 +394,8 @@ function leadLevel(text, timed) {
   return kv ? { level: LEVEL_OF_WORD[kv[1].toUpperCase()], index: -1, length: 0, lead: true } : null;
 }
 const LEVEL_START_RE = /^\s*\[?(?:FATAL|CRITICAL|SEVERE|ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|NOTICE)\]?[:\s]/;
+// Python logging without a time (`%(levelname)s - %(message)s`).
+const DASH_LEVEL_RE = /^(?:CRITICAL|FATAL|ERROR|WARNING|WARN|INFO|DEBUG|NOTICE|TRACE) - /;
 // An untimed line is a record start only when a level word opens it (after optional brackets).
 const UNTIMED_LEVEL_RE = /^\s*[[(<]?\s*(?:FATAL|CRITICAL|CRIT|SEVERE|ERROR|WARN(?:ING)?|EMERG|ALERT)\s*[\])>]?(?::|\s|$)|^\s*\[(?:fatal|crit|critical|error|warn|warning|emerg|alert|err|eror|wrn|ftl|crt)\]/i;
 const EXC_START_RE = /^(?:Exception in thread "[^"]*" )?(?:[\w$]+\.)*(?:[A-Z][\w$]*)?(?:Error|Exception|ExceptionGroup)(?:: |:$|$)/;
@@ -1084,9 +1086,10 @@ async function scanFile(state, file, year, size) {
       const groupHead = !lv && GROUP_HEADER_RE.test(line);
       const afterNon = afterNonError && !ts && !lv && (header || bareExc || groupHead);
       afterNonError = false;
+      const dashLevel = !ts && !lv && !header && !bareExc && !groupHead && DASH_LEVEL_RE.test(line);
       if (lv || header || bareExc || groupHead) fileStat.cov.record_start += 1;
-      else if (ts) fileStat.cov.timed_other += 1;
-      if (ts || lv || header || bareExc || groupHead) fileStat.parsed_lines += 1;
+      else if (ts || dashLevel) fileStat.cov.timed_other += 1;
+      if (ts || lv || header || bareExc || groupHead || dashLevel) fileStat.parsed_lines += 1;
       else {
         fileStat.unparsed_lines += 1;
         if (ERROR_TOKEN_RE.test(line.length > MAX_RAW_LINE_CHARS ? line.slice(0, MAX_RAW_LINE_CHARS) : line)) fileStat.error_token_lines += 1;
@@ -1110,6 +1113,9 @@ async function scanFile(state, file, year, size) {
           if (levelColumn(r, 0)?.level !== null && ERROR_TOKEN_RE.test(r.length > MAX_RAW_LINE_CHARS ? r.slice(0, MAX_RAW_LINE_CHARS) : r)) fileStat.error_token_lines += 1;
         }
         cur = newRecord(null, tsMs, '', true, rawLine, file, host);
+        cur.ignore = true;
+      } else if (dashLevel) {
+        cur = newRecord(null, null, '', true, rawLine, file, null);
         cur.ignore = true;
       }
     }
@@ -1557,7 +1563,7 @@ function describeWarning(w) {
     case 'error-token-unclassified': return `${w.log}: ${w.count} lines with an error word were not read as records (no error level found); check the log format`;
     case 'read-error': return `${w.log}: read error (${w.code})`;
     case 'syslog-year-inferred': return `${w.log}: syslog lines have no year; used ${(w.years ?? [w.year]).join(', ')} from ${w.source}`;
-    case 'insufficient-baseline': return `${w.candidate_windows} burst candidate(s) not reported: ${w.baseline_seconds} s of observed quiet time, ${w.min_baseline_seconds} s needed (observed ${w.observed_seconds} s of a ${w.range_seconds} s range)`;
+    case 'insufficient-baseline': return `${w.candidate_windows} burst candidate(s) not reported: ${w.baseline_seconds} s of observed quiet time, ${w.min_baseline_seconds} s needed (${w.observed_seconds} s observed, counted in whole ${w.bucket_seconds} s buckets, over a ${w.range_seconds} s log range)`;
     case 'periodic-activity': return `${w.schedule ? `schedule ${w.schedule}: ` : ''}${w.windows} equally spaced error windows (about every ${w.period_seconds} s) look like a schedule; its usual runs are not listed as bursts`;
     case 'long-error-period': return `${w.windows} burst candidate(s) not reported: they cover ${w.window_seconds} s of ${w.observed_seconds} s observed, too long to stand out from the rest of the log`;
     case 'range-sparse': return `time range is ${w.range_seconds} s but lines cover only ${w.covered_seconds} s`;
@@ -1606,7 +1612,8 @@ function renderMarkdown(d) {
   }
   const viewLine = (id) => {
     const s = d.signatures.find((x) => x.id === id);
-    return `- ${s.id} [${s.level}] ${s.message} (${s.hosts_hit} hosts, ${s.count} records)`;
+    const hostText = d.hosts && d.hosts.known === 0 ? 'no host data' : `${s.hosts_hit} host${s.hosts_hit === 1 ? '' : 's'} hit`;
+    return `- ${s.id} [${s.level}] ${s.message} (${hostText}, ${s.count} record${s.count === 1 ? '' : 's'})`;
   };
   if (d.views && d.views.widest_impact.length) out.push('## Widest impact', '', ...d.views.widest_impact.slice(0, 5).map(viewLine), '');
   if (d.views && d.views.new_since_baseline && d.views.new_since_baseline.length) out.push('## New since baseline', '', ...d.views.new_since_baseline.slice(0, 5).map(viewLine), '');

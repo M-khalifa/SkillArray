@@ -54,13 +54,13 @@ The schema is `logtop-digest/2`: samples, frames, file names, id lists and commi
   `unknown_zone_records`, `parsed_lines`, `unparsed_lines`, `parsed_share`, `parsed_share_ok`, `error_token_lines`
   (unparsed lines with an error word), and `coverage`: every line is in exactly one of `blank_lines`,
   `record_start_lines`, `continuation_lines`, `structured_lines` (JSON, key=value, access, RFC 5424), `other_timed_lines`
-  (a time but no error level), `secret_value_lines` and `unparsed_lines`; they add up to `lines`.
+  (a time but no error level, or an untimed `INFO - msg` style line), `secret_value_lines` and `unparsed_lines`; they add up to `lines`.
 - `warnings[]` (each names its log as `log: "L1"` where it is about one log): `line-truncated` (lines cut at 2000 chars;
   JSON lines at 32k), `unknown-zone` (count), `low-parsed-share`, `read-error` (`code`, an error code such as
   `Z_DATA_ERROR`), `time-budget`, `file-skipped`, `signatures-capped`, `hosts-capped`, `ids-capped`, `bucket-coarsened`,
   `id-list-large`, `invalid-date` (`count`: lines whose date does not exist or cannot be read, kept without a timestamp),
   `syslog-year-inferred` (`year`, all `years` used, `source`: `file-dates`, `mtime` or `clock`), `insufficient-baseline`
-  (candidates, `range_seconds`, `observed_seconds`, `baseline_seconds`, `min_baseline_seconds`), `periodic-activity`
+  (candidates, `range_seconds`, `observed_seconds`, `bucket_seconds`, `baseline_seconds`, `min_baseline_seconds`), `periodic-activity`
   (`schedule` `P1`/`P2`, `windows`, `period_seconds`; one warning per schedule), `long-error-period` (`windows`, `window_seconds`,
   `observed_seconds`), `range-sparse` (`range_seconds`, `covered_seconds`), `baseline-incomplete`, `error-token-unclassified`
   (`count`), `templates-without-words` (`records`, `of_records`: over half of 10+ records have a template with no list word),
@@ -95,7 +95,9 @@ Signatures are ordered by these keys, in this order:
 5. first seen, earlier first (no time last), then the signature text.
 
 `rank_reason` prints the key values, for example
-`severity ERROR; 3 hosts hit; anomaly (new, blast-radius); count 6; first seen ...`.
+`severity ERROR; 3 hosts hit; anomaly (first seen late in the log, blast-radius); count 6; first seen ...`
+(the `reasons[]` code for "first seen late in the log" is `new`; an `unclassified` signature reads `no timestamp` or
+`log time range too short to classify`).
 Class rules use per-minute buckets over the whole log range (all timestamped lines):
 `baseline` = seen across at least 60% of the range, in 3 of 4 quarters, 4+ times.
 Otherwise reasons are `new` (first seen after the first quarter), `spike` (peak bucket
@@ -112,7 +114,7 @@ Detected per line (no per-file setup): Python, Node and Java traces; ISO, `YYYY/
 RFC 1123 (`Sun, 01 Mar 2026 10:00:23 GMT`), klog (`E0301 10:00:15.123456`, year as for syslog lines), Ruby Logger
 (`E, [2026-03-01T10:00:19.123456 #1] ERROR -- app: msg`) and Windows Event Viewer CSV (`Error,3/1/2026 10:00:12 AM,Source,...`);
 level words in any letter case right after the timestamp (zap `\terror\t`), Serilog `[ERR]`/`[WRN]`/`[FTL]`, `level=`/`severity=` after a timestamp,
-and .NET console `fail:`/`crit:` at the start of a line (no time); RFC 5424 syslog (level from the
+and .NET console `fail:`/`crit:` at the start of a line (no time); Python logging lines with no time (`ERROR - msg`, `INFO - msg`); RFC 5424 syslog (level from the
 PRI value or a level word, host from the header); JSON lines (time, level, message, host
 and stack under the usual key names; numeric pino/bunyan levels; epoch seconds or ms (outside 1970 to 9999: no timestamp, counted in `invalid-date`);
 lines up to 32k characters; a longer or broken JSON line still gives its level, time and message when they appear in its first 4k characters); `key=value` lines with a `level=` word and `msg=`;
@@ -361,7 +363,8 @@ Limits:
   9999-12-31T23:59:59Z (from `--year` above 9999 or a zone offset such as `9999-12-31T23:59:59-14:00`) is kept the
   same way. Logs longer than a year are not handled.
 - A bare exception line with no blank line before it joins the previous record.
-- A stack trace or exception line directly under a timed line that is not an error (INFO, DEBUG, no level) is still an
+- A stack trace or exception line directly under a timed line that is not an error (INFO, DEBUG, no level), or under an
+  untimed `INFO - msg` style line, is still an
   error record (ERROR, no timestamp) and its signature has `after_non_error: true`: it may be a trace the app logged at
   INFO, so check the line above it. Frame, "Caused by" and "..." lines right under such a line, with no exception line
   before them, belong to that line and are not counted as unparsed.
