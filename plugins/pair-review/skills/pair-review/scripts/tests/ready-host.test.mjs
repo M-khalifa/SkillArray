@@ -750,7 +750,10 @@ test('--probe-dispatch --yes-paid runs one probe on the cheapest model and recor
   assert.equal(probe.cost.costUsd, 0.004);
   const cost = JSON.parse(await fs.readFile(path.join(h.run, 'probe', 'cost.json'), 'utf8'));
   assert.equal(cost.modelResolved, 'claude-probe-model');
-  const calls = await h.calls();
+  // The dispatcher also reads `claude --version` once for its record.
+  const all = await h.calls();
+  assert.deepEqual(all.filter((c) => /^--version\b/.test(c)), ['--version']);
+  const calls = all.filter((c) => !/^--version\b/.test(c));
   assert.equal(calls.length, 2);
   assert.match(calls[1], /^-p --output-format stream-json --verbose --model haiku /);
   assert.match(calls[1], /--restricted/);
