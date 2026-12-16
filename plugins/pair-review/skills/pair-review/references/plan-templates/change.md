@@ -11,7 +11,10 @@ Plan kind: change
 <owner, the person who runs it, the decision owner for abort>
 
 ## Requirements
-<each requirement id, and the step that meets it>
+<!-- One row per requirement: Id R1, R2, ...; Source is design-file:line or :start-end. The Serves column of Steps names the ids each step meets (blueprint-trace.mjs checks it). -->
+| Id | Requirement | Source |
+|---|---|---|
+| <R1> | <requirement> | <design file:lines> |
 
 ## Assumptions
 <assumption, and how it was checked>
@@ -41,12 +44,12 @@ Plan kind: change
 <the authority named in the basis, and the rule that says it is enough>
 
 ## Steps
-Columns: Id; Step; Reason; Check; Expected result; Recovery strategy (Reverse, Restore, Reconcile, Fail forward or Irreversible); Depends on; Target. The order of the rows is the order of execution.
+Columns: Id; Step; Reason; Check; Expected result; Recovery strategy (Reverse, Restore, Reconcile, Fail forward or Irreversible); Depends on; Target; Serves (the requirement ids the step meets). The order of the rows is the order of execution.
 
-| Id | Step | Reason | Check | Expected result | Recovery strategy | Depends on | Target |
-|---|---|---|---|---|---|---|---|
-| 1 | <step> | <reason> | <command> | <expected result> | Reverse | none | <target> |
-| 2 | <step> | <reason> | <command> | <expected result> | Reverse | 1 | <target> |
+| Id | Step | Reason | Check | Expected result | Recovery strategy | Depends on | Target | Serves |
+|---|---|---|---|---|---|---|---|---|
+| 1 | <step> | <reason> | <command> | <expected result> | Reverse | none | <target> | <R-ids> |
+| 2 | <step> | <reason> | <command> | <expected result> | Reverse | 1 | <target> | <R-ids> |
 
 ## Timing
 Times are HH:MM (a time earlier than the window start means the next day) or YYYY-MM-DD HH:MM. Durations are minutes. Write "none" where a value does not apply.

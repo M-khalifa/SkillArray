@@ -1,0 +1,37 @@
+# Blueprint: plan writer (engine reference)
+
+`/blueprint` turns an approved design into a plan that `/preflight` can review. It writes the plan and checks its structure. It never reviews, grades or approves the plan, never accepts a risk, and never writes the Preflight packet, `basis/`, evidence or the plan record. The skill is `skills/blueprint/` of the `skillarray` plugin; the scripts live here, beside `plan-check.mjs` and `preflight.mjs`.
+
+## Scripts
+
+| Script | Does | Model call |
+|---|---|---|
+| `scripts/blueprint-trace.mjs <plan.md> [--design f] [--previous old.md [--reasons questions.md]] [--json f] [--text f]` | Traces the plan's Requirements table to the `Serves` column of its Steps table, both ways. Checks source spans against the design. Revision: ids stay stable | none |
+| `scripts/blueprint.mjs handoff ...` | Runs the trace and `plan-check.mjs`, writes the run folder, prints the `preflight.mjs prepare` (or `recheck`) command with the writer flags | none |
+| `scripts/blueprint.mjs findings --from-run <run> --out <file>` | Lists the earlier Preflight findings as a disposition list, every disposition open | none |
+| `scripts/blueprint.mjs check-dispositions --file <f> --plan <plan.md>` | Checks the list: fixed, disputed or needs-owner, each with a reason; "fixed" names a real step | none |
+| `scripts/plan-check.mjs`, `references/plan-templates/` | Unchanged apart from the `Serves` column and the Requirements table in the templates | none |
+
+All exit 0 clean, 1 with errors, 2 on usage errors. The trace proves structure only: it cannot see a requirement the list left out.
+
+## Plan format
+
+- `Plan kind: implementation | change | recovery` and the sections of the matching template.
+- `## Requirements`: one table, columns `Id | Requirement | Source`. Ids are `R1`, `R2`, ... Source ends in `:line` or `:start-end` of the design file.
+- `## Steps`: the template's table plus a `Serves` column: the requirement ids the step meets (`R1, R3`). A step with no requirement, or a requirement with no step, is an error.
+- Open design-review findings become a step or an `Open risks` line with an owner and a reason; none is dropped.
+
+## Run folder (`blueprint-run/`, outside the inputs folder)
+
+`requirements.json`, `coverage-claim.md`, `trace.json`, `plan-check.json`, `plan-check.txt`, `handoff.txt`, and the model's own `questions.md` (open items as `- [ ]`; reasons for a removed or changed requirement as `R3: <reason>`). `handoff` refuses an output folder inside the inputs folder. Staging copies only `plan/ basis/ ticket/ requirements/ evidence/`, so a coverage claim kept outside never reaches a seat or the auditor.
+
+## Writer record
+
+Blueprint does not write the plan record. `handoff` prints `--writer ai --writer-model <id>` (or `--writer mixed` with `--human-edited`) for `preflight.mjs prepare`/`recheck`. The model id is typed by the caller and self-reported; Preflight then requires seat A, seat B and the auditor to differ from it.
+
+## Revise
+
+1. `blueprint.mjs findings --from-run <earlier run> --out dispositions.json`.
+2. Edit the plan; keep ids stable (a removed or changed requirement needs `R<n>: <reason>` in `questions.md`).
+3. Fill every disposition: `fixed` (with the step), `disputed` or `needs-owner`, each with a reason. `accepted`, `approved`, `waived` are refused: Blueprint never accepts a risk.
+4. `blueprint.mjs check-dispositions`, then `handoff --previous <earlier plan> --recheck-from <earlier run>`. The re-review is `preflight.mjs recheck`: a new blind review.
