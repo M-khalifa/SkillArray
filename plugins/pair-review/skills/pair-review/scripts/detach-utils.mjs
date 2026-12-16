@@ -223,7 +223,10 @@ export function dispatchOutcome(record) {
   const d = record?.dispatch;
   if (record?.status === 'timed-out') return 'unknown';
   const receipt = Boolean(record?.sessionId || record?.threadId || d?.state === 'receipt');
-  if (!d && record && (record.childPid != null || record.costUsd != null || record.usage?.source === 'provider')) return 'unknown';
+  if (record && (record.costUsd != null || record.usage?.source === 'provider')) return 'unknown';
+  if (!d && record && record.childPid != null) return 'unknown';
+  // A record from a worker that predates dispatchProtocol 2 and holds only its own pid: its CLI may have started before it died.
+  if (!d && record?.workerPid != null && record.dispatchProtocol !== 2) return 'unknown';
   if (!receipt && (!d || d.state === 'not-spawned')) return 'never-sent';
   if (!receipt && record?.status === 'error' && d?.state === 'spawned' && preExecutionRejection(record.error)) return 'rejected';
   return 'unknown';

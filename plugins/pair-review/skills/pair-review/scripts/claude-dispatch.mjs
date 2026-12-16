@@ -11,6 +11,7 @@ import { hashWriteInventory, diffInventories, DEPENDENCIES_NOTE } from './snapsh
 import { setupIsolatedWorktree } from './worktree-utils.mjs';
 import { createDetachHandlers, retryDeadline, processStartToken } from './detach-utils.mjs';
 import { RunDescriptorError, readRunDescriptor } from './run-descriptor.mjs';
+import { GateError, gateHandLaunch } from './dispatch-gate.mjs';
 import { snapshotMatches } from './ready.mjs';
 import { spawnCli, killTree as killTreeShared, completedRunRefusal, preserveEarlierResult, writeFinalMessage, answerGraceMs, atomicWriteJson, readCliVersion } from './spawn-utils.mjs';
 import { runCli, installSignalForwarding as installSignalForwardingShared } from './cli-run.mjs';
@@ -40,7 +41,7 @@ Usage:
        [--effort <level>] [--session <id>] [--out-dir <seat output directory>]
        [--source-dir <read directory>] [--worktree <path>] [--no-isolate] [--web]
        [--timeout <seconds>] [--env-mode filtered|inherit] [--env-passthrough NAME,NAME]
-       [--evidence-only] [--no-shell] [--use-api-key] [--final-message-out <path>] [--replace-completed] [--run-dir <review run directory>] [--detach]
+       [--evidence-only] [--no-shell] [--use-api-key] [--final-message-out <path>] [--replace-completed] [--run-dir <review run directory> [--redispatch]] [--detach]
   node claude-dispatch.mjs --wait <result.json> [--max-wait <seconds>]
   node claude-dispatch.mjs --wait-retry <result.json> [--max-wait <seconds>]
 
@@ -54,7 +55,9 @@ Keep worktreePath and pass --worktree on Phase 2 to reuse it; drift refuses reus
 Worktrees and their .snapshot-complete markers remain for resume and manual cleanup
 with git -C <target> worktree remove --force <worktree>, then remove the marker.
 --run-dir names a review run: the target must still match the Phase 1 fingerprint in its run.json, or the
-dispatch is refused before any worktree is built (use it for the auditor and every verifier).
+dispatch is refused before any worktree is built (use it for the auditor and every verifier). It also needs the run's
+auth.json (written by review-run phase1 --start) and records the launch in attempts.jsonl; a verifier whose earlier attempt has an
+unknown outcome is launched again only with --redispatch (a possible duplicate charge).
 Submodules require --no-isolate. Non-git targets run in the target directory.
 File-tool writes are scoped to the output directory; shell writes are prompt-only.
 --evidence-only (a Preflight seat) removes the Bash tool and the web tools; Read, Grep, Glob, Edit and Write stay.
@@ -154,6 +157,7 @@ function parseArgs(argv) {
       case '--replace-completed': args.replaceCompleted = true; break;
       case '--final-message-out': args.finalMessageOut = takeValue(); break;
       case '--run-dir': args.runDir = takeValue(); break;
+      case '--redispatch': args.redispatch = true; break;
       default: throw new RelayError(`unrecognized argument: ${tok}`);
     }
   }
@@ -266,7 +270,7 @@ function runningRecord(args, { startedAt, worker = null, sessionId = null, model
     host: null, transport: 'cli', webAccess: args.web, usageSemantics: 'per-call',
     usage: buildUsageField(null), costUsd: null, permissionDenials: null,
     status: 'running', startedAt, finishedAt: null, durationMs: null, timeoutS: args.timeout,
-    envMode: args.envMode, ...(worker ?? {}),
+    envMode: args.envMode, dispatchProtocol: 2, ...(worker ?? {}),
   };
 }
 
@@ -305,6 +309,22 @@ async function dispatch(argv, { worker = null } = {}) {
     process.stderr.write('Run with --help for every option.\n');
     log(error.message);
     process.exit(2);
+  }
+  if (args.runDir && !worker) {
+    try {
+      const gate = await gateHandLaunch({ runDir: args.runDir, brief: args.brief, model: args.model, redispatch: args.redispatch === true });
+      if (gate.attached) {
+        log(`attached to the launch recorded at ${gate.since} (${gate.key}); not launched again, add --redispatch to open a new attempt`);
+        process.exit(0);
+      }
+    } catch (error) {
+      // An unreadable run.json is reported by the dispatch itself, as before.
+      if (!(error instanceof RunDescriptorError)) {
+        if (!(error instanceof GateError)) throw error;
+        log(`${error.message}${error.next ? `; next: ${error.next}` : ''}`);
+        process.exit(2);
+      }
+    }
   }
   if (args.detach && !worker) return runDetach(args, argv);
   const briefDir = path.dirname(path.resolve(args.brief));

@@ -1054,6 +1054,9 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
   if (Array.isArray(m.unknown_outcomes) && m.unknown_outcomes.length > 0) {
     caveats.push(`UNKNOWN_OUTCOME: ${m.unknown_outcomes.map((u) => `${u?.actor} (${String(u?.file).slice(0, 80)})`).join(', ')} ended without a completed result and its CLI may still have run and been charged, so the cost may be higher than shown.`);
   }
+  if (Array.isArray(m.late_results) && m.late_results.length > 0) {
+    caveats.push(`LATE_RESULT: ${m.late_results.map((l) => `${l?.actor} (${String(l?.file).slice(0, 80)})`).join(', ')} arrived after a newer attempt began; it is kept, not merged, and its cost is not counted again.`);
+  }
   for (const seat of Array.isArray(m.blocked_no_findings) ? m.blocked_no_findings : []) {
     caveats.push(`Seat ${seat} wrote "No findings" but says it was blocked, so its pass is not a clean result and this is not a two-seat review.`);
   }

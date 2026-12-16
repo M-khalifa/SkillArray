@@ -29,6 +29,8 @@ import {
   readCliVersion,
 } from './spawn-utils.mjs';
 import { runCli, installSignalForwarding as installSignalForwardingShared } from './cli-run.mjs';
+import { GateError, gateHandLaunch } from './dispatch-gate.mjs';
+import { RunDescriptorError } from './run-descriptor.mjs';
 
 const DEFAULT_TIMEOUT_S = 3600;
 
@@ -168,6 +170,10 @@ Optional:
   --replace-completed    Run even though the --final-message-out file already exists. Without
                          it the dispatcher refuses (exit 2) before starting, so a duplicate
                          call never replaces a seat's finished answer.
+  --run-dir <dir>        A launch made by hand for a review run (a verifier): needs the run's
+                         auth.json, is recorded in attempts.jsonl before it starts, and an earlier
+                         attempt of the same actor with an unknown outcome is launched again only
+                         with --redispatch (a possible duplicate charge).
   --keep-user-extensions Start the seat with the user's Codex sub-agents, plugins, apps,
                          skills catalog and MCP servers (outside the read-only sandbox). By default every call (fresh and resumed) passes
                          -c agents.enabled=false, features.multi_agent=false,
@@ -368,6 +374,12 @@ function parseArgs(argv) {
         break;
       case '--replace-completed':
         args.replaceCompleted = true;
+        break;
+      case '--run-dir':
+        args.runDir = takeValue();
+        break;
+      case '--redispatch':
+        args.redispatch = true;
         break;
       case '--isolate':
         throw new RelayError(
@@ -804,7 +816,7 @@ function runningRecord(args, { startedAt, threadId = null, worker = null, child 
     host: null, transport: 'cli', readOnly: codexReadOnly(args),
     status: 'running',
     startedAt, finishedAt: null, durationMs: null, timeoutS: args.timeout,
-    usage: buildUsageField(null), envMode: args.envMode,
+    usage: buildUsageField(null), envMode: args.envMode, dispatchProtocol: 2,
     ...(worker ?? {}),
     ...(child ?? {}),
     ...(dispatch ? { dispatch } : {}),
@@ -848,6 +860,19 @@ async function dispatch(argv, { worker = null } = {}) {
       process.exit(2);
     }
     throw err;
+  }
+  if (args.runDir && !worker) {
+    try {
+      const gate = await gateHandLaunch({ runDir: args.runDir, brief: args.brief, model: args.model, redispatch: args.redispatch === true });
+      if (gate.attached) {
+        log(`attached to the launch recorded at ${gate.since} (${gate.key}); not launched again, add --redispatch to open a new attempt`);
+        process.exit(0);
+      }
+    } catch (err) {
+      if (!(err instanceof GateError) && !(err instanceof RunDescriptorError)) throw err;
+      log(`${err.message}${err.next ? `; next: ${err.next}` : ''}`);
+      process.exit(2);
+    }
   }
   if (args.detach && !worker) {
     try {

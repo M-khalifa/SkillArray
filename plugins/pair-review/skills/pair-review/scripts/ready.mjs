@@ -43,6 +43,7 @@ import { projectsDir } from './native-agent.mjs';
 import { approvedRulesFile, readApprovedRules } from './review-config.mjs';
 import { unresolvedModels } from './model-identity.mjs';
 import { findCopies, duplicateCopyProblem } from './copy-detect.mjs';
+import { currentOwner } from './dispatch-gate.mjs';
 import { compareVersions, comparablePath, realPath, expandPathVars, expandWorkingFolderForms, probeFoldsCase, setFoldsCase, decodeFileUrls, DIFF_PLAIN, entryKey, entryPath, entrySha256, GIT_C_LOCALE, gitNames, GIT_PLAIN, gitRepoFromProbe, isInsidePath, isMainModule, nameBytes } from './path-utils.mjs';
 
 class RelayError extends Error {}
@@ -109,7 +110,7 @@ Usage:
                  [--repo <path>]... [--fetch] [--watch-file <path>]...
                  [--source-snapshot <folder>=<repo>@<ref>]...
   node ready.mjs --host claude-code|codex --cd <path> --run-dir <dir> --seats <seats.json>
-                 [--matched-tools "<text>"] [--allow-trial] [--skip-codex-doctor] [--probe-claude-session] [--probe-reach] [--keep-target-copy] [--use-copy <skill folder>] [--probe-dispatch [--yes-paid]]
+                 [--matched-tools "<text>"] [--allow-trial] [--skip-codex-doctor] [--probe-claude-session] [--probe-reach] [--keep-target-copy] [--use-copy <skill folder>] [--skill cross-review|pair-review] [--probe-dispatch [--yes-paid]]
 
 --cd <path>          Target directory. Required.
 --exec "<command>"   Opt in to Tier 2: run this shell command against --cd. May
@@ -333,6 +334,7 @@ function parseArgs(argv) {
     probeReach: false,
     keepTargetCopy: false,
     useCopy: null,
+    skill: null,
     reviewRules: null,
     reviewRulesOnly: [],
   };
@@ -389,6 +391,10 @@ function parseArgs(argv) {
     else if (tok === '--probe-reach') args.probeReach = true;
     else if (tok === '--keep-target-copy') args.keepTargetCopy = true;
     else if (tok === '--use-copy') args.useCopy = takeValue();
+    else if (tok === '--skill') {
+      args.skill = takeValue();
+      if (args.skill !== 'cross-review' && args.skill !== 'pair-review') throw new RelayError(`--skill must be cross-review or pair-review, got "${args.skill}"`);
+    }
     else if (tok === '--review-rules') {
       args.reviewRules = takeValue();
       if (!['head', 'worktree'].includes(args.reviewRules)) throw new RelayError(`--review-rules must be head or worktree, got "${args.reviewRules}"`);
@@ -401,7 +407,7 @@ function parseArgs(argv) {
   }
   if (!args.cd) throw new RelayError('--cd <path> is required');
   if (args.host === null) {
-    const stray = ['runDir', 'seats', 'matchedTools', 'reviewRules'].filter((k) => args[k] !== null).concat(args.reviewRulesOnly.length > 0 ? ['reviewRulesOnly'] : [],args.probeDispatch ? ['probeDispatch'] : [], args.yesPaid ? ['yesPaid'] : [], args.allowTrial ? ['allowTrial'] : [], args.skipCodexDoctor ? ['skipCodexDoctor'] : [], args.probeClaudeSession ? ['probeClaudeSession'] : [], args.probeReach ? ['probeReach'] : [], args.keepTargetCopy ? ['keepTargetCopy'] : [], args.useCopy !== null ? ['useCopy'] : []);
+    const stray = ['runDir', 'seats', 'matchedTools', 'reviewRules'].filter((k) => args[k] !== null).concat(args.reviewRulesOnly.length > 0 ? ['reviewRulesOnly'] : [],args.probeDispatch ? ['probeDispatch'] : [], args.yesPaid ? ['yesPaid'] : [], args.allowTrial ? ['allowTrial'] : [], args.skipCodexDoctor ? ['skipCodexDoctor'] : [], args.probeClaudeSession ? ['probeClaudeSession'] : [], args.probeReach ? ['probeReach'] : [], args.keepTargetCopy ? ['keepTargetCopy'] : [], args.useCopy !== null ? ['useCopy'] : [], args.skill !== null ? ['skill'] : []);
     if (stray.length > 0) throw new RelayError('--run-dir, --seats, --matched-tools, --review-rules, --review-rules-only, --probe-dispatch, --probe-claude-session, --probe-reach, --keep-target-copy, --use-copy, --yes-paid, --allow-trial and --skip-codex-doctor are only accepted with --host');
   } else {
     if (args.execIn.length > 0 || args.exec.length > 0) throw new RelayError('--exec, --exec-file, --exec-in and --exec-in-file are not used with --host; run them in a separate ready check call without --host');
@@ -2192,8 +2198,9 @@ export async function readReviewRules(dirs, mode = 'head', warnings = []) {
 
 async function hostReady(args) {
   const host = resolveHost({ hostFlag: args.host, interactive: false });
-  const skill = path.basename(path.dirname(SCRIPTS_DIR));
-  if (skill !== 'cross-review' && skill !== 'pair-review') throw new RelayError(`this script's skill folder "${skill}" is not cross-review or pair-review`);
+  const folder = path.basename(path.dirname(SCRIPTS_DIR));
+  const skill = args.skill ?? folder;
+  if (skill !== 'cross-review' && skill !== 'pair-review') throw new RelayError(`this script's skill folder "${folder}" is not cross-review or pair-review: pass --skill cross-review or --skill pair-review`);
   const cdAbs = path.resolve(args.cd);
   const cdStat = await stat(cdAbs).catch((err) => { throw new RelayError(`--cd "${cdAbs}" does not exist or is not accessible: ${err.message}`); });
   if (!cdStat.isDirectory()) throw new RelayError(`--cd "${cdAbs}" is not a directory`);
@@ -2308,6 +2315,7 @@ async function hostReady(args) {
   if (seats.flags && Object.hasOwn(seats.flags, 'auditDepth')) throw new RelayError(`${args.seats}: flags.auditDepth is not a setting; every audit re-checks every claim. Write the seats file again with review-config seats, or delete the key; nothing was written`);
   const descriptor = {
     skill,
+    owner: currentOwner(skill, SCRIPTS_DIR),
     skillDir: path.dirname(SCRIPTS_DIR),
     targetDir: cdAbs,
     host,
@@ -2421,7 +2429,7 @@ async function hostReady(args) {
     // Loaded only here: ready check must still run, and refuse a skill copy, when build-report.mjs is missing.
     if (update.newer) process.stderr.write(`ready: NOTE: ${await import('./build-report.mjs').then((m) => m.updateNote(update), () => `a newer SkillArray (${update.published}) is published; this run used ${update.installed}`)}${String.fromCharCode(10)}`);
   }
-  const driftWarning = copyDriftWarning(await pluginCopyDrift(path.dirname(SCRIPTS_DIR)), update, path.basename(path.dirname(SCRIPTS_DIR)));
+  const driftWarning = copyDriftWarning(await pluginCopyDrift(path.dirname(SCRIPTS_DIR)), update, skill);
   if (driftWarning) process.stderr.write(`ready: WARNING: ${driftWarning}${String.fromCharCode(10)}`);
   if (!existsSync(path.join(runDir, 'task-packet.md'))) {
     process.stderr.write(`ready: WARNING: ${path.join(runDir, 'task-packet.md')} not found; run.json is written, so write the packet there before "review-run phase1 --start" (no need to rerun this command)${String.fromCharCode(10)}`);

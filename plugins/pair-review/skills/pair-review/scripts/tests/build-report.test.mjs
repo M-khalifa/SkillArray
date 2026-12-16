@@ -192,6 +192,8 @@ test('buildReport: a withdrawn HIGH is counted as withdrawn, not in the HIGH bar
   assert.ok(refused.caveats.some((c) => /^Seat A's findings file was refused by the format check again after its one rewrite \(no "## Checks performed" heading after the claims\), so this is not a two-seat review\.$/.test(c)), refused.caveats.join('\n'));
   const unknown = buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, unknown_outcomes: [{ actor: 'B', file: 'phase2/B/result.attempt-1.json', status: 'error', session_id: 's' }] }, packetText: '', seatTexts: {} });
   assert.ok(unknown.caveats.some((c) => /^UNKNOWN_OUTCOME: B \(phase2\/B\/result\.attempt-1\.json\) ended without a completed result and its CLI may still have run and been charged/.test(c)), unknown.caveats.join('\n'));
+  const late = buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, late_results: [{ actor: 'A', file: 'phase1/A/result.late-1.json', key: 'k' }] }, packetText: '', seatTexts: {} });
+  assert.ok(late.caveats.some((c) => /^LATE_RESULT: A \(phase1\/A\/result\.late-1\.json\) arrived after a newer attempt began; it is kept, not merged, and its cost is not counted again\.$/.test(c)), late.caveats.join('\n'));
   const open =buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, stop_incomplete: ['seat B (phase1)', 'auditor (audit)'] }, packetText: '', seatTexts: {} });
   assert.ok(open.caveats.some((c) => /^Its output stayed open after it stopped: seat B \(phase1\), auditor \(audit\)\. .*check the process list/.test(c)), open.caveats.join('\n'));
 });

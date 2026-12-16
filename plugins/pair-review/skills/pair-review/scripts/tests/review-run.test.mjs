@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 
 import { readRunDescriptor, writeRunDescriptor, rewriteRunDescriptor } from '../run-descriptor.mjs';
+import { writeAuthorization, readAttempts, currentOwner } from '../dispatch-gate.mjs';
 import { seatScratchName } from '../build-brief.mjs';
 import { parseArgs, run as runInProcess, clockLine, seatDepth, shallowSeatNote, execFailureCount, formatElapsed, quietFor, seatStatusLines, otherPendingSeats, warnExtraRepos, failureDetail, tail, print, endedBadlyNow, widerRunsRoot } from '../review-run.mjs';
 import { computeSnapshotHash, readReviewRules, runFolderInRepo } from '../ready.mjs';
@@ -138,7 +139,7 @@ function inProcessRunner(hook) {
   };
 }
 
-async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = {}, seatB = {}, auditor = {}, flags = {}, verifiers = [], fingerprint = null, git = false, probed = false, phase1Done = true } = {}) {
+async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = {}, seatB = {}, auditor = {}, flags = {}, verifiers = [], fingerprint = null, git = false, probed = false, phase1Done = true, authorize = true, owner = null, limits = {} } = {}) {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'review run '));
   t.after(() => fs.rm(base, { recursive: true, force: true }));
   const hook = path.join(base, 'hook');
@@ -163,17 +164,28 @@ async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = 
     seatA: actor(run, 'A', seatA),
     seatB: actor(run, 'B', { provider: 'openai', runtime: 'codex', model: 'gpt-5.5', ...seatB }),
     auditor: actor(run, 'auditor', { outputDir: `${run}-audit-input`, ...auditor }),
-    verifiers,
+    verifiers, ...(owner ? { owner } : {}),
   };
   // probed: ready check's session probe passed, which turns a Claude CLI seat's probe row into a trial.
   desc.support = evaluateSupport(desc).map(({ role, runtime, transport, status }) => ({ role, runtime, transport, ...(probed && status === 'probe' ? { status: 'trial', probe: { ok: true } } : { status }) }));
   await writeRunDescriptor(run, desc);
+  // phase1 --start records the authorization; a hand-built run that skips it gets, before its first command, the record that start would have written.
+  const authorizeNow = async () => {
+    if (!authorize || await fs.stat(path.join(run, 'auth.json')).then(() => true, () => false)) return;
+    const current = await readRunDescriptor(run).catch(() => null);
+    if (current !== null) await writeAuthorization({ ...current, runDir: run }, limits);
+  };
+  const reauth = async () => {
+    await fs.rm(path.join(run, 'auth.json'), { force: true });
+    await authorizeNow();
+  };
   const ctl = (values) => fs.writeFile(path.join(hook, 'control.json'), JSON.stringify(values));
   const state = { runAs: skill };
-  const execute = (args) => {
+  const execute = async (args) => {
+    await authorizeNow();
     let out = '';
     let err = '';
-    const io = { stdout: { write: (chunk) => { out += chunk; } }, stderr: { write: (chunk) => { err += chunk; } }, steps: inProcessRunner(hook), skill: state.runAs };
+    const io = { stdout: { write: (chunk) => { out += chunk; } }, stderr: { write: (chunk) => { err += chunk; } }, steps: inProcessRunner(hook), skill: state.runAs, ...(state.engineDir ? { engineDir: state.engineDir } : {}) };
     return runInProcess(args, io).then((code) => ({ code, out, err }));
   };
   const rr = async (...args) => {
@@ -185,7 +197,7 @@ async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = 
   };
   const calls = async () => (await fs.readFile(path.join(hook, 'calls.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   const flag = (call, name) => call.argv[call.argv.indexOf(name) + 1];
-  return { base, run, target, hook, desc, ctl, rr, calls, flag, state };
+  return { base, run, target, hook, desc, ctl, rr, calls, flag, state, authorize: authorizeNow, reauth };
 }
 
 const names = (calls) => calls.map((c) => `${c.script.replace('.mjs', '')}:${c.script.endsWith('dispatch.mjs') && c.argv.includes('--detach') ? 'start' : c.argv[0]}`);
@@ -1343,7 +1355,7 @@ test('audit --prepare before Phase 1 finished names Phase 1 and leaves no mappin
   assert.match(r.out, /audit-prep/);
   assert.match(r.out, /Phase 1 has not finished[\s\S]*phase1 --run-dir .* --wait/);
   assert.equal((await s.calls()).length, 0, 'no step ran');
-  assert.deepEqual((await fs.readdir(s.run)).sort(), ['run.json', 'task-packet.md']);
+  assert.deepEqual((await fs.readdir(s.run)).sort(), ['auth.json', 'run.json', 'task-packet.md']);
   await assert.rejects(fs.access(`${s.run}-audit-input`));
 });
 
@@ -1395,6 +1407,7 @@ test('F4: the target fingerprint is checked again before translate', async (t) =
   s.desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
   await fs.rm(path.join(s.run, 'run.json'));
   await writeRunDescriptor(s.run, s.desc);
+  await s.reauth();
   assert.equal((await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor')).code, 0, 'the first finish builds the brief and waits for the native auditor');
   await fs.writeFile(path.join(s.target, 'file.txt'), 'changed while the auditor ran\n');
   await fs.writeFile(auditOut(s), '{"native":true}\n');
@@ -1438,6 +1451,7 @@ test('audit --finish names the files that drifted after Phase 1, and --accept-dr
   s.desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
   await fs.rm(path.join(s.run, 'run.json'));
   await writeRunDescriptor(s.run, s.desc);
+  await s.reauth();
   await fs.writeFile(path.join(s.run, 'fingerprint-files.json'), JSON.stringify(await fingerprintFiles(s.target)));
   assert.equal((await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor')).code, 0);
   await fs.writeFile(path.join(s.target, 'file.txt'), 'changed by another session\n');
@@ -1462,6 +1476,7 @@ test('audit --finish --accept-drift with a CLI auditor prints the drift warning 
   s.desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
   await fs.rm(path.join(s.run, 'run.json'));
   await writeRunDescriptor(s.run, s.desc);
+  await s.reauth();
   await fs.writeFile(path.join(s.run, 'fingerprint-files.json'), JSON.stringify(await fingerprintFiles(s.target)));
   await fs.writeFile(path.join(s.target, 'file.txt'), 'changed by another session\n');
   const r = await s.rr('audit', '--run-dir', s.run, '--finish', '--accept-drift');
@@ -1686,7 +1701,7 @@ test('R2-F1: a CLI seat whose result.json says running but whose worker is gone 
   const s = await setup(t);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   // Started a few seconds earlier: a Windows file time can read a few ms behind Date.now() under load.
-  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid(), startedAt: new Date(Date.now() - 5000).toISOString() }));
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: new Date(Date.now() - 5000).toISOString() }));
   // The worker wrote the seat's file and died before its final record: probably a finished answer, so the step stops
   // without a paid dispatch; moved aside, the seat is dispatched again.
   const leftover = path.join(s.run, 'phase1', 'seat-A', 'A-findings.md');
@@ -1735,7 +1750,7 @@ test('R2-F1: a running record whose pid is alive and matches its recorded start 
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   const file = path.join(s.run, 'phase1', 'A', 'result.json');
   const child = liveChild(t);
-  const running = (workerStartedAt) => fs.writeFile(file, JSON.stringify({ status: 'running', workerPid: child.pid, workerStartedAt, startedAt: workerStartedAt }));
+  const running = (workerStartedAt) => fs.writeFile(file, JSON.stringify({ status: 'running', dispatchProtocol: 2, workerPid: child.pid, workerStartedAt, startedAt: workerStartedAt }));
   await running(new Date().toISOString());
   let before = (await s.calls()).length;
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
@@ -1750,7 +1765,7 @@ test('R2-F1: a running record whose pid is alive and matches its recorded start 
 });
 
 test('R2-F2: audit --finish dispatches a CLI auditor again when its result.json says running but its worker is gone', async (t) => {
-  const s = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: new Date().toISOString() }, { output: false });
+  const s = await auditorWithBrief(t, { status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: new Date().toISOString() }, { output: false });
   const r = await s.rr('audit', '--run-dir', s.run, '--finish');
   assert.equal(r.code, 0, r.out + r.err);
   assert.equal((await dispatches(s)).length, 1, 'the auditor is dispatched once more');
@@ -3461,7 +3476,7 @@ test('seatStatusLines: a running record whose worker pid is gone shows the seat 
   const dead = deadPid();
   for (const role of ['A', 'B']) await fs.mkdir(path.join(s.run, 'phase1', role), { recursive: true });
   // The record shape a field run left: an empty start token, a long-gone worker.
-  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', startedAt: started, workerPid: dead, workerStartedAt: started, workerStartToken: '' }));
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', dispatchProtocol: 2, startedAt: started, workerPid: dead, workerStartedAt: started, workerStartToken: '' }));
   await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'running', startedAt: started, workerPid: child.pid, workerStartedAt: started, workerStartToken: '' }));
   const lines = await seatStatusLines(desc, 'phase1', {}, Date.parse(started) + 60000);
   assert.equal(lines[0], `seat A: claude stopped: its worker (pid ${dead}) is gone without a final result; phase1 --wait dispatches it again`);
@@ -4744,6 +4759,7 @@ test('switch-seat refuses when the target changed since the Phase 1 snapshot', a
   const desc = await runJson(s);
   desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
   await fs.writeFile(path.join(s.run, 'run.json'), JSON.stringify(desc));
+  await s.reauth();
   await fs.writeFile(path.join(s.target, 'drift.txt'), 'x\n');
   const r = await switchB(s, '--model', 'gpt-6.2-sol');
   assert.equal(r.code, 1, r.out);
@@ -5044,7 +5060,7 @@ test('seatStatusLines: a worker-gone record says --wait dispatches again with no
     [{ childPid: process.pid, dispatch: { state: 'not-spawned', at: new Date().toISOString() } }, /; phase1 --wait stops it and dispatches the seat again$/, /; phase1 --wait stops it and stops the seat \(its second failure; --redispatch starts it again\)$/],
   ]) {
     await fs.rm(path.join(s.run, 'phase1', 'A', 'result.attempt-1.json'), { force: true });
-    await fs.writeFile(record, JSON.stringify({ status: 'running', workerPid: deadPid(), startedAt: new Date().toISOString(), ...child }));
+    await fs.writeFile(record, JSON.stringify({ status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: new Date().toISOString(), ...child }));
     assert.match((await seatStatusLines(desc, 'phase1'))[0], again);
     await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.attempt-1.json'), JSON.stringify({ status: 'error' }));
     assert.match((await seatStatusLines(desc, 'phase1'))[0], stops);
@@ -5553,7 +5569,7 @@ test('switch-seat refuses when the replaced seat\'s CLI process could not be sto
 test('hardening F1: a file-channel seat whose worker died running with its private file written stops the wait, not a dispatch', async (t) => {
   const s = await setup(t);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
-  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid(), startedAt: new Date(Date.now() - 60000).toISOString() }));
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: new Date(Date.now() - 60000).toISOString() }));
   const priv = path.join(s.run, 'phase1', 'seat-A', 'A-findings.md');
   await fs.writeFile(priv, 'left by the stopped worker\n');
   await fs.rm(path.join(s.run, 'phase1', 'A-findings.md'), { force: true });
@@ -5748,7 +5764,7 @@ async function waitForSeat(s, ...extra) {
 }
 
 test('D7 crash windows: a worker killed before the intent write is dispatched again; after it the outcome is unknown and only --redispatch starts the seat', async (t) => {
-  const running = { status: 'running', workerPid: deadPid() };
+  const running = { status: 'running', dispatchProtocol: 2, workerPid: deadPid() };
   const windows = [
     ['before the intent write', running, true],
     ['after the intent, before the spawn', { ...running, dispatch: { state: 'intent', at: dispatchedAt() } }, false],
@@ -5854,7 +5870,7 @@ test('D7: a CLI auditor with an unknown outcome is not dispatched again without 
   assert.equal((await dispatches(unknown)).length, 0);
   assert.equal((await unknown.rr('audit', '--run-dir', unknown.run, '--finish', '--redispatch')).code, 0);
   assert.equal((await dispatches(unknown)).length, 1);
-  const fresh = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: dispatchedAt() }, { output: false });
+  const fresh = await auditorWithBrief(t, { status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: dispatchedAt() }, { output: false });
   assert.equal((await fresh.rr('audit', '--run-dir', fresh.run, '--finish')).code, 0);
   assert.equal((await dispatches(fresh)).length, 1, 'no intent was recorded: the call cannot have been sent');
 });
@@ -5895,7 +5911,7 @@ test('D7: status shows unknown outcome for a seat whose call may have been charg
   assert.match((await seatStatusLines(await descOf(unknown), 'phase1'))[0], /^seat A: claude unknown outcome: its worker \(pid \d+\) is gone without a final result and its CLI may have run and been charged; phase1 --wait stops; --redispatch starts it again \(possible duplicate charge\)$/);
   const failed = await seatWithRecord(t, { status: 'error', sessionId: 'sess-1', durationMs: 3000, dispatch: { state: 'receipt', at: dispatchedAt() } });
   assert.match((await seatStatusLines(await descOf(failed), 'phase1'))[0], /^seat A: claude error in 3s; unknown outcome: its CLI may have been charged, --redispatch starts it again/);
-  const never = await seatWithRecord(t, { status: 'running', workerPid: gone });
+  const never = await seatWithRecord(t, { status: 'running', dispatchProtocol: 2, workerPid: gone });
   assert.match((await seatStatusLines(await descOf(never), 'phase1'))[0], /^seat A: claude stopped: its worker \(pid \d+\) is gone without a final result; phase1 --wait dispatches it again$/);
 });
 
@@ -6047,7 +6063,7 @@ test('D7 F17: status shows a CLI auditor whose attempt has an unknown outcome, a
   assert.match(r.out, /audit: auditor claude unknown outcome: its worker \(pid \d+\) is gone without a final result and its CLI may have run and been charged; audit --finish stops; --redispatch starts it again/, r.out);
   const failed = await auditorWithBrief(t, { status: 'error', sessionId: 'sess-1', startedAt: dispatchedAt(), dispatch: { state: 'receipt', at: dispatchedAt() } }, { output: false });
   assert.match((await failed.rr('status', '--run-dir', failed.run)).out, /auditor claude unknown outcome: its attempt ended with status error/);
-  const fine = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: dispatchedAt() }, { output: false });
+  const fine = await auditorWithBrief(t, { status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: dispatchedAt() }, { output: false });
   assert.match((await fine.rr('status', '--run-dir', fine.run)).out, /audit: the auditor is working or its output waits for audit --finish/);
   const done = await prepared(t);
   await fs.writeFile(path.join(done.run, 'manifest.json'), JSON.stringify({ status: 'completed', unknown_outcomes: [{ actor: 'B' }] }));
@@ -6167,4 +6183,161 @@ test('D7 F7: status counts the unknown outcomes of an INCOMPLETE run too', async
   const done = await prepared(t);
   await fs.writeFile(path.join(done.run, 'manifest.json'), JSON.stringify({ status: 'incomplete', unknown_outcomes: [{ actor: 'B' }, { actor: 'A' }] }));
   assert.match((await done.rr('status', '--run-dir', done.run)).out, /finished INCOMPLETE: manifest\.json status is "incomplete"; 2 attempt\(s\) had an UNKNOWN OUTCOME and may have been charged/);
+});
+
+const launches = async (s) => (await s.calls()).filter((c) => c.script.endsWith('dispatch.mjs') && c.argv.includes('--detach'));
+
+test('M2 phase1 --start writes auth.json before any seat starts and records each attempt (begin then launched) in attempts.jsonl', async (t) => {
+  const s = await setup(t, { authorize: false });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '4');
+  assert.equal(r.code, 0, r.out + r.err);
+  const auth = JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8'));
+  assert.equal(auth.callLimit, 4);
+  assert.equal(auth.tokenLimit, null);
+  assert.deepEqual(auth.recipients, ['anthropic', 'openai']);
+  assert.match(r.out, /authorization [0-9a-f-]{36} recorded/);
+  const events = await readAttempts(s.run);
+  assert.deepEqual(events.map((e) => [e.event, e.role]), [['begin', 'A'], ['launched', undefined], ['begin', 'B'], ['launched', undefined]]);
+  assert.match(events[0].key, new RegExp(`^${auth.id}:phase1:A:1$`));
+  assert.equal((await launches(s)).length, 2);
+  const again = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '1');
+  assert.equal(again.code, 0, again.out);
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8')).callLimit, 4, 'the record is write-once');
+});
+
+test('M2 a call over the call limit stops before dispatch', async (t) => {
+  const s = await setup(t, { authorize: false });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '1');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /call limit 1 of authorization .* is used/);
+  assert.equal((await launches(s)).length, 1, 'seat A started, seat B did not');
+});
+
+test('M2 phase2 --start and switch-seat stop before any dispatch without an authorization record', async (t) => {
+  const s = await setup(t, { authorize: false });
+  const r = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /no authorization record/);
+  assert.equal((await launches(s)).length, 0);
+  const early = await setup(t, { authorize: false, phase1Done: false });
+  const sw = await switchB(early, '--model', 'gpt-6.2-sol');
+  assert.equal(sw.code, 1, sw.out);
+  assert.match(sw.out, /no authorization record/);
+  assert.equal((await runJson(early)).seatB.model, 'gpt-5.5', 'run.json is unchanged');
+});
+
+test('M2 a task packet edited after the authorization stops the start', async (t) => {
+  const s = await setup(t);
+  await s.authorize();
+  await fs.writeFile(path.join(s.run, 'task-packet.md'), '# a different request\n');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /request digest/);
+  assert.equal((await launches(s)).length, 0);
+});
+
+test('M2 an expired authorization stops a launch', async (t) => {
+  const s = await setup(t, { authorize: false });
+  await writeAuthorization({ ...(await readRunDescriptor(s.run)) }, { expiresHours: 1, nowMs: Date.now() - 3 * 3600 * 1000 });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /expired/);
+  assert.equal((await launches(s)).length, 0);
+});
+
+test('M2 a launch whose confirmation is missing attaches to its recorded attempt instead of launching twice', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await launches(s)).length, 2);
+  // The launcher died after it recorded the attempt: no confirmation, no result.
+  const file = path.join(s.run, 'attempts.jsonl');
+  const kept = (await fs.readFile(file, 'utf8')).split('\n').filter(Boolean).filter((l) => !(JSON.parse(l).event === 'launched' && JSON.parse(l).key.endsWith(':phase1:A:1')));
+  await fs.writeFile(file, `${kept.join('\n')}\n`);
+  await fs.rm(path.join(s.run, 'phase1', 'A', 'result.json'));
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /A: attached to the launch recorded at .* not launched again/);
+  assert.equal((await launches(s)).length, 2, 'no second launch');
+});
+
+test('M2 the same operation key with another payload is refused before any launch', async (t) => {
+  const s = await setup(t);
+  await s.authorize();
+  const desc = await readRunDescriptor(s.run);
+  const auth = JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8'));
+  await fs.writeFile(path.join(s.run, 'attempts.jsonl'), `${JSON.stringify({ event: 'begin', key: `${auth.id}:phase1:A:1`, phase: 'phase1', role: 'A', generation: 1, payload: 'someone else', at: new Date().toISOString() })}\n`);
+  assert.equal(desc.seatA.role, 'A');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /different payload/);
+  assert.equal((await launches(s)).length, 0);
+});
+
+test('M2 switch-seat after an unknown outcome needs --redispatch; with it the switch goes through', async (t) => {
+  const s = await limitedB(t);
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'error', error: 'boom', threadId: 't-1', startedAt: new Date().toISOString(), dispatch: { state: 'receipt', at: new Date().toISOString() }, touchedFiles: [] }));
+  const refused = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(refused.code, 1, refused.out);
+  assert.match(refused.out, /UNKNOWN OUTCOME/);
+  assert.match(refused.out, /--redispatch/);
+  assert.equal((await runJson(s)).seatB.model, 'gpt-5.5', 'nothing was changed');
+  const ok = await switchB(s, '--model', 'gpt-6.2-sol', '--redispatch');
+  assert.equal(ok.code, 0, ok.out);
+  assert.equal((await runJson(s)).seatB.model, 'gpt-6.2-sol');
+});
+
+test('M2 two-installs-two-dirs: a run made by one engine folder is refused by another without --adopt, and adoption never launches a second time', async (t) => {
+  const one = path.join(os.tmpdir(), 'engine-one');
+  const two = path.join(os.tmpdir(), 'engine-two');
+  const s = await setup(t, { owner: currentOwner('cross-review', one) });
+  s.state.engineDir = one;
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await launches(s)).length, 2);
+  s.state.engineDir = two;
+  const refused = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(refused.code, 1, refused.out);
+  assert.match(refused.out, /created by another installation/);
+  assert.match(refused.out, /--adopt/);
+  assert.equal((await launches(s)).length, 2);
+  const adopted = await s.rr('phase1', '--run-dir', s.run, '--start', '--adopt');
+  assert.equal(adopted.code, 0, adopted.out + adopted.err);
+  assert.match(adopted.out, /adopted this run folder/);
+  assert.match(adopted.out, /already started/);
+  assert.equal((await launches(s)).length, 2, 'the same request from the second install did not launch again');
+  s.state.engineDir = one;
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1')).code === 1, true, 'the first install now needs --adopt to continue');
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'run.json'), 'utf8')).owner.engine, currentOwner('cross-review', one).engine, 'run.json is never rewritten');
+});
+
+test('M2 a run folder without an owner field is accepted by any engine of its skill', async (t) => {
+  const s = await setup(t);
+  s.state.engineDir = path.join(os.tmpdir(), 'some-other-engine');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'run.json'), 'utf8')).owner, undefined);
+});
+
+test('M2 a late result after a redispatch is kept as late, not merged, and the step stops', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const file = path.join(s.run, 'phase1', 'A', 'result.json');
+  await fs.writeFile(file, JSON.stringify({ status: 'error', error: 'boom', sessionId: 'sess-1', startedAt: new Date(Date.now() - 600000).toISOString(), dispatch: { state: 'receipt', at: new Date().toISOString() }, touchedFiles: [] }));
+  await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), { force: true });
+  const forced = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1', '--redispatch');
+  assert.equal(forced.code, 0, forced.out + forced.err);
+  const before = (await launches(s)).length;
+  assert.equal(before, 3, 'the redispatch launched seat A once more');
+  const gens = (await readAttempts(s.run)).filter((e) => e.event === 'begin' && e.role === 'A').map((e) => e.generation);
+  assert.deepEqual(gens, [1, 2]);
+  // The first attempt's worker finishes late and writes over the record.
+  await fs.writeFile(file, JSON.stringify({ status: 'completed', costUsd: 9.99, sessionId: 'sess-1', startedAt: new Date(Date.now() - 600000).toISOString(), touchedFiles: [] }));
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /late result of an earlier attempt of seat A/);
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'phase1', 'A', 'result.late-1.json'), 'utf8')).costUsd, 9.99);
+  assert.equal((await readAttempts(s.run)).filter((e) => e.event === 'late').length, 1);
+  assert.equal((await launches(s)).length, before, 'no further launch');
+  const next = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.equal(next.code, 1, 'the lost record of the newest attempt is an unknown outcome: only --redispatch starts it again');
+  assert.equal((await launches(s)).length, before);
 });

@@ -40,9 +40,16 @@ import { checkPlan } from './plan-check.mjs';
 import { loadPolicy, obligationsFor } from './preflight-policy.mjs';
 import { anonymize, buildAuditResult, candidatePlan, checkStage1, checkTwoCalls, expectedInventory, leakLines, leakScan, sealText, stage1Brief, stage1Items, stage2Brief, stageSources, validateStage2 } from './auditor-stage.mjs';
 
+import { GateError, adoptRun, beginLaunch, checkAuthorization, checkOwner, currentOwner, endLaunch, readAttempts, recordLate, writeAuthorization } from './dispatch-gate.mjs';
+
 const SCRIPTS = path.dirname(fileURLToPath(import.meta.url));
-const SKILL = path.basename(path.dirname(SCRIPTS));
-let skillName = SKILL;
+// The skill a bundled engine folder (named anything else) serves comes from run.json or --skill.
+const REVIEW_SKILL_NAMES = ['cross-review', 'pair-review'];
+const FOLDER_SKILL = REVIEW_SKILL_NAMES.includes(path.basename(path.dirname(SCRIPTS))) ? path.basename(path.dirname(SCRIPTS)) : null;
+let skillName = FOLDER_SKILL;
+let engineDir = SCRIPTS;
+let redispatchConsent = false;
+let activeReport = null;
 let stepsOverride = null;
 const MAX_LINES = 10;
 // One --wait call spends at most this many seconds in total across both seats (and an agent); it stays under a 10-minute tool limit with the work around it.
@@ -207,6 +214,15 @@ function parseArgs(argv) {
     const keys = { '--run-dir': 'runDir', '--seat': 'seat', '--model': 'model', '--provider': 'provider', '--runtime': 'runtime', '--effort': 'effort', '--transport': 'transport', '--reason': 'reason' };
     const args = { command, runDir: null, seat: null, model: null, provider: null, runtime: null, effort: null, transport: null, reason: null };
     for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--redispatch' || rest[i] === '--adopt') {
+        args[rest[i].slice(2)] = true;
+        continue;
+      }
+      if (rest[i] === '--skill') {
+        if (!REVIEW_SKILL_NAMES.includes(rest[i + 1])) throw new UsageError(`--skill takes ${REVIEW_SKILL_NAMES.join(' or ')}`);
+        args.skill = rest[++i];
+        continue;
+      }
       const v = rest[i + 1];
       if (!Object.hasOwn(keys, rest[i]) || v === undefined || (rest[i] !== '--reason' && v.startsWith('--')) || args[keys[rest[i]]] !== null) throw new UsageError(usage);
       args[keys[rest[i]]] = v;
@@ -262,6 +278,17 @@ function parseArgs(argv) {
     } else if (a === '--forecast') {
       if (command !== 'phase1') throw new UsageError('--forecast is only accepted by phase1 --start');
       args.forecast = true;
+    } else if (a === '--adopt') {
+      args.adopt = true;
+    } else if (a === '--skill') {
+      const v = rest[++i];
+      if (!REVIEW_SKILL_NAMES.includes(v)) throw new UsageError(`--skill takes ${REVIEW_SKILL_NAMES.join(' or ')}`);
+      args.skill = v;
+    } else if (a === '--max-calls') {
+      if (command !== 'phase1') throw new UsageError('--max-calls is only accepted by phase1 --start');
+      const v = rest[++i];
+      if (!/^[0-9]+$/.test(v ?? '') || Number(v) < 1) throw new UsageError('--max-calls must be a whole number of launches, at least 1');
+      args.maxCalls = Number(v);
     } else if (a === '--runs-root' || a === '--max-tokens') {
       if (command !== 'phase1') throw new UsageError(`${a} is only accepted by phase1 --start`);
       const v = rest[++i];
@@ -286,7 +313,7 @@ function parseArgs(argv) {
   }
   if (!args.runDir) throw new UsageError('--run-dir is required');
   if (args.half === null) throw new UsageError(`${command} needs one of ${HALVES[command].join(' / ')}`);
-  if ((args.forecast || args.runsRoot !== undefined || args.maxTokens !== undefined) && args.half !== 'start') throw new UsageError('--forecast, --runs-root and --max-tokens are only accepted by phase1 --start');
+  if ((args.forecast || args.runsRoot !== undefined || args.maxTokens !== undefined || args.maxCalls !== undefined) && args.half !== 'start') throw new UsageError('--forecast, --runs-root, --max-tokens and --max-calls are only accepted by phase1 --start');
   if (args.incompleteSeat && args.half !== 'wait') throw new UsageError('--incomplete-seat is only accepted by phase2 --wait');
   if (args.limitPassed && args.half !== 'wait' && args.half !== 'finish') throw new UsageError('--limit-passed is only accepted by phase1 --wait, phase2 --wait and audit --finish');
   if (args.redispatch && args.half !== 'wait' && args.half !== 'finish') throw new UsageError('--redispatch is only accepted by phase1 --wait, phase2 --wait and audit --finish');
@@ -937,7 +964,57 @@ async function startSeat(desc, role, phase, brief, { resume = phase !== 'phase1'
   } else {
     throw new StepError(`start seat ${role}`, `no dispatcher is defined for runtime "${actor.runtime}"`);
   }
-  await runScript(`start seat ${role}`, dispatcherFor(actor), argv);
+  await launchOnce(desc, { phase, role, dir: dispatchDir(desc, phase, role), briefFile: brief, step: `start seat ${role}`, dispatcher: dispatcherFor(actor), argv });
+}
+
+// Every dispatcher launch of the run goes through here: authorization checked, the attempt appended before the launch,
+// the same operation (run, phase, role, generation) with the same payload attached to instead of launched twice.
+async function launchOnce(desc, { phase, role, dir, briefFile, step, dispatcher, argv }) {
+  const brief = await fs.readFile(briefFile).catch(() => Buffer.alloc(0));
+  const payload = createHash('sha256').update(JSON.stringify({ brief: createHash('sha256').update(brief).digest('hex'), argv })).digest('hex');
+  let begun;
+  try {
+    begun = await beginLaunch(desc, { phase, role, dir, payload, redispatch: redispatchConsent });
+  } catch (err) {
+    if (err instanceof GateError) throw Object.assign(new StepError(step, err.message), err.next ? { next: err.next } : {});
+    throw err;
+  }
+  if (begun.attached) {
+    activeReport?.lines.push(`${role}: attached to the launch recorded at ${begun.since} (${begun.key}); not launched again, rerun with --redispatch to open a new attempt`);
+    return;
+  }
+  try {
+    await runScript(step, dispatcher, argv);
+  } catch (err) {
+    await endLaunch(desc, begun.key, 'failed');
+    throw err;
+  }
+  await endLaunch(desc, begun.key, 'launched');
+}
+
+// After a redispatch, a result.json that began before the newest attempt is an older attempt's late write: it is kept as
+// result.late-<n>.json (listed, never credited or merged) and the step stops; the newest attempt writes its own record.
+async function absorbLate(desc, phase, role) {
+  const file = resultFile(desc, phase, role);
+  const record = await readRecordAt(file);
+  const started = Date.parse(record?.startedAt ?? '');
+  if (!record || Number.isNaN(started)) return;
+  let events;
+  try {
+    events = await readAttempts(desc.runDir);
+  } catch (err) {
+    if (err instanceof GateError) return;
+    throw err;
+  }
+  const mine = events.filter((e) => e.event === 'begin' && e.phase === phase && e.role === role);
+  const newest = mine.at(-1);
+  if (!newest || newest.generation < 2 || started >= Date.parse(newest.at) - 1000) return;
+  const older = [...mine].reverse().find((e) => Date.parse(e.at) - 1000 <= started) ?? mine[0];
+  const kept = await recordLate(desc, { phase, role, dir: path.dirname(file), record, key: older.key });
+  const now = new Date().toISOString();
+  await writeJsonFile(file, { status: 'error', error: `the record of attempt ${newest.key} was replaced by a late result of an earlier attempt (kept as ${path.basename(kept)})`, startedAt: newest.at, finishedAt: now, touchedFiles: [], dispatch: { state: 'receipt', at: now } });
+  throw Object.assign(new StepError(`seat ${role}`, `a late result of an earlier attempt of seat ${role} replaced the record of its newest attempt (${newest.key}); it is kept as ${path.basename(kept)} and is not merged or credited again`),
+    { next: `rerun review-run ${phase} --run-dir ${cmdPath(desc.runDir)} --wait once the newest attempt has written its own result.json, or add --redispatch to start it again (possible duplicate charge)` });
 }
 
 async function waitCli(desc, role, phase, maxWait) {
@@ -994,6 +1071,7 @@ async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nati
     const otherRole = ['A', 'B'].find((r) => r !== role && desc[`seat${r}`] && !isCli(desc[`seat${r}`]));
     const nativePeer = otherRole ? `seat ${otherRole}` : null;
     if (isCli(actor)) {
+      await absorbLate(desc, phase, role);
       const prior = await recheckGone(resultFile(desc, phase, role), await readResult(desc, phase, role));
       if (!prior) await holdIfUnreadable(desc, role, phase);
       const alt = phase === 'phase2' ? withoutSeat(desc, role) : '';
@@ -1208,6 +1286,13 @@ async function phase1Start(desc, args, report) {
   await forecastGate(desc, args, report);
   const task = path.join(desc.runDir, 'task-packet.md');
   await requireFile('phase1 briefs', task, 'the task packet');
+  try {
+    const { created, auth } = await writeAuthorization(desc, { tokenLimit: args.maxTokens ?? null, callLimit: args.maxCalls ?? null });
+    if (created) report.lines.push(`authorization ${auth.id} recorded (${auth.recipients.join(', ')}; call limit ${auth.callLimit ?? 'none'}, token limit ${auth.tokenLimit ?? 'none'}; expires ${auth.expiresAt})`);
+  } catch (err) {
+    if (err instanceof GateError) throw Object.assign(new StepError('authorization', err.message), err.next ? { next: err.next } : {});
+    throw err;
+  }
   if (desc.flags.repoOnly !== true && /web verification is off/i.test(await fs.readFile(task, 'utf8').catch(() => ''))) {
     const warning = 'warning: the task packet says web verification is off but run.json flags.repoOnly is not true; CLI seats are started with web access on (build the seats file with "review-config seats --repo-only", or set flags.repoOnly, in a new run folder)';
     process.stderr.write(`${warning}
@@ -1961,7 +2046,7 @@ async function dispatchAuditor(desc, args, report, briefPath, outputExists) {
           ...(channelFor(auditor, desc.host) === 'final-message' ? ['--final-message-out', path.join(auditInputDir(desc), 'findings.audit.json')] : []), '--detach']
         : ['--brief', briefPath, '--cd', desc.targetDir, '--sandbox', 'read-only', '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), ...timeoutFlags(desc),
           '--final-message-out', path.join(auditInputDir(desc), 'findings.audit.json'), '--detach'];
-      await runScript('auditor dispatch', dispatcher, argv);
+      await launchOnce(desc, { phase: 'audit', role: 'auditor', dir, briefFile: briefPath, step: 'auditor dispatch', dispatcher, argv });
       report.lines.push(prior ? `auditor: previous attempt ended with status ${endedAs(ended ?? prior)}; dispatched again (the earlier result is kept as an attempt file)` : `auditor: dispatched (cli ${auditor.runtime})`);
     });
   }
@@ -2381,7 +2466,7 @@ async function pfAuditorCall(desc, args, { stage, cwd, outDir, outFile, brief, r
       ? ['--brief', briefPath, '--cd', cwd, '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), '--out-dir', outDir, '--evidence-only', ...timeoutFlags(desc),
         ...(channelFor(auditor, desc.host) === 'final-message' ? ['--final-message-out', outFile] : []), '--detach']
       : ['--brief', briefPath, '--cd', cwd, '--sandbox', 'read-only', '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), ...timeoutFlags(desc), '--final-message-out', outFile, '--detach'];
-    await runScript(`auditor stage ${stage}`, dispatcher, argv);
+    await launchOnce(desc, { phase: `audit-stage-${stage}`, role: 'auditor', dir: resultDir, briefFile: briefPath, step: `auditor stage ${stage}`, dispatcher, argv });
   }
   const waited = await runScript('auditor wait', dispatcher, ['--wait', result, '--max-wait', String(args.maxWait)], { allow: [0, 3] });
   if (waited.status === 3) throw new StillRunning('the auditor is still running; rerun this command');
@@ -3296,6 +3381,16 @@ async function switchSeat(args, report, io) {
   if (role === 'auditor') throw refusal('switching the auditor is not supported; rerun audit --finish after the limit resets, or start a new run', 'rerun review-run audit --finish after the limit resets, or start a new run (review-config seats, then ready check)');
   const desc = await readRunDescriptor(args.runDir);
   setFoldsCase(desc.flags.foldsCase);
+  if (skillName === null) throw refusal('this engine folder is not named cross-review or pair-review, so switch-seat cannot tell which skill the run moves to', 'rerun the same command with --skill cross-review or --skill pair-review');
+  const me = currentOwner(skillName, engineDir);
+  try {
+    await checkOwner(desc, me);
+  } catch (err) {
+    if (!(err instanceof GateError)) throw err;
+    // Moving a run to the other skill is the one command that already names the new owner.
+    if (args.adopt !== true && desc.skill === skillName) throw refusal(err.message, err.next);
+    await adoptRun(desc, me);
+  }
   const key = `seat${role}`;
   const who = `seat ${role}`;
   const runNext = `run: review-run phase1 --run-dir ${cmdPath(desc.runDir)} --start (it starts only the new seat), then --wait`;
@@ -3353,6 +3448,17 @@ async function switchSeat(args, report, io) {
   if (stopOutcome.failed) throw refusal(`${who}'s recorded CLI process (pid ${record.childPid}) could not be stopped or checked`, `stop the replaced seat's CLI by hand (end process ${record.childPid} and what it started), then rerun this command`);
   if (record?.status === 'running' && !record.workerPid && Date.now() - Date.parse(record.startedAt) <= START_WINDOW_MS) {
     throw refusal(`${who}'s dispatch is running and has not recorded a worker pid yet`, 'wait a minute for it to record its pid or end, then rerun this command');
+  }
+  try {
+    await checkAuthorization(desc);
+  } catch (err) {
+    if (err instanceof GateError) throw refusal(err.message, err.next ?? 'start a new run');
+    throw err;
+  }
+  // The replacement is a new paid call on another route; the old one may already have been charged.
+  if (record && record.status !== 'completed' && (record.status !== 'rate-limited' || rateLimitedStarted(record)) && dispatchOutcome(record) === 'unknown' && args.redispatch !== true) {
+    throw refusal(`${who}'s earlier attempt has an UNKNOWN OUTCOME (${endedAs(record)}): its CLI may have run and been charged, and the replacement is another paid call (possible duplicate charge); nothing was changed`,
+      'rerun this command with --redispatch to switch it anyway, or report the review incomplete (rule 4: review-run manifest, then report)');
   }
   await assertFingerprint(desc, { step: 'switch' });
   let provider;
@@ -3460,7 +3566,8 @@ async function run(argv, io = {}) {
   const out = io.stdout ?? process.stdout;
   const errOut = io.stderr ?? process.stderr;
   stepsOverride = io.steps ?? null;
-  skillName = io.skill ?? SKILL;
+  engineDir = io.engineDir ?? SCRIPTS;
+  activeReport = null;
   let args;
   try {
     args = parseArgs(argv);
@@ -3470,6 +3577,8 @@ async function run(argv, io = {}) {
     out.write('next: fix the arguments (review-run --help)\n');
     return 2;
   }
+  skillName = io.skill ?? args.skill ?? FOLDER_SKILL;
+  redispatchConsent = args.redispatch === true;
   if (args.help) {
     out.write(USAGE);
     return 0;
@@ -3581,7 +3690,27 @@ async function run(argv, io = {}) {
     if (Object.keys(args.nativeAgents).length > 0 && JSON.stringify(args.nativeAgents) !== JSON.stringify(known)) {
       await fs.writeFile(agentsFile, JSON.stringify(args.nativeAgents, null, 2) + String.fromCharCode(10), 'utf8');
     }
+    skillName ??= desc.skill;
     if (desc.skill !== skillName) throw new StepError('run.json', `run.json was made for ${desc.skill}, but this is ${skillName}'s review-run`);
+    activeReport = report;
+    const me = currentOwner(skillName, engineDir);
+    try {
+      await checkOwner(desc, me);
+    } catch (err) {
+      if (!(err instanceof GateError)) throw err;
+      if (args.adopt !== true) throw Object.assign(new StepError('run owner', err.message), { next: err.next });
+      await adoptRun(desc, me);
+      report.lines.push(`adopted this run folder for ${me.skill}, engine ${me.engine}`);
+    }
+    // Only phase1 --start writes the record; every other step that can dispatch needs it, unexpired and for this request, first.
+    if (!(args.command === 'phase1' && args.half === 'start')) {
+      try {
+        await checkAuthorization(desc);
+      } catch (err) {
+        if (err instanceof GateError) throw Object.assign(new StepError('authorization', err.message), err.next ? { next: err.next } : {});
+        throw err;
+      }
+    }
     // A step that starts or prepares work, or waits on Phase 1, does not run over an unfinished switch-seat.
     if (args.half === 'start' || args.half === 'prepare' || (args.command === 'phase1' && args.half === 'wait')) await assertNoPendingSwitch(desc, args.command);
     try {
