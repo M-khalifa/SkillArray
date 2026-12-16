@@ -15,6 +15,7 @@ import { parseStructured, MAX_JSON_CHARS, PRI_LEVELS, isoOf, zoneOk } from './fo
 import { newBuckets, addToBuckets, removeFromBuckets, noteLineBucket, analyzeSignatures, quietHosts, clockOffsets, SEVERITY } from './analyze.mjs';
 import { extractIds } from './ids.mjs';
 import { templateOf, validTemplate, isHint, hidesHint, disguisedForm, PH } from './template.mjs';
+import { hasZipMagic, readZipDirectory, openZipEntry, ZipFormatError } from './zip.mjs';
 
 const SCHEMA = 'logtop-digest/2';
 const MAX_SEVERITY = Math.max(...Object.values(SEVERITY));
@@ -41,7 +42,7 @@ class DigestError extends Error {}
 // Node error codes that may be printed or written; any other code is reported as 'read-failed'.
 const KNOWN_ERROR_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOTDIR', 'EMFILE', 'ENFILE', 'EIO', 'EBUSY', 'ELOOP',
   'ENAMETOOLONG', 'EAGAIN', 'EINVAL', 'ENOSPC', 'EBADF', 'ETIMEDOUT', 'EROFS', 'ENODEV', 'ENXIO', 'EFBIG', 'EOVERFLOW', 'ECONNRESET',
-  'EPIPE', 'Z_DATA_ERROR', 'Z_BUF_ERROR', 'Z_MEM_ERROR', 'Z_STREAM_ERROR', 'Z_NEED_DICT', 'Z_VERSION_ERROR', 'ERR_STREAM_PREMATURE_CLOSE']);
+  'EPIPE', 'Z_DATA_ERROR', 'Z_BUF_ERROR', 'Z_MEM_ERROR', 'Z_STREAM_ERROR', 'Z_NEED_DICT', 'Z_VERSION_ERROR', 'ERR_STREAM_PREMATURE_CLOSE', 'ERR_ZIP_CRC', 'ERR_ZIP_SIZE']);
 
 // A count read from a --baseline file: a JSON integer from 0 to MAX_BASELINE_COUNT, else 0.
 const MAX_BASELINE_COUNT = 1e12;
@@ -60,7 +61,7 @@ function printUsageAndExit(code) {
       `  [--md <digest.md>] [--repo <git repo> [--since <ISO time or commit>]]\n` +
       `  [--max-signatures N] [--year YYYY] [--time-budget SECONDS] [--baseline <earlier digest.json>]\n\n` +
       `The digest holds no original log text: messages become templates of common words, values and names are removed.\n` +
-      `--log: a log file; repeat for several. Read line by line, never loaded whole.\n` +
+      `--log: a log file, .gz or .zip archive; repeat for several. Read line by line, never loaded whole.\n` +
       `--out: digest JSON path (parent folders are created).\n` +
       `--md: also write a Markdown version.\n` +
       `--repo/--since: list candidate commits per signature; --since needs --repo.\n` +
@@ -540,6 +541,7 @@ function newState(opts) {
     levelCounts: {},
     droppedByLevel: {},
     logs: [],
+    archives: [],
     buckets: newBuckets(),
     lineRange: { start: null, end: null },
     hostStats: new Map(),
@@ -744,8 +746,15 @@ function detectEncoding(head) {
   return 'utf-8';
 }
 
+// A log source is a file path or { zip, entry } for one entry of a zip archive.
+const pathOf = (src) => (typeof src === 'string' ? src : src.zip);
+
 // Raw byte chunks of the file; gzip is detected by its magic bytes and unpacked on the fly.
 async function* openContent(file, ctx) {
+  if (typeof file !== 'string') {
+    yield* openZipEntry(file.zip, file.entry, ctx);
+    return;
+  }
   const fh = await open(file, 'r');
   let gz = false;
   try {
@@ -940,9 +949,9 @@ function timeOnlyLevel(line, found) {
   return m !== null && found.index >= m[0].length && found.index - m[0].length <= TIME_ONLY_LEVEL_WINDOW;
 }
 
-async function scanFile(state, file, year, size) {
+async function scanFile(state, file, year, size, archive = null, logNumber = state.logs.length + 1) {
   const fileStat = {
-    file, label: `L${state.logs.length + 1}`, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0,
+    file, label: `L${state.logs.length + 1}`, archive, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0,
     parsed_lines: 0, unparsed_lines: 0, read_error: null, ids: new Map(),
     budget_stop: null, skipped: null, year_inferred: null, invalid_dates: 0, error_token_lines: 0,
     cov: { blank: 0, secret_value: 0, continuation: 0, structured: 0, record_start: 0, timed_other: 0 },
@@ -1125,7 +1134,7 @@ async function scanFile(state, file, year, size) {
     }
   }
   } catch (err) {
-    if (/^(?:E[A-Z]+)$/.test(String(err.code ?? '')) && !/^ERR_/.test(err.code)) throw new DigestError(`cannot read the --log file (--log number ${state.logs.length}, ${errorCode(err)})`);
+    if (/^(?:E[A-Z]+)$/.test(String(err.code ?? '')) && !/^ERR_/.test(err.code)) throw new DigestError(`cannot read the --log file (--log number ${logNumber}, ${errorCode(err)})`);
     if (!/^Z_|ERR_/.test(String(err.code ?? '')) && !/zlib|gzip|unexpected end/i.test(String(err.message))) throw err;
     fileStat.read_error = errorCode(err);
   }
@@ -1204,7 +1213,7 @@ async function yearFor(file, explicit, deadline) {
   if (explicit) return { ...base, year: explicit };
   let mtimeMs = null;
   try {
-    mtimeMs = (await stat(file)).mtimeMs;
+    mtimeMs = (await stat(pathOf(file))).mtimeMs;
   } catch {
     mtimeMs = null;
   }
@@ -1212,7 +1221,7 @@ async function yearFor(file, explicit, deadline) {
   if (anchor !== null) return { ...base, year: new Date(anchor.ms).getUTCFullYear(), anchorMs: anchor.ms, anchorLine: anchor.line, source: 'file-dates' };
   if (mtimeMs === null) return { ...base, year: new Date().getUTCFullYear(), source: 'clock' };
   const mtimeYear = new Date(mtimeMs).getUTCFullYear();
-  const last = await readTailSyslog(file);
+  const last = typeof file === 'string' ? await readTailSyslog(file) : null;
   let tail = null;
   if (last) {
     let year = mtimeYear;
@@ -1270,7 +1279,7 @@ async function scanLogs(files, options = {}) {
   const state = newState(opts);
   state.baseline = options.baseline ? await loadBaseline(options.baseline) : null;
   state.deadline = Date.now() + opts.timeBudgetMs;
-  state.multiFile = files.length > 1;
+  const sources = [];
   for (const [k, file] of files.entries()) {
     let st;
     try {
@@ -1279,8 +1288,29 @@ async function scanLogs(files, options = {}) {
       throw new DigestError(`cannot read the --log file (--log number ${k + 1}, ${errorCode(err)})`);
     }
     if (st.isDirectory()) throw new DigestError(`--log needs a file, not a directory (--log number ${k + 1})`);
-    await scanFile(state, file, await yearFor(file, opts.year, state.deadline), st.size);
+    let isZip = false;
+    try {
+      isZip = await hasZipMagic(file);
+    } catch (err) {
+      throw new DigestError(`cannot read the --log file (--log number ${k + 1}, ${errorCode(err)})`);
+    }
+    if (!isZip) {
+      sources.push({ src: file, size: st.size, archive: null, logNumber: k + 1 });
+      continue;
+    }
+    let zip;
+    try {
+      zip = await readZipDirectory(file);
+    } catch (err) {
+      if (err instanceof ZipFormatError) throw new DigestError(`the --log file is not a readable zip archive (--log number ${k + 1})`);
+      throw new DigestError(`cannot read the --log file (--log number ${k + 1}, ${errorCode(err)})`);
+    }
+    const id = `Z${state.archives.length + 1}`;
+    state.archives.push({ id, skipped: zip.skipped });
+    for (const entry of zip.entries) sources.push({ src: { zip: file, entry }, size: entry.csize, archive: id, logNumber: k + 1 });
   }
+  state.multiFile = sources.length > 1;
+  for (const s of sources) await scanFile(state, s.src, await yearFor(s.src, opts.year, state.deadline), s.size, s.archive, s.logNumber);
   const sigs = [...state.sigs.values()];
   const { bursts, sparse, suppressed } = analyzeSignatures(sigs, state);
   const offsets = state.multiFile ? clockOffsets(state.logs) : [];
@@ -1288,6 +1318,7 @@ async function scanLogs(files, options = {}) {
   const result = {
     opts: { maxSignatures: opts.maxSignatures, timeBudgetMs: opts.timeBudgetMs, maxHosts: opts.maxHosts, maxIds: opts.maxIds },
     logs,
+    archives: state.archives,
     bursts,
     sparse,
     suppressed,
@@ -1353,9 +1384,9 @@ function buildViews(signatures, withBaseline) {
 
 // Every string in the digest must be one of these shapes; anything else is replaced and counted.
 const ISO_OUT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const GENERATED_RE = /^(?:S\d{3,7}|B\d{1,2}|L\d{1,6}|P\d|HOST-[0-9a-f]{6}|[0-9a-f]{12}|[0-9a-f]{40}|[0-9a-f]{64})$/;
+const GENERATED_RE = /^(?:S\d{3,7}|B\d{1,2}|L\d{1,6}|Z\d{1,6}|P\d|HOST-[0-9a-f]{6}|[0-9a-f]{12}|[0-9a-f]{40}|[0-9a-f]{64})$/;
 const RANK_REASON_RE = /^severity (?:FATAL|CRITICAL|ERROR|WARN); (?:no host data|\d+ hosts? hit); [a-z ,()-]+; count \d+; first seen (?:unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
-const CODES = new Set(("FATAL CRITICAL ERROR WARN baseline anomaly intermittent unclassified new spike escalating blast-radius severe-short burst new-in-schedule id-list-large line-truncated unknown-zone low-parsed-share file-skipped time-budget invalid-date syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled templates-without-words rate spike-in-schedule future-time").split(' '));
+const CODES = new Set(("FATAL CRITICAL ERROR WARN baseline anomaly intermittent unclassified new spike escalating blast-radius severe-short burst new-in-schedule id-list-large line-truncated unknown-zone low-parsed-share file-skipped zip-entries-skipped time-budget invalid-date syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled templates-without-words rate spike-in-schedule future-time").split(' '));
 const KEY_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,60}$/;
 const FIXED_TEXT = new Set([SCHEMA, 'time zone shift (whole hours)', 'clock skew or pipeline delay', 'no time range',
   'no timestamps in the logs and no since: the latest commits were used']);
@@ -1449,7 +1480,7 @@ function finalizeDigest(raw, correlation = null) {
     if (l.year_inferred) warnings.push({ type: 'syslog-year-inferred', log, year: l.year_inferred.years[0], years: l.year_inferred.years, source: l.year_inferred.source });
     if (l.read_error) warnings.push({ type: 'read-error', log, code: l.read_error });
     return {
-      id: log, lines: l.lines, records: l.records, no_timestamp_records: l.no_timestamp_records,
+      id: log, ...(l.archive ? { archive: l.archive } : {}), lines: l.lines, records: l.records, no_timestamp_records: l.no_timestamp_records,
       truncated_lines: l.truncated_lines, unknown_zone_records: l.unknown_zone_records,
       parsed_lines: l.parsed_lines, unparsed_lines: l.unparsed_lines, parsed_share: share, parsed_share_ok: shareOk,
       error_token_lines: l.error_token_lines,
@@ -1461,6 +1492,9 @@ function finalizeDigest(raw, correlation = null) {
       },
     };
   });
+  for (const a of raw.archives) {
+    if (Object.values(a.skipped).some((n) => n > 0)) warnings.push({ type: 'zip-entries-skipped', archive: a.id, ...a.skipped });
+  }
   const privacy = {
     output: 'no-original-text',
     run_random_fields: ['hosts'],
@@ -1558,6 +1592,11 @@ function describeWarning(w) {
     case 'unknown-zone': return `${w.log}: ${w.count} records with an unknown time zone, read as UTC`;
     case 'low-parsed-share': return `${w.log}: only ${pct(w.parsed_share)} of lines parsed (min ${pct(w.min)}), ${w.unparsed_lines} unparsed; the format is probably not supported`;
     case 'file-skipped': return `${w.log}: skipped (${w.reason})`;
+    case 'zip-entries-skipped': {
+      const labels = { not_log: 'not a log', encrypted: 'encrypted', unsupported_method: 'unsupported method', zip64: 'ZIP64', damaged: 'damaged' };
+      const parts = Object.entries(labels).filter(([k]) => w[k] > 0).map(([k, label]) => `${w[k]} ${label}`);
+      return `${w.archive}: skipped ${Object.keys(labels).reduce((n, k) => n + w[k], 0)} entries (${parts.join(', ')})`;
+    }
     case 'time-budget': return w.unread_bytes === null ? `${w.log}: stopped after ${w.lines_read} lines; unread size unknown (gzip, ${w.bytes_total} compressed bytes)` : `${w.log}: stopped after ${w.lines_read} lines; ${w.unread_bytes} of ${w.bytes_total} bytes unread`;
     case 'invalid-date': return `${w.log}: ${w.count} lines have a date that does not exist (Feb 30, month 13, Feb 29 in a non-leap year) or cannot be read; kept without a timestamp`;
     case 'error-token-unclassified': return `${w.log}: ${w.count} lines with an error word were not read as records (no error level found); check the log format`;

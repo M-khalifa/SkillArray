@@ -8,7 +8,7 @@ digest to a SkillArray review.
 
 ## What it does
 
-1. Streams each log line by line (a 1 GB file is never loaded whole), including `.gz`.
+1. Streams each log line by line (a 1 GB file is never loaded whole), including `.gz` and `.zip` (log entries only).
 2. Reads Python, Node and Java traces, plain level lines, JSON lines, key=value, syslog (3164, 5424),
    Apache/Nginx access and error logs (see Formats).
 3. Groups repeats into signatures. A signature's message is a template of ordinary words; everything else
@@ -50,12 +50,12 @@ The schema is `logtop-digest/2`: samples, frames, file names, id lists and commi
 
 - `privacy`: `output` (`no-original-text`), `run_random_fields` (`hosts`), `suppressed` (`secret_key_cut`,
   `variable_tokens`, `secret_value_lines`, `no_word_templates`, `invalid_fields`).
-- `logs[]`: `id` (`L1`, `L2`, ... in `--log` order), lines, records, no-timestamp and truncated lines,
+- `logs[]`: `id` (`L1`, `L2`, ... in `--log` order; the log entries of a zip in archive order), `archive` (`Z1`, `Z2`, ...; only for logs from a zip), lines, records, no-timestamp and truncated lines,
   `unknown_zone_records`, `parsed_lines`, `unparsed_lines`, `parsed_share`, `parsed_share_ok`, `error_token_lines`
   (unparsed lines with an error word), and `coverage`: every line is in exactly one of `blank_lines`,
   `record_start_lines`, `continuation_lines`, `structured_lines` (JSON, key=value, access, RFC 5424), `other_timed_lines`
   (a time but no error level, or an untimed `INFO - msg` style line), `secret_value_lines` and `unparsed_lines`; they add up to `lines`.
-- `warnings[]` (each names its log as `log: "L1"` where it is about one log): `line-truncated` (lines cut at 2000 chars;
+- `warnings[]` (each names its log as `log: "L1"` where it is about one log): `zip-entries-skipped` (`archive`, and counts `not_log`, `encrypted`, `unsupported_method`, `zip64`, `damaged`), `line-truncated` (lines cut at 2000 chars;
   JSON lines at 32k), `unknown-zone` (count), `low-parsed-share`, `read-error` (`code`, an error code such as
   `Z_DATA_ERROR`), `time-budget`, `file-skipped`, `signatures-capped`, `hosts-capped`, `ids-capped`, `bucket-coarsened`,
   `id-list-large`, `invalid-date` (`count`: lines whose date does not exist or cannot be read, kept without a timestamp),
@@ -121,6 +121,8 @@ lines up to 32k characters; a longer or broken JSON line still gives its level, 
 Apache/Nginx access lines (5xx = ERROR, message `HTTP 500 GET /path`, query dropped, 4xx ignored).
 Lines end with LF, CRLF (also CR CR LF, one line end) or a lone CR. `.gz` is unpacked by its magic bytes; UTF-8 BOM and UTF-16 with BOM are read.
 A damaged `.gz` keeps what was read and adds a `read-error` warning.
+A `--log` file that starts with the zip magic (`PK\x03\x04`) is read as an archive: each stored or deflate entry named `*.log`, `*.log.<digits>` or `*.log.gz` (any folder, any letter case) is its own log with the next `L<n>` id, and its `logs[]` item gets `archive` (`Z1`, `Z2`, ... in `--log` order); entry names are never output.
+Other entries, encrypted, ZIP64, unsupported-method and damaged ones (over 4 GiB or a 1000:1 ratio) are skipped and counted in one `zip-entries-skipped` warning per archive (`not_log`, `encrypted`, `unsupported_method`, `zip64`, `damaged`); a CRC or size mismatch keeps what was read and adds a `read-error` (`ERR_ZIP_CRC`, `ERR_ZIP_SIZE`). A zip with no central directory exits 1.
 
 Parsed share: per log, `parsed_share` = lines with a time, a structured format or a
 record continuation, over all non-blank lines. Below 95% (`parsed_share_ok: false`) the
@@ -347,6 +349,8 @@ Limits:
 ## Limits
 
 - Platforms: tested on Windows only. macOS and Linux are untested.
+- Zip: a syslog log without a year inside a zip takes its year from the zip file's modified time, not the entry's.
+- Zip and `.gz`: when a read fails (damaged data, CRC or size mismatch), the last partial line is lost.
 - Signature keys (and so `--baseline` matches) depend on the word list; compare digests made by the same version.
 - Time budget: `--time-budget` (default 540 s). When it runs out the current file stops at the
   next 64 KB read, later files are skipped, and `time-budget` / `file-skipped` warnings give

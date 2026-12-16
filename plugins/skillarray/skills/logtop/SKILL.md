@@ -14,7 +14,7 @@ metadata:
 
 # Logtop
 
-Logtop reads logs (Python, Node and Java traces, level lines, JSON, key=value, syslog, Apache/Nginx, `.gz`), groups
+Logtop reads logs (Python, Node and Java traces, level lines, JSON, key=value, syslog, Apache/Nginx, `.gz`, `.zip`), groups
 repeated errors into signatures, ranks them, finds bursts, quiet hosts and clock offsets, and with `--repo` lists up to
 5 candidate commits per signature. Candidate commits are a short list for a reviewer, not a verdict on the cause.
 Full design, output schema and limits: [README.md](README.md).
