@@ -11,7 +11,10 @@ Plan kind: implementation
 <who owns the work and who approves it>
 
 ## Requirements
-<each requirement id, and the step that meets it>
+<!-- One row per requirement: Id R1, R2, ...; Source is design-file:line or :start-end. The Serves column of Steps names the ids each step meets (blueprint-trace.mjs checks it). -->
+| Id | Requirement | Source |
+|---|---|---|
+| <R1> | <requirement> | <design file:lines> |
 
 ## Revisions
 <design revision and repository revision this plan is based on>
@@ -26,11 +29,11 @@ Plan kind: implementation
 <risk, and its owner>
 
 ## Steps
-Columns: Id; Step (what is done); Reason; Check (a command or measurable test); Expected result (not taken from the code being written); Recovery strategy (Reverse, Restore, Reconcile, Fail forward or Irreversible); Depends on (ids or none); Paths (existing paths, NEW:path, or none); Target (optional: the system or data it touches).
+Columns: Id; Step (what is done); Reason; Check (a command or measurable test); Expected result (not taken from the code being written); Recovery strategy (Reverse, Restore, Reconcile, Fail forward or Irreversible); Depends on (ids or none); Paths (existing paths, NEW:path, or none); Target (optional: the system or data it touches); Serves (the requirement ids the step meets).
 
-| Id | Step | Reason | Check | Expected result | Recovery strategy | Depends on | Paths | Target |
-|---|---|---|---|---|---|---|---|---|
-| 1 | <write the failing test first> | <reason> | <command> | <expected result> | Reverse | none | NEW:<path> | <target> |
-| 2 | <change> | <reason> | <command> | <expected result> | Reverse | 1 | <existing path> | <target> |
+| Id | Step | Reason | Check | Expected result | Recovery strategy | Depends on | Paths | Target | Serves |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | <write the failing test first> | <reason> | <command> | <expected result> | Reverse | none | NEW:<path> | <target> | <R-ids> |
+| 2 | <change> | <reason> | <command> | <expected result> | Reverse | 1 | <existing path> | <target> | <R-ids> |
 
 <!-- Optional. Add a "## Timing" section (see change.md) only when a step deploys to production. -->

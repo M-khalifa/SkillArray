@@ -11,7 +11,10 @@ Plan kind: recovery
 <owner, who runs it>
 
 ## Requirements
-<each requirement id (RTO, RPO, business priority), and the step that meets it>
+<!-- One row per requirement (RTO, RPO, business priority): Id R1, R2, ...; Source is design-file:line or :start-end. The Serves column of Steps names the ids each step meets (blueprint-trace.mjs checks it). -->
+| Id | Requirement | Source |
+|---|---|---|
+| <R1> | <requirement> | <design file:lines> |
 
 ## Assumptions
 <assumption, and how it was checked>
@@ -62,12 +65,12 @@ Plan kind: recovery
 <date, and the result against RTO and RPO>
 
 ## Steps
-Columns: Id; Step; Service (the service the step recovers); Reason; Check; Expected result; Recovery strategy; Depends on; Target. The order of the rows is the approved recovery order.
+Columns: Id; Step; Service (the service the step recovers); Reason; Check; Expected result; Recovery strategy; Depends on; Target; Serves (the requirement ids the step meets). The order of the rows is the approved recovery order.
 
-| Id | Step | Service | Reason | Check | Expected result | Recovery strategy | Depends on | Target |
-|---|---|---|---|---|---|---|---|---|
-| 1 | <step> | <service> | <reason> | <command> | <expected result> | Restore | none | <target> |
-| 2 | <step> | <service> | <reason> | <command> | <expected result> | Restore | 1 | <target> |
+| Id | Step | Service | Reason | Check | Expected result | Recovery strategy | Depends on | Target | Serves |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | <step> | <service> | <reason> | <command> | <expected result> | Restore | none | <target> | <R-ids> |
+| 2 | <step> | <service> | <reason> | <command> | <expected result> | Restore | 1 | <target> | <R-ids> |
 
 ## Timing
 Use one time form for the whole plan: all bare (HH:MM) or all dated (YYYY-MM-DD HH:MM). A planned start must not be before the declaration time. Each service needs an RTO and an RPO (a number of minutes; RPO is recorded, not computed). Durations are minutes. Each service's deadline is declaration time plus its RTO; the finish of a service is the worst-case finish of its last step plus Vf plus C. Shared resources are counted once because the steps run in the order given.

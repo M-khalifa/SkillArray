@@ -30,7 +30,7 @@ const le = (a, b) => a <= b + EPS;
 const clean = (x) => Math.round(x * 1e6) / 1e6;
 
 // ---- Markdown reading ----
-function readLines(text) {
+export function readLines(text) {
   let fence = null;
   return String(text).replace(/^﻿/, '').split(/\r?\n/).map((raw, i) => {
     const f = /^ {0,3}(`{3,}|~{3,})/.exec(raw);
@@ -53,7 +53,7 @@ const splitRow = (line) => {
   return cells;
 };
 
-function readTables(lines) {
+export function readTables(lines) {
   const tables = [];
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
@@ -70,7 +70,7 @@ function readTables(lines) {
   return tables;
 }
 
-function readSections(lines) {
+export function readSections(lines) {
   const heads = [];
   for (const l of lines) {
     if (l.inFence) continue;

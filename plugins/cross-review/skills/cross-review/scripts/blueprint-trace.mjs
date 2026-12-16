@@ -1,0 +1,171 @@
+#!/usr/bin/env node
+// Blueprint requirement-to-step trace (no model). Checks structure only: every requirement has a step, every step serves a requirement.
+// It cannot see a requirement the list left out; that is the reviewers' job.
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readLines, readTables, readSections } from './plan-check.mjs';
+import { isMainModule } from './path-utils.mjs';
+
+export const TRACE_VERSION = 1;
+const ID_RE = /^R\d+$/;
+const PLACEHOLDER_RE = /^(?:<[^>]*>|tbd|todo|\.\.\.|\?+|none|n\/a|-)?$/i;
+const lower = (s) => String(s ?? '').toLowerCase().replace(/[*_`]/g, '').trim();
+const sha = (text) => createHash('sha256').update(text).digest('hex');
+const err = (problems, code, message, extra = {}) => problems.push({ severity: 'error', code, message, ...extra });
+const note = (problems, code, message, extra = {}) => problems.push({ severity: 'note', code, message, ...extra });
+const column = (header, re) => header.findIndex((h) => re.test(lower(h)));
+const cellAt = (row, i) => (i < 0 ? '' : (row.cells[i] ?? '').trim());
+const sectionTable = (sections, tables, name) => {
+  const sec = sections.find((s) => s.key === name || s.key.startsWith(`${name} `));
+  if (!sec) return { sec: null, table: null };
+  return { sec, table: tables.find((t) => t.line > sec.line && t.line <= sec.end) ?? null };
+};
+
+// Source spans look like "file.md:12" or "file.md:12-14".
+const SPAN_RE = /:(\d+)(?:\s*-\s*(\d+))?\s*$/;
+
+export function traceBlueprint(text, opts = {}) {
+  const problems = [];
+  const lines = readLines(text);
+  const tables = readTables(lines);
+  const sections = readSections(lines);
+  const design = typeof opts.designText === 'string'
+    ? { file: opts.designFile ?? null, sha256: sha(opts.designText), lines: opts.designText.replace(/\r?\n$/, '').split(/\r?\n/).length }
+    : null;
+  const result = { tool: 'blueprint-trace', version: TRACE_VERSION, file: opts.file ?? null, planDigest: sha(String(text)), structureOnly: true, design, requirements: [], steps: [], problems, ok: false };
+
+  const req = sectionTable(sections, tables, 'requirements');
+  if (!req.sec) err(problems, 'requirements-section-missing', 'the plan has no "Requirements" section');
+  else if (!req.table) err(problems, 'requirements-table-missing', 'the Requirements section has no table (Id, Requirement, Source)', { line: req.sec.line });
+  const reqIds = new Set();
+  if (req.table) {
+    const ci = { id: column(req.table.header, /^(?:requirement )?id$/), text: column(req.table.header, /^requirement$|^text$|^description$/), source: column(req.table.header, /^source/) };
+    for (const [k, v] of Object.entries(ci)) if (v < 0) err(problems, 'requirements-column-missing', `Requirements table has no "${k === 'id' ? 'Id' : k === 'text' ? 'Requirement' : 'Source'}" column`, { line: req.table.line });
+    for (const row of req.table.rows) {
+      const id = cellAt(row, ci.id).toUpperCase();
+      const entry = { id, text: cellAt(row, ci.text), source: cellAt(row, ci.source), steps: [], line: row.line };
+      if (!ID_RE.test(id)) { err(problems, 'req-id-invalid', `requirement id "${cellAt(row, ci.id)}" must look like R1, R2, ...`, { line: row.line }); continue; }
+      if (reqIds.has(id)) { err(problems, 'req-id-duplicate', `requirement id ${id} appears twice`, { requirement: id, line: row.line }); continue; }
+      reqIds.add(id);
+      if (PLACEHOLDER_RE.test(entry.text)) err(problems, 'req-text-missing', `requirement ${id} has no text`, { requirement: id, line: row.line });
+      if (PLACEHOLDER_RE.test(entry.source)) err(problems, 'req-source-missing', `requirement ${id} has no source span in the design`, { requirement: id, line: row.line });
+      else if (design) {
+        const m = SPAN_RE.exec(entry.source);
+        if (!m) err(problems, 'req-source-span', `requirement ${id}: source "${entry.source}" must end in :line or :start-end of the design`, { requirement: id, line: row.line });
+        else if (Number(m[1]) < 1 || Number(m[2] ?? m[1]) < Number(m[1]) || Number(m[2] ?? m[1]) > design.lines) err(problems, 'req-source-range', `requirement ${id}: source "${entry.source}" is outside the design (${design.lines} lines)`, { requirement: id, line: row.line });
+      }
+      result.requirements.push(entry);
+    }
+  }
+
+  const stepsSec = sections.find((s) => s.key === 'steps' || s.key.startsWith('steps '));
+  const stepsTable = stepsSec ? tables.find((t) => t.line > stepsSec.line && t.line <= stepsSec.end) : null;
+  if (!stepsTable) err(problems, 'steps-table-missing', 'the plan has no table under "Steps"; nothing can be traced');
+  else {
+    const idCol = column(stepsTable.header, /^(?:step )?id$/);
+    const servesCol = column(stepsTable.header, /^serves$/);
+    if (idCol < 0) err(problems, 'steps-column-missing', 'Steps table has no "Id" column', { line: stepsTable.line });
+    if (servesCol < 0) err(problems, 'serves-column-missing', 'Steps table has no "Serves" column (the requirement ids each step serves)', { line: stepsTable.line });
+    const seen = new Set();
+    if (idCol >= 0 && servesCol >= 0) {
+      for (const row of stepsTable.rows) {
+        const id = cellAt(row, idCol);
+        if (PLACEHOLDER_RE.test(id)) continue;
+        if (seen.has(id)) { err(problems, 'step-id-duplicate', `step id "${id}" appears twice`, { step: id, line: row.line }); continue; }
+        seen.add(id);
+        const raw = cellAt(row, servesCol);
+        const serves = PLACEHOLDER_RE.test(raw) || /^<.*>$/.test(raw) ? [] : raw.split(/[,;/]|\band\b|\s+/i).map((t) => t.trim().toUpperCase()).filter(Boolean);
+        result.steps.push({ id, serves: [...new Set(serves.filter((t) => reqIds.has(t)))], line: row.line });
+        if (serves.length === 0) err(problems, 'step-serves-empty', `step ${id} serves no requirement`, { step: id, line: row.line });
+        for (const token of serves) if (!reqIds.has(token)) err(problems, 'serves-unknown-id', `step ${id}: "${token}" is not a requirement id in the Requirements table`, { step: id, token, line: row.line });
+      }
+    }
+  }
+
+  for (const q of result.requirements) {
+    q.steps = result.steps.filter((s) => s.serves.includes(q.id)).map((s) => s.id);
+    if (stepsTable && q.steps.length === 0) err(problems, 'req-uncovered', `requirement ${q.id} has no step`, { requirement: q.id, line: q.line });
+  }
+  result.ok = !problems.some((p) => p.severity === 'error');
+  return result;
+}
+
+const REASON_RE = /^\s*(?:[-*+]\s*)?(R\d+)\s*:\s*(\S.*)$/i;
+const squash = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+
+// Earlier and later trace of the same plan: ids stay stable; a removed or changed requirement needs a reason line "R3: <reason>".
+export function compareToPrevious(before, after, reasonsText = '') {
+  const reasons = new Set(readLines(reasonsText).filter((l) => !l.inFence).map((l) => REASON_RE.exec(l.text)).filter(Boolean).map((m) => m[1].toUpperCase()));
+  const out = [];
+  const now = new Map(after.requirements.map((q) => [q.id, q]));
+  for (const old of before.requirements) {
+    const cur = now.get(old.id);
+    if (!cur) { if (!reasons.has(old.id)) err(out, 'req-removed', `requirement ${old.id} was removed and questions.md gives no reason ("${old.id}: <reason>")`, { requirement: old.id }); continue; }
+    if (squash(cur.text) !== squash(old.text) && !reasons.has(old.id)) err(out, 'req-changed', `requirement ${old.id} changed its text and questions.md gives no reason ("${old.id}: <reason>")`, { requirement: old.id });
+  }
+  const had = new Set(before.requirements.map((q) => q.id));
+  for (const q of after.requirements) if (!had.has(q.id)) note(out, 'req-added', `requirement ${q.id} is new`, { requirement: q.id });
+  return out;
+}
+
+export function formatText(r) {
+  const errors = r.problems.filter((p) => p.severity === 'error');
+  const out = [`blueprint-trace: ${r.file ?? '(stdin)'} requirements=${r.requirements.length} steps=${r.steps.length} errors=${errors.length}`];
+  out.push('blueprint-trace checks structure only; it cannot see a requirement the list left out, and it gives no headline.');
+  if (r.design) out.push(`design: ${r.design.file ?? '(text)'} sha256 ${r.design.sha256} (${r.design.lines} lines)`);
+  for (const p of r.problems) out.push(`${p.severity.toUpperCase()} [${p.code}]${p.line ? ` line ${p.line}` : ''}: ${p.message}`);
+  for (const q of r.requirements) out.push(`  ${q.id} -> ${q.steps.length ? q.steps.join(', ') : '(no step)'}`);
+  return `${out.join('\n')}\n`;
+}
+
+export const HELP = `usage: node blueprint-trace.mjs <plan.md> [--design <file>] [--previous <earlier plan.md> [--reasons <questions.md>]] [--json <file|->] [--text <file>] [--quiet]
+Traces the plan's Requirements table to the Serves column of its Steps table, both ways. No model call. Structure only.
+  --design    the approved design: source spans must fall inside it; its sha256 is recorded
+  --previous  the plan before a revision: ids must stay stable (a removed or changed requirement needs "R<n>: <reason>" in --reasons)
+exit codes: 0 clean, 1 one or more errors, 2 usage error or unreadable file
+`;
+
+export function runCli(argv) {
+  const opts = { quiet: false };
+  let file;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--help' || a === '-h') return { code: 0, out: HELP, err: '' };
+    if (a === '--quiet') opts.quiet = true;
+    else if (['--design', '--previous', '--reasons', '--json', '--text'].includes(a)) {
+      if (argv[i + 1] === undefined) return { code: 2, out: '', err: `blueprint-trace: ${a} needs a value\n${HELP}` };
+      opts[a.slice(2)] = argv[++i];
+    } else if (a.startsWith('--')) return { code: 2, out: '', err: `blueprint-trace: unknown option ${a}\n${HELP}` };
+    else if (file === undefined) file = a;
+    else return { code: 2, out: '', err: `blueprint-trace: only one plan file\n${HELP}` };
+  }
+  if (!file) return { code: 2, out: '', err: `blueprint-trace: plan file required\n${HELP}` };
+  if (opts.reasons && !opts.previous) return { code: 2, out: '', err: `blueprint-trace: --reasons needs --previous\n${HELP}` };
+  const read = (f) => { try { return readFileSync(f, 'utf8'); } catch (e) { throw new Error(`cannot read ${f}: ${e.message}`); } };
+  let result;
+  try {
+    const designText = opts.design ? read(opts.design) : undefined;
+    result = traceBlueprint(read(file), { file, designText, designFile: opts.design });
+    if (opts.previous) {
+      const before = traceBlueprint(read(opts.previous), { file: opts.previous });
+      result.problems.push(...compareToPrevious(before, result, opts.reasons ? read(opts.reasons) : ''));
+      result.ok = !result.problems.some((p) => p.severity === 'error');
+    }
+  } catch (e) { return { code: 2, out: '', err: `blueprint-trace: ${e.message}\n` }; }
+  const json = `${JSON.stringify(result, null, 2)}\n`;
+  const textOut = formatText(result);
+  let out = opts.quiet ? '' : textOut;
+  try {
+    if (opts.json === '-') out = json;
+    else if (opts.json) writeFileSync(opts.json, json);
+    if (opts.text) writeFileSync(opts.text, textOut);
+  } catch (e) { return { code: 2, out: '', err: `blueprint-trace: cannot write output: ${e.message}\n` }; }
+  return { code: result.ok ? 0 : 1, out, err: '' };
+}
+
+if (isMainModule(import.meta.url)) {
+  const { code, out, err: e } = runCli(process.argv.slice(2));
+  process.stdout.write(out);
+  process.stderr.write(e);
+  process.exitCode = code;
+}
