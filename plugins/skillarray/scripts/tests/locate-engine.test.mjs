@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,11 +16,12 @@ function scratch(t) {
 }
 
 // A marketplace cache: <cache>/<plugin>/<version>/skills/<plugin>/scripts/<script>.
-function install(cache, plugin, version, scripts = ['preflight.mjs', 'snaptrail.mjs'], orphaned = false) {
+function install(cache, plugin, version, scripts = ['preflight.mjs', 'snaptrail.mjs'], orphaned = false, marker = true) {
   const root = path.join(cache, plugin, version);
   const scriptsDir = path.join(root, 'skills', plugin, 'scripts');
   mkdirSync(scriptsDir, { recursive: true });
   for (const s of scripts) writeFileSync(path.join(scriptsDir, s), '// stub\n');
+  if (marker && scripts.length > 0) writeFileSync(path.join(scriptsDir, 'plan-record.mjs'), '// engine marker\n');
   if (orphaned) writeFileSync(path.join(root, '.orphaned_at'), '1');
   return root;
 }
@@ -85,6 +86,40 @@ test('wrong version: an engine without the script is rejected, and the message s
   assert.match(r.message, /Update the plugin/);
 });
 
+test('wrong version: a 1.2.4-shaped engine (old preflight.mjs, no new-engine marker) is rejected with the update message', (t) => {
+  const l = layout(t);
+  install(l.cache, 'cross-review', '1.2.4', ['preflight.mjs', 'ready.mjs'], false, false);
+  const r = find(l);
+  assert.equal(r.ok, false);
+  assert.match(r.message, /cross-review 1\.2\.4/);
+  assert.match(r.message, /Update the plugin/);
+});
+
+test('route: pair prefers pair-review, cross prefers cross-review, default is cross-review', (t) => {
+  const l = layout(t);
+  install(l.cache, 'cross-review', '1.3.0');
+  install(l.cache, 'pair-review', '1.3.0');
+  assert.equal(locateEngine({ need: 'preflight.mjs', pluginRoot: l.pluginRoot, home: l.home, cwd: l.cwd, env: {}, route: 'pair' }).plugin, 'pair-review');
+  assert.equal(locateEngine({ need: 'preflight.mjs', pluginRoot: l.pluginRoot, home: l.home, cwd: l.cwd, env: {}, route: 'cross' }).plugin, 'cross-review');
+  assert.equal(find(l).plugin, 'cross-review');
+});
+
+test('route: pair falls back to cross-review when pair-review is not installed', (t) => {
+  const l = layout(t);
+  install(l.cache, 'cross-review', '1.3.0');
+  assert.equal(locateEngine({ need: 'preflight.mjs', pluginRoot: l.pluginRoot, home: l.home, cwd: l.cwd, env: {}, route: 'pair' }).plugin, 'cross-review');
+});
+
+test('SKILLARRAY_ENGINE_DIR that is not an engine stops the search and is named', (t) => {
+  const l = layout(t);
+  install(l.cache, 'cross-review', '1.3.0');
+  l.env = { SKILLARRAY_ENGINE_DIR: path.join(l.home, 'does-not-exist') };
+  const r = find(l);
+  assert.equal(r.ok, false);
+  assert.match(r.message, /SKILLARRAY_ENGINE_DIR/);
+  assert.match(r.message, /does-not-exist/);
+});
+
 test('wrong version: falls through to pair-review when cross-review is too old', (t) => {
   const l = layout(t);
   install(l.cache, 'cross-review', '1.2.3', ['ready.mjs']);
@@ -108,6 +143,7 @@ test('repo layout: plugins/<plugin>/skills/<plugin> beside plugins/skillarray', 
   const scripts = path.join(plugins, 'pair-review', 'skills', 'pair-review', 'scripts');
   mkdirSync(scripts, { recursive: true });
   writeFileSync(path.join(scripts, 'preflight.mjs'), '// stub\n');
+  writeFileSync(path.join(scripts, 'plan-record.mjs'), '// engine marker\n');
   const r = locateEngine({ need: 'preflight.mjs', pluginRoot, home: path.join(home, 'nohome'), cwd: home, env: {} });
   assert.equal(r.plugin, 'pair-review');
   assert.equal(r.version, null);
@@ -118,6 +154,7 @@ test('standalone skills folder in the home directory', (t) => {
   const scripts = path.join(l.home, '.agents', 'skills', 'cross-review', 'scripts');
   mkdirSync(scripts, { recursive: true });
   writeFileSync(path.join(scripts, 'preflight.mjs'), '// stub\n');
+  writeFileSync(path.join(scripts, 'plan-record.mjs'), '// engine marker\n');
   assert.match(find(l).plugin, /skills folder/);
 });
 
@@ -127,6 +164,7 @@ test('SKILLARRAY_ENGINE_DIR is tried first', (t) => {
   const own = path.join(l.home, 'mine');
   mkdirSync(path.join(own, 'scripts'), { recursive: true });
   writeFileSync(path.join(own, 'scripts', 'preflight.mjs'), '// stub\n');
+  writeFileSync(path.join(own, 'scripts', 'plan-record.mjs'), '// engine marker\n');
   l.env = { SKILLARRAY_ENGINE_DIR: own };
   assert.equal(find(l).skillDir, own);
 });
@@ -141,6 +179,31 @@ test('command line: exit 2 and a message on stderr when no engine is installed',
   const r = spawnSync(process.execPath, [tool, '--need', 'no-such-script.mjs'], { encoding: 'utf8', env: { ...process.env, SKILLARRAY_ENGINE_DIR: '' } });
   assert.equal(r.status, 2);
   assert.match(r.stderr, /No review engine found/);
+});
+
+test('command line: runs and prints JSON when started through a junction or symlink', (t) => {
+  const dir = scratch(t);
+  const real = path.join(dir, 'real');
+  mkdirSync(path.join(real, 'scripts'), { recursive: true });
+  copyFileSync(tool, path.join(real, 'scripts', 'locate-engine.mjs'));
+  const link = path.join(dir, 'link');
+  symlinkSync(real, link, 'junction');
+  const own = path.join(dir, 'engine');
+  mkdirSync(path.join(own, 'scripts'), { recursive: true });
+  writeFileSync(path.join(own, 'scripts', 'preflight.mjs'), '// stub\n');
+  writeFileSync(path.join(own, 'scripts', 'plan-record.mjs'), '// engine marker\n');
+  const r = spawnSync(process.execPath, [path.join(link, 'scripts', 'locate-engine.mjs'), '--need', 'preflight.mjs'], { encoding: 'utf8', env: { ...process.env, SKILLARRAY_ENGINE_DIR: own } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).skillDir, own);
+});
+
+test('command line: --route pair is accepted and --route other is a usage error', (t) => {
+  const bad = spawnSync(process.execPath, [tool, '--need', 'preflight.mjs', '--route', 'both'], { encoding: 'utf8' });
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /--route/);
+  const ok = spawnSync(process.execPath, [tool, '--need', 'no-such-script.mjs', '--route', 'pair'], { encoding: 'utf8', env: { ...process.env, SKILLARRAY_ENGINE_DIR: '' } });
+  assert.equal(ok.status, 2);
+  assert.match(ok.stderr, /No review engine found/);
 });
 
 test('command line: refuses a path as the script name', () => {

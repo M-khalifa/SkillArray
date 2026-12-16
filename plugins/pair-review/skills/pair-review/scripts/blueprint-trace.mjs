@@ -21,6 +21,8 @@ const sectionTable = (sections, tables, name) => {
   return { sec, table: tables.find((t) => t.line > sec.line && t.line <= sec.end) ?? null };
 };
 
+const baseName = (p) => String(p).split(/[\\/]/).pop();
+
 // Source spans look like "file.md:12" or "file.md:12-14".
 const SPAN_RE = /:(\d+)(?:\s*-\s*(\d+))?\s*$/;
 
@@ -38,6 +40,15 @@ export function traceBlueprint(text, opts = {}) {
   if (!req.sec) err(problems, 'requirements-section-missing', 'the plan has no "Requirements" section');
   else if (!req.table) err(problems, 'requirements-table-missing', 'the Requirements section has no table (Id, Requirement, Source)', { line: req.sec.line });
   const reqIds = new Set();
+  if (req.sec) {
+    const inSec = tables.filter((t) => t.line > req.sec.line && t.line <= req.sec.end);
+    if (inSec.length > 1) err(problems, 'requirements-table-multiple', 'the Requirements section holds more than one table; put every requirement in one table', { line: inSec[1].line });
+    const tableLines = new Set(inSec.flatMap((t) => [t.line, t.sepLine, ...t.rows.map((r) => r.line)]));
+    const prose = req.sec.body.filter((l) => !l.inFence && !tableLines.has(l.n)).map((l) => l.text).join('\n').replace(/<!--[\s\S]*?-->/g, '');
+    const stray = [...new Set(prose.match(/\bR\d+\b/gi) ?? [])];
+    if (stray.length > 0) err(problems, 'requirements-id-outside-table', `the Requirements section mentions ${stray.join(', ')} outside its table; every requirement id belongs in the table`, { line: req.sec.line });
+  }
+  if (req.table && req.table.rows.length === 0) err(problems, 'requirements-empty', 'the Requirements table has no rows', { line: req.table.line });
   if (req.table) {
     const ci = { id: column(req.table.header, /^(?:requirement )?id$/), text: column(req.table.header, /^requirement$|^text$|^description$/), source: column(req.table.header, /^source/) };
     for (const [k, v] of Object.entries(ci)) if (v < 0) err(problems, 'requirements-column-missing', `Requirements table has no "${k === 'id' ? 'Id' : k === 'text' ? 'Requirement' : 'Source'}" column`, { line: req.table.line });
@@ -51,7 +62,9 @@ export function traceBlueprint(text, opts = {}) {
       if (PLACEHOLDER_RE.test(entry.source)) err(problems, 'req-source-missing', `requirement ${id} has no source span in the design`, { requirement: id, line: row.line });
       else if (design) {
         const m = SPAN_RE.exec(entry.source);
+        const spanFile = m ? entry.source.slice(0, m.index).trim() : '';
         if (!m) err(problems, 'req-source-span', `requirement ${id}: source "${entry.source}" must end in :line or :start-end of the design`, { requirement: id, line: row.line });
+        else if (design.file && baseName(spanFile).toLowerCase() !== baseName(design.file).toLowerCase()) err(problems, 'req-source-file', `requirement ${id}: source "${entry.source}" names "${spanFile}", not the design file ${baseName(design.file)}`, { requirement: id, line: row.line });
         else if (Number(m[1]) < 1 || Number(m[2] ?? m[1]) < Number(m[1]) || Number(m[2] ?? m[1]) > design.lines) err(problems, 'req-source-range', `requirement ${id}: source "${entry.source}" is outside the design (${design.lines} lines)`, { requirement: id, line: row.line });
       }
       result.requirements.push(entry);
@@ -60,6 +73,8 @@ export function traceBlueprint(text, opts = {}) {
 
   const stepsSec = sections.find((s) => s.key === 'steps' || s.key.startsWith('steps '));
   const stepsTable = stepsSec ? tables.find((t) => t.line > stepsSec.line && t.line <= stepsSec.end) : null;
+  const stepsInSec = stepsSec ? tables.filter((t) => t.line > stepsSec.line && t.line <= stepsSec.end) : [];
+  if (stepsInSec.length > 1) err(problems, 'steps-table-multiple', 'the Steps section holds more than one table; put every step in one table', { line: stepsInSec[1].line });
   if (!stepsTable) err(problems, 'steps-table-missing', 'the plan has no table under "Steps"; nothing can be traced');
   else {
     const idCol = column(stepsTable.header, /^(?:step )?id$/);
@@ -71,8 +86,8 @@ export function traceBlueprint(text, opts = {}) {
       for (const row of stepsTable.rows) {
         const id = cellAt(row, idCol);
         if (PLACEHOLDER_RE.test(id)) continue;
-        if (seen.has(id)) { err(problems, 'step-id-duplicate', `step id "${id}" appears twice`, { step: id, line: row.line }); continue; }
-        seen.add(id);
+        if (seen.has(id.toLowerCase())) { err(problems, 'step-id-duplicate', `step id "${id}" appears twice (ids are not case-sensitive)`, { step: id, line: row.line }); continue; }
+        seen.add(id.toLowerCase());
         const raw = cellAt(row, servesCol);
         const serves = PLACEHOLDER_RE.test(raw) || /^<.*>$/.test(raw) ? [] : raw.split(/[,;/]|\band\b|\s+/i).map((t) => t.trim().toUpperCase()).filter(Boolean);
         result.steps.push({ id, serves: [...new Set(serves.filter((t) => reqIds.has(t)))], line: row.line });

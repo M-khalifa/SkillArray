@@ -40,11 +40,32 @@ async function world(t, { plan = planText() } = {}) {
   return w;
 }
 
-async function call(argv) {
+async function call(argv, env = process.env) {
   let out = '';
   let err = '';
-  const code = await run(argv, { stdout: { write: (c) => { out += c; } }, stderr: { write: (c) => { err += c; } } });
+  const code = await run(argv, { env, stdout: { write: (c) => { out += c; } }, stderr: { write: (c) => { err += c; } } });
   return { code, out, err };
+}
+
+const seatOf = (provider, model) => ({ provider, runtime: provider === 'anthropic' ? 'claude' : 'codex', model, effort: 'default' });
+// A real Preflight prepare of the sample plan, and an earlier run folder with its packet and result, as a revision starts from.
+async function earlierPreflight(w, writerArgs = ['--writer', 'ai', '--writer-model', 'haiku']) {
+  await fs.copyFile(w.plan, path.join(w.inputs, 'plan', 'plan.md'));
+  await fs.mkdir(path.join(w.inputs, 'basis'), { recursive: true });
+  await fs.copyFile(w.design, path.join(w.inputs, 'basis', 'design.md'));
+  const env = { ...process.env, REVIEW_SKILLS_CONFIG_DIR: path.join(w.root, 'cfg') };
+  await writeConfig(configPath('cross-review', env), { version: 2, skill: 'cross-review', mode: 'adversarial', reviewers: { A: seatOf('anthropic', 'opus'), B: seatOf('openai', 'gpt-6.2-astra') } });
+  const header = path.join(w.root, 'hdr', 'header.md');
+  const code = await preflightRun(['prepare', 'implementation', '--inputs', w.inputs, '--header-out', header, ...writerArgs], { env, stdout: { write: () => {} }, stderr: { write: () => {} }, now: () => '2026-12-15T10:00:00.000Z' });
+  assert.equal(code, 0);
+  const headerText = await fs.readFile(header, 'utf8');
+  const planId = packetFields(headerText).get('plan id')[0];
+  const runDir = path.join(w.root, 'run-1');
+  await fs.mkdir(path.join(runDir, 'preflight'), { recursive: true });
+  await fs.writeFile(path.join(runDir, 'task-packet.md'), `${headerText}\n## Scope\nThe whole plan.\n\n## Checks performed\nnone\n`);
+  await fs.writeFile(path.join(runDir, 'preflight', 'audit-result.json'), JSON.stringify({ findings: [{ id: 'F1', severity: 'HIGH', effect: 'defect', summary: 'Step 2 has no abort check.' }] }));
+  await fs.writeFile(path.join(runDir, 'preflight', 'plan-check.json'), '{"keep":"me"}\n');
+  return { env, runDir, planId };
 }
 const handoffArgs = (w, extra = []) => ['handoff', '--plan', w.plan, '--design', w.design, '--out', w.out, '--inputs', w.inputs, '--repo', w.repo, '--writer-model', 'haiku', ...extra];
 const exists = (p) => fs.stat(p).then(() => true, () => false);
@@ -145,18 +166,116 @@ test('handoff for a revision prints the recheck command and keeps ids stable aga
   const w = await world(t);
   const prev = path.join(w.root, 'work', 'prev.md');
   await fs.writeFile(prev, planText().replace('| R2 | does b |', '| R2 | does other |'));
-  const run1 = path.join(w.root, 'run-1');
-  const noReason = await call(handoffArgs(w, ['--previous', prev, '--recheck-from', run1]));
+  const { env, runDir: run1 } = await earlierPreflight(w);
+  const noReason = await call(handoffArgs(w, ['--previous', prev, '--recheck-from', run1]), env);
   assert.equal(noReason.code, 1);
   assert.match(noReason.out + noReason.err, /req-changed/);
   await fs.mkdir(w.out, { recursive: true });
   await fs.writeFile(path.join(w.out, 'questions.md'), '- R2: reworded after finding F-1\n- [ ] who owns step 2?\n');
-  const ok = await call(handoffArgs(w, ['--previous', prev, '--recheck-from', run1]));
+  const ok = await call(handoffArgs(w, ['--previous', prev, '--recheck-from', run1]), env);
   assert.equal(ok.code, 0, ok.err + ok.out);
   const text = await fs.readFile(path.join(w.out, 'handoff.txt'), 'utf8');
-  assert.match(text, /preflight\.mjs recheck --from-run ".*run-1" --inputs ".*inputs" --out .*task-packet\.md --writer ai --writer-model haiku/);
+  assert.match(text, /preflight\.mjs recheck --from-run ".*run-1" --inputs ".*inputs" --out ".*task-packet\.md" --writer ai --writer-model haiku/);
   assert.doesNotMatch(text, /preflight\.mjs prepare/);
   assert.match(text, /1 open question/);
+});
+
+// The writer flags a revision prints, then the real recheck with them, then the plan record.
+async function recheckWithPrinted(w, env, runDir) {
+  const text = await fs.readFile(path.join(w.out, 'handoff.txt'), 'utf8');
+  const m = /--writer (\S+)((?: --writer-model \S+)+)/.exec(text);
+  assert.ok(m, text);
+  const flags = ['--writer', m[1], ...m[2].trim().split(/\s+/)];
+  const out = path.join(w.root, 'run-2', 'task-packet.md');
+  let err = '';
+  const code = await preflightRun(['recheck', '--from-run', runDir, '--inputs', w.inputs, '--out', out, ...flags], { env, stdout: { write: () => {} }, stderr: { write: (c) => { err += c; } }, now: () => '2026-12-15T11:00:00.000Z' });
+  assert.equal(code, 0, err);
+  return { flags, text };
+}
+
+test('revision: the earlier writer model stays in the record after the reviser writes, and it cannot be a seat', async (t) => {
+  const w = await world(t);
+  const { env, runDir, planId } = await earlierPreflight(w);
+  const prev = path.join(w.root, 'work', 'prev.md');
+  await fs.copyFile(w.plan, prev);
+  const r = await call(handoffArgs(w, ['--previous', prev, '--recheck-from', runDir]).map((a, i, all) => (all[i - 1] === '--writer-model' ? 'mistral-y' : a)), env);
+  assert.equal(r.code, 0, r.err + r.out);
+  const { flags } = await recheckWithPrinted(w, env, runDir);
+  assert.deepEqual(flags.filter((f) => f !== '--writer-model' && f !== '--writer').slice(1).sort(), ['haiku', 'mistral-y']);
+  const record = await readPlanRecord(planId, { dir: plansDir(env) });
+  assert.deepEqual(record.writer.models.map((m) => m.model).sort(), ['haiku', 'mistral-y']);
+  assert.equal(record.writer.kind, 'ai');
+});
+
+test('revision: a mixed earlier plan stays mixed, and a human-authored one becomes mixed', async (t) => {
+  for (const [earlierArgs, expected] of [[['--writer', 'mixed', '--writer-model', 'haiku', '--attest-by', 'owner'], 'mixed'], [['--writer', 'human'], 'mixed']]) {
+    const w = await world(t);
+    const { env, runDir, planId } = await earlierPreflight(w, earlierArgs);
+    const prev = path.join(w.root, 'work', 'prev.md');
+    await fs.copyFile(w.plan, prev);
+    const r = await call(handoffArgs(w, ['--previous', prev, '--recheck-from', runDir]), env);
+    assert.equal(r.code, 0, r.err + r.out);
+    await recheckWithPrinted(w, env, runDir);
+    assert.equal((await readPlanRecord(planId, { dir: plansDir(env) })).writer.kind, expected);
+  }
+});
+
+test('revision: a recheck-from folder without a readable plan record is refused', async (t) => {
+  const w = await world(t);
+  const { env, runDir } = await earlierPreflight(w);
+  const prev = path.join(w.root, 'work', 'prev.md');
+  await fs.copyFile(w.plan, prev);
+  const bare = path.join(w.root, 'bare-run');
+  await fs.mkdir(bare, { recursive: true });
+  const r = await call(handoffArgs(w, ['--previous', prev, '--recheck-from', bare]), env);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /plan id|task-packet/i);
+  assert.equal(await exists(path.join(w.out, 'handoff.txt')), false);
+  assert.ok(runDir);
+});
+
+test('handoff never writes into an earlier Preflight run folder or a folder that holds a run', async (t) => {
+  const w = await world(t);
+  const { env, runDir } = await earlierPreflight(w);
+  const prev = path.join(w.root, 'work', 'prev.md');
+  await fs.copyFile(w.plan, prev);
+  const planCheck = path.join(runDir, 'preflight', 'plan-check.json');
+  for (const bad of [path.join(runDir, 'preflight'), runDir, path.join(runDir, 'sub', 'deeper')]) {
+    const r = await call(handoffArgs(w, ['--previous', prev, '--recheck-from', runDir]).map((a, i, all) => (all[i - 1] === '--out' ? bad : a)), env);
+    assert.equal(r.code, 2, bad);
+    assert.match(r.err, /run folder|earlier run/);
+    assert.equal(await fs.readFile(planCheck, 'utf8'), '{"keep":"me"}\n');
+  }
+  // Without --recheck-from the same folders are refused because they hold a run.
+  for (const bad of [runDir, path.join(runDir, 'sub')]) {
+    const r = await call(handoffArgs(w).map((a, i, all) => (all[i - 1] === '--out' ? bad : a)), env);
+    assert.equal(r.code, 2, bad);
+    assert.match(r.err, /run folder|holds/);
+  }
+  assert.equal(await fs.readFile(planCheck, 'utf8'), '{"keep":"me"}\n');
+  const withRunJson = path.join(w.root, 'other');
+  await fs.mkdir(withRunJson, { recursive: true });
+  await fs.writeFile(path.join(withRunJson, 'run.json'), '{}');
+  assert.equal((await call(handoffArgs(w).map((a, i, all) => (all[i - 1] === '--out' ? path.join(withRunJson, 'bp') : a)), env)).code, 2);
+  const withPreflight = path.join(w.root, 'other2');
+  await fs.mkdir(path.join(withPreflight, 'preflight'), { recursive: true });
+  assert.equal((await call(handoffArgs(w).map((a, i, all) => (all[i - 1] === '--out' ? withPreflight : a)), env)).code, 2);
+});
+
+test('handoff refuses a path with a character a shell or cmd would expand, and the printed placeholders are quoted', async (t) => {
+  const w = await world(t);
+  for (const flag of ['--plan', '--out', '--inputs']) {
+    for (const bad of ['a"b', 'a`b', 'a$b', 'a%PATH%b', 'a!b']) {
+      const argv = handoffArgs(w).map((a, i, all) => (all[i - 1] === flag ? path.join(w.root, bad) : a));
+      const r = await call(argv);
+      assert.equal(r.code, 2, `${flag} ${bad}`);
+      assert.match(r.err, /cannot be printed safely/);
+    }
+  }
+  assert.equal((await call(handoffArgs(w))).code, 0);
+  const text = await fs.readFile(path.join(w.out, 'handoff.txt'), 'utf8');
+  assert.match(text, /--header-out "<run folder>\/header\.md"/);
+  assert.doesNotMatch(text, /(^|\s)<[a-z]/m);
 });
 
 test('the coverage claim never reaches a staged seat folder', async (t) => {
@@ -173,6 +292,23 @@ test('the coverage claim never reaches a staged seat folder', async (t) => {
   for (const f of await listTree(stage)) {
     assert.doesNotMatch(f, /blueprint-run|coverage-claim|requirements\.json|trace\.json|handoff/);
     assert.equal((await fs.readFile(path.join(stage, f), 'utf8')).includes(CLAIM_MARK), false, f);
+  }
+});
+
+test('each Blueprint claim file, copied into any input kind, stops staging', async (t) => {
+  const w = await world(t);
+  assert.equal((await call(handoffArgs(w))).code, 0);
+  await fs.copyFile(w.plan, path.join(w.inputs, 'plan', 'plan.md'));
+  await fs.mkdir(path.join(w.inputs, 'basis'), { recursive: true });
+  await fs.copyFile(w.design, path.join(w.inputs, 'basis', 'design.md'));
+  for (const name of ['coverage-claim.md', 'trace.json', 'requirements.json']) {
+    for (const kind of ['plan', 'basis', 'ticket', 'requirements', 'evidence']) {
+      const dir = path.join(w.inputs, kind);
+      await fs.mkdir(dir, { recursive: true });
+      await fs.copyFile(path.join(w.out, name), path.join(dir, `renamed-${name}.txt`));
+      await assert.rejects(stageInputs({ inputsDir: w.inputs, runDir: path.join(w.root, `run-${name}-${kind}`) }), /Blueprint|coverage claim/, `${name} in ${kind}`);
+      await fs.rm(path.join(dir, `renamed-${name}.txt`));
+    }
   }
 });
 
@@ -254,9 +390,10 @@ test('findings: writes a disposition list with every disposition still open; ref
 });
 
 const disp = (over) => ({ version: 1, findings: [{ id: 'F-1', effect: 'defect', disposition: 'fixed', reason: 'added rollback', step: '2' }, { id: 'F-2', effect: 'evidence-gap', disposition: 'needs-owner', reason: 'owner must supply output', step: null }], ...over });
-async function checkDisp(w, doc) {
+async function checkDisp(w, doc, { fromRun = true } = {}) {
   const file = path.join(w.root, 'work', 'd.json');
-  await fs.writeFile(file, JSON.stringify(doc));
+  const body = fromRun && doc.fromRun === undefined ? { ...doc, fromRun: await earlierRun(w, FINDINGS) } : doc;
+  await fs.writeFile(file, JSON.stringify(body));
   return call(['check-dispositions', '--file', file, '--plan', w.plan]);
 }
 
@@ -265,7 +402,30 @@ test('check-dispositions: fixed, disputed and needs-owner with a reason pass', a
   const r = await checkDisp(w, disp());
   assert.equal(r.code, 0, r.out + r.err);
   assert.match(r.out, /fixed 1, disputed 0, needs-owner 1/);
-  assert.equal((await checkDisp(w, disp({ findings: [{ id: 'F-1', disposition: 'disputed', reason: 'step 2 has one' }] }))).code, 0);
+  const both = [{ id: 'F-1', disposition: 'disputed', reason: 'step 2 has one' }, { id: 'F-2', disposition: 'needs-owner', reason: 'owner' }];
+  assert.equal((await checkDisp(w, disp({ findings: both }))).code, 0);
+});
+
+test('check-dispositions: a list from which an earlier finding was deleted, or that adds an unknown one, fails', async (t) => {
+  const w = await world(t);
+  const pruned = await checkDisp(w, disp({ findings: [{ id: 'F-1', disposition: 'disputed', reason: 'step 2 has one' }] }));
+  assert.equal(pruned.code, 1);
+  assert.match(pruned.out, /finding-missing.*F-2/);
+  const extra = await checkDisp(w, disp({ findings: [...disp().findings, { id: 'F-9', disposition: 'disputed', reason: 'x' }] }));
+  assert.equal(extra.code, 1);
+  assert.match(extra.out, /finding-unknown.*F-9/);
+  const noRun = await checkDisp(w, disp(), { fromRun: false });
+  assert.equal(noRun.code, 1);
+  assert.match(noRun.out, /from-run-missing/);
+});
+
+test('check-dispositions: --from-run names the earlier run when the file does not', async (t) => {
+  const w = await world(t);
+  const dir = await earlierRun(w, FINDINGS);
+  const file = path.join(w.root, 'work', 'd2.json');
+  await fs.writeFile(file, JSON.stringify(disp()));
+  const r = await call(['check-dispositions', '--file', file, '--plan', w.plan, '--from-run', dir]);
+  assert.equal(r.code, 0, r.out + r.err);
 });
 
 test('check-dispositions: Blueprint never accepts a risk, approves or waives', async (t) => {

@@ -9,7 +9,7 @@
 | `scripts/blueprint-trace.mjs <plan.md> [--design f] [--previous old.md [--reasons questions.md]] [--json f] [--text f]` | Traces the plan's Requirements table to the `Serves` column of its Steps table, both ways. Checks source spans against the design. Revision: ids stay stable | none |
 | `scripts/blueprint.mjs handoff ...` | Runs the trace and `plan-check.mjs`, writes the run folder, prints the `preflight.mjs prepare` (or `recheck`) command with the writer flags | none |
 | `scripts/blueprint.mjs findings --from-run <run> --out <file>` | Lists the earlier Preflight findings as a disposition list, every disposition open | none |
-| `scripts/blueprint.mjs check-dispositions --file <f> --plan <plan.md>` | Checks the list: fixed, disputed or needs-owner, each with a reason; "fixed" names a real step | none |
+| `scripts/blueprint.mjs check-dispositions --file <f> --plan <plan.md> [--from-run <run>]` | Checks the list against the earlier run's findings (none missing, none invented): fixed, disputed or needs-owner, each with a reason; "fixed" names a real step | none |
 | `scripts/plan-check.mjs`, `references/plan-templates/` | Unchanged apart from the `Serves` column and the Requirements table in the templates | none |
 
 All exit 0 clean, 1 with errors, 2 on usage errors. The trace proves structure only: it cannot see a requirement the list left out.
@@ -23,11 +23,11 @@ All exit 0 clean, 1 with errors, 2 on usage errors. The trace proves structure o
 
 ## Run folder (`blueprint-run/`, outside the inputs folder)
 
-`requirements.json`, `coverage-claim.md`, `trace.json`, `plan-check.json`, `plan-check.txt`, `handoff.txt`, and the model's own `questions.md` (open items as `- [ ]`; reasons for a removed or changed requirement as `R3: <reason>`). `handoff` refuses an output folder inside the inputs folder. Staging copies only `plan/ basis/ ticket/ requirements/ evidence/`, so a coverage claim kept outside never reaches a seat or the auditor.
+`requirements.json`, `coverage-claim.md`, `trace.json`, `plan-check.json`, `plan-check.txt`, `handoff.txt`, and the model's own `questions.md` (open items as `- [ ]`; reasons for a removed or changed requirement as `R3: <reason>`). `handoff` refuses an output folder inside the inputs folder, and one that is, or sits inside, a folder holding a Preflight run (`task-packet.md`, `run.json` or `preflight/`). Staging also refuses the claim files and any file carrying the `blueprint-coverage-claim` marker. Staging copies only `plan/ basis/ ticket/ requirements/ evidence/`, so a coverage claim kept outside never reaches a seat or the auditor.
 
 ## Writer record
 
-Blueprint does not write the plan record. `handoff` prints `--writer ai --writer-model <id>` (or `--writer mixed` with `--human-edited`) for `preflight.mjs prepare`/`recheck`. The model id is typed by the caller and self-reported; Preflight then requires seat A, seat B and the auditor to differ from it.
+Blueprint does not write the plan record. `handoff` prints `--writer ai --writer-model <id>` (or `--writer mixed` with `--human-edited`) for `preflight.mjs prepare`/`recheck`. The model id is typed by the caller and self-reported; Preflight then requires seat A, seat B and the auditor to differ from it. For a revision, `handoff` reads the earlier plan record and prints every earlier writer model plus the new one (Preflight replaces the record when writer flags are given); an earlier `human`, `mixed` or `unknown` writer prints `--writer mixed`.
 
 ## Revise
 
