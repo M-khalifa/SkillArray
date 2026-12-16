@@ -24,6 +24,7 @@
 - `snaptrail.mjs changes --dir <folder>`: which files appear in the most records, with lines added and deleted.
 - `snaptrail.mjs export --dir <folder> --format csv|json|md --out <file>`: one flat table of all records, secrets masked, never overwrites.
 - New change-plan template (`references/change-plan-template.md`) for infrastructure change reviews.
+- Preflight recheck: auditor stage 2 is told what `earlier-findings.md` is (context, not evidence), and findings read from an unpublished `audit-result.json` carry a "Not verified" line there.
 
 ## 1.2.4 - 2026-12-11
 

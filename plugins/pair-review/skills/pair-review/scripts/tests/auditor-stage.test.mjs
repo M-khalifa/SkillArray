@@ -47,6 +47,13 @@ test('briefs: stage 1 names no peer, stage 2 quotes the sealed hash and lists th
   assert.doesNotMatch(stage2Brief({ outFile: 'x', stage1Sha256: H }), /refused for/);
 });
 
+test('stage 2 brief names earlier-findings.md as context, not evidence', () => {
+  const two = stage2Brief({ outFile: '/o/stage2.json', stage1Sha256: H });
+  assert.match(two, /earlier-findings\.md/);
+  assert.match(two, /context, not evidence/);
+  assert.match(two, /only if the fix is wrong or incomplete/);
+});
+
 test('stage 1 must have every section before it is sealed', () => {
   assert.deepEqual(checkStage1(GOOD_STAGE1), []);
   assert.deepEqual(checkStage1(GOOD_STAGE1.replace('## Unexamined areas', '## Other')), ['stage 1 has no "## Unexamined areas" section']);
