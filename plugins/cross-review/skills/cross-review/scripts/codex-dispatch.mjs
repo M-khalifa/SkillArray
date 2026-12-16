@@ -804,7 +804,7 @@ function runningRecord(args, { startedAt, threadId = null, worker = null, child 
     host: null, transport: 'cli', readOnly: codexReadOnly(args),
     status: 'running',
     startedAt, finishedAt: null, durationMs: null, timeoutS: args.timeout,
-    usage: buildUsageField(null), envMode: args.envMode,
+    usage: buildUsageField(null), envMode: args.envMode, dispatchProtocol: 2,
     ...(worker ?? {}),
     ...(child ?? {}),
     ...(dispatch ? { dispatch } : {}),

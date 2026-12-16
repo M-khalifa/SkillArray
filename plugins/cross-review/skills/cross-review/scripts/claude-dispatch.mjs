@@ -266,7 +266,7 @@ function runningRecord(args, { startedAt, worker = null, sessionId = null, model
     host: null, transport: 'cli', webAccess: args.web, usageSemantics: 'per-call',
     usage: buildUsageField(null), costUsd: null, permissionDenials: null,
     status: 'running', startedAt, finishedAt: null, durationMs: null, timeoutS: args.timeout,
-    envMode: args.envMode, ...(worker ?? {}),
+    envMode: args.envMode, dispatchProtocol: 2, ...(worker ?? {}),
   };
 }
 

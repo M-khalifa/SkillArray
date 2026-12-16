@@ -1686,7 +1686,7 @@ test('R2-F1: a CLI seat whose result.json says running but whose worker is gone 
   const s = await setup(t);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   // Started a few seconds earlier: a Windows file time can read a few ms behind Date.now() under load.
-  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid(), startedAt: new Date(Date.now() - 5000).toISOString() }));
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: new Date(Date.now() - 5000).toISOString() }));
   // The worker wrote the seat's file and died before its final record: probably a finished answer, so the step stops
   // without a paid dispatch; moved aside, the seat is dispatched again.
   const leftover = path.join(s.run, 'phase1', 'seat-A', 'A-findings.md');
@@ -1735,7 +1735,7 @@ test('R2-F1: a running record whose pid is alive and matches its recorded start 
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   const file = path.join(s.run, 'phase1', 'A', 'result.json');
   const child = liveChild(t);
-  const running = (workerStartedAt) => fs.writeFile(file, JSON.stringify({ status: 'running', workerPid: child.pid, workerStartedAt, startedAt: workerStartedAt }));
+  const running = (workerStartedAt) => fs.writeFile(file, JSON.stringify({ status: 'running', dispatchProtocol: 2, workerPid: child.pid, workerStartedAt, startedAt: workerStartedAt }));
   await running(new Date().toISOString());
   let before = (await s.calls()).length;
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
@@ -1750,7 +1750,7 @@ test('R2-F1: a running record whose pid is alive and matches its recorded start 
 });
 
 test('R2-F2: audit --finish dispatches a CLI auditor again when its result.json says running but its worker is gone', async (t) => {
-  const s = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: new Date().toISOString() }, { output: false });
+  const s = await auditorWithBrief(t, { status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: new Date().toISOString() }, { output: false });
   const r = await s.rr('audit', '--run-dir', s.run, '--finish');
   assert.equal(r.code, 0, r.out + r.err);
   assert.equal((await dispatches(s)).length, 1, 'the auditor is dispatched once more');
@@ -3461,7 +3461,7 @@ test('seatStatusLines: a running record whose worker pid is gone shows the seat 
   const dead = deadPid();
   for (const role of ['A', 'B']) await fs.mkdir(path.join(s.run, 'phase1', role), { recursive: true });
   // The record shape a field run left: an empty start token, a long-gone worker.
-  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', startedAt: started, workerPid: dead, workerStartedAt: started, workerStartToken: '' }));
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', dispatchProtocol: 2, startedAt: started, workerPid: dead, workerStartedAt: started, workerStartToken: '' }));
   await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'running', startedAt: started, workerPid: child.pid, workerStartedAt: started, workerStartToken: '' }));
   const lines = await seatStatusLines(desc, 'phase1', {}, Date.parse(started) + 60000);
   assert.equal(lines[0], `seat A: claude stopped: its worker (pid ${dead}) is gone without a final result; phase1 --wait dispatches it again`);
@@ -5044,7 +5044,7 @@ test('seatStatusLines: a worker-gone record says --wait dispatches again with no
     [{ childPid: process.pid, dispatch: { state: 'not-spawned', at: new Date().toISOString() } }, /; phase1 --wait stops it and dispatches the seat again$/, /; phase1 --wait stops it and stops the seat \(its second failure; --redispatch starts it again\)$/],
   ]) {
     await fs.rm(path.join(s.run, 'phase1', 'A', 'result.attempt-1.json'), { force: true });
-    await fs.writeFile(record, JSON.stringify({ status: 'running', workerPid: deadPid(), startedAt: new Date().toISOString(), ...child }));
+    await fs.writeFile(record, JSON.stringify({ status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: new Date().toISOString(), ...child }));
     assert.match((await seatStatusLines(desc, 'phase1'))[0], again);
     await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.attempt-1.json'), JSON.stringify({ status: 'error' }));
     assert.match((await seatStatusLines(desc, 'phase1'))[0], stops);
@@ -5553,7 +5553,7 @@ test('switch-seat refuses when the replaced seat\'s CLI process could not be sto
 test('hardening F1: a file-channel seat whose worker died running with its private file written stops the wait, not a dispatch', async (t) => {
   const s = await setup(t);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
-  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid(), startedAt: new Date(Date.now() - 60000).toISOString() }));
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: new Date(Date.now() - 60000).toISOString() }));
   const priv = path.join(s.run, 'phase1', 'seat-A', 'A-findings.md');
   await fs.writeFile(priv, 'left by the stopped worker\n');
   await fs.rm(path.join(s.run, 'phase1', 'A-findings.md'), { force: true });
@@ -5748,7 +5748,7 @@ async function waitForSeat(s, ...extra) {
 }
 
 test('D7 crash windows: a worker killed before the intent write is dispatched again; after it the outcome is unknown and only --redispatch starts the seat', async (t) => {
-  const running = { status: 'running', workerPid: deadPid() };
+  const running = { status: 'running', dispatchProtocol: 2, workerPid: deadPid() };
   const windows = [
     ['before the intent write', running, true],
     ['after the intent, before the spawn', { ...running, dispatch: { state: 'intent', at: dispatchedAt() } }, false],
@@ -5854,7 +5854,7 @@ test('D7: a CLI auditor with an unknown outcome is not dispatched again without 
   assert.equal((await dispatches(unknown)).length, 0);
   assert.equal((await unknown.rr('audit', '--run-dir', unknown.run, '--finish', '--redispatch')).code, 0);
   assert.equal((await dispatches(unknown)).length, 1);
-  const fresh = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: dispatchedAt() }, { output: false });
+  const fresh = await auditorWithBrief(t, { status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: dispatchedAt() }, { output: false });
   assert.equal((await fresh.rr('audit', '--run-dir', fresh.run, '--finish')).code, 0);
   assert.equal((await dispatches(fresh)).length, 1, 'no intent was recorded: the call cannot have been sent');
 });
@@ -5895,7 +5895,7 @@ test('D7: status shows unknown outcome for a seat whose call may have been charg
   assert.match((await seatStatusLines(await descOf(unknown), 'phase1'))[0], /^seat A: claude unknown outcome: its worker \(pid \d+\) is gone without a final result and its CLI may have run and been charged; phase1 --wait stops; --redispatch starts it again \(possible duplicate charge\)$/);
   const failed = await seatWithRecord(t, { status: 'error', sessionId: 'sess-1', durationMs: 3000, dispatch: { state: 'receipt', at: dispatchedAt() } });
   assert.match((await seatStatusLines(await descOf(failed), 'phase1'))[0], /^seat A: claude error in 3s; unknown outcome: its CLI may have been charged, --redispatch starts it again/);
-  const never = await seatWithRecord(t, { status: 'running', workerPid: gone });
+  const never = await seatWithRecord(t, { status: 'running', dispatchProtocol: 2, workerPid: gone });
   assert.match((await seatStatusLines(await descOf(never), 'phase1'))[0], /^seat A: claude stopped: its worker \(pid \d+\) is gone without a final result; phase1 --wait dispatches it again$/);
 });
 
@@ -6047,7 +6047,7 @@ test('D7 F17: status shows a CLI auditor whose attempt has an unknown outcome, a
   assert.match(r.out, /audit: auditor claude unknown outcome: its worker \(pid \d+\) is gone without a final result and its CLI may have run and been charged; audit --finish stops; --redispatch starts it again/, r.out);
   const failed = await auditorWithBrief(t, { status: 'error', sessionId: 'sess-1', startedAt: dispatchedAt(), dispatch: { state: 'receipt', at: dispatchedAt() } }, { output: false });
   assert.match((await failed.rr('status', '--run-dir', failed.run)).out, /auditor claude unknown outcome: its attempt ended with status error/);
-  const fine = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: dispatchedAt() }, { output: false });
+  const fine = await auditorWithBrief(t, { status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: dispatchedAt() }, { output: false });
   assert.match((await fine.rr('status', '--run-dir', fine.run)).out, /audit: the auditor is working or its output waits for audit --finish/);
   const done = await prepared(t);
   await fs.writeFile(path.join(done.run, 'manifest.json'), JSON.stringify({ status: 'completed', unknown_outcomes: [{ actor: 'B' }] }));
