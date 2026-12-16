@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // SnapTrail: `capture` writes the JSON record, `report` also writes the change paperwork (commit message, PR text,
 // work-item comment, before/after table) for a change reviewed with SkillArray, from files that already exist.
-// Anything it cannot find becomes a "FILL:" line.
+// Anything it cannot find becomes a "FILL:" line. `history`, `compare`, `changes` and `export` read the records back.
 import { promises as fs, statSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,6 +14,8 @@ const SCHEMA = 'skillarray-snaptrail/1';
 const TYPES = ['fix', 'feat', 'refactor', 'docs', 'test', 'chore'];
 const RECORD = 'snaptrail.json';
 const SUBCOMMANDS = ['capture', 'report'];
+const VIEW_COMMANDS = ['compare', 'history', 'changes', 'export'];
+const ALL_COMMANDS = [...SUBCOMMANDS, ...VIEW_COMMANDS];
 const OUTPUTS = {
   capture: [RECORD],
   report: ['commit-message.txt', 'pr.md', 'ado-comment.md', 'before-after.md', RECORD],
@@ -452,13 +454,239 @@ async function writeAll(outDir, all) {
   }
 }
 
+// Read-only views over a folder of snaptrail.json records: history, compare, changes, export.
+const MAX_RECORDS = 5000;
+const MAX_RECORD_BYTES = 5 * 1024 * 1024;
+const SCAN_DEPTH = 3;
+const SKIP_DIRS = /^(?:\.git|node_modules|\.snaptrail-tmp-.*)$/;
+const EXPORT_FORMATS = ['csv', 'json', 'md'];
+const EXPORT_COLUMNS = ['path', 'recorded', 'ticket', 'component', 'type', 'review_status', 'base', 'head_commit', 'fixed', 'fixed_ids', 'files', 'tests'];
+
+export function parseViewArgs(command, argv) {
+  const own = { history: ['--dir', '--oldest-first', '--limit', '--ticket', '--component'], changes: ['--dir', '--top'], export: ['--dir', '--format', '--out'], compare: ['--a', '--b'] }[command];
+  const args = { help: false, dir: null, oldestFirst: false, limit: null, ticket: null, component: null, top: null, format: 'csv', out: null, a: null, b: null };
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i];
+    if (flag === '-h' || flag === '--help') { args.help = true; continue; }
+    if (!own.includes(flag)) throw new UsageError(`unknown argument "${flag}" for ${command}`);
+    if (flag === '--oldest-first') { args.oldestFirst = true; continue; }
+    const value = argv[++i];
+    if (value === undefined || value.startsWith('--')) throw new UsageError(`${flag} needs a value`);
+    args[flag.slice(2)] = value;
+  }
+  if (args.help) return args;
+  for (const num of ['limit', 'top']) {
+    if (args[num] !== null && !/^[1-9]\d{0,5}$/.test(args[num])) throw new UsageError(`--${num} must be a positive whole number, got "${args[num]}"`);
+    if (args[num] !== null) args[num] = Number(args[num]);
+  }
+  if (command === 'compare') { if (!args.a || !args.b) throw new UsageError('compare needs --a <record or folder> and --b <record or folder>'); return args; }
+  if (!args.dir) throw new UsageError('--dir <folder of snaptrail records> is required');
+  if (command === 'export') {
+    if (!EXPORT_FORMATS.includes(args.format)) throw new UsageError(`--format must be one of ${EXPORT_FORMATS.join(', ')}, got "${args.format}"`);
+    if (!args.out) throw new UsageError('--out <file> is required');
+  }
+  return args;
+}
+
+async function loadRecordFile(file) {
+  const st = await fs.stat(file);
+  if (st.size > MAX_RECORD_BYTES) throw new Error(`larger than ${MAX_RECORD_BYTES} bytes`);
+  let text = await fs.readFile(file, 'utf8');
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  let doc;
+  try { doc = JSON.parse(text); } catch { throw new Error('not valid JSON'); }
+  if (!doc || doc.schema !== SCHEMA) throw new Error(`not a ${SCHEMA} record`);
+  return { doc, mtime: st.mtime };
+}
+
+// Records under dir (depth 3, links never followed), each with a path relative to dir; a bad record is skipped with a warning.
+export async function loadRecords(dir, warn) {
+  const root = path.resolve(dir);
+  let st;
+  try { st = await fs.stat(root); } catch (err) { throw new UsageError(`--dir ${oneLine(root)} is not readable: ${oneLine(err.message)}`); }
+  if (!st.isDirectory()) throw new UsageError(`--dir ${oneLine(root)} is not a folder`);
+  const records = [];
+  const walk = async (d, depth) => {
+    let entries;
+    try { entries = await fs.readdir(d, { withFileTypes: true }); } catch (err) { warn(`${oneLine(path.relative(root, d) || '.')}: ${oneLine(err.message)}`); return; }
+    entries.sort((x, y) => (x.name < y.name ? -1 : 1));
+    for (const e of entries) {
+      const full = path.join(d, e.name);
+      if (e.isFile() && e.name === RECORD) {
+        const rel = (path.relative(root, full) || RECORD).replace(/\\/g, '/');
+        if (records.length >= MAX_RECORDS) { warn(`more than ${MAX_RECORDS} records: the rest are not read`); return; }
+        try { records.push({ ...(await loadRecordFile(full)), rel: path.posix.dirname(rel) }); } catch (err) { warn(`${oneLine(rel)}: ${oneLine(err.message)}`); }
+      } else if (e.isDirectory() && depth < SCAN_DEPTH && !SKIP_DIRS.test(e.name)) await walk(full, depth + 1);
+    }
+  };
+  await walk(root, 1);
+  return records;
+}
+
+const arr = (v) => (Array.isArray(v) ? v : []);
+const recFiles = (doc) => (Array.isArray(doc.fields?.files?.value) ? doc.fields.files.value.filter((x) => x && typeof x.file === 'string') : null);
+const recTests = (doc) => arr(doc.fields?.tests?.value).filter((x) => typeof x === 'string');
+const minutes = (d) => d.toISOString().slice(0, 16).replace('T', ' ');
+const seconds = (d) => `${d.toISOString().slice(0, 19)}Z`;
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+// One printable row per record; every string is flattened, masked and path-scrubbed again.
+function summarize(r) {
+  const files = recFiles(r.doc);
+  return {
+    path: oneLine(r.rel),
+    recorded: seconds(r.mtime),
+    ticket: oneLine(r.doc.ticket ?? ''),
+    component: oneLine(r.doc.component ?? ''),
+    type: oneLine(r.doc.type ?? ''),
+    review_status: oneLine(r.doc.reviewStatus ?? ''),
+    base: oneLine(r.doc.base ?? ''),
+    head_commit: oneLine(r.doc.headCommit ?? ''),
+    fixed: arr(r.doc.fixed).length,
+    fixed_ids: arr(r.doc.fixed).map((x) => oneLine(x)).join(' '),
+    files: files ? files.length : null,
+    tests: recTests(r.doc).map((x) => oneLine(x)).join('; '),
+    when: r.mtime,
+  };
+}
+
+export function historyText(records, { oldestFirst = false, limit = null, ticket = null, component = null } = {}) {
+  let rows = records.map(summarize).filter((s) => (!ticket || s.ticket === oneLine(ticket)) && (!component || s.component === oneLine(component)));
+  rows.sort((x, y) => (oldestFirst ? x.when - y.when : y.when - x.when) || (x.path < y.path ? -1 : 1));
+  if (limit) rows = rows.slice(0, limit);
+  return rows.map((s) => [minutes(s.when), s.ticket || '-', s.component || '-', s.type || '-', s.review_status || '-', `fixed ${s.fixed}`, `files ${s.files ?? '?'}`, s.path].join('  '));
+}
+
+const lineRange = (x) => `+${x.added ?? '?'}/-${x.deleted ?? '?'}`;
+export function compareRecords(a, b) {
+  const lines = [];
+  const scalar = (label, x, y) => { const p = oneLine(x ?? '-'); const q = oneLine(y ?? '-'); if (p !== q) lines.push(`${label}: ${p} -> ${q}`); else if (label === 'base') lines.push(`${label}: ${p} (same)`); };
+  scalar('review status', a.reviewStatus, b.reviewStatus);
+  scalar('base', a.base, b.base);
+  scalar('head commit', a.headCommit, b.headCommit);
+  scalar('ticket', a.ticket, b.ticket);
+  scalar('component', a.component, b.component);
+  const fa = new Set(arr(a.fixed).map(String));
+  const fb = new Set(arr(b.fixed).map(String));
+  const added = [...fb].filter((x) => !fa.has(x));
+  const gone = [...fa].filter((x) => !fb.has(x));
+  if (added.length + gone.length > 0) lines.push(`fixed: ${[...added.map((x) => `+${oneLine(x)}`), ...gone.map((x) => `-${oneLine(x)}`)].join(' ')}`);
+  const ma = new Map(arr(a.findings).map((f) => [String(f.id), f]));
+  const mb = new Map(arr(b.findings).map((f) => [String(f.id), f]));
+  for (const [id, f] of mb) {
+    const old = ma.get(id);
+    if (!old) { lines.push(`${oneLine(id)}: added (${oneLine(f.outcome ?? 'no outcome recorded')})`); continue; }
+    const parts = [];
+    if ((old.outcome ?? null) !== (f.outcome ?? null)) parts.push(`${oneLine(old.outcome ?? 'no outcome recorded')} -> ${oneLine(f.outcome ?? 'no outcome recorded')}`);
+    if (old.severity !== f.severity) parts.push(`severity ${oneLine(old.severity ?? '-')} -> ${oneLine(f.severity ?? '-')}`);
+    if (old.title !== f.title) parts.push(`title changed: "${oneLine(old.title ?? '')}" -> "${oneLine(f.title ?? '')}"`);
+    if (parts.length > 0) lines.push(`${oneLine(id)}: ${parts.join('; ')}`);
+  }
+  for (const id of ma.keys()) if (!mb.has(id)) lines.push(`${oneLine(id)}: removed`);
+  const xa = recFiles(a);
+  const xb = recFiles(b);
+  if (xa && xb) {
+    const na = new Map(xa.map((x) => [x.file, x]));
+    const nb = new Map(xb.map((x) => [x.file, x]));
+    const plus = [...nb.keys()].filter((k) => !na.has(k));
+    const minus = [...na.keys()].filter((k) => !nb.has(k));
+    if (plus.length + minus.length > 0) lines.push(`files: ${[...plus.map((k) => `+${oneLine(k)}`), ...minus.map((k) => `-${oneLine(k)}`)].join(' ')}`);
+    for (const [k, x] of nb) { const o = na.get(k); if (o && lineRange(o) !== lineRange(x)) lines.push(`${oneLine(k)}: ${lineRange(o)} -> ${lineRange(x)}`); }
+  } else if (Boolean(xa) !== Boolean(xb)) lines.push('files: only one record has a file list');
+  const ta = recTests(a).map(oneLine).join('; ');
+  const tb = recTests(b).map(oneLine).join('; ');
+  if (ta !== tb) lines.push(`tests: ${ta || '-'} -> ${tb || '-'}`);
+  return lines.every((l) => /^base: .* \(same\)$/.test(l)) ? [...lines, 'no differences'] : lines;
+}
+
+export function changeStats(records) {
+  const byFile = new Map();
+  let without = 0;
+  for (const r of records) {
+    const files = recFiles(r.doc);
+    if (!files) { without++; continue; }
+    for (const name of new Set(files.map((x) => x.file))) {
+      const own = files.filter((x) => x.file === name);
+      const s = byFile.get(name) ?? { file: name, records: 0, added: 0, deleted: 0 };
+      s.records++;
+      for (const x of own) { s.added += x.added ?? 0; s.deleted += x.deleted ?? 0; }
+      byFile.set(name, s);
+    }
+  }
+  const rows = [...byFile.values()].sort((x, y) => y.records - x.records || y.added + y.deleted - (x.added + x.deleted) || (x.file < y.file ? -1 : 1));
+  return { rows, without, total: records.length };
+}
+
+const csvCell = (v) => {
+  let s = String(v ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+export function exportText(records, format) {
+  const rows = records.map(summarize).sort((x, y) => (x.path < y.path ? -1 : 1)).map(({ when, ...row }) => row);
+  if (format === 'json') return `${JSON.stringify(rows, null, 2)}\n`;
+  if (format === 'md') return `${mdOut(`| ${EXPORT_COLUMNS.join(' | ')} |\n|${EXPORT_COLUMNS.map(() => '---').join('|')}|\n${rows.map((r) => `| ${EXPORT_COLUMNS.map((c) => cell(r[c] ?? '')).join(' | ')} |`).join('\n')}`)}\n`;
+  return `${EXPORT_COLUMNS.join(',')}\n${rows.map((r) => EXPORT_COLUMNS.map((c) => csvCell(r[c])).join(',')).join('\n')}\n`;
+}
+
+async function loadCompareSide(p) {
+  const abs = path.resolve(p);
+  let file = abs;
+  try { if ((await fs.stat(abs)).isDirectory()) file = path.join(abs, RECORD); } catch (err) { throw new UsageError(`cannot read ${oneLine(p)}: ${oneLine(err.message)}`); }
+  try { return (await loadRecordFile(file)).doc; } catch (err) { throw new UsageError(`${oneLine(p)}: ${oneLine(err.message)}`); }
+}
+
+const VIEW_USAGE = `Usage: node snaptrail.mjs history --dir <folder> [--oldest-first] [--limit N] [--ticket <id>] [--component <name>]
+       node snaptrail.mjs compare --a <record or folder> --b <record or folder>
+       node snaptrail.mjs changes --dir <folder> [--top N]
+       node snaptrail.mjs export --dir <folder> --format ${EXPORT_FORMATS.join('|')} --out <file>
+These read snaptrail.json records under --dir (3 levels deep) and never change them. export never overwrites --out.`;
+
+async function viewMain(command, rest, io) {
+  const args = parseViewArgs(command, rest);
+  if (args.help) { io.out(`${USAGE}\n${VIEW_USAGE}\n`); return 0; }
+  scrubRoots = [];
+  const warn = (m) => io.err(`snaptrail: warning: ${m}\n`);
+  if (command === 'compare') {
+    const lines = compareRecords(await loadCompareSide(args.a), await loadCompareSide(args.b));
+    io.out(`${lines.join('\n')}\n`);
+    return 0;
+  }
+  const records = await loadRecords(args.dir, warn);
+  if (command === 'history') {
+    const lines = historyText(records, args);
+    io.out(lines.length > 0 ? `${lines.join('\n')}\n` : `no snaptrail records under ${oneLine(homeRel(args.dir))}\n`);
+  } else if (command === 'changes') {
+    const { rows, without, total } = changeStats(records);
+    const shown = (args.top ? rows.slice(0, args.top) : rows).map((s) => `${plural(s.records, 'record')}  +${s.added}/-${s.deleted}  ${oneLine(s.file)}`);
+    io.out(`${[...shown, `${plural(total, 'record')} scanned, ${without} without a file list`].join('\n')}\n`);
+  } else {
+    const dest = path.resolve(args.out);
+    if (existsSync(dest)) throw new UsageError(`refusing to overwrite ${oneLine(homeRel(dest))}; choose another --out`);
+    await fs.mkdir(path.dirname(dest), { recursive: true });
+    const stage = `${dest}.snaptrail-tmp-${randomUUID()}`;
+    try {
+      await fs.writeFile(stage, exportText(records, args.format), { encoding: 'utf8', flag: 'wx' });
+      await fs.link(stage, dest);
+    } catch (err) {
+      if (err.code === 'EEXIST') throw new UsageError(`refusing to overwrite ${oneLine(homeRel(dest))}; choose another --out`);
+      throw err;
+    } finally {
+      await fs.rm(stage, { force: true });
+    }
+    io.out(`snaptrail: wrote ${plural(records.length, 'record')} as ${args.format} to ${homeRel(dest)}\n`);
+  }
+  return 0;
+}
+
 export async function main(argv, io = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) }) {
   try {
     const [first, ...rest] = argv;
-    if (argv.some((a) => a === '-h' || a === '--help')) { io.out(`${USAGE}\n`); return 0; }
+    if (VIEW_COMMANDS.includes(first)) return await viewMain(first, rest, io);
+    if (argv.some((a) => a === '-h' || a === '--help')) { io.out(`${USAGE}\n${VIEW_USAGE}\n`); return 0; }
     const command = first;
     if (!SUBCOMMANDS.includes(command)) {
-      throw new UsageError(first === undefined ? `a subcommand is required: ${SUBCOMMANDS.join(' or ')}` : `unknown subcommand "${first}": use ${SUBCOMMANDS.join(' or ')}`);
+      throw new UsageError(first === undefined ? `a subcommand is required: ${ALL_COMMANDS.join(', ').replace(/, ([^,]*)$/, ' or $1')}` : `unknown subcommand "${first}": use ${ALL_COMMANDS.join(', ').replace(/, ([^,]*)$/, ' or $1')}`);
     }
     const args = parseArgs(rest);
     if (args.help) { io.out(`${USAGE}\n`); return 0; }

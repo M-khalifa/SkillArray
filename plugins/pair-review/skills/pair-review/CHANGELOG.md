@@ -17,6 +17,10 @@
 - `--exec` warning in SKILL.md and SECURITY.md: it runs the target's own code with no OS sandbox.
 - A profile counts as Code only when a profile name is "code" (names split on `+`, `,`, `/`, `&`, "and"); "Infrastructure-as-code" no longer switches on the code-only steps.
 - New `snaptrail.mjs`: `capture` writes the run record; `report` adds the commit message, PR text, work-item comment and before/after table.
+- `snaptrail.mjs history --dir <folder>`: one line per recorded change, newest first (`--oldest-first` gives a timeline).
+- `snaptrail.mjs compare --a <record> --b <record>`: what moved between two records (status, fixed findings, files, tests).
+- `snaptrail.mjs changes --dir <folder>`: which files appear in the most records, with lines added and deleted.
+- `snaptrail.mjs export --dir <folder> --format csv|json|md --out <file>`: one flat table of all records, secrets masked, never overwrites.
 - New change-plan template (`references/change-plan-template.md`) for infrastructure change reviews.
 
 ## 1.2.4 - 2026-12-11
