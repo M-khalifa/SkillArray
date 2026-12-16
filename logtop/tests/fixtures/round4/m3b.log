@@ -1,0 +1,6 @@
+2026-03-01 10:00:00.123 | ERROR    | app.db:connect:42 - loguru failure
+2026-03-01T10:00:01.123+00:00 | ERROR | iso offset pipe failure
+2026-03-01T10:00:02Z | INFO | fine
+2026-03-01T10:00:03Z | WARN | iso warn pipe
+[2026-03-01T10:00:04Z] | ERROR | bracket pipe failure
+10.0.0.5 | 2026-03-01T10:00:05Z ERROR ip first failure
