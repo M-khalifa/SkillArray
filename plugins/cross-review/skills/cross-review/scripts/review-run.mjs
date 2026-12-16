@@ -1866,7 +1866,7 @@ async function zeroClaimRun(ai) {
 async function recordLedger(desc, report) {
   try {
     const auth = await readAuthorization(desc.runDir);
-    const snapshotOk = !desc.fingerprint?.snapshotHash || await snapshotMatches(desc.targetDir, desc.fingerprint.snapshotHash);
+    const snapshotOk = desc.fingerprint?.snapshotHash ? await snapshotMatches(desc.targetDir, desc.fingerprint.snapshotHash) : null;
     return { auth, ledger: await writeCoverage(desc, { auth, snapshotOk }) };
   } catch (err) {
     report.lines.push(`warning: the coverage ledger was not written (${err.message})`);

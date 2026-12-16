@@ -198,23 +198,27 @@ test('buildReport: a withdrawn HIGH is counted as withdrawn, not in the HIGH bar
   assert.ok(open.caveats.some((c) => /^Its output stayed open after it stopped: seat B \(phase1\), auditor \(audit\)\. .*check the process list/.test(c)), open.caveats.join('\n'));
 });
 
-test('M3/M4 the report shows one ledger line and one blind-audit line, and caveats a ledger that is not COMPLETE and a blind audit that is open or flagged', () => {
-  const ledger = (verdict, line) => ({ verdict, failure: verdict === 'PARTIAL' ? 'PLANNER_FAILURE' : null, line, reasons: [], file: 'phase3/coverage.json' });
-  const partial = 'PARTIAL: 2 of 6 role x file cells cited by an accepted span; bytes 50 of 300; PLANNER_FAILURE: seat B cited no span';
+test('M3/M4 the report shows one ledger line and one blind-audit line, and caveats coverage numbers that need care and a blind audit that is open, flagged or unassessable', () => {
+  const ledger = (failure, line, snapshot = 'matches') => ({ verdict: 'NUMBERS', failure, snapshot, rejected: 0, line, reasons: [], file: 'phase3/coverage.json' });
+  const partial = 'coverage numbers, not a review verdict. Whole target: files cited A 2/3, B 0/3; bytes cited 50 of 300 (16.7%); quote-checked 0 (0.0%); snapshot matches; changed-file scope not available (whole target); ROLE_NO_CITATION: seat B cited no span';
   const build = (extra) => buildReport({ findingsDoc: { findings: [], zero_claims: true }, manifest: { ...MANIFEST, ...extra }, packetText: '', seatTexts: {} });
   const none = build({});
   assert.equal(none.coverage.ledger, null);
   assert.equal(none.coverage.blind, null);
   assert.ok(!renderText(none).includes('Coverage ledger:') && !renderMarkdown(none).includes('Coverage ledger:'));
-  const open = build({ coverage: ledger('PARTIAL', partial), blind_audit: { status: 'PENDING', sampled: 3, flagged: [], problems: [], brief: 'phase3/blind-audit-brief.md', line: 'PENDING: 3 spans sampled (3 uniform, 0 risk) from 3 files; no auditor has checked them yet (brief phase3/blind-audit-brief.md)' } });
+  const open = build({ coverage: ledger('ROLE_NO_CITATION', partial), blind_audit: { status: 'PENDING', sampled: 3, flagged: [], problems: [], brief: 'phase3/blind-audit-brief.md', line: 'PENDING: 3 spans sampled (3 uniform, 0 risk) from 3 files; no auditor has checked them yet (brief phase3/blind-audit-brief.md)' } });
   assert.ok(renderText(open).includes(`  Coverage ledger: ${partial}`), renderText(open));
   assert.ok(renderText(open).includes('  Blind audit: PENDING: 3 spans sampled'));
-  assert.ok(renderMarkdown(open).includes('- Coverage ledger: PARTIAL: 2 of 6 role x file cells'));
-  assert.ok(renderHtml(open).includes('Coverage ledger: PARTIAL: 2 of 6 role x file cells'));
-  assert.ok(open.caveats.some((c) => /^Coverage is PARTIAL, not COMPLETE: 2 of 6 role x file cells cited by an accepted span; bytes 50 of 300; PLANNER_FAILURE: seat B cited no span\. A file or role no seat cited was not reviewed/.test(c)), open.caveats.join('\n'));
+  assert.ok(renderMarkdown(open).includes('- Coverage ledger: coverage numbers, not a review verdict. Whole target: files cited A 2/3'));
+  assert.ok(renderHtml(open).includes('Coverage ledger: coverage numbers, not a review verdict. Whole target: files cited A 2/3'));
+  assert.ok(open.caveats.some((c) => /^Coverage numbers need care: coverage numbers, not a review verdict\. Whole target: .*ROLE_NO_CITATION: seat B cited no span\. They count what seats cited, not what was reviewed/.test(c)), open.caveats.join('\n'));
+  assert.ok(!open.caveats.filter((c) => /^Coverage/.test(c)).concat(open.coverage.ledger.line).join('\n').match(/COMPLETE|PARTIAL/), 'no coverage verdict word reaches the report');
+  const unknownSnap = build({ coverage: ledger(null, 'coverage numbers, not a review verdict. Whole target: snapshot unknown', 'unknown') });
+  assert.ok(unknownSnap.caveats.some((c) => /^Coverage numbers need care: /.test(c)), 'a missing snapshot hash is unknown, never a match');
+  assert.ok(build({ blind_audit: { status: 'CANNOT_ASSESS', sampled: 0, flagged: [], problems: [], line: 'CANNOT_ASSESS: no file of the target could be sampled (0 files, 0 eligible), so nothing was checked blind and "none flagged" does not apply' } }).caveats.some((c) => /^The blind audit could not assess this no-findings run/.test(c)));
   assert.ok(open.caveats.some((c) => /^Blind audit is PENDING: 3 sampled span\(s\) of this no-findings run were not checked by an auditor yet \(brief phase3\/blind-audit-brief\.md\), so the no-findings result is not confirmed\.$/.test(c)), open.caveats.join('\n'));
-  const flagged = build({ coverage: ledger('COMPLETE', 'COMPLETE: 6 of 6 role x file cells cited by an accepted span; bytes 300 of 300'), blind_audit: { status: 'DONE', sampled: 3, flagged: [{ id: 'S2', file: 'a.js', startLine: 1, endLine: 9, note: 'n' }], problems: [], line: 'DONE: 3 of 3 sampled spans checked blind; 1 flagged (S2 a.js:1-9)' } });
-  assert.ok(!flagged.caveats.some((c) => /^Coverage is/.test(c)), 'a COMPLETE ledger adds no caveat');
+  const flagged = build({ coverage: ledger(null, 'coverage numbers, not a review verdict. Whole target: files cited A 3/3, B 3/3'), blind_audit: { status: 'DONE', sampled: 3, flagged: [{ id: 'S2', file: 'a.js', startLine: 1, endLine: 9, note: 'n' }], problems: [], line: 'DONE: 3 of 3 sampled spans checked blind; 1 flagged (S2 a.js:1-9)' } });
+  assert.ok(!flagged.caveats.some((c) => /^Coverage numbers need care/.test(c)), 'numbers with a matching snapshot and no failure add no caveat');
   assert.ok(flagged.caveats.some((c) => /^The blind audit flagged 1 sampled span\(s\) \(S2 a\.js:1-9\) of this no-findings run, so read the no-findings result as doubtful\.$/.test(c)), flagged.caveats.join('\n'));
   const invalid = build({ blind_audit: { status: 'ANSWER_INVALID', sampled: 3, flagged: [], problems: ['no answer for S2'], line: 'ANSWER_INVALID: no answer for S2' } });
   assert.ok(invalid.caveats.some((c) => /^The blind audit answer was refused \(no answer for S2\), so the no-findings result is not confirmed\.$/.test(c)), invalid.caveats.join('\n'));

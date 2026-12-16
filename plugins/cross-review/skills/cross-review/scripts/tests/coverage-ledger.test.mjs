@@ -44,8 +44,8 @@ test('fixture 9 fabricated-anchor: a true line range with a wrong quote is rejec
   assert.equal(cov.rejected[0].file, 'a.js');
   assert.equal(cov.requiredCells, 2);
   assert.equal(cov.coveredCells, 1);
-  assert.equal(cov.verdict, 'PARTIAL');
-  assert.deepEqual(cov.plannerFailure, ['A'], 'a role whose only record was rejected produced no coverage');
+  assert.deepEqual(cov.rolesWithoutCitation, ['A'], 'a role whose only record was rejected produced no coverage');
+  assert.deepEqual(cov.plannerFailure, ['A'], 'the older key stays');
 });
 
 test('a quote of at most 200 characters is checked; a longer one is recorded as unchecked, never silently dropped', async () => {
@@ -76,13 +76,13 @@ test('a citation outside the snapshot is rejected with its reason: unknown file,
   assert.equal(cov.perRole.A.accepted, 1);
 });
 
-test('fixture 7 planner-drops-B: a role of the authorization that cited no span is PLANNER_FAILURE, and the run cannot be COMPLETE', async () => {
+test('fixture 7 planner-drops-B: a role of the run that cited no span is named as ROLE_NO_CITATION, and no verdict word is given', async () => {
   const files = memoryFiles({ 'a.js': A_JS });
   const cov = await buildCoverage({ files, roles: ['A', 'B'], seatTexts: { A: seat('a.js:1-4'), B: '# Seat findings\n\n## No findings\n\nBlocked: none\n' } });
-  assert.equal(cov.failure, 'PLANNER_FAILURE');
-  assert.deepEqual(cov.plannerFailure, ['B']);
+  assert.equal(cov.failure, 'ROLE_NO_CITATION');
+  assert.deepEqual(cov.rolesWithoutCitation, ['B']);
   assert.match(cov.reasons.join('\n'), /seat B cited no span/);
-  assert.equal(cov.verdict, 'PARTIAL');
+  assert.equal(cov.verdict, 'NUMBERS');
   assert.equal(cov.coveredCells, 1);
   assert.equal(cov.requiredCells, 2);
 });
@@ -90,8 +90,8 @@ test('fixture 7 planner-drops-B: a role of the authorization that cited no span 
 test('a role with no seat text at all is the same failure, and nothing cited anywhere is UNKNOWN', async () => {
   const files = memoryFiles({ 'a.js': A_JS });
   const cov = await buildCoverage({ files, roles: ['A', 'B'], seatTexts: {} });
-  assert.equal(cov.failure, 'PLANNER_FAILURE');
-  assert.deepEqual(cov.plannerFailure, ['A', 'B']);
+  assert.equal(cov.failure, 'ROLE_NO_CITATION');
+  assert.deepEqual(cov.rolesWithoutCitation, ['A', 'B']);
   assert.equal(cov.verdict, 'UNKNOWN');
 });
 
@@ -101,26 +101,66 @@ test('fixture 8 zero-files: an empty expected set fails the vacuity floor and is
   assert.equal(cov.floor, 0);
   assert.equal(cov.requiredCells, 0);
   assert.equal(cov.verdict, 'UNKNOWN');
-  assert.match(cov.reasons.join('\n'), /vacuity floor/);
+  assert.match(cov.reasons.join('\n'), /nothing to count/);
   const noRoles = await buildCoverage({ files: memoryFiles({ 'a.js': A_JS }), roles: [], seatTexts: {} });
   assert.equal(noRoles.failure, 'VACUITY_FLOOR');
   assert.equal(noRoles.verdict, 'UNKNOWN');
 });
 
-test('COMPLETE needs every role x file cell cited by an accepted span and a snapshot that still matches', async () => {
-  const files = memoryFiles({ 'a.js': A_JS, 'b.js': 'x\ny\n' });
-  const texts = { A: seat('a.js:1', 'b.js:2'), B: seat('b.js:1-2', 'a.js:3 "}"') };
-  const done = await buildCoverage({ files, roles: ['A', 'B'], seatTexts: texts });
-  assert.equal(done.verdict, 'COMPLETE');
-  assert.equal(done.failure, null);
-  assert.equal(done.coveredCells, 4);
-  assert.deepEqual(done.uncovered, []);
+test('one quote-less line-1 citation per file and role is numbers, never a verdict: 12 of 97778 bytes, 0 quote-checked', async () => {
+  const big = Array.from({ length: 5000 }, (_, i) => `line ${i}`).join('\n');
+  const files = memoryFiles({ 'src/a.js': big, 'src/b.js': big });
+  const text = 'No issues. Looked at src/a.js:1 and src/b.js:1.';
+  const cov = await buildCoverage({ files, roles: ['A', 'B'], seatTexts: { A: text, B: text } });
+  assert.equal(cov.coveredCells, 4);
+  assert.equal(cov.bytes.covered, 12);
+  assert.equal(cov.bytes.total, 97778);
+  assert.equal(cov.bytes.quoteChecked, 0);
+  for (const word of ['COMPLETE', 'PARTIAL']) assert.ok(!JSON.stringify(cov).includes(word) && !summarizeCoverage(cov).line.includes(word), word);
+  assert.match(summarizeCoverage(cov).line, /files cited A 2\/2, B 2\/2; bytes cited 12 of 97778 \(0\.0%\); quote-checked 0 \(0\.0%\)/);
+});
+
+test('a missing snapshot hash is unknown, never a match; a matching and a changed one are named', async () => {
+  const files = memoryFiles({ 'a.js': A_JS });
+  const texts = { A: seat('a.js:1'), B: seat('a.js:2') };
+  const unknown = await buildCoverage({ files, roles: ['A', 'B'], seatTexts: texts });
+  assert.equal(unknown.snapshotMatches, null);
+  assert.match(unknown.reasons.join('\n'), /no snapshot hash, so it is unknown/);
+  assert.match(summarizeCoverage(unknown).line, /snapshot unknown/);
+  const same = await buildCoverage({ files, roles: ['A', 'B'], seatTexts: texts, snapshotOk: true });
+  assert.match(summarizeCoverage(same).line, /snapshot matches/);
   const drifted = await buildCoverage({ files, roles: ['A', 'B'], seatTexts: texts, snapshotOk: false });
-  assert.equal(drifted.verdict, 'PARTIAL', 'bytes that no longer match the snapshot cannot certify');
   assert.match(drifted.reasons.join('\n'), /changed after Phase 1/);
-  const partial = await buildCoverage({ files, roles: ['A', 'B'], seatTexts: { ...texts, B: seat('b.js:1') } });
-  assert.equal(partial.verdict, 'PARTIAL');
-  assert.deepEqual(partial.uncovered, [{ role: 'B', file: 'a.js' }]);
+  assert.match(summarizeCoverage(drifted).line, /snapshot changed/);
+});
+
+test('the quote-checked byte share counts only citations whose quoted text was found, per role and over the union', async () => {
+  const files = memoryFiles({ 'a.js': A_JS, 'b.js': 'x\ny\n' });
+  const cov = await buildCoverage({ files, roles: ['A', 'B'], snapshotOk: true, seatTexts: { A: seat('a.js:1-2 "return 1;"', 'b.js:1'), B: seat('a.js:1') } });
+  assert.equal(cov.perRole.A.quoteChecked, 1);
+  assert.equal(cov.perRole.A.bytesQuoteChecked, 'function f() {\n  return 1;'.length);
+  assert.equal(cov.perRole.B.bytesQuoteChecked, 0);
+  assert.equal(cov.bytes.quoteChecked, 'function f() {\n  return 1;'.length);
+  assert.deepEqual(cov.filesCitedByRole, { A: 2, B: 1 });
+  assert.deepEqual(cov.uncovered, [{ role: 'B', file: 'b.js' }]);
+});
+
+test('with changed files the same numbers are given over the diff; without them the scope says whole target', async () => {
+  const files = memoryFiles({ 'a.js': A_JS, 'b.js': 'x\ny\n', 'c.js': 'c\n' });
+  const seatTexts = { A: seat('a.js:1-2 "return 1;"', 'b.js:1'), B: seat('b.js:1') };
+  const whole = await buildCoverage({ files, roles: ['A', 'B'], seatTexts, snapshotOk: true });
+  assert.equal(whole.diff, null);
+  assert.equal(whole.scope, 'whole target');
+  assert.match(summarizeCoverage(whole).line, /changed-file scope not available \(whole target\)/);
+  const cov = await buildCoverage({ files, roles: ['A', 'B'], seatTexts, snapshotOk: true, changed: ['b.js', 'c.js', 'gone.js'] });
+  assert.equal(cov.diff.files, 2);
+  assert.equal(cov.diff.listed, 3);
+  assert.deepEqual(cov.diff.notInSnapshot, ['gone.js']);
+  assert.deepEqual(cov.diff.perRole, { A: { filesCited: 1, bytesCited: 1, bytesQuoteChecked: 0 }, B: { filesCited: 1, bytesCited: 1, bytesQuoteChecked: 0 } });
+  assert.deepEqual(cov.diff.bytes, { total: 'x\ny\n'.length + 'c\n'.length, covered: 1, quoteChecked: 0 });
+  const line = summarizeCoverage(cov).line;
+  assert.match(line, /changed files \(2 in snapshot\): files cited A 1\/2, B 1\/2; bytes cited 1 of 6 \(16\.7%\); quote-checked 0 \(0\.0%\)/);
+  assert.match(line, /Whole target: files cited A 2\/3, B 1\/3/);
 });
 
 test('spans carry exact byte offsets (UTF-8, CRLF) and the byte total counts each byte once across roles', async () => {
@@ -139,10 +179,16 @@ test('summarizeCoverage gives the one line the manifest and the report use', asy
   const files = memoryFiles({ 'a.js': A_JS });
   const cov = await buildCoverage({ files, roles: ['A', 'B'], seatTexts: { A: seat('a.js:1'), B: '' } });
   const s = summarizeCoverage(cov);
-  assert.equal(s.verdict, 'PARTIAL');
-  assert.equal(s.failure, 'PLANNER_FAILURE');
-  assert.match(s.line, /^PARTIAL: 1 of 2 role x file cells cited by an accepted span; .* PLANNER_FAILURE: seat B cited no span/);
+  assert.equal(s.verdict, 'NUMBERS');
+  assert.equal(s.failure, 'ROLE_NO_CITATION');
+  assert.deepEqual(s.plannerFailure, ['B']);
+  assert.match(s.line, /^coverage numbers, not a review verdict\. Whole target: files cited A 1\/1, B 0\/1; .* ROLE_NO_CITATION: seat B cited no span/);
   assert.equal(summarizeCoverage(null), null);
+  const old = summarizeCoverage({ version: 1, verdict: 'COMPLETE', failure: null, files: 2, roles: ['A', 'B'], requiredCells: 4, coveredCells: 4, bytes: { total: 100, covered: 12 }, perRole: { A: { files: 2 }, B: { files: 2 } }, rejectedTotal: 0, reasons: [] });
+  assert.equal(old.legacy_verdict, 'COMPLETE');
+  assert.equal(old.verdict, 'NUMBERS');
+  assert.doesNotMatch(old.line, /COMPLETE/);
+  assert.match(old.line, /bytes cited 12 of 100 \(12\.0%\); quote-checked not recorded; snapshot unknown/);
 });
 
 async function target(t) {
@@ -164,7 +210,9 @@ test('writeCoverage reads the seat files and the target, leaves out node_modules
   const f = await target(t);
   const doc = await writeCoverage(f.desc, { auth: { roles: ['A', 'B'] } });
   assert.equal(doc.files, 2, 'a.js and b.js: node_modules and the run folder are not part of the snapshot');
-  assert.equal(doc.verdict, 'PARTIAL');
+  assert.equal(doc.verdict, 'NUMBERS');
+  assert.equal(doc.snapshotMatches, null, 'no snapshot check was given');
+  assert.equal(doc.diff, null, 'the run has no changed-file list');
   assert.equal(doc.coveredCells, 3);
   assert.equal(doc.requiredCells, 4);
   assert.deepEqual(doc.uncovered, [{ role: 'B', file: 'b.js' }]);
@@ -177,19 +225,34 @@ test('writeCoverage prefers the untouched Phase 1 copy over the working file, an
   const f = await target(t);
   await fs.writeFile(path.join(f.runDir, 'phase1', 'original', 'B-findings.md'), seat('a.js:1', 'a.js:2', 'b.js:1', 'b.js:2'));
   const doc = await writeCoverage(f.desc, { auth: { roles: ['A', 'B'] } });
-  assert.equal(doc.verdict, 'COMPLETE', JSON.stringify(doc.uncovered));
+  assert.equal(doc.coveredCells, 4, JSON.stringify(doc.uncovered));
+  assert.deepEqual(doc.uncovered, []);
   const gone = await writeCoverage({ runDir: f.runDir, targetDir: path.join(f.base, 'missing') }, { auth: { roles: ['A', 'B'] } });
   assert.equal(gone.verdict, 'UNKNOWN');
   assert.match(gone.reasons.join('\n'), /snapshot cannot be read/);
 });
 
-test('writeCoverage without roles in the authorization uses the two seats, and a drifted snapshot is carried into the verdict', async (t) => {
+test('writeCoverage without roles in the authorization uses the two seats, and a drifted snapshot is carried into the numbers', async (t) => {
   const f = await target(t);
   await fs.writeFile(path.join(f.runDir, 'phase1', 'A-findings.md'), seat('a.js:1', 'a.js:2', 'b.js:1', 'b.js:2'));
   await fs.writeFile(path.join(f.runDir, 'phase1', 'B-findings.md'), seat('a.js:1', 'a.js:2', 'b.js:1', 'b.js:2'));
-  const ok = await writeCoverage(f.desc, { auth: { id: 'old' } });
+  const ok = await writeCoverage(f.desc, { auth: { id: 'old' }, snapshotOk: true });
   assert.deepEqual(ok.roles, ['A', 'B']);
-  assert.equal(ok.verdict, 'COMPLETE');
+  assert.equal(ok.snapshotMatches, true);
   const drifted = await writeCoverage(f.desc, { auth: { id: 'old' }, snapshotOk: false });
-  assert.equal(drifted.verdict, 'PARTIAL');
+  assert.equal(drifted.snapshotMatches, false);
+  assert.match(drifted.reasons.join('\n'), /changed after Phase 1/);
+});
+
+test('writeCoverage reads the changed files of the run (changed-files.json or run.json fingerprint) and reports the diff numbers', async (t) => {
+  const f = await target(t);
+  const none = await writeCoverage(f.desc, { auth: { roles: ['A', 'B'] } });
+  assert.equal(none.diff, null);
+  await fs.writeFile(path.join(f.runDir, 'changed-files.json'), JSON.stringify({ files: ['./b.js'] }));
+  const listed = await writeCoverage(f.desc, { auth: { roles: ['A', 'B'] } });
+  assert.equal(listed.diff.files, 1);
+  assert.deepEqual(listed.diff.perRole, { A: { filesCited: 1, bytesCited: 1, bytesQuoteChecked: 0 }, B: { filesCited: 0, bytesCited: 0, bytesQuoteChecked: 0 } });
+  const fromRun = await writeCoverage({ ...f.desc, fingerprint: { changedFiles: ['a.js'] } }, { auth: { roles: ['A', 'B'] } });
+  assert.equal(fromRun.diff.files, 1);
+  assert.equal(fromRun.diff.perRole.B.filesCited, 1);
 });

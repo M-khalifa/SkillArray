@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 
 import { readRunDescriptor, writeRunDescriptor, rewriteRunDescriptor } from '../run-descriptor.mjs';
 import { writeAuthorization, readAttempts, currentOwner } from '../dispatch-gate.mjs';
+import { recordBlindLaunch, sampleDigest } from '../blind-audit.mjs';
 import { seatScratchName } from '../build-brief.mjs';
 import { parseArgs, run as runInProcess, clockLine, seatDepth, shallowSeatNote, execFailureCount, formatElapsed, quietFor, seatStatusLines, otherPendingSeats, warnExtraRepos, failureDetail, tail, print, endedBadlyNow, widerRunsRoot } from '../review-run.mjs';
 import { computeSnapshotHash, readReviewRules, runFolderInRepo } from '../ready.mjs';
@@ -2239,11 +2240,18 @@ test('M4 fixture 10 zero-findings-run: the audit still draws the blind sample, w
   assert.ok((await fs.readFile(path.join(s.run, 'phase3', 'blind-audit-brief.md'), 'utf8')).includes('content'));
   const ledger = JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'coverage.json'), 'utf8'));
   assert.equal(ledger.verdict, 'UNKNOWN', 'neither seat cited a span');
-  assert.equal(ledger.failure, 'PLANNER_FAILURE');
-  await fs.writeFile(path.join(s.run, 'phase3', 'blind-audit-answer.json'), JSON.stringify({ answers: [{ id: 'S1', verdict: 'issue', note: 'x' }] }));
+  assert.equal(ledger.failure, 'ROLE_NO_CITATION');
+  const answerFile = path.join(s.run, 'phase3', 'blind-audit-answer.json');
+  await fs.writeFile(answerFile, JSON.stringify({ answers: [{ id: 'S1', verdict: 'issue', note: 'x' }] }));
+  const unbound = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.equal(unbound.code, 0, unbound.out);
+  assert.ok(unbound.lines.some((l) => /^blind audit: ANSWER_INVALID: unbound answer: attempts\.jsonl records no launch/.test(l)), unbound.out);
+  const launch = await recordBlindLaunch(await readRunDescriptor(s.run), { model: 'aud-model' });
+  const written = JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'blind-audit.json'), 'utf8'));
+  await fs.writeFile(answerFile, JSON.stringify({ launch: launch.key, model: 'aud-model', sample: sampleDigest(written.samples), answers: [{ id: 'S1', verdict: 'issue', note: 'x' }] }));
   const finish = await s.rr('audit', '--run-dir', s.run, '--finish');
   assert.equal(finish.code, 0, finish.out);
-  assert.ok(finish.lines.some((l) => /^blind audit: DONE: 1 of 1 sampled spans checked blind; 1 flagged \(S1 file\.txt:1-1\)/.test(l)), finish.out);
+  assert.ok(finish.lines.some((l) => /^blind audit: DONE: 1 of 1 sampled spans checked blind \(launch .*:blind-audit:blind-audit:1, model aud-model\); 1 flagged \(S1 file\.txt:1-1\)/.test(l)), finish.out);
   assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'blind-audit.json'), 'utf8')).status, 'DONE');
 });
 
@@ -2259,8 +2267,9 @@ test('M3 audit --finish writes phase3/coverage.json from the seat files and the 
   assert.equal(ledger.files, 1);
   assert.equal(ledger.coveredCells, 1);
   assert.equal(ledger.requiredCells, 2);
-  assert.equal(ledger.verdict, 'PARTIAL');
-  assert.deepEqual(ledger.plannerFailure, ['B']);
+  assert.equal(ledger.verdict, 'NUMBERS');
+  assert.deepEqual(ledger.rolesWithoutCitation, ['B']);
+  assert.equal(ledger.snapshotMatches, null, 'the run recorded no snapshot hash: unknown, not a match');
   assert.equal(await fs.access(path.join(s.run, 'phase3', 'blind-audit.json')).then(() => true, () => false), false, 'a run with findings gets no blind audit');
 });
 

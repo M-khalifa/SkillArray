@@ -67,9 +67,14 @@ export function unionLength(ranges) {
   return total;
 }
 
-// files: { name: { size, read() } } (the snapshot), roles: the authorized role set, seatTexts: { role: Phase 1 text }.
-// snapshotOk false: the bytes read no longer match the Phase 1 snapshot, so nothing is certified.
-export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk = true }) {
+// The share of a total, as a percentage with one decimal ("0.0%" when the total is 0).
+const pct = (part, total) => `${total > 0 ? ((part / total) * 100).toFixed(1) : '0.0'}%`;
+
+// files: { name: { size, read() } } (the snapshot), roles: the role set of the run, seatTexts: { role: Phase 1 text }.
+// snapshotOk: true when the bytes read match the Phase 1 snapshot, false when they changed, null when the run recorded no hash (unknown).
+// changed: the changed files of the run (a diff base), or null when the run has none: then the numbers are over the whole target only.
+// The result is numbers only. It says which files and bytes seats cited; it never says that anything was reviewed.
+export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk = null, changed = null }) {
   const names = Object.keys(files).sort();
   const loaded = new Map();
   const load = async (name) => {
@@ -85,8 +90,14 @@ export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk =
   let rejectedTotal = 0;
   const covered = new Map(roles.map((role) => [role, new Set()]));
   const byFile = new Map();
+  const checkedByFile = new Map();
+  const roleRanges = {};
+  const roleChecked = {};
+  const addRange = (map, file, range) => map.set(file, [...(map.get(file) ?? []), range]);
   for (const role of roles) {
-    perRole[role] = { cited: 0, accepted: 0, rejected: 0, unchecked: 0, files: 0 };
+    roleRanges[role] = new Map();
+    roleChecked[role] = new Map();
+    perRole[role] = { cited: 0, accepted: 0, rejected: 0, unchecked: 0, files: 0, quoteChecked: 0 };
     spans[role] = [];
     for (const c of parseCitations(seatTexts[role] ?? '')) {
       perRole[role].cited += 1;
@@ -110,8 +121,13 @@ export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk =
       }
       perRole[role].accepted += 1;
       covered.get(role).add(c.file);
-      if (!byFile.has(c.file)) byFile.set(c.file, []);
-      byFile.get(c.file).push([byteStart, byteEnd]);
+      addRange(byFile, c.file, [byteStart, byteEnd]);
+      addRange(roleRanges[role], c.file, [byteStart, byteEnd]);
+      if (quoteChecked === true) {
+        perRole[role].quoteChecked += 1;
+        addRange(checkedByFile, c.file, [byteStart, byteEnd]);
+        addRange(roleChecked[role], c.file, [byteStart, byteEnd]);
+      }
       if (spans[role].length < KEEP.spans) spans[role].push({ file: c.file, startLine: c.startLine, endLine: c.endLine, byteStart, byteEnd, quoteChecked });
     }
     perRole[role].files = covered.get(role).size;
@@ -122,35 +138,75 @@ export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk =
   for (const role of roles) for (const file of names) if (!covered.get(role).has(file) && uncovered.length < KEEP.uncovered) uncovered.push({ role, file });
   const reasons = [];
   let failure = null;
-  const plannerFailure = roles.filter((role) => perRole[role].accepted === 0);
+  const rolesWithoutCitation = roles.filter((role) => perRole[role].accepted === 0);
   if (requiredCells === 0) {
     failure = 'VACUITY_FLOOR';
-    reasons.push(`vacuity floor: ${names.length} file(s) x ${roles.length} role(s) leaves nothing to cover, so coverage cannot be certified`);
-  } else if (plannerFailure.length > 0) {
-    failure = 'PLANNER_FAILURE';
-    reasons.push(`${plannerFailure.length === 1 ? 'seat' : 'seats'} ${plannerFailure.join(', ')} cited no span`);
+    reasons.push(`${names.length} file(s) x ${roles.length} role(s) leaves nothing to count, so there are no coverage numbers`);
+  } else if (rolesWithoutCitation.length > 0) {
+    failure = 'ROLE_NO_CITATION';
+    reasons.push(`${rolesWithoutCitation.length === 1 ? 'seat' : 'seats'} ${rolesWithoutCitation.join(', ')} cited no span`);
   }
-  if (!snapshotOk) reasons.push('the target changed after Phase 1 (accepted with --accept-drift), so the spans were read from changed bytes and nothing is certified');
+  if (snapshotOk === false) reasons.push('the target changed after Phase 1 (accepted with --accept-drift), so the spans were read from changed bytes');
+  if (snapshotOk === null) reasons.push('the run recorded no snapshot hash, so it is unknown whether the bytes read are the bytes the seats saw');
   if (rejectedTotal > 0) reasons.push(`${rejectedTotal} citation(s) rejected (file, range or quote does not match the snapshot); they give no coverage`);
-  let verdict = 'PARTIAL';
-  if (requiredCells === 0 || coveredCells === 0) verdict = 'UNKNOWN';
-  else if (coveredCells === requiredCells && snapshotOk) verdict = 'COMPLETE';
+  const bytesOf = (set) => (map) => [...map.entries()].filter(([file]) => set.has(file)).reduce((n, [, ranges]) => n + unionLength(ranges), 0);
+  const total = (set) => [...set].reduce((n, name) => n + files[name].size, 0);
+  const all = new Set(names);
+  const measure = (set) => {
+    const sum = bytesOf(set);
+    return {
+      files: set.size, bytes: { total: total(set), covered: sum(byFile), quoteChecked: sum(checkedByFile) },
+      perRole: Object.fromEntries(roles.map((role) => [role, {
+        filesCited: [...covered.get(role)].filter((f) => set.has(f)).length,
+        bytesCited: sum(roleRanges[role]), bytesQuoteChecked: sum(roleChecked[role]),
+      }])),
+    };
+  };
+  const whole = measure(all);
+  let diff = null;
+  if (Array.isArray(changed)) {
+    const inSnapshot = new Set(changed.filter((name) => Object.hasOwn(files, name)));
+    diff = { ...measure(inSnapshot), listed: new Set(changed).size, notInSnapshot: [...new Set(changed)].filter((name) => !Object.hasOwn(files, name)).slice(0, KEEP.uncovered) };
+  }
+  const status = requiredCells === 0 || coveredCells === 0 ? 'UNKNOWN' : 'NUMBERS';
   return {
-    version: 1, verdict, failure, reasons, roles, files: names.length, requiredCells, coveredCells, floor: requiredCells,
-    bytes: { total: names.reduce((n, name) => n + files[name].size, 0), covered: [...byFile.values()].reduce((n, ranges) => n + unionLength(ranges), 0) },
-    perRole, plannerFailure: failure === 'PLANNER_FAILURE' ? plannerFailure : [], rejected, rejectedTotal, spans, uncovered, snapshotMatches: snapshotOk,
+    version: 2, status, verdict: status, failure, reasons, roles, files: names.length, requiredCells, coveredCells, floor: requiredCells,
+    scope: diff ? 'changed files and whole target' : 'whole target', diff,
+    bytes: whole.bytes, filesCitedByRole: Object.fromEntries(roles.map((role) => [role, whole.perRole[role].filesCited])),
+    perRole: Object.fromEntries(roles.map((role) => [role, { ...perRole[role], bytesCited: whole.perRole[role].bytesCited, bytesQuoteChecked: whole.perRole[role].bytesQuoteChecked }])),
+    rolesWithoutCitation, plannerFailure: rolesWithoutCitation, rejected, rejectedTotal, spans, uncovered, snapshotMatches: snapshotOk,
   };
 }
 
-// What the manifest and the report carry: the verdict, the numbers and one line.
+// The numbers of one scope as text: files cited per role (x/y), bytes cited, bytes whose quoted text was found in the file.
+function numbersText(roles, filesTotal, byRole, bytes) {
+  const cited = roles.map((role) => `${role} ${byRole[role]?.filesCited ?? 0}/${filesTotal}`).join(', ');
+  return `files cited ${cited}; bytes cited ${bytes.covered} of ${bytes.total} (${pct(bytes.covered, bytes.total)}); quote-checked ${bytes.quoteChecked ?? 0} (${pct(bytes.quoteChecked ?? 0, bytes.total)})`;
+}
+
+// What the manifest and the report carry: the numbers and one line. A ledger of an older run (version 1) is shown by its numbers only.
 export function summarizeCoverage(doc) {
   if (doc === null || typeof doc !== 'object') return null;
-  const failureText = doc.failure ? `; ${doc.failure}: ${(doc.reasons ?? [])[0] ?? ''}` : '';
+  const roles = Array.isArray(doc.roles) ? doc.roles : [];
+  const bytes = { total: doc.bytes?.total ?? 0, covered: doc.bytes?.covered ?? 0, quoteChecked: doc.bytes?.quoteChecked ?? null };
+  const legacy = doc.version !== 2;
+  const byRole = doc.version === 2 ? Object.fromEntries(roles.map((role) => [role, { filesCited: doc.filesCitedByRole?.[role] ?? 0 }])) : Object.fromEntries(roles.map((role) => [role, { filesCited: doc.perRole?.[role]?.files ?? 0 }]));
+  const snapshot = doc.snapshotMatches === true ? 'matches' : doc.snapshotMatches === false ? 'changed' : 'unknown';
+  const whole = legacy
+    ? `files cited ${roles.map((role) => `${role} ${byRole[role].filesCited}/${doc.files ?? 0}`).join(', ')}; bytes cited ${bytes.covered} of ${bytes.total} (${pct(bytes.covered, bytes.total)}); quote-checked not recorded`
+    : numbersText(roles, doc.files ?? 0, byRole, bytes);
+  const diff = doc.diff && typeof doc.diff === 'object'
+    ? `changed files (${doc.diff.files} in snapshot): ${numbersText(roles, doc.diff.files, doc.diff.perRole ?? {}, { total: doc.diff.bytes?.total ?? 0, covered: doc.diff.bytes?.covered ?? 0, quoteChecked: doc.diff.bytes?.quoteChecked ?? 0 })}`
+    : 'changed-file scope not available (whole target)';
   const rejected = doc.rejectedTotal > 0 ? `; ${doc.rejectedTotal} citation(s) rejected` : '';
+  const failureText = doc.failure ? `; ${doc.failure}: ${(doc.reasons ?? [])[0] ?? ''}` : '';
+  const status = doc.verdict === 'UNKNOWN' ? 'UNKNOWN' : 'NUMBERS';
   return {
-    verdict: doc.verdict, failure: doc.failure ?? null, files: doc.files, roles: doc.roles, requiredCells: doc.requiredCells, coveredCells: doc.coveredCells,
-    bytesTotal: doc.bytes?.total ?? 0, bytesCovered: doc.bytes?.covered ?? 0, rejected: doc.rejectedTotal ?? 0, plannerFailure: doc.plannerFailure ?? [], reasons: doc.reasons ?? [],
-    line: `${doc.verdict}: ${doc.coveredCells} of ${doc.requiredCells} role x file cells cited by an accepted span; bytes ${doc.bytes?.covered ?? 0} of ${doc.bytes?.total ?? 0}${rejected}${failureText}`,
+    status, verdict: status, legacy_verdict: legacy ? doc.verdict : null, failure: doc.failure ?? null, files: doc.files, roles, requiredCells: doc.requiredCells, coveredCells: doc.coveredCells,
+    bytesTotal: bytes.total, bytesCovered: bytes.covered, bytesQuoteChecked: bytes.quoteChecked, filesCitedByRole: Object.fromEntries(roles.map((role) => [role, byRole[role].filesCited])),
+    snapshot, scope: doc.diff ? 'changed files and whole target' : 'whole target', diff: doc.diff ?? null,
+    rejected: doc.rejectedTotal ?? 0, plannerFailure: doc.rolesWithoutCitation ?? doc.plannerFailure ?? [], reasons: doc.reasons ?? [],
+    line: `coverage numbers, not a review verdict. Whole target: ${whole}; snapshot ${snapshot}; ${diff}${rejected}${failureText}`,
   };
 }
 
@@ -179,14 +235,28 @@ export async function seatTextsOf(runDir, roles) {
   return Object.fromEntries(await Promise.all(roles.map(async (role) => [role, await seatText(runDir, role)])));
 }
 
+// The changed files of a run with a diff base: <run-dir>/changed-files.json (a list of paths, or { files: [...] }) or fingerprint.changedFiles of run.json; null when the run has none.
+export async function changedFilesOf(desc) {
+  let list = desc.fingerprint?.changedFiles;
+  if (!Array.isArray(list)) {
+    try {
+      const doc = JSON.parse((await fs.readFile(path.join(desc.runDir, 'changed-files.json'), 'utf8')).replace(/^﻿/, ''));
+      list = Array.isArray(doc) ? doc : doc?.files;
+    } catch {
+      return null;
+    }
+  }
+  return Array.isArray(list) ? list.filter((n) => typeof n === 'string').map((n) => n.replace(/\\/g, '/').replace(/^\.\//, '')) : null;
+}
+
 export const coverageRoles = (auth) => (Array.isArray(auth?.roles) && auth.roles.length > 0 ? auth.roles : DEFAULT_ROLES);
 
 // Computes the ledger of a run and writes phase3/coverage.json (replaced on each call; the result is a pure function of the run folder).
-export async function writeCoverage(desc, { auth = null, snapshotOk = true } = {}) {
+export async function writeCoverage(desc, { auth = null, snapshotOk = null } = {}) {
   const roles = coverageRoles(auth);
   let doc;
   try {
-    doc = await buildCoverage({ files: await snapshotFiles(desc), roles, seatTexts: await seatTextsOf(desc.runDir, roles), snapshotOk });
+    doc = await buildCoverage({ files: await snapshotFiles(desc), roles, seatTexts: await seatTextsOf(desc.runDir, roles), snapshotOk, changed: await changedFilesOf(desc) });
   } catch (err) {
     doc = await buildCoverage({ files: {}, roles, seatTexts: {}, snapshotOk });
     doc.failure = null;
