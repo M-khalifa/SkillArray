@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { CHANGE_OBLIGATIONS, goodStage2, preflightRun, throughPhase1, writeExchange } from './preflight-harness.mjs';
+import { CHANGE_OBLIGATIONS, SEAT_CLI_VERSION, goodStage2, preflightRun, qualRecord, throughPhase1, tmp, writeExchange } from './preflight-harness.mjs';
+import { POSITIVE_CHECKS } from '../qualification-record.mjs';
 import { ISOLATION_TESTS, assembleRecord, currentBinding, finalizeRun, isolationFailures, qualificationsFile, readVerifiedResult, recordDecision, renderReport, verifyRecord } from '../preflight-result.mjs';
 import { bindDigests, readPlanRecord, recordRun } from '../plan-record.mjs';
 import { loadPolicy, obligationsFor } from '../preflight-policy.mjs';
@@ -31,16 +32,49 @@ test('assembleRecord joins every input: a clean audit with isolation shown is RE
   assert.equal(record.headlineLine, 'READY FOR APPROVAL - two vendors');
 });
 
-test('isolation not shown is INCOMPLETE; a native seat has no qualification', () => {
+test('isolation not shown is INCOMPLETE; a native seat has no qualification', async (t) => {
   const r = assembleRecord(base({ isolation: isolationFailures({ qualifications: [], skill: 'cross-review', seats: [{ role: 'A', runtime: 'claude', transport: 'cli' }], os: 'win32' }) }));
   assert.equal(r.headline, INCOMPLETE);
   assert.match(r.reasons[0].detail, /isolation not shown: no qualification for a claude seat on win32/);
-  const tests = Object.fromEntries(ISOLATION_TESTS.map((t) => [t, 'pass']));
-  const ok = isolationFailures({ qualifications: [{ skill: 'cross-review', runtime: 'claude', os: 'win32', tests, expiresAt: '2026-12-20T00:00:00Z' }], skill: 'cross-review', seats: [{ role: 'A', runtime: 'claude', transport: 'cli' }], os: 'win32' });
-  assert.deepEqual(ok, { failures: [], expiries: ['2026-12-20T00:00:00Z'] });
-  const partial = isolationFailures({ qualifications: [{ skill: 'cross-review', runtime: 'claude', os: 'win32', tests: { ...tests, network: 'fail', 'connector-or-mcp': undefined } }], skill: 'cross-review', seats: [{ role: 'A', runtime: 'claude', transport: 'cli' }], os: 'win32' });
+  const dir = await tmp(t);
+  const seats = [{ role: 'A', runtime: 'claude', transport: 'cli' }];
+  const check = (record, extra = {}) => isolationFailures({ qualifications: [record], skill: 'cross-review', seats, os: process.platform, cliVersions: { claude: [SEAT_CLI_VERSION] }, now: NOW, ...extra });
+  const ok = check(await qualRecord(dir, 'claude', { expiresAt: '2026-12-20T00:00:00Z' }));
+  assert.deepEqual(ok, { failures: [], expiries: ['2026-12-20T00:00:00Z'], limits: [] });
+  const whole = await qualRecord(dir, 'claude');
+  const partial = check({ ...whole, tests: { ...whole.tests, network: 'fail', 'connector-or-mcp': undefined } });
   assert.match(partial.failures[0], /network fail, connector-or-mcp not run/);
   assert.match(isolationFailures({ qualifications: [], skill: 'cross-review', seats: [{ role: 'B', runtime: 'claude', transport: 'native' }], os: 'win32' }).failures[0], /native subagent/);
+});
+
+test('isolation: a record that cannot be backed is "isolation not shown" (version, transcripts, positive check, expiry, notIsolatedUnder)', async (t) => {
+  const dir = await tmp(t);
+  const seats = [{ role: 'A', runtime: 'claude', transport: 'cli' }];
+  const run = (record, extra = {}) => isolationFailures({ qualifications: [record], skill: 'cross-review', seats, os: process.platform, cliVersions: { claude: [SEAT_CLI_VERSION] }, now: NOW, ...extra });
+  const whole = await qualRecord(dir, 'claude');
+  assert.deepEqual(run(whole).failures, []);
+  assert.match(run({ ...whole, cliVersion: '1.0.0' }).failures[0], /isolation not shown: claude seat on .*: cliVersion 1\.0\.0 differs from current 9\.9\.9/);
+  const noVersion = { ...whole };
+  delete noVersion.cliVersion;
+  assert.match(run(noVersion).failures[0], /record has no cliVersion/);
+  assert.match(run(whole, { cliVersions: {} }).failures[0], /run did not record the claude CLI version/);
+  assert.match(run(whole, { cliVersions: { claude: ['9.9.9', null] } }).failures[0], /run did not record the claude CLI version/);
+  assert.match(run(whole, { cliVersions: { claude: ['9.9.9', '9.9.8'] } }).failures[0], /run used several claude CLI versions: 9\.9\.8, 9\.9\.9/);
+  const handWritten = { ...whole, transcripts: {} };
+  assert.match(run(handWritten).failures.join('\n'), /no transcript hash for network/);
+  assert.match(run({ ...whole, transcriptsDir: path.join(dir, 'gone') }).failures.join('\n'), /transcript file missing for network/);
+  await fs.writeFile(path.join(whole.transcriptsDir, 'network.txt'), 'edited\n');
+  assert.match(run(whole).failures.join('\n'), /transcript hash differs for network/);
+  const fresh = await qualRecord(path.join(dir, 'fresh'), 'claude');
+  assert.match(run({ ...fresh, positives: { [POSITIVE_CHECKS.claude]: 'fail' } }).failures.join('\n'), /positive check positive-seat-writes-own-file is fail/);
+  assert.match(run({ ...fresh, positives: {} }).failures.join('\n'), /positive check positive-seat-writes-own-file is missing/);
+  assert.match(run({ ...fresh, expiresAt: '2026-12-01T00:00:00Z' }).failures.join('\n'), /record expired at 2026-12-01/);
+  const limited = run({ ...fresh, notIsolatedUnder: ['V3'] });
+  assert.deepEqual(limited.failures, []);
+  assert.match(limited.limits[0], /V3/);
+  const r = assembleRecord(base({ isolation: limited }));
+  assert.equal(r.headline, READY);
+  assert.match(renderReport(r, BINDING, NOW), /## Isolation\n- limit: .*V3/);
 });
 
 test('the qualification expiry becomes the validity limit, and a result past it is STALE', () => {
@@ -160,9 +194,8 @@ test('a result that was not built from the audit file is refused by report and m
 
 test('with every isolation test passed the headline comes from the obligations and findings', async (t) => {
   const s = await preflightRun(t);
-  const tests = Object.fromEntries(ISOLATION_TESTS.map((x) => [x, 'pass']));
   await fs.mkdir(path.dirname(qualificationsFile(s.plans)), { recursive: true });
-  await fs.writeFile(qualificationsFile(s.plans), JSON.stringify(['claude', 'codex'].map((runtime) => ({ skill: 'cross-review', runtime, os: process.platform, tests }))));
+  await fs.writeFile(qualificationsFile(s.plans), JSON.stringify([await qualRecord(path.dirname(s.run), 'claude'), await qualRecord(path.dirname(s.run), 'codex')]));
   await toFinish(s);
   const fin = await s.rr('audit', '--run-dir', s.run, '--finish');
   assert.equal(fin.code, 0, fin.out + fin.err);
@@ -170,6 +203,23 @@ test('with every isolation test passed the headline comes from the obligations a
   assert.deepEqual(record.isolation.failures, []);
   assert.ok(!record.reasons.some((r) => /isolation not shown/.test(r.detail ?? '')));
   assert.notEqual(record.headline, INCOMPLETE);
+});
+
+test('isolation is compared with the CLI version the seats of THIS run recorded', async (t) => {
+  for (const [name, versions, expected] of [
+    ['a newer CLI than the one tested', { A: '10.0.0', B: SEAT_CLI_VERSION }, /cliVersion 9\.9\.9 differs from current 10\.0\.0/],
+    ['a seat that recorded no version', { A: null, B: SEAT_CLI_VERSION }, /run did not record the claude CLI version/],
+  ]) {
+    const s = await preflightRun(t);
+    s.ctl.cliVersion = versions;
+    await fs.mkdir(path.dirname(qualificationsFile(s.plans)), { recursive: true });
+    await fs.writeFile(qualificationsFile(s.plans), JSON.stringify([await qualRecord(path.dirname(s.run), 'claude'), await qualRecord(path.dirname(s.run), 'codex')]));
+    await toFinish(s);
+    await s.rr('audit', '--run-dir', s.run, '--finish');
+    const record = await s.json('preflight/result.json');
+    assert.equal(record.headline, INCOMPLETE, name);
+    assert.match(record.isolation.failures.join('\n'), expected, name);
+  }
 });
 
 test('a recheck run hands earlier-findings.md to auditor stage 2 only', async (t) => {
@@ -408,9 +458,10 @@ test('F9: parseable stage 2 output that fails validation still keeps its FAILED 
 
 test('F12: publish, the manifest and the JSON report apply the validity check', async (t) => {
   const s = await preflightRun(t);
-  const tests = Object.fromEntries(ISOLATION_TESTS.map((x) => [x, 'pass']));
   await fs.mkdir(path.dirname(qualificationsFile(s.plans)), { recursive: true });
-  await fs.writeFile(qualificationsFile(s.plans), JSON.stringify(['claude', 'codex'].map((runtime) => ({ skill: 'cross-review', runtime, os: process.platform, tests, expiresAt: '2020-01-01T00:00:00Z' }))));
+  await fs.writeFile(qualificationsFile(s.plans), JSON.stringify([await qualRecord(path.dirname(s.run), 'claude'), await qualRecord(path.dirname(s.run), 'codex')]));
+  await fs.mkdir(path.join(s.run, 'preflight'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'preflight', 'expiries.json'), JSON.stringify(['2020-01-01T00:00:00Z']));
   await toFinish(s);
   const fin = await s.rr('audit', '--run-dir', s.run, '--finish');
   assert.match(fin.out, /headline: STALE - evidence expired/);

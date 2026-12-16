@@ -99,6 +99,7 @@ test('success sends the brief only on stdin and records provider result, model a
   assert.equal(record.sessionId, 'fixture-session');
   assert.equal(record.modelRequested, 'claude-fixture');
   assert.equal(record.modelResolved, 'claude-fixture-resolved');
+  assert.equal(record.cliVersion, '9.9.9');
   assert.equal(record.effortRequested, 'high');
   assert.equal(record.effortResolved, null);
   assert.equal(record.costUsd, 0.01);

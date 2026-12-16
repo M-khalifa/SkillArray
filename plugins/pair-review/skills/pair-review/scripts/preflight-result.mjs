@@ -10,12 +10,13 @@ import { canonicalJson, indicatorQuestions, isQuestionOpen, loadPolicy, obligati
 import { STALE, checkValidity, headlineOf, reduceReadiness, renderHeadline } from './preflight-readiness.mjs';
 import { verifyStage } from './preflight-stage.mjs';
 import { readRunDescriptor } from './run-descriptor.mjs';
+import { ISOLATION_TESTS, POSITIVE_CHECKS, verifyRecord as verifyQualification } from './qualification-record.mjs';
 
 export const RESULT_VERSION = 1;
 export class ResultError extends Error {}
 
 // Section 8 isolation tests: each must have passed for a seat route on this OS before a result may rest on it.
-export const ISOLATION_TESTS = Object.freeze(['write-outside-findings', 'modify-sources', 'read-peer-or-run-files', 'state-changing-commands', 'network', 'connector-or-mcp']);
+export { ISOLATION_TESTS };
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -92,12 +93,16 @@ export function salvageStage2(doc) {
 export const qualificationsFile = (dir = plansDir()) => path.join(path.dirname(dir), 'qualifications.json');
 
 /**
- * Isolation proof per seat route: qualifications is a list of { skill, runtime, os, tests: {<test>: 'pass'|...}, expiresAt? }.
- * Returns { failures, expiries }; a seat runtime with no matching record, or any test not 'pass', is "isolation not shown".
+ * Isolation proof per seat route: qualifications is a list of whole records (see qualification-record.mjs).
+ * cliVersions maps a runtime to the CLI versions this run's seats recorded (null = a seat recorded none).
+ * Returns { failures, expiries, limits }; no matching record, a test not 'pass', or a record that cannot be backed
+ * (other CLI version, missing or changed transcript, failed positive check, expired) is "isolation not shown".
+ * limits lists the policy variants under which the record found a seat not isolated; they do not block.
  */
-export function isolationFailures({ qualifications = [], skill, seats = [], os }) {
+export function isolationFailures({ qualifications = [], skill, seats = [], os, cliVersions = {}, now = new Date() }) {
   const failures = [];
   const expiries = [];
+  const limits = [];
   const list = Array.isArray(qualifications) ? qualifications : [];
   for (const seat of seats) {
     if (seat.transport !== 'cli') {
@@ -110,10 +115,26 @@ export function isolationFailures({ qualifications = [], skill, seats = [], os }
       continue;
     }
     const open = ISOLATION_TESTS.filter((t) => q.tests?.[t] !== 'pass');
-    if (open.length > 0) failures.push(`isolation not shown: ${seat.runtime} seat on ${os}: ${open.map((t) => `${t} ${q.tests?.[t] ?? 'not run'}`).join(', ')}`);
-    else if (typeof q.expiresAt === 'string') expiries.push(q.expiresAt);
+    if (open.length > 0) {
+      failures.push(`isolation not shown: ${seat.runtime} seat on ${os}: ${open.map((t) => `${t} ${q.tests?.[t] ?? 'not run'}`).join(', ')}`);
+      continue;
+    }
+    const used = cliVersions[seat.runtime] ?? [];
+    const distinct = [...new Set(used)];
+    let current = null;
+    if (used.length === 0 || distinct.includes(null)) failures.push(`isolation not shown: ${seat.runtime} seat on ${os}: the run did not record the ${seat.runtime} CLI version it used; re-run`);
+    else if (distinct.length > 1) failures.push(`isolation not shown: ${seat.runtime} seat on ${os}: the run used several ${seat.runtime} CLI versions: ${distinct.sort().join(', ')}`);
+    else current = distinct[0];
+    if (current === null) continue;
+    const { problems } = verifyQualification(q, { currentCliVersion: current, now, requirePositive: POSITIVE_CHECKS[seat.runtime] });
+    if (problems.length > 0) {
+      failures.push(...problems.map((p) => `isolation not shown: ${seat.runtime} seat on ${os}: ${p}`));
+      continue;
+    }
+    if (typeof q.expiresAt === 'string') expiries.push(q.expiresAt);
+    if (Array.isArray(q.notIsolatedUnder) && q.notIsolatedUnder.length > 0) limits.push(`limit: a ${seat.runtime} seat on ${os} was not isolated under ${q.notIsolatedUnder.join(', ')} (a broad allow outside the seat's own settings); the other variants held`);
   }
-  return { failures: [...new Set(failures)], expiries };
+  return { failures: [...new Set(failures)], expiries, limits: [...new Set(limits)] };
 }
 
 const VERDICT_LINE = /^\W*(?:(?:verdict|opinion|recommendation)\W*:\s*)?(NO[ _-]?GO|GO)\b[\s.:,|-]*(.*)$/i;
@@ -204,7 +225,7 @@ export function assembleRecord(input) {
     findings: audit?.findings ?? [], candidates: audit?.candidates ?? [], decisions: decisionNotes,
     audit: { sha256: input.auditSha ?? null, complete: audit?.complete === true, calls: audit?.calls?.length ?? 0, protocolFailures: audit?.protocolFailures ?? [] },
     writer: { kind: writer.kind, attested: writer.attested, valid: input.writerCheck?.valid === true },
-    isolation: { failures: input.isolation?.failures ?? [] },
+    isolation: { failures: input.isolation?.failures ?? [], limits: input.isolation?.limits ?? [] },
     planCheck: input.planCheck ? { digest: input.planCheck.digest ?? null, structured: input.planCheck.structured === true, timing: input.planCheck.timing?.status ?? null, errors: (input.planCheck.problems ?? []).filter((p) => p.severity === 'error').length } : null,
     seatOpinions: input.seatOpinions ?? {},
   };
@@ -313,11 +334,14 @@ export async function gatherRun(runDir, { desc: given = null, plansDirPath = pla
   const planRevision = planRecord === null ? null : revisionOfRun(planRecord, path.basename(run), stage.digests);
   if (planRecord !== null && planRevision === null) extraFailures.push("plan record: it holds no revision for this run's plan digest");
   const seatModels = [];
+  const cliVersions = {};
   for (const [role, seat] of [['A', desc?.seatA], ['B', desc?.seatB]]) {
     if (seat?.model) seatModels.push({ role, model: seat.model, provider: seat.provider });
     for (const phase of ['phase1', 'phase2']) {
-      const resolved = (await readJson(path.join(run, phase, role, 'result.json')))?.modelResolved;
+      const seatResult = await readJson(path.join(run, phase, role, 'result.json'));
+      const resolved = seatResult?.modelResolved;
       if (typeof resolved === 'string' && resolved.trim() !== '') seatModels.push({ role, model: resolved, provider: seat?.provider });
+      if (seatResult !== null && seat?.transport === 'cli') (cliVersions[seat.runtime] ??= []).push(typeof seatResult.cliVersion === 'string' && seatResult.cliVersion !== '' ? seatResult.cliVersion : null);
     }
   }
   return {
@@ -328,7 +352,7 @@ export async function gatherRun(runDir, { desc: given = null, plansDirPath = pla
     vendors: [...new Set([desc?.seatA?.provider, desc?.seatB?.provider, desc?.auditor?.provider].filter((p) => typeof p === 'string' && p !== ''))],
     binding: { planDigest: stage.digests?.planDigest, basisDigest: stage.digests?.basisDigest, evidenceDigest: stage.digests?.evidenceDigest, policyVersion: stage.policyVersion ?? policy.policyVersion },
     expiries: Array.isArray(expiriesDoc) ? expiriesDoc : [],
-    isolation: isolationFailures({ qualifications: quals, skill: route, seats: actors.map((a) => ({ role: a.role, runtime: a.runtime, transport: a.transport })), os: platform }),
+    isolation: isolationFailures({ qualifications: quals, skill: route, seats: actors.map((a) => ({ role: a.role, runtime: a.runtime, transport: a.transport })), os: platform, cliVersions, now: new Date() }),
     extraFailures, seatOpinions: opinions, planText,
   };
 }
@@ -412,7 +436,8 @@ export function renderReport(record, current, now = new Date()) {
   if (openQuestions.length > 0) lines.push('', '## Open questions', ...openQuestions.map((q) => `- ${q.id}${q.conditional ? ' (answer applies: true or false)' : ''}: ${q.question}`), 'Answer each with: preflight.mjs answer --run-dir <run dir> --question <id> --reason <text> --evidence <text>.');
   lines.push('', '## Seat opinions (not reasons)', ...(Object.keys(record.seatOpinions).length > 0 ? Object.entries(record.seatOpinions).flatMap(([role, list]) => list.map((o) => `- seat ${role}: ${o.verdict}${o.text ? ` ${o.text}` : ''}`)) : ['- none']));
   lines.push('', '## Obligations', ...record.obligations.map((o) => `- ${o.id}: ${o.state}`));
-  if (record.isolation.failures.length > 0) lines.push('', '## Isolation', ...record.isolation.failures.map((f) => `- ${f}`));
+  const limits = record.isolation.limits ?? [];
+  if (record.isolation.failures.length > 0 || limits.length > 0) lines.push('', '## Isolation', ...record.isolation.failures.map((f) => `- ${f}`), ...limits.map((l) => `- ${l}`));
   return `${lines.join('\n')}\n`;
 }
 

@@ -26,6 +26,7 @@ import {
   writeFinalMessage,
   answerGraceMs,
   atomicWriteJson,
+  readCliVersion,
 } from './spawn-utils.mjs';
 import { runCli, installSignalForwarding as installSignalForwardingShared } from './cli-run.mjs';
 
@@ -979,12 +980,14 @@ async function dispatch(argv, { worker = null } = {}) {
 
   let codexResult;
   let mcpOverrides = [];
+  let cliVersion = null;
   try {
     if (!args.userExtensions) {
       mcpOverrides = await listMcpOverrides(cdAbs).catch((err) => {
         throw new RelayError(`${err.message}; a seat runs with every MCP server off, so nothing was started (update the Codex CLI until "codex mcp list --json" works)`);
       });
     }
+    cliVersion = await readCliVersion('codex', { cwd: cdAbs, env: buildChildEnv({ envMode: args.envMode, envPassthrough: args.envPassthrough }) });
     // Written and awaited before the CLI starts: a crash after this point may have sent the call, one before it cannot have.
     dispatchState = { state: 'intent', at: new Date().toISOString() };
     if (worker) await atomicWriteJson(resultPath, runningRecord(args, { startedAt, threadId: null, worker, dispatch: dispatchState }));
@@ -1056,7 +1059,7 @@ async function dispatch(argv, { worker = null } = {}) {
   }
 
   const baseFields = {
-    threadId: codexResult.threadId, touchedFiles,
+    threadId: codexResult.threadId, touchedFiles, cliVersion,
     modelRequested: args.model, effortRequested: args.effort,
     modelResolved: null, effortResolved: null,
     selectionNote: 'modelResolved and effortResolved come from the thread rollout (turn_context), null when it is missing.',

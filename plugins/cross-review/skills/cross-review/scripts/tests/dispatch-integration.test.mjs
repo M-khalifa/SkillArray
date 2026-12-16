@@ -70,6 +70,35 @@ text:JSON.stringify({argv:process.argv.slice(2), input})}}));
   }
 });
 
+test('codex-dispatch records the CLI version it ran with in result.json; an unreadable version is null [slow]', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dispatch version '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'bin');
+  await fs.mkdir(bin);
+  const script = fileURLToPath(new URL('../codex-dispatch.mjs', import.meta.url));
+  for (const [name, versionLine] of [['known', "process.stdout.write('codex-cli 7.8.9\\n'); process.exit(0);"], ['unknown', 'process.exit(1);']]) {
+    const fake = path.join(bin, `${name}.mjs`);
+    await fs.writeFile(fake, `if (process.argv.includes('--version')) { ${versionLine} }\n${MCP_LIST}let input = '';
+for await (const chunk of process.stdin) input += chunk;
+console.log(JSON.stringify({type:'thread.started', thread_id:'t1'}));
+console.log(JSON.stringify({type:'item.completed', item:{type:'agent_message', text:'ok'}}));
+`);
+    await fs.writeFile(path.join(bin, process.platform === 'win32' ? 'codex.cmd' : 'codex'), process.platform === 'win32'
+      ? `@echo off\r\n"${process.execPath}" "${fake}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
+    const folder = path.join(dir, name);
+    await fs.mkdir(folder);
+    const brief = path.join(folder, 'brief.txt');
+    await fs.writeFile(brief, 'prompt');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'path'));
+    env.PATH = bin;
+    const result = spawnSync(process.execPath, [script, '--brief', brief, '--cd', dir, '--sandbox', 'read-only', '--model', 'gpt-fixture'], { env, encoding: 'utf8', timeout: 60000 });
+    assert.equal(result.status, 0, result.stderr);
+    const output = JSON.parse(await fs.readFile(path.join(folder, 'result.json'), 'utf8'));
+    assert.equal(output.cliVersion, name === 'known' ? '7.8.9' : null);
+  }
+});
+
 test('codex-dispatch gives the seat REVIEW_STARTED_AT and, with a timeout, REVIEW_DEADLINE [slow]', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dispatch times '));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));

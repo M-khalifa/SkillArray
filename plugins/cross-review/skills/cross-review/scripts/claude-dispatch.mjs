@@ -12,7 +12,7 @@ import { setupIsolatedWorktree } from './worktree-utils.mjs';
 import { createDetachHandlers, retryDeadline, processStartToken } from './detach-utils.mjs';
 import { RunDescriptorError, readRunDescriptor } from './run-descriptor.mjs';
 import { snapshotMatches } from './ready.mjs';
-import { spawnCli, killTree as killTreeShared, completedRunRefusal, preserveEarlierResult, writeFinalMessage, answerGraceMs, atomicWriteJson } from './spawn-utils.mjs';
+import { spawnCli, killTree as killTreeShared, completedRunRefusal, preserveEarlierResult, writeFinalMessage, answerGraceMs, atomicWriteJson, readCliVersion } from './spawn-utils.mjs';
 import { runCli, installSignalForwarding as installSignalForwardingShared } from './cli-run.mjs';
 import { GIT_C_LOCALE, gitRepoFromProbe, isMainModule, pathSpellingsOf } from './path-utils.mjs';
 
@@ -370,6 +370,7 @@ async function dispatch(argv, { worker = null } = {}) {
       isolation.isolationNote = args.isolate ? 'non-git target; running in the target directory' : '--no-isolate requested; running in the target directory';
     }
     record = runningRecord(args, { startedAt, worker, isolation });
+    record.cliVersion = await readCliVersion('claude', { cwd, env: buildChildEnv(args) });
     if (isolation.isolated) await atomicWriteJson(resultPath, { ...record });
     try {
       const baseline = await hashWriteInventory(target);

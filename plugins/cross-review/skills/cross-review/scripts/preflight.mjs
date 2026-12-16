@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Preflight front door: word and inputs in; secret screen, plan record, writer record, route choice and the packet header out.
-// It makes no model call and runs no review; the chosen skill's review-run does that.
+// It makes no model call and runs no review (only `qualify --yes-paid` starts seats); the chosen skill's review-run does that.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -31,10 +31,11 @@ export const USAGE = `usage:
   node preflight.mjs decide --run-dir <run dir> --candidate <id> --status confirmed|refuted --kind human|verifier --by <name> --evidence <text> [--effect <effect> --obligation <id> --state <state>] [--verifier-model <model>]
   node preflight.mjs answer --run-dir <run dir> --question <question id> --reason <text> --evidence <text> [--applies true|false]
   node preflight.mjs expiry --run-dir <run dir> --at <ISO time>
+  node preflight.mjs qualify --route cross|pair --runtime claude|codex [--dry-run | --yes-paid --model <model> [--effort <level>]] [--ttl-days <n>] [--os <platform>]
 The setup check is ready.mjs (it was preflight.mjs before this release).`;
 
-const OWN_VALUE_FLAGS = new Set(['--run-dir', '--candidate', '--status', '--kind', '--by', '--evidence', '--effect', '--obligation', '--state', '--verifier-model', '--inputs', '--header-out', '--writer', '--writer-model', '--attest-by', '--attest-at', '--external-ref', '--plan-id', '--route', '--from-run', '--out', '--question', '--reason', '--applies', '--at']);
-const OWN_BOOL_FLAGS = new Set(['--sync-data', '--allow-same-author']);
+const OWN_VALUE_FLAGS = new Set(['--run-dir', '--candidate', '--status', '--kind', '--by', '--evidence', '--effect', '--obligation', '--state', '--verifier-model', '--inputs', '--header-out', '--writer', '--writer-model', '--attest-by', '--attest-at', '--external-ref', '--plan-id', '--route', '--from-run', '--out', '--question', '--reason', '--applies', '--at', '--runtime', '--os', '--model', '--effort', '--ttl-days']);
+const OWN_BOOL_FLAGS = new Set(['--sync-data', '--allow-same-author', '--dry-run', '--yes-paid']);
 
 function parseArgs(argv) {
   const args = { positional: [], values: {}, flags: new Set(), pass: [] };
@@ -393,6 +394,18 @@ async function secretScreenCommand(args, io) {
   return (await screenOrStop(path.resolve(folder), io)) ? 0 : 3;
 }
 
+async function qualifyCmd(args, io) {
+  const { qualifyCommand, QualifyUsageError } = await import('./qualify-command.mjs');
+  const one = (flag) => args.values[flag]?.at(-1);
+  const values = { route: one('--route'), runtime: one('--runtime'), os: one('--os'), model: one('--model'), effort: one('--effort'), ttlDays: one('--ttl-days') };
+  try {
+    return await qualifyCommand({ values, flags: args.flags }, io);
+  } catch (err) {
+    if (err instanceof QualifyUsageError) throw new UsageError(err.message);
+    throw err;
+  }
+}
+
 export async function run(argv, { stdout = process.stdout, stderr = process.stderr, env = process.env, now = () => new Date().toISOString() } = {}) {
   const io = { stdout, stderr, env, now };
   try {
@@ -403,6 +416,7 @@ export async function run(argv, { stdout = process.stdout, stderr = process.stde
     if (command === 'secret-screen') return await secretScreenCommand(args, io);
     if (command === 'show') return await showCommand(args, io);
     if (command === 'decide') return await decideCommand(args, io);
+    if (command === 'qualify') return await qualifyCmd(args, io);
     if (command === 'answer' || command === 'expiry') return await inputCommand(args, io, command);
     if (argv.length === 0 || command === 'help' || argv.includes('--help')) {
       stdout.write(`${USAGE}\n`);
