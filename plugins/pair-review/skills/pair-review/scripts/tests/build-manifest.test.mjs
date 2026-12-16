@@ -2124,6 +2124,35 @@ test('M2 a late result is listed in late_results with its ledger key, and its co
   assert.ok(!JSON.stringify(manifest).includes('99999'), 'the late call earns no second credit');
 });
 
+test('M3/M4 the coverage ledger and the blind audit of the run folder are copied into the manifest, and a result that is not COMPLETE or still pending is warned', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  const none = await run(parseArgs(['--run-dir', runDir]));
+  assert.ok(!('coverage' in none) && !('blind_audit' in none), 'a run without the files has neither field');
+  await fs.rm(path.join(runDir, 'manifest.json'), { force: true });
+  await fs.mkdir(path.join(runDir, 'phase3'), { recursive: true });
+  const ledger = { verdict: 'PARTIAL', failure: 'PLANNER_FAILURE', reasons: ['seat B cited no span'], roles: ['A', 'B'], files: 3, requiredCells: 6, coveredCells: 2, bytes: { total: 300, covered: 50 }, rejectedTotal: 1, plannerFailure: ['B'] };
+  await fs.writeFile(path.join(runDir, 'phase3', 'coverage.json'), JSON.stringify(ledger));
+  await fs.writeFile(path.join(runDir, 'phase3', 'blind-audit.json'), JSON.stringify({ status: 'PENDING', counts: { files: 3, eligible: 3, uniform: 3, risk: 0 }, samples: [{ id: 'S1' }, { id: 'S2' }, { id: 'S3' }], brief: 'phase3/blind-audit-brief.md', answer: 'phase3/blind-audit-answer.json' }));
+  const manifest = await run(parseArgs(['--run-dir', runDir]));
+  assert.deepEqual(manifest.coverage, {
+    verdict: 'PARTIAL', failure: 'PLANNER_FAILURE', files: 3, roles: ['A', 'B'], required_cells: 6, covered_cells: 2, bytes_total: 300, bytes_covered: 50, rejected: 1, planner_failure: ['B'], reasons: ['seat B cited no span'],
+    line: 'PARTIAL: 2 of 6 role x file cells cited by an accepted span; bytes 50 of 300; 1 citation(s) rejected; PLANNER_FAILURE: seat B cited no span', file: 'phase3/coverage.json',
+  });
+  assert.equal(manifest.blind_audit.status, 'PENDING');
+  assert.equal(manifest.blind_audit.sampled, 3);
+  assert.equal(manifest.blind_audit.brief, 'phase3/blind-audit-brief.md');
+  assert.ok(manifest.warnings.some((w) => /^COVERAGE_PARTIAL: 2 of 6 role x file cells/.test(w)), manifest.warnings.join('\n'));
+  assert.ok(manifest.warnings.some((w) => /^BLIND_AUDIT_PENDING: 3 spans sampled/.test(w)), manifest.warnings.join('\n'));
+  await fs.rm(path.join(runDir, 'manifest.json'), { force: true });
+  await fs.writeFile(path.join(runDir, 'phase3', 'coverage.json'), JSON.stringify({ ...ledger, verdict: 'COMPLETE', failure: null, reasons: [], coveredCells: 6, rejectedTotal: 0, plannerFailure: [] }));
+  await fs.writeFile(path.join(runDir, 'phase3', 'blind-audit.json'), JSON.stringify({ status: 'DONE', checked: 3, flagged: [{ id: 'S2', file: 'a.js', startLine: 1, endLine: 9, note: 'n' }], counts: { files: 3, eligible: 3, uniform: 3, risk: 0 }, samples: [{ id: 'S1' }, { id: 'S2' }, { id: 'S3' }] }));
+  const done = await run(parseArgs(['--run-dir', runDir]));
+  assert.equal(done.coverage.verdict, 'COMPLETE');
+  assert.ok(!done.warnings.some((w) => /^COVERAGE_/.test(w)), 'a COMPLETE ledger adds no warning');
+  assert.deepEqual(done.blind_audit.flagged.map((f) => f.id), ['S2']);
+  assert.ok(done.warnings.some((w) => /^BLIND_AUDIT_FLAGGED: 3 of 3 sampled spans checked blind; 1 flagged \(S2 a\.js:1-9\)/.test(w)), done.warnings.join('\n'));
+});
+
 test('D7 F16: the unknown-outcome attempt of a seat replaced by switch-seat stays in unknown_outcomes, labelled as replaced; its completed attempts and a limit before any receipt add nothing, a limit after a receipt is listed', async (t) => {
   const { runDir } = await fixtureRun(t);
   const write = async (rel, obj) => {

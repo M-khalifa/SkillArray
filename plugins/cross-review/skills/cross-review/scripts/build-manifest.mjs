@@ -32,6 +32,8 @@ import { readRunDescriptor } from './run-descriptor.mjs';
 import { dispatchOutcome, rateLimitedStarted, workerGone } from './detach-utils.mjs';
 import { comparablePath } from './path-utils.mjs';
 import { parseSeatFile } from './seat-file.mjs';
+import { summarizeCoverage } from './coverage-ledger.mjs';
+import { summarizeBlind } from './blind-audit.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
 
 class RelayError extends Error {}
@@ -1097,6 +1099,26 @@ async function run(args) {
   if (args.lateResults?.length > 0) {
     manifest.late_results = args.lateResults;
     warnings.push(`LATE_RESULT: ${args.lateResults.map((l) => `${l.actor} (${l.file})`).join(', ')} arrived after a newer attempt began; it is kept, not merged, and its cost is not counted again.`);
+  }
+  // The coverage ledger and the blind audit that review-run audit left in phase3/ (a run without them has neither field).
+  if (args.runDir) {
+    const p3 = path.join(path.resolve(args.runDir), 'phase3');
+    const ledger = summarizeCoverage(await readJsonOrAbsent(path.join(p3, 'coverage.json')));
+    if (ledger) {
+      const { line, bytesTotal, bytesCovered, requiredCells, coveredCells, plannerFailure } = ledger;
+      manifest.coverage = {
+        verdict: ledger.verdict, failure: ledger.failure, files: ledger.files, roles: ledger.roles, required_cells: requiredCells, covered_cells: coveredCells,
+        bytes_total: bytesTotal, bytes_covered: bytesCovered, rejected: ledger.rejected, planner_failure: plannerFailure, reasons: ledger.reasons, line, file: 'phase3/coverage.json',
+      };
+      if (ledger.verdict !== 'COMPLETE') warnings.push(`COVERAGE_${ledger.verdict}: ${line.replace(/^\w+: /, '')}`);
+    }
+    const blind = summarizeBlind(await readJsonOrAbsent(path.join(p3, 'blind-audit.json')));
+    if (blind) {
+      const { line, ...fields } = blind;
+      manifest.blind_audit = { ...fields, line };
+      const tag = blind.status === 'DONE' ? (blind.flagged.length > 0 ? 'FLAGGED' : null) : blind.status;
+      if (tag) warnings.push(`BLIND_AUDIT_${tag}: ${line.replace(/^\w+: /, '')}`);
+    }
   }
   if (Object.keys(seats).length > 0) manifest.reviewers = await fillReviewers(manifest, seats, warnings);
   if (Object.keys(actors).length > 0) manifest.actors = await fillReviewers(manifest, actors, warnings, 'actors');

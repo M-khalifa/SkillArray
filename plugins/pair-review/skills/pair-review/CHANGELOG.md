@@ -49,6 +49,10 @@
 - A result that arrives after a redispatch is kept as `result.late-<n>.json`, listed as `late_results` in the manifest and report, and earns no second credit.
 - `run.json` records the creating package (skill and engine path digest); another install refuses to dispatch the run without `--adopt`; older run folders without the field stay owned by the canonical skill and are never rewritten.
 - Setup commands take the skill from `run.json` or `--skill cross-review|pair-review`; a folder not named cross-review or pair-review (such as `engine`) without the flag is refused and the flag is named.
+- `audit` writes `phase3/coverage.json`: each seat's `file:line` citations become byte spans of the snapshot (files and spans only, no parser), and a quote of up to 200 characters that does not match the bytes there is rejected and listed.
+- The coverage verdict is `COMPLETE` only when every role x file cell is cited; a role with no accepted span is `PLANNER_FAILURE`, an empty file set fails the vacuity floor (`UNKNOWN`); the manifest has `coverage` and the report a `Coverage ledger:` line and a caveat when it is not `COMPLETE`.
+- `auth.json` also records the seat roles and a `blindAuditSeed`, written once; the request digest is unchanged.
+- A run where both seats report no findings draws a seeded blind-audit sample (uniform over files plus a risk stratum of uncited bytes) into `phase3/blind-audit.json` and a brief; `audit --finish` records the auditor's `blind-audit-answer.json`; manifest `blind_audit`, report line and caveat while pending or flagged. No model is called.
 
 ## 1.2.4 - 2026-12-11
 
