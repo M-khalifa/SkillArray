@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadRun, generatorLine, outcomeOf, evidenceLocations, groupFindings } from './build-report.mjs';
+import { SNAPSHOT_COMMANDS, SNAPSHOT_USAGE, runSnapshotCommand } from './snaptrail-snapshot.mjs';
 
 const SCHEMA = 'skillarray-snaptrail/1';
 const TYPES = ['fix', 'feat', 'refactor', 'docs', 'test', 'chore'];
@@ -737,8 +738,9 @@ async function viewMain(command, rest, io) {
 export async function main(argv, io = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) }) {
   try {
     const [first, ...rest] = argv;
+    if (SNAPSHOT_COMMANDS.includes(first)) return await runSnapshotCommand(first, rest, io);
     if (VIEW_COMMANDS.includes(first)) return await viewMain(first, rest, io);
-    if (argv.some((a) => a === '-h' || a === '--help')) { io.out(`${USAGE}\n${VIEW_USAGE}\n`); return 0; }
+    if (argv.some((a) => a === '-h' || a === '--help')) { io.out(`${USAGE}\n${VIEW_USAGE}\n${SNAPSHOT_USAGE}\n`); return 0; }
     const command = first;
     if (!SUBCOMMANDS.includes(command)) {
       throw new UsageError(first === undefined ? `a subcommand is required: ${ALL_COMMANDS.join(', ').replace(/, ([^,]*)$/, ' or $1')}` : `unknown subcommand "${first}": use ${ALL_COMMANDS.join(', ').replace(/, ([^,]*)$/, ' or $1')}`);

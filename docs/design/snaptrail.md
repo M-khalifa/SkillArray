@@ -56,8 +56,18 @@ The `recorded` time is the record file's modified time, not a field in the recor
 
 Privacy: every printed or exported string is flattened to one line, secrets are masked as `<redacted>`, and the home folder shows as `~`, exactly as in `report`. The run folder, `sources` and other free-form record fields are never printed or exported. CSV cells that start with `=`, `+`, `-` or `@` get a leading apostrophe. Only the record's own location is shown relative to `--dir`; file names and `base` inside a record are shown as recorded (home folder as `~`), so an absolute path outside the home folder stays visible, as in `report`.
 
+## Snapshots
+
+`snapshot`, `delta`, `link` and `check` (module `snaptrail-snapshot.mjs`) record the state of a folder and tell when it no longer matches. No network, no model, no file contents stored.
+
+- `snapshot --target <dir> --label <name> --out <store>`: writes `<store>/<label>.snapshot.json` (schema `skillarray-snapshot/1`): per file `path`, `size`, `sha256`; `treeDigest` over the sorted path and digest lines; `fileCount`, `headCommit` and `readyHash` (the ready check's `snapshotHash`) when available. Files come from `git ls-files` (tracked plus untracked not ignored) in a repository, else from a walk that skips `.git`, `node_modules` and Python and Gradle caches. The store is write-once: an existing label is refused and the file is made read-only. No absolute path is stored.
+- Secret-like names (`.env*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `id_rsa*` and other `id_*` keys, `credentials*`) are listed by name only, with no size or digest. A change inside them is not detected; only their presence is.
+- `delta --from <a> --to <b> [--out <file.md>] [--json]`: added, removed and changed files, Markdown (and JSON with `--json`; `--out` writes the Markdown plus a `.json` beside it, never over an existing file).
+- `link --snapshot <s> (--run <review run dir> | --plan <plan file>)`: appends a record to `<snapshot>.links.jsonl`. For a run it reads `run.json` `fingerprint.snapshotHash` and says match, MISMATCH or unknown against the snapshot's `readyHash`; for a plan it records the plan's sha256. The snapshot file itself is never changed.
+- `check --snapshot <s> --target <dir>`: exit 0 fresh; exit 1 stale, listing added, removed and changed files and every linked record as "evidence stale". A snapshot whose `treeDigest` does not match its own file list is damaged and exits 2.
+
 ## Ideas for v2
 
-- Before/after state snapshots from PreFlight pre and post checks, so the "before" column shows measured state instead of the reviewer's text.
+- Snapshots taken automatically from PreFlight pre and post checks, so the "before" column shows measured state instead of the reviewer's text.
 - `--postmortem` mode: paperwork for a change that shipped with a defect the review missed.
 - `--status` mode: a one-screen view of which fields are still `FILL:`.
