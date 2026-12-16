@@ -24,12 +24,35 @@ async function isDir(p) {
   return fs.stat(p).then((s) => s.isDirectory(), () => false);
 }
 
+const CLAIM_MARKER = 'blueprint-coverage-claim';
+const CLAIM_NAME = /^coverage-claim\.md$/i;
+const CLAIM_JSON_NAME = /^(?:trace|requirements)\.json$/i;
+
+// Blueprint's coverage claim must not reach a seat: by name, by its marker anywhere in the first 64 KB, or as its trace and requirement files.
+async function claimProblem(file, name) {
+  if (CLAIM_NAME.test(name)) return 'is named like the Blueprint coverage claim';
+  const handle = await fs.open(file, 'r');
+  let head;
+  try {
+    const buf = Buffer.alloc(65536);
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+    head = buf.subarray(0, bytesRead).toString('utf8');
+  } finally { await handle.close(); }
+  if (head.includes(CLAIM_MARKER)) return `holds the Blueprint coverage claim marker (${CLAIM_MARKER})`;
+  if (CLAIM_JSON_NAME.test(name) && /"tool"\s*:\s*"blueprint-|"planDigest"\s*:/.test(head)) return 'is a Blueprint trace or requirement file';
+  return null;
+}
+
 async function copyTree(from, to, kind) {
   await fs.mkdir(to, { recursive: true });
   for (const entry of await fs.readdir(from, { withFileTypes: true })) {
     const source = path.join(from, entry.name);
     if (entry.isSymbolicLink()) throw new StageError(`${source} is a link; only regular files are staged`);
     if (FORBIDDEN_NAME.test(entry.name)) throw new StageError(`${source} is named like a run or record file (${entry.name}); it is not staged under ${kind}`);
+    if (entry.isFile()) {
+      const why = await claimProblem(source, entry.name);
+      if (why) throw new StageError(`${source} ${why}: the Blueprint coverage claim is withheld from the reviewers; keep it outside the inputs folder`);
+    }
     if (entry.isDirectory()) await copyTree(source, path.join(to, entry.name), kind);
     else if (entry.isFile()) await fs.copyFile(source, path.join(to, entry.name), fsConstants.COPYFILE_EXCL);
     else throw new StageError(`${source} is not a regular file`);

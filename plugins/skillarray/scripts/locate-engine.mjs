@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Finds the installed cross-review or pair-review skill folder that holds a needed engine script. No model call, no network.
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -54,13 +54,19 @@ function candidatesIn(base, engine) {
   return found;
 }
 
-export function locateEngine({ need, pluginRoot, home = os.homedir(), cwd = process.cwd(), env = process.env }) {
+// A file only the current engine ships; the 1.2.4 cross-review has an unrelated preflight.mjs but not this one.
+export const ENGINE_MARKER = 'plan-record.mjs';
+export const ROUTES = { cross: 'cross-review', pair: 'pair-review' };
+
+export function locateEngine({ need, pluginRoot, home = os.homedir(), cwd = process.cwd(), env = process.env, route = null }) {
+  const engines = route && ROUTES[route] ? [ROUTES[route], ...ENGINES.filter((e) => e !== ROUTES[route])] : ENGINES;
   const candidates = [];
-  if (env.SKILLARRAY_ENGINE_DIR) candidates.push({ plugin: 'SKILLARRAY_ENGINE_DIR', version: null, skillDir: path.resolve(env.SKILLARRAY_ENGINE_DIR) });
-  for (const engine of ENGINES) {
+  const override = env.SKILLARRAY_ENGINE_DIR ? path.resolve(env.SKILLARRAY_ENGINE_DIR) : null;
+  if (override) candidates.push({ plugin: 'SKILLARRAY_ENGINE_DIR', version: null, skillDir: override });
+  for (const engine of engines) {
     for (const base of pluginBases(pluginRoot)) candidates.push(...candidatesIn(base, engine));
   }
-  for (const engine of ENGINES) {
+  for (const engine of engines) {
     for (const root of [home, cwd]) {
       for (const segments of STANDALONE_DIRS) {
         const skillDir = path.join(root, ...segments, engine);
@@ -76,8 +82,13 @@ export function locateEngine({ need, pluginRoot, home = os.homedir(), cwd = proc
     if (seen.has(key)) continue;
     seen.add(key);
     const scriptsDir = path.join(c.skillDir, 'scripts');
-    if (existsSync(path.join(scriptsDir, need))) usable.push({ ...c, scriptsDir, script: path.join(scriptsDir, need) });
-    else rejected.push({ ...c, reason: `no scripts/${need} (older release)` });
+    const hasNeed = existsSync(path.join(scriptsDir, need));
+    const hasMarker = existsSync(path.join(scriptsDir, ENGINE_MARKER));
+    if (hasNeed && hasMarker) usable.push({ ...c, scriptsDir, script: path.join(scriptsDir, need) });
+    else rejected.push({ ...c, reason: hasNeed ? `scripts/${need} is from an older release (no scripts/${ENGINE_MARKER})` : `no scripts/${need} (older release)` });
+    if (override && c.skillDir === override && usable.length === 0) {
+      return { ok: false, need, rejected, message: `SKILLARRAY_ENGINE_DIR is set to ${override}, but that folder has no usable scripts/${need} with scripts/${ENGINE_MARKER}. Fix or unset SKILLARRAY_ENGINE_DIR.` };
+    }
   }
   if (usable.length === 0) return { ok: false, need, rejected, message: notFoundMessage(need, rejected) };
   const [chosen, ...others] = usable;
@@ -93,19 +104,33 @@ export function notFoundMessage(need, rejected) {
 
 function main(argv) {
   let need = null;
+  let route = null;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--need') need = argv[++i] ?? null;
+    else if (argv[i] === '--route') route = argv[++i] ?? null;
     else { process.stderr.write(`unknown argument "${argv[i]}"\n`); return 2; }
   }
+  if (route !== null && !ROUTES[route]) { process.stderr.write('--route must be cross or pair\n'); return 2; }
   if (!need || need.startsWith('--') || /[\\/]/.test(need)) {
-    process.stderr.write('usage: node locate-engine.mjs --need <script file name, e.g. preflight.mjs or snaptrail.mjs>\n');
+    process.stderr.write('usage: node locate-engine.mjs --need <script file name, e.g. preflight.mjs or snaptrail.mjs> [--route cross|pair]\n');
     return 2;
   }
   const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  const result = locateEngine({ need, pluginRoot });
+  const result = locateEngine({ need, pluginRoot, route });
   if (!result.ok) { process.stderr.write(`${result.message}\n`); return 2; }
   process.stdout.write(`${JSON.stringify({ script: result.script, scriptsDir: result.scriptsDir, skillDir: result.skillDir, plugin: result.plugin, version: result.version, others: result.others })}\n`);
   return 0;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) process.exitCode = main(process.argv.slice(2));
+// Same logic as the engine's isMainModule: compare real paths so a symlinked or junctioned plugin folder still runs.
+function isMain() {
+  if (!process.argv[1]) return false;
+  const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  try {
+    return fold(realpathSync(fileURLToPath(import.meta.url))) === fold(realpathSync(path.resolve(process.argv[1])));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) process.exitCode = main(process.argv.slice(2));

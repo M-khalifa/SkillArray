@@ -222,8 +222,8 @@ function readSteps(table, kind, problems) {
       target: cell(row, map, 'target'), service: cell(row, map, 'service'),
     };
     if (isPlaceholder(s.id)) { err(problems, 'step-id-missing', 'a step has no id', { line: row.line }); continue; }
-    if (seen.has(s.id)) err(problems, 'step-id-duplicate', `step id "${s.id}" appears twice`, { step: s.id, line: row.line });
-    seen.add(s.id);
+    if (seen.has(s.id.toLowerCase())) err(problems, 'step-id-duplicate', `step id "${s.id}" appears twice (ids are not case-sensitive)`, { step: s.id, line: row.line });
+    seen.add(s.id.toLowerCase());
     for (const [field, label] of [['action', 'step text'], ['reason', 'reason'], ['check', 'check'], ['expected', 'expected result']]) {
       if (map[field] !== undefined && isPlaceholder(s[field])) err(problems, 'step-field-missing', `step ${s.id}: ${label} is missing`, { step: s.id, line: row.line });
     }

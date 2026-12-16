@@ -180,3 +180,53 @@ test('CLI: exit 0 clean, 1 with errors, 2 usage; writes json and text', () => {
     assert.equal(spawnSync(process.execPath, [CLI, good, '--previous', prev, '--reasons', reasons], { encoding: 'utf8' }).status, 0);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('a requirement written in prose outside the table fails', () => {
+  const r = traceBlueprint(plan({ reqIntro: 'R3: the system must also do R3 (not in the table).' }));
+  assert.equal(r.ok, false);
+  assert.equal(errs(r, 'requirements-id-outside-table').length, 1);
+});
+
+test('R-ids inside an HTML comment or a fence in Requirements are ignored', () => {
+  const r = traceBlueprint(plan({ reqIntro: '<!-- R1, R2, R9 are examples -->' + nl + '```' + nl + 'R8' + nl + '```' }));
+  assert.deepEqual(errs(r), []);
+});
+
+test('a second requirements table, also under a subheading, fails', () => {
+  const second = '### More' + nl + REQ_HEAD + reqRow('R3') + nl;
+  const r = traceBlueprint(plan({ reqIntro: second }));
+  assert.equal(r.ok, false);
+  assert.equal(errs(r, 'requirements-table-multiple').length, 1);
+});
+
+test('a second Steps table fails in the trace too', () => {
+  const r = traceBlueprint(plan({ stepsIntro: STEP_HEAD + stepRow('9', 'R1') + nl }));
+  assert.equal(errs(r, 'steps-table-multiple').length, 1);
+});
+
+test('source span: the file name must be the design file', () => {
+  const design = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join(nl);
+  const wrong = traceBlueprint(plan({ reqs: [reqRow('R1', 't', 'unrelated.md:2'), reqRow('R2')] }), { designText: design, designFile: 'C:\\work\\design.md' });
+  assert.equal(errs(wrong, 'req-source-file').length, 1);
+  const right = traceBlueprint(plan({ reqs: [reqRow('R1', 't', 'design.md:2'), reqRow('R2')] }), { designText: design, designFile: 'C:\\work\\design.md' });
+  assert.deepEqual(errs(right), []);
+});
+
+test('source span: the end line is checked, not only the start', () => {
+  const design = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join(nl);
+  const r = traceBlueprint(plan({ reqs: [reqRow('R1', 't', 'design.md:9-40'), reqRow('R2')] }), { designText: design, designFile: 'design.md' });
+  assert.equal(errs(r, 'req-source-range').length, 1);
+  const backwards = traceBlueprint(plan({ reqs: [reqRow('R1', 't', 'design.md:6-4'), reqRow('R2')] }), { designText: design, designFile: 'design.md' });
+  assert.equal(errs(backwards, 'req-source-range').length, 1);
+});
+
+test('step ids that differ only in case are duplicates', () => {
+  const r = traceBlueprint(plan({ steps: [stepRow('S1', 'R1'), stepRow('s1', 'R2')] }));
+  assert.equal(errs(r, 'step-id-duplicate').length, 1);
+});
+
+test('an empty Requirements table is an error', () => {
+  const r = traceBlueprint(plan({ reqs: [] }).replace('## Requirements', '## Requirements' + nl + REQ_HEAD));
+  assert.equal(r.ok, false);
+  assert.equal(errs(r, 'requirements-empty').length, 1);
+});

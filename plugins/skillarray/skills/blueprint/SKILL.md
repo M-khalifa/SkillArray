@@ -38,7 +38,7 @@ Plan writer. Approved design in, traceable plan out, structure checks clean, inp
 
 ## Setup
 
-1. Find the engine. On Claude Code run `node "${CLAUDE_PLUGIN_ROOT}/scripts/locate-engine.mjs" --need blueprint.mjs`. On Codex run `node ../../scripts/locate-engine.mjs --need blueprint.mjs` from this skill's folder (use the full path to this folder). It prints one JSON line; `skillDir` is the cross-review or pair-review skill folder (the files are the same in both). If it exits 2, show its message to the user and stop: it names the plugin to install. Below, `scripts/` and `references/` mean those folders in `skillDir`. Read `references/blueprint.md` and the template `references/plan-templates/<kind>.md` there.
+1. Find the engine. On Claude Code run `node "${CLAUDE_PLUGIN_ROOT}/scripts/locate-engine.mjs" --need blueprint.mjs`. On Codex run `node ../../scripts/locate-engine.mjs --need blueprint.mjs` from this skill's folder (use the full path to this folder). It prints one JSON line; `skillDir` is the cross-review or pair-review skill folder (the files are the same in both). The route is not known here, so no `--route` is passed (cross-review is preferred, then pair-review). If it exits 2, show its message to the user and stop: it names the plugin to install or update. Below, `scripts/` and `references/` mean those folders in `skillDir`. Read `references/blueprint.md` and the template `references/plan-templates/<kind>.md` there.
 2. Ask the user for: the approved design file (and who approved it: you cannot prove approval), the plan kind (`implementation`, `change` or `recovery`), the repository path (implementation plans), the folder for `blueprint-run/` (outside the owner's inputs folder), the owner's inputs folder, and your own model id for `--writer-model` (self-reported). Optional: the design's own review report.
 
 ## /blueprint plan
@@ -61,4 +61,4 @@ The coverage claim and `requirements.json` stay in `blueprint-run/`. Never put t
 2. Keep a copy of the earlier plan, then edit the plan. Keep the requirement ids; a removed or changed requirement needs `R<n>: <reason>` in `questions.md`.
 3. Set each finding's disposition: `fixed` (name the step), `disputed` or `needs-owner`, each with a reason. Never `accepted`, `approved` or `waived`: that is the owner's act.
 4. `node scripts/blueprint.mjs check-dispositions --file <dispositions.json> --plan <plan>`, then run step 6 of `plan`.
-5. `node scripts/blueprint.mjs handoff ... --previous <earlier plan> --recheck-from <earlier run>`. It prints the `preflight.mjs recheck` command. Show the dispositions and stop.
+5. `node scripts/blueprint.mjs handoff ... --previous <earlier plan> --recheck-from <earlier run>`. It prints the `preflight.mjs recheck` command with the earlier writer models carried forward (it reads the earlier plan record); never drop one. Show the dispositions and stop.

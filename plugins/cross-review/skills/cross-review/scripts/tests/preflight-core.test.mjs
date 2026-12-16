@@ -215,6 +215,34 @@ test('staging puts exactly the inputs in each seat folder; peer files, the run f
   assert.ok(problems.some((p) => /seat A: stray\.md is in the staged folder/.test(p)), problems.join('|'));
 });
 
+test('staging refuses the Blueprint coverage claim by name, by marker in any input kind, and Blueprint trace and requirement files', async (t) => {
+  const base = await tmp(t);
+  const runDir = path.join(base, 'run');
+  await fs.mkdir(runDir);
+  const inputs = path.join(base, 'inputs');
+  const refused = [
+    ['evidence/coverage-claim.md', 'anything\n'],
+    ['evidence/notes.md', '# blueprint-coverage-claim\n\n| R1 | 1 |\n'],
+    ['plan/extra.md', '# blueprint-coverage-claim\n'],
+    ['basis/extra.md', 'intro\n# blueprint-coverage-claim\n'],
+    ['ticket/t.md', '# blueprint-coverage-claim\n'],
+    ['requirements/r.md', '# blueprint-coverage-claim\n'],
+    ['evidence/trace.json', '{"tool":"blueprint-trace","requirements":[{"id":"R1","steps":["1"]}]}'],
+    ['requirements/requirements.json', '{"version":1,"planDigest":"x","requirements":[{"id":"R1"}]}'],
+    ['evidence/trace.json', '{"marker":"blueprint-coverage-claim"}'],
+  ];
+  for (const [file, text] of refused) {
+    await fs.rm(inputs, { recursive: true, force: true });
+    await writeTree(inputs, INPUTS);
+    await writeTree(inputs, { [file]: text });
+    await assert.rejects(stageInputs({ inputsDir: inputs, runDir }), StageError, file);
+  }
+  await fs.rm(inputs, { recursive: true, force: true });
+  await writeTree(inputs, INPUTS);
+  await writeTree(inputs, { 'requirements/requirements.json': '{"items":["the owner\'s own list"]}', 'evidence/trace.json': '{"spans":[]}' });
+  assert.ok(await stageInputs({ inputsDir: inputs, runDir }));
+});
+
 test('staging refuses an inputs folder inside the run folder, a link, a run-named file and a missing basis', async (t) => {
   const base = await tmp(t);
   const runDir = path.join(base, 'run');

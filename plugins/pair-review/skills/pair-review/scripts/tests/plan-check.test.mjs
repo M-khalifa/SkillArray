@@ -231,6 +231,11 @@ test('implementation plan: paths exist or are NEW relative to --repo', () => {
   }
 });
 
+test('step ids that differ only in case are duplicates', () => {
+  const r = check(changePlan().replace(/## Steps[\s\S]*?\n\n## Timing/, `## Steps${nl}${table(STEP_HEAD, [stepRow('S1'), stepRow('s1')])}${nl}${nl}## Timing`));
+  assert.equal(errors(r, 'step-id-duplicate').length, 1);
+});
+
 test('each step needs id, reason, check, expected result and a known recovery strategy', () => {
   const rows = [stepRow('1', { reason: '' }), stepRow('2', { check: '<cmd>' }), stepRow('3', { expected: 'TBD' }), stepRow('4', { rec: 'Undo' }), stepRow('5', { rec: '' }), stepRow('', {}), stepRow('1')];
   const r = check(changePlan().replace(/## Steps[\s\S]*?\n\n## Timing/, `## Steps${nl}${table(STEP_HEAD, rows)}${nl}${nl}## Timing`));
