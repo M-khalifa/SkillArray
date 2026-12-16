@@ -129,6 +129,38 @@ test('buildReport: a hand-written redaction placeholder in a finding is a caveat
   assert.ok(!clean.caveats.some((c) => /redaction placeholder/.test(c)));
 });
 
+const placeholderCaveats = (over, extra = []) => buildReport({ findingsDoc: { audit_depth: 'full', findings: [finding({ id: 'F4', ...over }), ...extra] }, manifest: MANIFEST, packetText: '', seatTexts: {} })
+  .caveats.filter((c) => /redaction placeholder/.test(c));
+const PH = '[redacted: the two AI coding tools, line 7]';
+
+test('buildReport: a placeholder in the summary body, a long title, evidence or trigger is a caveat', () => {
+  assert.equal(placeholderCaveats({ summary: `The resume overstates scope. Line 7 lists ${PH} as authored work.` }).length, 1);
+  assert.equal(placeholderCaveats({ title: `${'x'.repeat(100)} then ${PH}` }).length, 1);
+  assert.equal(placeholderCaveats({ evidence: [`resume.md:7 ${PH}`] }).length, 1);
+  assert.equal(placeholderCaveats({ trigger: [`read ${PH}`] }).length, 1);
+  assert.equal(placeholderCaveats({ suggested_fix: `Remove ${PH}.` }).length, 1);
+  assert.equal(placeholderCaveats({ recommended_fix: ['step one', `Remove ${PH}.`] }).length, 1);
+});
+
+test('buildReport: placeholder forms with a line range, no line, no space or a file are caveats with fitting wording', () => {
+  assert.match(placeholderCaveats({ recommended_fix: 'Remove [redacted: tool names, lines 7-9].' })[0], /read it against the target's line 7\.$/);
+  assert.match(placeholderCaveats({ recommended_fix: 'Remove [redacted: tool names].' })[0], /read it against the target's text\.$/);
+  assert.match(placeholderCaveats({ recommended_fix: 'Remove [redacted:tool names, line 7].' })[0], /line 7\.$/);
+  assert.match(placeholderCaveats({ recommended_fix: 'Remove [REDACTED: tool names, Line 7].' })[0], /line 7\.$/);
+  assert.match(placeholderCaveats({ recommended_fix: 'Remove [redacted: tool names, resume.md:7].' })[0], /read it against line 7 of resume\.md\.$/);
+});
+
+test('buildReport: a refuted or withdrawn finding gets no placeholder caveat', () => {
+  assert.equal(placeholderCaveats({ recommended_fix: `Remove ${PH}.`, final_state: 'settled-refuted' }).length, 0);
+  assert.equal(placeholderCaveats({ recommended_fix: `Remove ${PH}.`, final_state: 'dropped-speculative' }).length, 0);
+});
+
+test('buildReport: several findings with placeholders fold into one caveat naming each', () => {
+  const caveats = placeholderCaveats({ recommended_fix: `Remove ${PH}.` }, [finding({ id: 'F5', recommended_fix: `Cut ${PH}.` }), finding({ id: 'F6', recommended_fix: `Cut ${PH}.` })]);
+  assert.equal(caveats.length, 1);
+  assert.match(caveats[0], /F4.*F5.*F6/);
+});
+
 test('buildReport: a withdrawn HIGH is counted as withdrawn, not in the HIGH bar or header; an accepted drift is a caveat', () => {
   const report = buildReport({
     findingsDoc: { audit_depth: 'full', findings: [finding({ id: 'F1', severity: 'HIGH', final_state: 'settled-refuted' }), finding({ id: 'F2', severity: 'HIGH', origins: ['B1'] })] },

@@ -333,9 +333,54 @@ test('targetVendorWarning: a document target that names the seats\' AI tools get
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(path.join(dir, 'resume.md'), 'Skills\nBuilt tooling with Claude Code and Codex.\n', 'utf8');
   const warning = await targetVendorWarning(dir);
-  assert.match(warning, /^the target text names (claude, codex)\b.*resume\.md.*line number or exact quote, never paraphrase it/s);
-  await fs.writeFile(path.join(dir, 'resume.md'), 'Plain text, codex-dispatch.mjs only.\n', 'utf8');
+  assert.match(warning, /^the target text names (claude, codex)\b.*resume\.md.*line number or exact quote, never paraphrase them/s);
+  await fs.writeFile(path.join(dir, 'resume.md'), 'Plain text, nothing named.\n', 'utf8');
   assert.equal(await targetVendorWarning(dir), null);
+});
+
+test('targetVendorWarning: warns where the blinding scan would stop (a name glued to a file name, urls, SendMessage)', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vendor-warn-scan-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const names = async (text) => {
+    await fs.writeFile(path.join(dir, 'doc.md'), text, 'utf8');
+    return /^the target text names ([^(]*) \(/.exec(await targetVendorWarning(dir))?.[1];
+  };
+  assert.equal(await names('Run codex-dispatch.mjs then claude_helper.py.'), 'codex');
+  assert.equal(await names('See https://openai.com/x and https://claude.ai/chat.'), 'claude, openai');
+  assert.equal(await names('The agent calls SendMessage and spawn_agent.'), 'sendmessage, spawn_agent');
+  assert.equal(await names('We used gpt-5.4.'), 'gpt-');
+});
+
+test('targetVendorWarning: a name the scan treats as target-derived (a file name) or a git-ignored file raises no warning', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vendor-warn-exempt-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, 'CLAUDE.md'), 'Instructions for Claude.\n', 'utf8');
+  assert.equal(await targetVendorWarning(dir), null);
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'vendor-warn-git-'));
+  t.after(() => fs.rm(repo, { recursive: true, force: true }));
+  await fs.mkdir(path.join(repo, '.venv', 'lib'), { recursive: true });
+  await fs.writeFile(path.join(repo, '.venv', 'lib', 'README.md'), 'Built with OpenAI.\n', 'utf8');
+  await fs.writeFile(path.join(repo, '.gitignore'), '.venv/\n', 'utf8');
+  await fs.writeFile(path.join(repo, 'doc.md'), 'Plain text.\n', 'utf8');
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo }).status, 0);
+  assert.equal(await targetVendorWarning(repo), null);
+  await fs.writeFile(path.join(repo, 'doc.md'), 'Built with OpenAI.\n', 'utf8');
+  assert.match(await targetVendorWarning(repo), /names openai \(first in doc\.md\)/);
+});
+
+test('--host warns about vendor names for a Document packet and stays silent for a Code packet [slow]', async (t) => {
+  const h = await harness(t);
+  await fs.writeFile(path.join(h.target, 'resume.md'), 'Built tooling with Claude Code and Codex.\n');
+  const launch = async (name, packet) => {
+    const runDir = path.join(h.dir, name);
+    await fs.mkdir(runDir, { recursive: true });
+    await fs.writeFile(path.join(runDir, 'task-packet.md'), packet);
+    const r = h.launch([], { runDir });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stderr;
+  };
+  assert.match(await launch('run-doc', 'Profile: Document. Target: x\n'), /ready: WARNING: the target text names claude, codex \(first in resume\.md\)/);
+  assert.doesNotMatch(await launch('run-code', 'Profile: Code. Target: x\n'), /the target text names/);
 });
 
 test('closing round 4 F5: the task-packet template\'s own lines raise no claim-label warning', async () => {

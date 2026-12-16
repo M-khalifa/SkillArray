@@ -224,9 +224,9 @@ blinding.
 lines (the `scan` output names them) and asks for just the corrected claim
 block, with no other text, then re-scans the whole file. Re-sending the whole
 file to change two lines costs a full seat turn for no quality gain. Where the reply removes a
-name, it leaves a placeholder in the form `[redacted: <what>, line N]` (N is the target line); the
-report adds a caveat to a finding that still holds one, so write the real wording in the fix when you
-can. Put the
+name, it leaves a placeholder in the form `[redacted: <what>, line N]` (N is the target line; on a
+multi-file target `<file>:N`); the report adds one caveat for the findings that still hold one, so
+write the real wording in the fix when you can. Put the
 reply back with `node "<skill-dir>/scripts/review-run.mjs" splice --file <seat file> --match-heading
 "## A3" --with-result <result.json>` (a Codex seat: the reply is the dispatcher's `finalMessage`) or
 `--with <file>` (a seat that wrote its reply to a file). `--match-heading "## A3"` replaces that
