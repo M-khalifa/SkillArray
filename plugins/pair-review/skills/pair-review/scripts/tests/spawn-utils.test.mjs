@@ -6,9 +6,25 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertWin32Safe, winQuote, posixKillTree, killGroupOnExit, killTree, spawnCli, preserveEarlierResult, processTable, psBinary, stopMarkedProcesses, treeGroups, watchTreeGroups, atomicWriteJson, renameRetrying, jobSpawn, readJobReport } from '../spawn-utils.mjs';
+import { parseCliVersion, readCliVersion, assertWin32Safe, winQuote, posixKillTree, killGroupOnExit, killTree, spawnCli, preserveEarlierResult, processTable, psBinary, stopMarkedProcesses, treeGroups, watchTreeGroups, atomicWriteJson, renameRetrying, jobSpawn, readJobReport } from '../spawn-utils.mjs';
 
 const IS_WIN32 = process.platform === 'win32';
+
+test('parseCliVersion: takes the first dotted version from a --version line, null when there is none', () => {
+  assert.equal(parseCliVersion('2.1.348 (Claude Code)\n'), '2.1.348');
+  assert.equal(parseCliVersion('codex-cli 0.46.0-beta.1\n'), '0.46.0-beta.1');
+  assert.equal(parseCliVersion('v22.4.1'), '22.4.1');
+  assert.equal(parseCliVersion('command not found'), null);
+  assert.equal(parseCliVersion(undefined), null);
+});
+
+test('readCliVersion: runs <cmd> --version once; a failing, silent or hanging CLI gives null instead of an error', async () => {
+  assert.match(await readCliVersion(process.execPath), /^\d+\.\d+\.\d+/);
+  assert.equal(await readCliVersion(process.execPath, { args: ['-e', 'process.exit(3)'] }), null);
+  assert.equal(await readCliVersion(process.execPath, { args: ['-e', 'console.log("no digits")'] }), null);
+  assert.equal(await readCliVersion(process.execPath, { args: ['-e', 'setInterval(()=>{},1000)'], timeoutMs: 300 }), null);
+  assert.equal(await readCliVersion('definitely-not-a-real-cli-xyz'), null);
+});
 
 test('preserveEarlierResult: renames result.json and result.stderr.log to the first free result.attempt-<n>.* name, and returns null when there is none', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'preserve-result-'));

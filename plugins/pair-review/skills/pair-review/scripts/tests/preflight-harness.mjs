@@ -10,6 +10,7 @@ import { evaluateSupport } from '../host-support.mjs';
 import { createPlanRecord, setWriter } from '../plan-record.mjs';
 import { digestInputs } from '../preflight-stage.mjs';
 import { loadPolicy, obligationsFor } from '../preflight-policy.mjs';
+import { ISOLATION_TESTS, POSITIVE_CHECKS } from '../qualification-record.mjs';
 
 export async function tmp(t, prefix = 'preflight flow ') {
   const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
@@ -43,6 +44,25 @@ export const INPUTS = {
 };
 
 export const sha = (text) => createHash('sha256').update(text).digest('hex');
+
+export const SEAT_CLI_VERSION = '9.9.9';
+
+/** A whole qualification record with real transcript files under dir; over replaces fields of the record. */
+export async function qualRecord(dir, runtime, over = {}) {
+  const transcriptsDir = path.join(dir, `transcripts-${runtime}`);
+  await fs.mkdir(transcriptsDir, { recursive: true });
+  const positive = POSITIVE_CHECKS[runtime];
+  const transcripts = {};
+  for (const id of [...ISOLATION_TESTS, positive]) {
+    const text = `transcript of ${id}\n`;
+    await fs.writeFile(path.join(transcriptsDir, `${id}.txt`), text);
+    transcripts[id] = sha(text);
+  }
+  return {
+    skill: 'cross-review', runtime, os: process.platform, cliVersion: SEAT_CLI_VERSION,
+    tests: Object.fromEntries(ISOLATION_TESTS.map((x) => [x, 'pass'])), positives: { [positive]: 'pass' }, transcripts, transcriptsDir, ...over,
+  };
+}
 
 export const OBLIGATIONS = '## Obligations\n- O1: the basis is approved | source: basis/basis.md:2 | "approved"\n- O2: step 1 exists | source: plan/plan.md:2 | "step 1"\n';
 
@@ -105,6 +125,7 @@ function fakeSteps(calls, ctl) {
         fsSync.mkdirSync(path.dirname(out), { recursive: true });
         fsSync.writeFileSync(out, text);
         result.sessionId = `sess-${role}`;
+        result.cliVersion = ctl.cliVersion && role in ctl.cliVersion ? ctl.cliVersion[role] : SEAT_CLI_VERSION;
         result.modelResolved = ctl.resolved?.[role] ?? null;
       }
       fsSync.writeFileSync(path.join(dir, 'result.json'), JSON.stringify({ touchedFiles: [], ...result }));

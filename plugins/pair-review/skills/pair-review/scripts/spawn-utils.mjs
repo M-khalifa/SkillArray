@@ -555,3 +555,37 @@ export function spawnCli(cmd, args, opts, { spawnFn = spawn, platform = process.
   // can kill(-pid) the whole group, not just the direct child.
   return spawnFn(cmd, args, { windowsHide: true, ...opts, shell: false, detached: true });
 }
+
+/** The first dotted version in a CLI's --version output, or null. */
+export function parseCliVersion(text) {
+  const m = /\d+\.\d+\.\d+[\w.+-]*/.exec(String(text ?? ''));
+  return m ? m[0] : null;
+}
+
+/** Version of an installed CLI (`<cmd> --version`); null when it cannot be read in time. Starts no model call. */
+export function readCliVersion(cmd, { args = ['--version'], cwd = process.cwd(), env = process.env, timeoutMs = 15000 } = {}) {
+  return new Promise((resolve) => {
+    let out = '';
+    let done = false;
+    let child = null;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try { if (child) killTree(child); } catch { /* the child may already be gone */ }
+      finish(null);
+    }, timeoutMs);
+    try {
+      child = spawnCli(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      finish(null);
+      return;
+    }
+    child.stdout.on('data', (d) => { out += d.toString('utf8'); });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => finish(code === 0 ? parseCliVersion(out) : null));
+  });
+}
