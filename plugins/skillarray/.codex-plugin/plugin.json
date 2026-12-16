@@ -1,0 +1,26 @@
+{
+  "name": "skillarray",
+  "version": "1.2.4",
+  "description": "Entry skills for the SkillArray engineering lifecycle: /preflight reviews a plan before anyone runs it, /snaptrail writes the change paperwork for a reviewed change. They use the review engine from the cross-review or pair-review plugin.",
+  "author": {
+    "name": "Mahmoud Khalifa"
+  },
+  "license": "MIT",
+  "keywords": [
+    "preflight",
+    "snaptrail",
+    "plan-review"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "SkillArray",
+    "shortDescription": "Review a plan before it runs, and write the paperwork for a reviewed change",
+    "longDescription": "skillarray holds the entry skills of the SkillArray lifecycle. preflight reviews a plan with two blind reviewers and a fresh auditor. snaptrail writes the commit message, PR text and before/after table for a change that was reviewed. Both run scripts of the cross-review or pair-review plugin, which must be installed too.",
+    "developerName": "Mahmoud Khalifa",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ]
+  }
+}

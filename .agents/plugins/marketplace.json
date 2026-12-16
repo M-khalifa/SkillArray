@@ -5,6 +5,18 @@
   },
   "plugins": [
     {
+      "name": "skillarray",
+      "source": {
+        "source": "local",
+        "path": "./plugins/skillarray"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    },
+    {
       "name": "pair-review",
       "source": {
         "source": "local",
