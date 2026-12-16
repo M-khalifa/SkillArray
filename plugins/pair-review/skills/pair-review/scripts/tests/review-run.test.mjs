@@ -2225,6 +2225,45 @@ test('audit with no claims from either seat: no auditor brief, an empty findings
   assert.equal(await fs.access(path.join(claims.run, 'phase3', 'findings.json')).then(() => true, () => false), false, 'a run with claims writes no empty findings file');
 });
 
+test('M4 fixture 10 zero-findings-run: the audit still draws the blind sample, writes the ledger, and a later audit --finish records the auditor answer', async (t) => {
+  const s = await setup(t);
+  await s.ctl({ zeroClaims: true });
+  const prep = await s.rr('audit', '--run-dir', s.run, '--prepare');
+  assert.equal(prep.code, 0, prep.out + prep.err);
+  assert.ok(prep.lines.some((l) => /^blind audit: PENDING: 1 spans sampled \(1 uniform, 0 risk\) from 1 files; no auditor has checked them yet/.test(l)), prep.out);
+  assert.match(prep.lines.at(-1), /^next: run: review-run manifest --run-dir /);
+  const auth = JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8'));
+  const blind = JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'blind-audit.json'), 'utf8'));
+  assert.equal(blind.status, 'PENDING');
+  assert.equal(blind.seed, auth.blindAuditSeed, 'the seed is the one committed in auth.json');
+  assert.ok((await fs.readFile(path.join(s.run, 'phase3', 'blind-audit-brief.md'), 'utf8')).includes('content'));
+  const ledger = JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'coverage.json'), 'utf8'));
+  assert.equal(ledger.verdict, 'UNKNOWN', 'neither seat cited a span');
+  assert.equal(ledger.failure, 'PLANNER_FAILURE');
+  await fs.writeFile(path.join(s.run, 'phase3', 'blind-audit-answer.json'), JSON.stringify({ answers: [{ id: 'S1', verdict: 'issue', note: 'x' }] }));
+  const finish = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.equal(finish.code, 0, finish.out);
+  assert.ok(finish.lines.some((l) => /^blind audit: DONE: 1 of 1 sampled spans checked blind; 1 flagged \(S1 file\.txt:1-1\)/.test(l)), finish.out);
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'blind-audit.json'), 'utf8')).status, 'DONE');
+});
+
+test('M3 audit --finish writes phase3/coverage.json from the seat files and the target snapshot', async (t) => {
+  const s = await setup(t, { auditor: { transport: 'native' } });
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  await fs.mkdir(path.join(s.run, 'phase1'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'A-findings.md'), '# Seat A findings\n\n## A1 - x\nEvidence:\nfile.txt:1 "content"\nSame shape elsewhere: none found\n\n## Checks performed\nBlocked: none\n');
+  await fs.writeFile(path.join(`${s.run}-audit-input`, 'findings.audit.json'), '{"done":true}\n');
+  const done = await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor');
+  assert.equal(done.code, 0, done.out);
+  const ledger = JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'coverage.json'), 'utf8'));
+  assert.equal(ledger.files, 1);
+  assert.equal(ledger.coveredCells, 1);
+  assert.equal(ledger.requiredCells, 2);
+  assert.equal(ledger.verdict, 'PARTIAL');
+  assert.deepEqual(ledger.plannerFailure, ['B']);
+  assert.equal(await fs.access(path.join(s.run, 'phase3', 'blind-audit.json')).then(() => true, () => false), false, 'a run with findings gets no blind audit');
+});
+
 test('F13: a seat or auditor that hit a usage limit is not dispatched again before its retryAfter time', async (t) => {
   const later = new Date(Date.now() + 2 * 3600 * 1000);
   const clock = `${((later.getHours() + 11) % 12) + 1}:${String(later.getMinutes()).padStart(2, '0')} ${later.getHours() >= 12 ? 'PM' : 'AM'}`;

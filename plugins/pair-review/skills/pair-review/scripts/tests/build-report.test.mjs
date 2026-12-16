@@ -198,6 +198,31 @@ test('buildReport: a withdrawn HIGH is counted as withdrawn, not in the HIGH bar
   assert.ok(open.caveats.some((c) => /^Its output stayed open after it stopped: seat B \(phase1\), auditor \(audit\)\. .*check the process list/.test(c)), open.caveats.join('\n'));
 });
 
+test('M3/M4 the report shows one ledger line and one blind-audit line, and caveats a ledger that is not COMPLETE and a blind audit that is open or flagged', () => {
+  const ledger = (verdict, line) => ({ verdict, failure: verdict === 'PARTIAL' ? 'PLANNER_FAILURE' : null, line, reasons: [], file: 'phase3/coverage.json' });
+  const partial = 'PARTIAL: 2 of 6 role x file cells cited by an accepted span; bytes 50 of 300; PLANNER_FAILURE: seat B cited no span';
+  const build = (extra) => buildReport({ findingsDoc: { findings: [], zero_claims: true }, manifest: { ...MANIFEST, ...extra }, packetText: '', seatTexts: {} });
+  const none = build({});
+  assert.equal(none.coverage.ledger, null);
+  assert.equal(none.coverage.blind, null);
+  assert.ok(!renderText(none).includes('Coverage ledger:') && !renderMarkdown(none).includes('Coverage ledger:'));
+  const open = build({ coverage: ledger('PARTIAL', partial), blind_audit: { status: 'PENDING', sampled: 3, flagged: [], problems: [], brief: 'phase3/blind-audit-brief.md', line: 'PENDING: 3 spans sampled (3 uniform, 0 risk) from 3 files; no auditor has checked them yet (brief phase3/blind-audit-brief.md)' } });
+  assert.ok(renderText(open).includes(`  Coverage ledger: ${partial}`), renderText(open));
+  assert.ok(renderText(open).includes('  Blind audit: PENDING: 3 spans sampled'));
+  assert.ok(renderMarkdown(open).includes('- Coverage ledger: PARTIAL: 2 of 6 role x file cells'));
+  assert.ok(renderHtml(open).includes('Coverage ledger: PARTIAL: 2 of 6 role x file cells'));
+  assert.ok(open.caveats.some((c) => /^Coverage is PARTIAL, not COMPLETE: 2 of 6 role x file cells cited by an accepted span; bytes 50 of 300; PLANNER_FAILURE: seat B cited no span\. A file or role no seat cited was not reviewed/.test(c)), open.caveats.join('\n'));
+  assert.ok(open.caveats.some((c) => /^Blind audit is PENDING: 3 sampled span\(s\) of this no-findings run were not checked by an auditor yet \(brief phase3\/blind-audit-brief\.md\), so the no-findings result is not confirmed\.$/.test(c)), open.caveats.join('\n'));
+  const flagged = build({ coverage: ledger('COMPLETE', 'COMPLETE: 6 of 6 role x file cells cited by an accepted span; bytes 300 of 300'), blind_audit: { status: 'DONE', sampled: 3, flagged: [{ id: 'S2', file: 'a.js', startLine: 1, endLine: 9, note: 'n' }], problems: [], line: 'DONE: 3 of 3 sampled spans checked blind; 1 flagged (S2 a.js:1-9)' } });
+  assert.ok(!flagged.caveats.some((c) => /^Coverage is/.test(c)), 'a COMPLETE ledger adds no caveat');
+  assert.ok(flagged.caveats.some((c) => /^The blind audit flagged 1 sampled span\(s\) \(S2 a\.js:1-9\) of this no-findings run, so read the no-findings result as doubtful\.$/.test(c)), flagged.caveats.join('\n'));
+  const invalid = build({ blind_audit: { status: 'ANSWER_INVALID', sampled: 3, flagged: [], problems: ['no answer for S2'], line: 'ANSWER_INVALID: no answer for S2' } });
+  assert.ok(invalid.caveats.some((c) => /^The blind audit answer was refused \(no answer for S2\), so the no-findings result is not confirmed\.$/.test(c)), invalid.caveats.join('\n'));
+  const clean = build({ blind_audit: { status: 'DONE', sampled: 3, flagged: [], problems: [], line: 'DONE: 3 of 3 sampled spans checked blind; none flagged' } });
+  assert.ok(!clean.caveats.some((c) => /blind audit/i.test(c)), 'a clean blind audit adds no caveat');
+  assert.ok(renderText(clean).includes('  Blind audit: DONE: 3 of 3 sampled spans checked blind; none flagged'));
+});
+
 test('caveats are markdown-escaped, so seat text cannot open a tag or hide a later caveat', () => {
   const report = buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, seat_blind_lines: { B: ['Blocked: <style>x'] }, source_write: ['x.py'] }, packetText: '', seatTexts: {} });
   for (const out of [renderMarkdown(report), chatAll(report)]) {

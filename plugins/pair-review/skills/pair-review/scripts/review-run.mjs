@@ -40,7 +40,9 @@ import { checkPlan } from './plan-check.mjs';
 import { loadPolicy, obligationsFor } from './preflight-policy.mjs';
 import { anonymize, buildAuditResult, candidatePlan, checkStage1, checkTwoCalls, expectedInventory, leakLines, leakScan, sealText, stage1Brief, stage1Items, stage2Brief, stageSources, validateStage2 } from './auditor-stage.mjs';
 
-import { GateError, adoptRun, beginLaunch, checkAuthorization, checkOwner, currentOwner, endLaunch, readAttempts, recordLate, writeAuthorization } from './dispatch-gate.mjs';
+import { GateError, adoptRun, beginLaunch, checkAuthorization, checkOwner, currentOwner, endLaunch, readAttempts, readAuthorization, recordLate, writeAuthorization } from './dispatch-gate.mjs';
+import { writeCoverage } from './coverage-ledger.mjs';
+import { blindAudit, summarizeBlind } from './blind-audit.mjs';
 
 const SCRIPTS = path.dirname(fileURLToPath(import.meta.url));
 // The skill a bundled engine folder (named anything else) serves comes from run.json or --skill.
@@ -1860,6 +1862,18 @@ async function zeroClaimRun(ai) {
   return (await stagedClaimIds(ai)).size === 0;
 }
 
+// Writes phase3/coverage.json; a failure is reported and never stops the audit.
+async function recordLedger(desc, report) {
+  try {
+    const auth = await readAuthorization(desc.runDir);
+    const snapshotOk = !desc.fingerprint?.snapshotHash || await snapshotMatches(desc.targetDir, desc.fingerprint.snapshotHash);
+    return { auth, ledger: await writeCoverage(desc, { auth, snapshotOk }) };
+  } catch (err) {
+    report.lines.push(`warning: the coverage ledger was not written (${err.message})`);
+    return { auth: null, ledger: null };
+  }
+}
+
 async function finishZeroClaimRun(desc, report, args) {
   // The same target check as the auditor path: a changed target makes the empty result stale too.
   await assertFingerprint(desc, { acceptDrift: args.acceptDrift, report, step: 'audit' });
@@ -1874,6 +1888,12 @@ async function finishZeroClaimRun(desc, report, args) {
     await fs.rename(temp, file);
   }
   report.lines.push('no claims from either seat: the auditor and the scorecard are not needed; wrote phase3/findings.json with no findings');
+  const { auth, ledger } = await recordLedger(desc, report);
+  try {
+    report.lines.push(`blind audit: ${summarizeBlind(await blindAudit(desc, { auth, coverage: ledger })).line}`);
+  } catch (err) {
+    report.lines.push(`warning: the blind audit sample was not drawn (${err.message})`);
+  }
   await runScript('clear-cache', 'blind-relabel.mjs', ['clear-cache']);
   await removeWorktrees(desc, report);
   report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}`;
@@ -2273,6 +2293,7 @@ async function auditFinish(desc, args, report) {
   await runScript('scorecard', 'blind-relabel.mjs', ['scorecard', '--in', findings, '--out', path.join(p3, 'scorecard.md'), '--phase1-dir', p1]);
   await runScript('clear-cache', 'blind-relabel.mjs', ['clear-cache']);
   report.lines.push('translate, scorecard, clear-cache: done');
+  await recordLedger(desc, report);
   await removeWorktrees(desc, report);
   report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}`;
 }

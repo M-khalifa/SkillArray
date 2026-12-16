@@ -2,7 +2,7 @@
 // (append-only; every launch is recorded before it is made). Every launcher asks beginLaunch first.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { allowedRecipients, readRunDescriptor } from './run-descriptor.mjs';
 import { dispatchOutcome, rateLimitedStarted, workerIsLive } from './detach-utils.mjs';
 
@@ -57,7 +57,7 @@ export async function writeAuthorization(desc, { tokenLimit = null, callLimit = 
   const digest = await requestDigest(desc);
   const auth = {
     version: 1, id: randomUUID(), createdAt: new Date(nowMs).toISOString(), expiresAt: new Date(nowMs + expiresHours * 3600 * 1000).toISOString(),
-    digest, recipients: [...allowedRecipients(desc)], callLimit, tokenLimit,
+    digest, recipients: [...allowedRecipients(desc)], roles: ['A', 'B'], callLimit, tokenLimit, blindAuditSeed: randomBytes(16).toString('hex'),
   };
   const file = path.join(desc.runDir, AUTH_FILE);
   try {

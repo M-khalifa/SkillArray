@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
-  GateError, writeAuthorization, readAuthorization, checkAuthorization, beginLaunch, endLaunch, readAttempts, recordLate, ownerOf, checkOwner, adoptRun, currentOwner,
+  GateError, requestDigest, writeAuthorization, readAuthorization, checkAuthorization, beginLaunch, endLaunch, readAttempts, recordLate, ownerOf, checkOwner, adoptRun, currentOwner,
 } from '../dispatch-gate.mjs';
 
 async function folder(t) {
@@ -18,6 +18,18 @@ async function folder(t) {
   const desc = { runDir, skill: 'cross-review', fingerprint: { snapshotHash: 'abc' }, seatA: actor('A', 'anthropic'), seatB: actor('B', 'openai'), auditor: actor('auditor', 'anthropic'), verifiers: [], recipients: ['anthropic', 'openai'] };
   return { base, runDir, desc };
 }
+
+test('M3/M4 auth.json names the role set and carries a blind-audit seed, both written once and outside the request digest', async (t) => {
+  const f = await folder(t);
+  const first = await writeAuthorization(f.desc, {});
+  assert.deepEqual(first.auth.roles, ['A', 'B']);
+  assert.match(first.auth.blindAuditSeed, /^[0-9a-f]{32}$/);
+  const again = await writeAuthorization(f.desc, {});
+  assert.equal(again.auth.blindAuditSeed, first.auth.blindAuditSeed, 'the seed is committed once');
+  const other = await folder(t);
+  assert.notEqual((await writeAuthorization(other.desc, {})).auth.blindAuditSeed, first.auth.blindAuditSeed);
+  assert.equal(first.auth.digest, await requestDigest(f.desc), 'roles and seed are not part of the digest');
+});
 
 const seat = (f, extra = {}) => ({ phase: 'phase1', role: 'A', dir: path.join(f.runDir, 'phase1', 'A'), payload: 'p1', ...extra });
 

@@ -1032,6 +1032,8 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
     freshAuditor: m.exchange?.auditor ? String(m.exchange.auditor) : null,
     falsificationRequested: m.falsification?.requested ?? null,
     verifiersRun: verifiers ?? null,
+    ledger: typeof m.coverage?.line === 'string' ? { verdict: String(m.coverage.verdict), line: m.coverage.line } : null,
+    blind: typeof m.blind_audit?.line === 'string' ? { status: String(m.blind_audit.status), line: m.blind_audit.line } : null,
   };
 
   const caveats = [];
@@ -1056,6 +1058,17 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
   }
   if (Array.isArray(m.late_results) && m.late_results.length > 0) {
     caveats.push(`LATE_RESULT: ${m.late_results.map((l) => `${l?.actor} (${String(l?.file).slice(0, 80)})`).join(', ')} arrived after a newer attempt began; it is kept, not merged, and its cost is not counted again.`);
+  }
+  if (coverage.ledger && coverage.ledger.verdict !== 'COMPLETE') {
+    caveats.push(`Coverage is ${coverage.ledger.verdict}, not COMPLETE: ${coverage.ledger.line.replace(/^\w+: /, '')}. A file or role no seat cited was not reviewed, so a missing finding there is not a clean result.`);
+  }
+  const blind = m.blind_audit;
+  if (coverage.blind && blind?.status === 'PENDING') {
+    caveats.push(`Blind audit is PENDING: ${blind.sampled} sampled span(s) of this no-findings run were not checked by an auditor yet (brief ${String(blind.brief ?? 'phase3/blind-audit-brief.md').slice(0, 80)}), so the no-findings result is not confirmed.`);
+  } else if (coverage.blind && blind?.status === 'ANSWER_INVALID') {
+    caveats.push(`The blind audit answer was refused (${String(blind.problems?.[0] ?? 'see phase3/blind-audit.json').slice(0, 120)}), so the no-findings result is not confirmed.`);
+  } else if (coverage.blind && blind?.status === 'DONE' && Array.isArray(blind.flagged) && blind.flagged.length > 0) {
+    caveats.push(`The blind audit flagged ${blind.flagged.length} sampled span(s) (${blind.flagged.map((f) => `${f?.id} ${String(f?.file).slice(0, 60)}:${f?.startLine}-${f?.endLine}`).join(', ')}) of this no-findings run, so read the no-findings result as doubtful.`);
   }
   for (const seat of Array.isArray(m.blocked_no_findings) ? m.blocked_no_findings : []) {
     caveats.push(`Seat ${seat} wrote "No findings" but says it was blocked, so its pass is not a clean result and this is not a two-seat review.`);
@@ -1334,6 +1347,8 @@ export function renderText(report, { color = false } = {}) {
   ].filter(Boolean);
   out.push(`  Audit depth: ${cv.auditDepth ?? 'unknown'}${cv.lightNote ? ` (${cv.lightNote})` : ''}`);
   if (cv.overlap) out.push(`  Raised by: ${overlapText(cv.overlap)}`);
+  if (cv.ledger) out.push(`  Coverage ledger: ${cv.ledger.line}`);
+  if (cv.blind) out.push(`  Blind audit: ${cv.blind.line}`);
   if (passes.length > 0) out.push(`  Passes: ${passes.join('; ')}`);
   if (report.time) out.push(`  Time: ${timeText(report.time)}`);
   if (report.changeDiffs?.length > 0) out.push(`  Where tags from: ${report.changeDiffs.map((d) => `${d.name} sha256 ${d.sha256.slice(0, 12)}`).join(', ')}`);
@@ -1400,6 +1415,8 @@ export function renderMarkdown(report) {
   const cv = report.coverage;
   out.push('## Coverage', '', `- Audit depth: ${cv.auditDepth ?? 'unknown'}${cv.lightNote ? ` (${cv.lightNote})` : ''}`);
   if (cv.overlap) out.push(`- Raised by: ${overlapText(cv.overlap)}`);
+  if (cv.ledger) out.push(`- Coverage ledger: ${mdEsc(cv.ledger.line)}`);
+  if (cv.blind) out.push(`- Blind audit: ${mdEsc(cv.blind.line)}`);
   if (cv.reviewerPasses !== null) out.push(`- Reviewer passes: ${cv.reviewerPasses}; blind exchange: ${cv.blindExchange === null ? 'unknown' : cv.blindExchange ? 'yes' : 'no'}; fresh auditor: ${cv.freshAuditor ?? 'unknown'}; falsification verifiers run: ${cv.verifiersRun ?? 'unknown'}`);
   if (report.time) out.push(`- Time: ${timeText(report.time)}`);
   if (report.changeDiffs?.length > 0) out.push(`- Where tags (a hint from evidence file:line, never a grouping): ${report.changeDiffs.map((d) => `${mdEsc(d.name)} sha256 ${d.sha256.slice(0, 12)}`).join(', ')}`);
@@ -1463,7 +1480,7 @@ export function renderHtml(report) {
     parts.push(`<section><h2>Criteria (${c.criteriaCount}${c.hypothesisCount > 0 ? ` + ${c.hypothesisCount} hypotheses` : ''})</h2><div class="bar" role="img" aria-label="Criteria: ${splitText(cs, ', ')}"><i style="width:${pct(cs.issue)};background:var(--high)"></i>${cs.unmet > 0 ? `<i style="width:${pct(cs.unmet)};background:var(--med)"></i>` : ''}<i style="width:${pct(cs.clean)};background:var(--ok)"></i><i style="width:${pct(cs.notVerified)};background:repeating-linear-gradient(45deg,var(--nv) 0 5px,var(--nv-bg) 5px 10px)"></i></div>${c.silentSeats.length > 0 ? `<p class="meta">${esc(c.silentSeats.map((x) => `Seat ${x}`).join(', '))} wrote checks but named no criterion or hypothesis tag; their checks are not counted here.</p>` : ''}<p class="meta">Criteria: ${splitText(cs, ' | ')}${c.hypothesisCount > 0 ? ` &nbsp;|&nbsp; Hypotheses: ${esc(hypothesisParts(c.hypothesisStats).join(' | '))}` : ''}</p><table><thead><tr><th>Group</th><th>Criterion</th><th>Result</th><th>Text</th></tr></thead><tbody>${criteriaGroups(c).flatMap(([group, rows]) => rows.map((r) => [group, r])).map(([group, r]) => `<tr><td>${esc(groupTitle(group))}</td><td>${esc(r.tag)}</td><td>${r.status === 'issue' ? `<span class="chip high">Issue found</span> ${esc(r.findings.join(', '))}${sharedNote(r) ? ` <span class="meta">(${esc(sharedNote(r))})</span>` : ''}` : r.status === 'clean' ? `<span class="chip ${['confirmed', 'partly', 'split'].includes(r.verdict) || r.met === 'NOT MET' || r.failedSeats?.length > 0 ? 'high' : r.met === 'PARTIAL' ? 'medium' : 'ok'}">${r.kind === 'hypothesis' ? ({ refuted: 'Refuted', confirmed: 'Confirmed', partly: 'Partly confirmed', split: 'Seats disagree' }[r.verdict] ?? 'Checked') : (unmetWord(r) ?? 'No issue found')}</span> ${esc(r.kind === 'hypothesis' ? cleanLabel(r) : r.seats.join(', '))}${r.kind !== 'hypothesis' && r.refuted?.length ? ` <span class="meta">(claim refuted: ${esc(r.refuted.join(', '))})</span>` : ''}` : '<span class="chip nv">Not verified</span>'}${r.kind !== 'hypothesis' && r.status === 'clean' && r.doubt.length > 0 ? ` <span class="meta">(${esc(r.doubt.join(', '))} said the check was incomplete)</span>` : ''}</td><td>${esc(clip(r.text, 70))}</td></tr>`).join('')}</tbody></table></section>`);
   }
   const cv = report.coverage;
-  parts.push(`<section><h2>Coverage</h2><p>Audit depth: ${esc(cv.auditDepth ?? 'unknown')}${cv.lightNote ? ` (${esc(cv.lightNote)})` : ''}</p>${cv.overlap ? `<p>Raised by: ${esc(overlapText(cv.overlap))}</p>` : ''}</section>`);
+  parts.push(`<section><h2>Coverage</h2><p>Audit depth: ${esc(cv.auditDepth ?? 'unknown')}${cv.lightNote ? ` (${esc(cv.lightNote)})` : ''}</p>${cv.overlap ? `<p>Raised by: ${esc(overlapText(cv.overlap))}</p>` : ''}${cv.ledger ? `<p>Coverage ledger: ${esc(cv.ledger.line)}</p>` : ''}${cv.blind ? `<p>Blind audit: ${esc(cv.blind.line)}</p>` : ''}</section>`);
   if (report.openItems) parts.push(`<section><h2>Open items (not findings)</h2><pre>${esc(report.openItems)}</pre></section>`);
   if (report.decisions) parts.push(`<section><h2>Decisions needed</h2><pre>${esc(report.decisions)}</pre></section>`);
   if (report.caveats.length) parts.push(`<section><h2>Caveats</h2><ul>${report.caveats.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></section>`);
