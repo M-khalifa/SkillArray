@@ -22,7 +22,8 @@
 - `snaptrail.mjs history --dir <folder>`: one line per recorded change, newest first (`--oldest-first` gives a timeline).
 - `snaptrail.mjs compare --a <record> --b <record>`: what moved between two records (status, fixed findings, files, tests).
 - `snaptrail.mjs changes --dir <folder>`: which files appear in the most records, with lines added and deleted.
-- `snaptrail.mjs export --dir <folder> --format csv|json|md --out <file>`: one flat table of all records, secrets masked, never overwrites.
+- `snaptrail.mjs export --dir <folder> --format csv|json|md --out <file>`: one flat table of all records, secrets masked, never overwrites (copies when the drive has no hard links).
+- SnapTrail views: `changes` shows unknown line counts as `?`; `compare` warns on missing or repeated finding ids and marks a changed title as a different finding; the folder walk reads 3 levels below `--dir` and warns about deeper ones; one warning at the 5000-record cap; read errors show the error code, not the path.
 - New change-plan template (`references/change-plan-template.md`) for infrastructure change reviews.
 
 ## 1.2.4 - 2026-12-11

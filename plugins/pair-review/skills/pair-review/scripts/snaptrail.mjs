@@ -499,27 +499,38 @@ async function loadRecordFile(file) {
   return { doc, mtime: st.mtime };
 }
 
-// Records under dir (depth 3, links never followed), each with a path relative to dir; a bad record is skipped with a warning.
+// A fs error shows its code (the message holds the full path); other errors show their message.
+export const errText = (err) => err.code ?? oneLine(err.message);
+
+// Records under dir and SCAN_DEPTH levels below it (links never followed), each with a path relative to dir; a bad record is skipped with a warning.
 export async function loadRecords(dir, warn) {
   const root = path.resolve(dir);
   let st;
-  try { st = await fs.stat(root); } catch (err) { throw new UsageError(`--dir ${oneLine(root)} is not readable: ${oneLine(err.message)}`); }
+  try { st = await fs.stat(root); } catch (err) { throw new UsageError(`--dir ${oneLine(root)} is not readable: ${errText(err)}`); }
   if (!st.isDirectory()) throw new UsageError(`--dir ${oneLine(root)} is not a folder`);
   const records = [];
+  let capped = false;
+  let deeper = false;
   const walk = async (d, depth) => {
     let entries;
-    try { entries = await fs.readdir(d, { withFileTypes: true }); } catch (err) { warn(`${oneLine(path.relative(root, d) || '.')}: ${oneLine(err.message)}`); return; }
+    try { entries = await fs.readdir(d, { withFileTypes: true }); } catch (err) { warn(`${oneLine(path.relative(root, d) || '.')}: ${errText(err)}`); return; }
     entries.sort((x, y) => (x.name < y.name ? -1 : 1));
     for (const e of entries) {
+      if (capped) return;
       const full = path.join(d, e.name);
       if (e.isFile() && e.name === RECORD) {
         const rel = (path.relative(root, full) || RECORD).replace(/\\/g, '/');
-        if (records.length >= MAX_RECORDS) { warn(`more than ${MAX_RECORDS} records: the rest are not read`); return; }
-        try { records.push({ ...(await loadRecordFile(full)), rel: path.posix.dirname(rel) }); } catch (err) { warn(`${oneLine(rel)}: ${oneLine(err.message)}`); }
-      } else if (e.isDirectory() && depth < SCAN_DEPTH && !SKIP_DIRS.test(e.name)) await walk(full, depth + 1);
+        if (records.length >= MAX_RECORDS) { capped = true; return; }
+        try { records.push({ ...(await loadRecordFile(full)), rel: path.posix.dirname(rel) }); } catch (err) { warn(`${oneLine(rel)}: ${errText(err)}`); }
+      } else if (e.isDirectory() && !SKIP_DIRS.test(e.name)) {
+        if (depth < SCAN_DEPTH) await walk(full, depth + 1);
+        else deeper = true;
+      }
     }
   };
-  await walk(root, 1);
+  await walk(root, 0);
+  if (capped) warn(`more than ${MAX_RECORDS} records: the rest are not read`);
+  if (deeper) warn(`folders deeper than ${SCAN_DEPTH} levels under --dir are not read`);
   return records;
 }
 
@@ -528,6 +539,9 @@ const recFiles = (doc) => (Array.isArray(doc.fields?.files?.value) ? doc.fields.
 const recTests = (doc) => arr(doc.fields?.tests?.value).filter((x) => typeof x === 'string');
 const minutes = (d) => d.toISOString().slice(0, 16).replace('T', ' ');
 const seconds = (d) => `${d.toISOString().slice(0, 19)}Z`;
+const isText = (v) => typeof v === 'string' || typeof v === 'number';
+const txt = (v, fallback = '') => (isText(v) ? oneLine(v) : fallback);
+const fixedIds = (doc) => arr(doc.fixed).filter(isText);
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 // One printable row per record; every string is flattened, masked and path-scrubbed again.
@@ -536,14 +550,14 @@ function summarize(r) {
   return {
     path: oneLine(r.rel),
     recorded: seconds(r.mtime),
-    ticket: oneLine(r.doc.ticket ?? ''),
-    component: oneLine(r.doc.component ?? ''),
-    type: oneLine(r.doc.type ?? ''),
-    review_status: oneLine(r.doc.reviewStatus ?? ''),
-    base: oneLine(r.doc.base ?? ''),
-    head_commit: oneLine(r.doc.headCommit ?? ''),
-    fixed: arr(r.doc.fixed).length,
-    fixed_ids: arr(r.doc.fixed).map((x) => oneLine(x)).join(' '),
+    ticket: txt(r.doc.ticket),
+    component: txt(r.doc.component),
+    type: txt(r.doc.type),
+    review_status: txt(r.doc.reviewStatus),
+    base: txt(r.doc.base),
+    head_commit: txt(r.doc.headCommit),
+    fixed: fixedIds(r.doc).length,
+    fixed_ids: fixedIds(r.doc).map((x) => oneLine(x)).join(' '),
     files: files ? files.length : null,
     tests: recTests(r.doc).map((x) => oneLine(x)).join('; '),
     when: r.mtime,
@@ -557,32 +571,55 @@ export function historyText(records, { oldestFirst = false, limit = null, ticket
   return rows.map((s) => [minutes(s.when), s.ticket || '-', s.component || '-', s.type || '-', s.review_status || '-', `fixed ${s.fixed}`, `files ${s.files ?? '?'}`, s.path].join('  '));
 }
 
-const lineRange = (x) => `+${x.added ?? '?'}/-${x.deleted ?? '?'}`;
+const count = (n) => (Number.isFinite(n) ? n : '?');
+const lineRange = (x) => `+${count(x.added)}/-${count(x.deleted)}`;
+// Findings by id; ok is false when an id is missing or repeated, so ids cannot be trusted.
+function indexFindings(list) {
+  const items = arr(list).filter((f) => f && typeof f === 'object');
+  const map = new Map();
+  let missing = 0;
+  let repeated = 0;
+  for (const f of items) {
+    if (!isText(f.id) || String(f.id) === '') { missing++; continue; }
+    if (map.has(String(f.id))) repeated++;
+    map.set(String(f.id), f);
+  }
+  return { map, count: items.length, missing, repeated, ok: missing + repeated === 0 };
+}
 export function compareRecords(a, b) {
   const lines = [];
-  const scalar = (label, x, y) => { const p = oneLine(x ?? '-'); const q = oneLine(y ?? '-'); if (p !== q) lines.push(`${label}: ${p} -> ${q}`); else if (label === 'base') lines.push(`${label}: ${p} (same)`); };
+  const scalar = (label, x, y) => { const p = txt(x, '-'); const q = txt(y, '-'); if (p !== q) lines.push(`${label}: ${p} -> ${q}`); else if (label === 'base') lines.push(`${label}: ${p} (same)`); };
   scalar('review status', a.reviewStatus, b.reviewStatus);
   scalar('base', a.base, b.base);
   scalar('head commit', a.headCommit, b.headCommit);
   scalar('ticket', a.ticket, b.ticket);
   scalar('component', a.component, b.component);
-  const fa = new Set(arr(a.fixed).map(String));
-  const fb = new Set(arr(b.fixed).map(String));
+  const fa = new Set(fixedIds(a).map(String));
+  const fb = new Set(fixedIds(b).map(String));
   const added = [...fb].filter((x) => !fa.has(x));
   const gone = [...fa].filter((x) => !fb.has(x));
   if (added.length + gone.length > 0) lines.push(`fixed: ${[...added.map((x) => `+${oneLine(x)}`), ...gone.map((x) => `-${oneLine(x)}`)].join(' ')}`);
-  const ma = new Map(arr(a.findings).map((f) => [String(f.id), f]));
-  const mb = new Map(arr(b.findings).map((f) => [String(f.id), f]));
-  for (const [id, f] of mb) {
-    const old = ma.get(id);
-    if (!old) { lines.push(`${oneLine(id)}: added (${oneLine(f.outcome ?? 'no outcome recorded')})`); continue; }
-    const parts = [];
-    if ((old.outcome ?? null) !== (f.outcome ?? null)) parts.push(`${oneLine(old.outcome ?? 'no outcome recorded')} -> ${oneLine(f.outcome ?? 'no outcome recorded')}`);
-    if (old.severity !== f.severity) parts.push(`severity ${oneLine(old.severity ?? '-')} -> ${oneLine(f.severity ?? '-')}`);
-    if (old.title !== f.title) parts.push(`title changed: "${oneLine(old.title ?? '')}" -> "${oneLine(f.title ?? '')}"`);
-    if (parts.length > 0) lines.push(`${oneLine(id)}: ${parts.join('; ')}`);
+  const ia = indexFindings(a.findings);
+  const ib = indexFindings(b.findings);
+  if (!ia.ok || !ib.ok) {
+    for (const [name, i] of [['first', ia], ['second', ib]]) {
+      if (i.missing > 0) lines.push(`warning: ${name} record has ${plural(i.missing, 'finding')} without an id`);
+      if (i.repeated > 0) lines.push(`warning: ${name} record has ${plural(i.repeated, 'duplicate finding id')}`);
+    }
+    lines.push(`findings: ${ia.count} -> ${ib.count} (not matched one by one)`);
+  } else {
+    const none = 'no outcome recorded';
+    for (const [id, f] of ib.map) {
+      const old = ia.map.get(id);
+      if (!old) { lines.push(`${oneLine(id)}: added (${txt(f.outcome, none)})`); continue; }
+      if (old.title !== f.title) { lines.push(`${oneLine(id)}: probably a different finding (title changed: "${txt(old.title)}" -> "${txt(f.title)}")`); continue; }
+      const parts = [];
+      if ((old.outcome ?? null) !== (f.outcome ?? null)) parts.push(`${txt(old.outcome, none)} -> ${txt(f.outcome, none)}`);
+      if (old.severity !== f.severity) parts.push(`severity ${txt(old.severity, '-')} -> ${txt(f.severity, '-')}`);
+      if (parts.length > 0) lines.push(`${oneLine(id)}: ${parts.join('; ')}`);
+    }
+    for (const id of ia.map.keys()) if (!ib.map.has(id)) lines.push(`${oneLine(id)}: removed`);
   }
-  for (const id of ma.keys()) if (!mb.has(id)) lines.push(`${oneLine(id)}: removed`);
   const xa = recFiles(a);
   const xb = recFiles(b);
   if (xa && xb) {
@@ -599,6 +636,7 @@ export function compareRecords(a, b) {
   return lines.every((l) => /^base: .* \(same\)$/.test(l)) ? [...lines, 'no differences'] : lines;
 }
 
+const sumText = (sign, sum, known, unknown) => (known === 0 ? `${sign}?` : `${sign}${sum}${unknown > 0 ? `(${sign}?)` : ''}`);
 export function changeStats(records) {
   const byFile = new Map();
   let without = 0;
@@ -607,9 +645,12 @@ export function changeStats(records) {
     if (!files) { without++; continue; }
     for (const name of new Set(files.map((x) => x.file))) {
       const own = files.filter((x) => x.file === name);
-      const s = byFile.get(name) ?? { file: name, records: 0, added: 0, deleted: 0 };
+      const s = byFile.get(name) ?? { file: name, records: 0, added: 0, deleted: 0, addedKnown: 0, deletedKnown: 0, addedUnknown: 0, deletedUnknown: 0 };
       s.records++;
-      for (const x of own) { s.added += x.added ?? 0; s.deleted += x.deleted ?? 0; }
+      for (const x of own) {
+        if (Number.isFinite(x.added)) { s.added += x.added; s.addedKnown++; } else s.addedUnknown++;
+        if (Number.isFinite(x.deleted)) { s.deleted += x.deleted; s.deletedKnown++; } else s.deletedUnknown++;
+      }
       byFile.set(name, s);
     }
   }
@@ -617,7 +658,7 @@ export function changeStats(records) {
   return { rows, without, total: records.length };
 }
 
-const csvCell = (v) => {
+export const csvCell = (v) => {
   let s = String(v ?? '');
   if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -632,15 +673,38 @@ export function exportText(records, format) {
 async function loadCompareSide(p) {
   const abs = path.resolve(p);
   let file = abs;
-  try { if ((await fs.stat(abs)).isDirectory()) file = path.join(abs, RECORD); } catch (err) { throw new UsageError(`cannot read ${oneLine(p)}: ${oneLine(err.message)}`); }
-  try { return (await loadRecordFile(file)).doc; } catch (err) { throw new UsageError(`${oneLine(p)}: ${oneLine(err.message)}`); }
+  try { if ((await fs.stat(abs)).isDirectory()) file = path.join(abs, RECORD); } catch (err) { throw new UsageError(`cannot read ${oneLine(p)}: ${errText(err)}`); }
+  try { return (await loadRecordFile(file)).doc; } catch (err) { throw new UsageError(`${oneLine(p)}: ${errText(err)}`); }
 }
 
-const VIEW_USAGE = `Usage: node snaptrail.mjs history --dir <folder> [--oldest-first] [--limit N] [--ticket <id>] [--component <name>]
-       node snaptrail.mjs compare --a <record or folder> --b <record or folder>
-       node snaptrail.mjs changes --dir <folder> [--top N]
-       node snaptrail.mjs export --dir <folder> --format ${EXPORT_FORMATS.join('|')} --out <file>
-These read snaptrail.json records under --dir (3 levels deep) and never change them. export never overwrites --out.`;
+const VIEW_LINES = {
+  history: 'node snaptrail.mjs history --dir <folder> [--oldest-first] [--limit N] [--ticket <id>] [--component <name>]',
+  compare: 'node snaptrail.mjs compare --a <record or folder> --b <record or folder>',
+  changes: 'node snaptrail.mjs changes --dir <folder> [--top N]',
+  export: `node snaptrail.mjs export --dir <folder> --format ${EXPORT_FORMATS.join('|')} --out <file>`,
+};
+const VIEW_USAGE = `Usage: ${Object.values(VIEW_LINES).join('\n       ')}
+These read snaptrail.json records under --dir (and 3 levels below it) and never change them. export never overwrites --out.`;
+
+// Writes text to dest through a staging file; an existing dest is never replaced, and only a fixed-text error leaves.
+export async function writeNoOverwrite(dest, text, ops = { link: fs.link, copyFile: fs.copyFile }) {
+  const refuse = () => new UsageError(`refusing to overwrite ${oneLine(homeRel(dest))}; choose another --out`);
+  const stage = `${dest}.snaptrail-tmp-${randomUUID()}`;
+  try {
+    await fs.writeFile(stage, text, { encoding: 'utf8', flag: 'wx' });
+    try {
+      await ops.link(stage, dest);
+    } catch (err) {
+      if (!['EPERM', 'ENOTSUP', 'ENOSYS', 'EXDEV'].includes(err.code)) throw err;
+      await ops.copyFile(stage, dest, fs.constants.COPYFILE_EXCL);
+    }
+  } catch (err) {
+    if (err.code === 'EEXIST') throw refuse();
+    throw new Error(`cannot write the output file: ${errText(err)}`);
+  } finally {
+    await fs.rm(stage, { force: true });
+  }
+}
 
 async function viewMain(command, rest, io) {
   const args = parseViewArgs(command, rest);
@@ -658,22 +722,13 @@ async function viewMain(command, rest, io) {
     io.out(lines.length > 0 ? `${lines.join('\n')}\n` : `no snaptrail records under ${oneLine(homeRel(args.dir))}\n`);
   } else if (command === 'changes') {
     const { rows, without, total } = changeStats(records);
-    const shown = (args.top ? rows.slice(0, args.top) : rows).map((s) => `${plural(s.records, 'record')}  +${s.added}/-${s.deleted}  ${oneLine(s.file)}`);
+    const shown = (args.top ? rows.slice(0, args.top) : rows).map((s) => `${plural(s.records, 'record')}  ${sumText('+', s.added, s.addedKnown, s.addedUnknown)}/${sumText('-', s.deleted, s.deletedKnown, s.deletedUnknown)}  ${oneLine(s.file)}`);
     io.out(`${[...shown, `${plural(total, 'record')} scanned, ${without} without a file list`].join('\n')}\n`);
   } else {
     const dest = path.resolve(args.out);
     if (existsSync(dest)) throw new UsageError(`refusing to overwrite ${oneLine(homeRel(dest))}; choose another --out`);
     await fs.mkdir(path.dirname(dest), { recursive: true });
-    const stage = `${dest}.snaptrail-tmp-${randomUUID()}`;
-    try {
-      await fs.writeFile(stage, exportText(records, args.format), { encoding: 'utf8', flag: 'wx' });
-      await fs.link(stage, dest);
-    } catch (err) {
-      if (err.code === 'EEXIST') throw new UsageError(`refusing to overwrite ${oneLine(homeRel(dest))}; choose another --out`);
-      throw err;
-    } finally {
-      await fs.rm(stage, { force: true });
-    }
+    await writeNoOverwrite(dest, exportText(records, args.format));
     io.out(`snaptrail: wrote ${plural(records.length, 'record')} as ${args.format} to ${homeRel(dest)}\n`);
   }
   return 0;
@@ -700,7 +755,8 @@ export async function main(argv, io = { out: (t) => process.stdout.write(t), err
     io.out(`snaptrail: wrote ${names.join(', ')} in ${outDir}\n`);
     return 0;
   } catch (err) {
-    io.err(`snaptrail: ${err instanceof UsageError ? '' : 'unexpected error: '}${err.message}\n${err instanceof UsageError ? `${USAGE}\n` : ''}`);
+    const usage = VIEW_COMMANDS.includes(argv[0]) ? `Usage: ${VIEW_LINES[argv[0]]}` : USAGE;
+    io.err(`snaptrail: ${err instanceof UsageError ? '' : 'unexpected error: '}${err.message}\n${err instanceof UsageError ? `${usage}\n` : ''}`);
     return 2;
   }
 }

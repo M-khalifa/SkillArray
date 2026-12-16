@@ -532,7 +532,7 @@ test('15: compare shows what moved between two records', async (t) => {
   assert.match(r.stdout, /^head commit: def5678 -> 9999999$/m);
   assert.match(r.stdout, /^base: abc1234 \(same\)$/m);
   assert.match(r.stdout, /^fixed: \+F3$/m);
-  assert.match(r.stdout, /^F2: wrong -> fixed; title changed: "Nit" -> "Other thing"$/m);
+  assert.match(r.stdout, /^F2: probably a different finding \(title changed: "Nit" -> "Other thing"\)$/m);
   assert.match(r.stdout, /^F3: added \(fixed\)$/m);
   assert.match(r.stdout, /^files: \+src\/new\.js$/m);
   assert.match(r.stdout, /^src\/a\.js: \+2\/-1 -> \+5\/-1$/m);
@@ -611,6 +611,158 @@ test('18: --help lists every subcommand', () => {
   const h = cliRaw(['history', '--help']);
   assert.equal(h.status, 0);
   assert.match(h.stdout, /Usage: node snaptrail\.mjs/);
+});
+
+const filesField = (value) => ({ fields: { files: { value, source: [] }, tests: { value: [], source: [] } } });
+const fl = (file, added, deleted) => ({ file, from: null, added, deleted, note: null });
+const trailOf = (root) => path.join(root, 'trail');
+
+test('19: changes counts unknown line numbers apart and ignores string counts', async (t) => {
+  const root = await tmp(t);
+  await putRec(root, 'r1', filesField([fl('img/logo.png', null, null), fl('src/mix.js', 5, 1), fl('src/str.js', '5', '1')]));
+  await putRec(root, 'r2', filesField([fl('src/mix.js', null, null), fl('src/str.js', 2, 0)]));
+  const lines = viewer('changes', ['--dir', trailOf(root)]).stdout.trim().split('\n');
+  assert.ok(lines.includes('1 record  +?/-?  img/logo.png'), lines.join('|'));
+  assert.ok(lines.includes('2 records  +5(+?)/-1(-?)  src/mix.js'), lines.join('|'));
+  assert.ok(lines.includes('2 records  +2(+?)/-0(-?)  src/str.js'), lines.join('|'));
+});
+
+test('20: compare warns on duplicate or missing finding ids, survives null entries, and flags a changed title', async (t) => {
+  const root = await tmp(t);
+  const f = (id, severity, title, outcome) => ({ id, severity, title, outcome });
+  const a = await putRec(root, 'a', { findings: [f('F1', 'HIGH', 'crash', 'fixed'), f('F1', 'LOW', 'typo', 'wrong')] });
+  const b = await putRec(root, 'b', { findings: [f('F1', 'LOW', 'typo', 'wrong')] });
+  const dup = viewer('compare', ['--a', a, '--b', b]);
+  assert.equal(dup.status, 0, dup.stderr);
+  assert.match(dup.stdout, /warning: .*duplicate/);
+  assert.match(dup.stdout, /findings: 2 -> 1/);
+  assert.doesNotMatch(dup.stdout, /no differences/);
+  const n1 = await putRec(root, 'n1', { findings: [{ severity: 'LOW', title: 'x' }, { severity: 'LOW', title: 'y' }] });
+  const n2 = await putRec(root, 'n2', { findings: [{ severity: 'LOW', title: 'x' }] });
+  const noid = viewer('compare', ['--a', n1, '--b', n2]);
+  assert.match(noid.stdout, /warning: .*without an id/);
+  assert.match(noid.stdout, /findings: 2 -> 1/);
+  const nul = await putRec(root, 'nul', { findings: [null, 7, f('F1', 'HIGH', 'crash', 'fixed')] });
+  const nr = viewer('compare', ['--a', nul, '--b', nul]);
+  assert.equal(nr.status, 0, nr.stderr);
+  assert.match(nr.stdout, /no differences/);
+  const c = await putRec(root, 'c', { findings: [f('F2', 'LOW', 'Nit', 'wrong')] });
+  const d = await putRec(root, 'd', { findings: [f('F2', 'LOW', 'Other', 'fixed')] });
+  assert.match(viewer('compare', ['--a', c, '--b', d]).stdout, /^F2: probably a different finding \(title changed: "Nit" -> "Other"\)$/m);
+  const e = await putRec(root, 'e', { findings: [f('F2', 'LOW', 'Nit', 'fixed')] });
+  assert.match(viewer('compare', ['--a', c, '--b', e]).stdout, /^F2: wrong -> fixed$/m);
+});
+
+test('21: the walk reads --dir and 3 levels below it, and warns once about deeper folders', async (t) => {
+  const root = await tmp(t);
+  const dir = trailOf(root);
+  for (const sub of ['l1', 'l1/l2', 'l1/l2/l3', 'l1/l2/l3/l4', 'm1/m2/m3', 'm1/m2/m3/m4']) {
+    await fs.mkdir(path.join(dir, sub), { recursive: true });
+    await fs.writeFile(path.join(dir, sub, 'snaptrail.json'), JSON.stringify(rec()));
+  }
+  await fs.writeFile(path.join(dir, 'snaptrail.json'), JSON.stringify(rec()));
+  const r = viewer('history', ['--dir', dir]);
+  assert.equal(r.status, 0, r.stderr);
+  const paths = r.stdout.trim().split('\n').map((l) => l.split('  ').pop()).sort();
+  assert.deepEqual(paths, ['.', 'l1', 'l1/l2', 'l1/l2/l3', 'm1/m2/m3']);
+  assert.equal(r.stderr.trim().split('\n').length, 1, r.stderr);
+  assert.match(r.stderr, /warning: .*deeper than 3 levels/);
+});
+
+test('22: export leaves one file, never overwrites even in a race, falls back when links fail, and hides paths', async (t) => {
+  const root = await tmp(t);
+  await putRec(root, 'a', {});
+  const out = path.join(root, 'ex', 'o.csv');
+  assert.equal(viewer('export', ['--dir', trailOf(root), '--format', 'csv', '--out', out]).status, 0);
+  assert.deepEqual(await fs.readdir(path.join(root, 'ex')), ['o.csv']);
+  const dest = path.join(root, 'w', 'x.txt');
+  await fs.mkdir(path.dirname(dest));
+  await fs.writeFile(dest, 'mine');
+  await assert.rejects(lb.writeNoOverwrite(dest, 'theirs'), /refusing to overwrite/);
+  assert.equal(await fs.readFile(dest, 'utf8'), 'mine');
+  assert.deepEqual(await fs.readdir(path.dirname(dest)), ['x.txt']);
+  const noLink = { link: async () => { throw Object.assign(new Error('EPERM: nope'), { code: 'EPERM' }); }, copyFile: fs.copyFile };
+  await assert.rejects(lb.writeNoOverwrite(dest, 'theirs', noLink), /refusing to overwrite/);
+  assert.equal(await fs.readFile(dest, 'utf8'), 'mine');
+  const fresh = path.join(path.dirname(dest), 'y.txt');
+  await lb.writeNoOverwrite(fresh, 'hello', noLink);
+  assert.equal(await fs.readFile(fresh, 'utf8'), 'hello');
+  assert.deepEqual((await fs.readdir(path.dirname(dest))).sort(), ['x.txt', 'y.txt']);
+  const broken = { link: async (a, b) => { throw Object.assign(new Error(`EACCES: denied, link '${a}' -> '${b}'`), { code: 'EACCES' }); }, copyFile: fs.copyFile };
+  await assert.rejects(lb.writeNoOverwrite(path.join(path.dirname(dest), 'z.txt'), 'x', broken), (err) => !err.message.includes(root) && /EACCES/.test(err.message));
+  assert.deepEqual((await fs.readdir(path.dirname(dest))).sort(), ['x.txt', 'y.txt']);
+});
+
+test('23: more than 5000 records warn once and stop; a record over 5 MB is skipped with a warning', async (t) => {
+  const root = await tmp(t);
+  const dir = trailOf(root);
+  const body = JSON.stringify(rec());
+  const names = [...Array.from({ length: 5000 }, (_, i) => `r${String(i).padStart(5, '0')}`), 'z1', 'z2', 'z3'];
+  for (let i = 0; i < names.length; i += 250) {
+    await Promise.all(names.slice(i, i + 250).map(async (n) => { await fs.mkdir(path.join(dir, n), { recursive: true }); await fs.writeFile(path.join(dir, n, 'snaptrail.json'), body); }));
+  }
+  const warnings = [];
+  const records = await lb.loadRecords(dir, (m) => warnings.push(m));
+  assert.equal(records.length, 5000);
+  assert.equal(warnings.length, 1, warnings.join('|'));
+  assert.match(warnings[0], /more than 5000 records/);
+  const big = path.join(root, 'big');
+  await fs.mkdir(big);
+  await fs.writeFile(path.join(big, 'snaptrail.json'), 'x'.repeat(5 * 1024 * 1024 + 1));
+  const w2 = [];
+  assert.equal((await lb.loadRecords(big, (m) => w2.push(m))).length, 0);
+  assert.match(w2.join('|'), /larger than/);
+});
+
+test('24: csv guards every formula start character', () => {
+  for (const c of ['=', '+', '-', '@', '\t', '\r']) assert.ok(lb.csvCell(`${c}1`).startsWith("'"), JSON.stringify(c));
+  assert.equal(lb.csvCell('plain'), 'plain');
+  assert.equal(lb.csvCell('a,b'), '"a,b"');
+});
+
+test('25: object values print as nothing, never as [object Object]; csv has no BOM and joins tests with "; "', async (t) => {
+  const root = await tmp(t);
+  await putRec(root, 'o', { ticket: { a: 1 }, fixed: [{ id: 'F9' }, 'F1'], fields: { files: { value: [], source: [] }, tests: { value: ['t1', 't2'], source: [] } } });
+  const h = viewer('history', ['--dir', trailOf(root)]);
+  assert.doesNotMatch(h.stdout, /object Object/);
+  const out = path.join(root, 'o.csv');
+  assert.equal(viewer('export', ['--dir', trailOf(root), '--format', 'csv', '--out', out]).status, 0);
+  const text = await fs.readFile(out, 'utf8');
+  assert.doesNotMatch(text, /object Object/);
+  assert.ok(text.startsWith('path,'), 'no BOM');
+  assert.match(text, /t1; t2/);
+});
+
+test('26: a view command prints its own usage line on a bad option', () => {
+  const h = viewer('history', ['--bogus']);
+  assert.equal(h.status, 2);
+  assert.match(h.stderr, /history --dir/);
+  assert.doesNotMatch(h.stderr, /<capture\|report>|compare --a|export --dir/);
+  const c = viewer('compare', ['--bogus']);
+  assert.match(c.stderr, /compare --a/);
+  assert.doesNotMatch(c.stderr, /history --dir|<capture\|report>/);
+  assert.match(cliRaw(['report', '--bogus']).stderr, /<capture\|report>/);
+});
+
+test('27: read errors show the error code and no absolute path', async (t) => {
+  assert.equal(lb.errText(Object.assign(new Error("EPERM: denied, open 'D:\\customers\\acme\\snaptrail.json'"), { code: 'EPERM' })), 'EPERM');
+  assert.equal(lb.errText(new Error('not valid JSON')), 'not valid JSON');
+  const root = await tmp(t);
+  const other = await tmp(t);
+  const r = cliRaw(['compare', '--a', path.join(root, 'missing'), '--b', path.join(root, 'missing')], other);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /ENOENT/);
+  assert.doesNotMatch(r.stderr, /no such file or directory/);
+});
+
+test('28: links and junctions are not followed', async (t) => {
+  const root = await tmp(t);
+  const dir = trailOf(root);
+  await putRec(root, 'real', {});
+  try { await fs.symlink(dir, path.join(dir, 'loop'), 'junction'); } catch (err) { t.skip(`cannot create a junction: ${err.code}`); return; }
+  const r = viewer('history', ['--dir', dir]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim().split('\n').length, 1);
 });
 
 test('12: temp folders are removed after each test', async (t) => {
