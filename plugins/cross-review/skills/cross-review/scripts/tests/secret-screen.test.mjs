@@ -1,0 +1,105 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { formatScreen, screenClean, screenFolder, screenProblem, screenText, SecretScreenError } from '../secret-screen.mjs';
+
+const rules = (text) => screenText(text).map((h) => h.rule);
+// Patterns are assembled so this file holds no literal credential.
+const KEY = ['-----BEGIN RSA ', 'PRIVATE KEY-----'].join('');
+const AWS = ['AKIA', 'ABCDEFGHIJKLMNOP'].join('');
+const GH = ['ghp_', 'a'.repeat(36)].join('');
+
+test('each credential kind is found, with its line number and no matched text', () => {
+  const text = [
+    'step 1: copy the volume',
+    KEY,
+    `aws id ${AWS}`,
+    `token ${GH}`,
+    'url mysql://admin:hunter22pw@db01.example.net/app',
+    'Server=db01;Database=app;User Id=sa;Password=Tr0ub4dor&3;',
+    'password: correct-horse-battery',
+    'api_key = "abcd1234efgh5678"',
+    'Authorization: Bearer abcdefghijklmnopqrstuvwx',
+    'jwt eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0NTY3.SflKxwRJSMeKKF2QT4fw',
+    'sk-abcdefghijklmnopqrstuvwxyz0123',
+  ].join('\n');
+  const hits = screenText(text);
+  assert.deepEqual(hits.map((h) => h.line), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  assert.deepEqual(hits.map((h) => h.rule), ['private-key', 'aws-access-key-id', 'github-token', 'url-with-credentials', 'connection-string-secret', 'secret-assignment', 'secret-assignment', 'bearer-token', 'jwt', 'api-key-token']);
+  for (const h of hits) assert.deepEqual(Object.keys(h).sort(), ['line', 'rule']);
+});
+
+test('placeholders, numbers and ordinary prose are not hits', () => {
+  const clean = [
+    'password: <your password>',
+    'password = ${DB_PASSWORD}',
+    'token: {{ vault.token }}',
+    'secret: ********',
+    'password: REDACTED',
+    'api_key: changeme',
+    'token limit: 100000',
+    'Step 4: reset the password for the service account',
+    'the token expires after 24 h',
+    'url https://example.net/path',
+    'host db01 user admin',
+  ].join('\n');
+  assert.deepEqual(screenText(clean), []);
+});
+
+test('screenFolder scans every file, reports file:line, and the format never repeats the secret', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'secret-screen-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.mkdir(path.join(dir, 'plan'));
+  await fs.mkdir(path.join(dir, 'evidence', 'deep'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'plan', 'plan.md'), 'step 1\nstep 2\n');
+  await fs.writeFile(path.join(dir, 'evidence', 'deep', 'cfg.txt'), 'a\nb\npassword: Sup3rSecretValue\n');
+  const result = await screenFolder(dir);
+  assert.equal(result.files, 2);
+  assert.deepEqual(result.hits, [{ file: 'evidence/deep/cfg.txt', line: 3, rule: 'secret-assignment' }]);
+  assert.equal(screenClean(result), false);
+  const text = formatScreen(result);
+  assert.match(text, /^evidence\/deep\/cfg\.txt:3 secret-assignment/);
+  assert.ok(!text.includes('Sup3rSecretValue'));
+  assert.match(text, /sanitized copy/);
+});
+
+test('a clean folder formats to nothing; a missing folder is an error; a binary file is scanned as bytes', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'secret-screen-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, 'a.bin'), Buffer.from([0, 1, 2, 255, 254]));
+  const result = await screenFolder(dir);
+  assert.equal(screenClean(result), true);
+  assert.equal(formatScreen(result), '');
+  await assert.rejects(() => screenFolder(path.join(dir, 'nope')), SecretScreenError);
+  await fs.writeFile(path.join(dir, 'b.bin'), Buffer.concat([Buffer.from([0, 0]), Buffer.from(`\npassword=Xy12345678secret;\n`)]));
+  assert.equal((await screenFolder(dir)).hits.length, 1);
+});
+
+test('a link is reported as not scanned and stops the run', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'secret-screen-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, 'real.txt'), 'x\n');
+  try {
+    await fs.symlink(path.join(dir, 'real.txt'), path.join(dir, 'link.txt'));
+  } catch {
+    return;
+  }
+  const result = await screenFolder(dir);
+  assert.equal(screenClean(result), false);
+  assert.equal(result.skipped[0].file, 'link.txt');
+  assert.match(formatScreen(result), /link\.txt not a regular file/);
+});
+
+test('rule ids stay stable for the report', () => {
+  assert.deepEqual(rules(KEY), ['private-key']);
+});
+
+test('screenProblem names the rule and line of a text about to be sent, never the matched text; a clean text gives null', () => {
+  assert.equal(screenProblem('# Brief\nnothing here\n', 'the brief'), null);
+  const problem = screenProblem(`# Brief\ntoken: ${'abcdef0123456789abcdef'}\n`, 'the brief for seat A');
+  assert.match(problem, /^the secret screen stopped the brief for seat A: secret-assignment at line 2/);
+  assert.doesNotMatch(problem, /abcdef0123456789/);
+});

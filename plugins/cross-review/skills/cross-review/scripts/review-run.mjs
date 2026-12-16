@@ -30,6 +30,14 @@ import { findThreadRollout } from './rollout-utils.mjs';
 import { comparablePath, foldsCase, isInsidePath, isMainModule, setFoldsCase } from './path-utils.mjs';
 import { isCachePath } from './snapshot-utils.mjs';
 import { preserveEarlierResult } from './spawn-utils.mjs';
+import { PreflightError, auditorCallProblem, auditorDrift, checkSwitch, packetPreflight, preflightContext, preflightGate } from './preflight-gate.mjs';
+import { ResultError, currentHeadline, finalizeRun, preflightStep, runEffects, salvageStage2, stagedRemoval } from './preflight-result.mjs';
+import { formatScreen, screenClean, screenFolder, screenProblem } from './secret-screen.mjs';
+import { digestFolder } from './plan-record.mjs';
+import { SEAT_FORMAT_RULES, checkProposedStates, extractNewEvidence, reconcile, renderNewEvidence, sealObligations, verifySeal } from './preflight-extract.mjs';
+import { checkPlan } from './plan-check.mjs';
+import { loadPolicy, obligationsFor } from './preflight-policy.mjs';
+import { anonymize, buildAuditResult, candidatePlan, checkStage1, checkTwoCalls, expectedInventory, leakLines, leakScan, sealText, stage1Brief, stage1Items, stage2Brief, stageSources, validateStage2 } from './auditor-stage.mjs';
 
 const SCRIPTS = path.dirname(fileURLToPath(import.meta.url));
 const SKILL = path.basename(path.dirname(SCRIPTS));
@@ -260,6 +268,9 @@ function parseArgs(argv) {
       if (a === '--runs-root') args.runsRoot = v;
       else if (/^[0-9]+$/.test(v) && Number(v) > 0) args.maxTokens = Number(v);
       else throw new UsageError('--max-tokens must be a whole number of tokens, at least 1');
+    } else if (a === '--allow-same-author') {
+      if (command !== 'audit' && command !== 'phase1' && command !== 'phase2') throw new UsageError('--allow-same-author is only accepted by phase1, phase2 and audit');
+      args.allowSameAuthor = true;
     } else if (a === '--accept-drift') {
       if (command !== 'audit' && command !== 'phase1' && command !== 'phase2') throw new UsageError('--accept-drift is only accepted by phase1, phase2 and audit');
       args.acceptDrift = true;
@@ -640,7 +651,15 @@ const PROMPTS = {
   auditor: (brief, output) => `You are a fresh independent auditor. Read your complete instructions from ${brief} and follow them exactly. Write your result to ${output} in one write at the end, in the brief's JSON schema: every finding object has an "id" ("F1", "F2", ...) and every key the schema shows. Read only the files the brief names. Do not edit any other file. Reply with only the word written and one line of counts. If you cannot read the brief or write the file, reply with blocked: and the error message, then stop.`,
 };
 
+// A Preflight brief is screened for credentials as it is on disk, just before it is handed to a seat or the auditor; other reviews are untouched.
+async function pfScreenBrief(desc, briefPath, label) {
+  if (preflightContext(desc) === null) return;
+  const problem = screenProblem(await fs.readFile(briefPath, 'utf8').catch(() => ''), label);
+  if (problem !== null) throw Object.assign(new StepError('secret screen', `${problem}. No paid call was made`), { next: 'remove the credential from the packet, the review rules or the staged files, then start a new Preflight run' });
+}
+
 async function writePrompt(desc, kind, role, brief, output) {
+  await pfScreenBrief(desc, brief, `the brief for ${role === 'auditor' ? 'the auditor' : `seat ${role}`} (${kind})`);
   const file = path.join(desc.runDir, kind === 'auditor' ? 'phase3' : kind, `prompt-${role}.txt`);
   await fs.mkdir(path.dirname(file), { recursive: true });
   await fs.writeFile(file, PROMPTS[kind](brief, output) + String.fromCharCode(10), 'utf8');
@@ -814,7 +833,19 @@ function checklistFlags(desc) {
 }
 
 function sourceFlags(desc) {
-  return (desc.sourceDirs ?? []).flatMap((d) => ['--source-dir', d]);
+  const staged = preflightContext(desc)?.seatDirs?.A;
+  return [...(desc.sourceDirs ?? []), ...(staged ? [staged] : [])].flatMap((d) => ['--source-dir', d]);
+}
+
+// A Preflight seat works in its own staged folder; a code review seat in the target.
+function seatCwd(desc, role) {
+  return preflightContext(desc)?.seatDirs?.[role] ?? desc.targetDir;
+}
+
+// An implementation plan's repository is read-only source for a Claude seat; a Codex seat has no extra read folder.
+function repoSourceFlags(desc, actor) {
+  const ctx = preflightContext(desc);
+  return ctx?.planType === 'implementation' && actor.runtime === 'claude' ? ['--source-dir', desc.targetDir] : [];
 }
 
 // ready check wrote review-rules.md (the repositories' REVIEW.md text) when run.json has reviewRules.
@@ -885,18 +916,20 @@ async function previousSession(desc, role, phase, resume = phase !== 'phase1', p
 async function startSeat(desc, role, phase, brief, { resume = phase !== 'phase1', previousResult = null } = {}) {
   const actor = desc[`seat${role}`];
   const web = desc.flags.repoOnly !== true;
+  await pfScreenBrief(desc, brief, `the brief for seat ${role} (${phase})`);
   const found = await previousSession(desc, role, phase, resume, previousResult);
   const { session, worktree } = found;
   const previous = previousResult ?? found.previous;
   const raw = canonicalPath(desc, phase, role);
   let argv;
   if (actor.runtime === 'claude') {
-    argv = ['--brief', brief, '--cd', desc.targetDir, '--model', actor.model, ...effortFlags(actor), ...envFlags(actor), '--out-dir', seatOutputDir(desc, phase, role),
-      ...sourceFlags(desc), ...(session ? ['--session', session] : []), ...(worktree ? ['--worktree', worktree] : []), ...(web ? ['--web'] : []), ...timeoutFlags(desc),
+    const evidenceOnly = preflightContext(desc) !== null;
+    argv = ['--brief', brief, '--cd', seatCwd(desc, role), '--model', actor.model, ...effortFlags(actor), ...envFlags(actor), '--out-dir', seatOutputDir(desc, phase, role),
+      ...sourceFlags(desc), ...repoSourceFlags(desc, actor), ...(session ? ['--session', session] : []), ...(worktree ? ['--worktree', worktree] : []), ...(web && !evidenceOnly ? ['--web'] : []), ...(evidenceOnly ? ['--evidence-only'] : []), ...timeoutFlags(desc),
       ...(channelFor(actor, desc.host) === 'final-message' ? ['--final-message-out', raw] : []), '--detach'];
   } else if (actor.runtime === 'codex') {
-    argv = ['--brief', brief, '--cd', desc.targetDir, ...(session ? ['--session', session, '--previous-result', previous] : ['--sandbox', 'read-only']),
-      '--model', actor.model, ...effortFlags(actor), ...envFlags(actor), ...(web ? ['--web'] : []), ...timeoutFlags(desc), '--final-message-out', raw, '--detach'];
+    argv = ['--brief', brief, '--cd', seatCwd(desc, role), ...(session ? ['--session', session, '--previous-result', previous] : ['--sandbox', 'read-only']),
+      '--model', actor.model, ...effortFlags(actor), ...envFlags(actor), ...(web && preflightContext(desc) === null ? ['--web'] : []), ...timeoutFlags(desc), '--final-message-out', raw, '--detach'];
   } else {
     throw new StepError(`start seat ${role}`, `no dispatcher is defined for runtime "${actor.runtime}"`);
   }
@@ -1115,7 +1148,7 @@ function phase1BriefArgs(desc, role, brief, extra = []) {
   const actor = desc[`seat${role}`];
   const channel = channelFor(actor, desc.host);
   const output = channel !== 'file' ? [] : ['--output-path', isCli(actor) ? privateOutputPath(desc, 'phase1', role) : canonicalPath(desc, 'phase1', role)];
-  return ['--mode', 'phase1', '--packet', path.join(desc.runDir, 'task-packet.md'), '--seat', role, '--out', brief, '--channel', channel, '--run-dir', desc.runDir, '--target-dir', desc.targetDir, ...output,
+  return ['--mode', 'phase1', '--packet', path.join(desc.runDir, 'task-packet.md'), '--seat', role, '--out', brief, '--channel', channel, '--run-dir', desc.runDir, '--target-dir', seatCwd(desc, role), ...output,
     ...(desc.flags.repoOnly === true ? ['--repo-only'] : []), ...rulesFlags(desc), ...timeLimitFlags(desc, actor), ...extra];
 }
 
@@ -1208,6 +1241,7 @@ async function phase1Start(desc, args, report) {
       await fs.mkdir(path.dirname(brief), { recursive: true });
       if (cli && channel === 'file') await fs.mkdir(seatOutputDir(desc, 'phase1', role), { recursive: true });
       await runScript(`build seat ${role} brief`, 'build-brief.mjs', phase1BriefArgs(desc, role, brief));
+      if (preflightContext(desc) !== null) await fs.appendFile(brief, `\n${SEAT_FORMAT_RULES}\n`, 'utf8');
       if (cli) {
         await startSeat(desc, role, 'phase1', brief);
         report.lines.push(`seat ${role}: started (cli ${actor.runtime}, ${channel} channel); status record ${resultFile(desc, 'phase1', role)}`);
@@ -1461,6 +1495,7 @@ async function phase1Wait(desc, args, report) {
     else await requireFile(`seat ${role} output`, canonicalPath(desc, 'phase1', role), `seat ${role}'s findings`);
   }
   await checkSeatFormat(desc, report);
+  if (preflightContext(desc) !== null) await sealPass1(desc, report);
   await assertSeatsRan(desc, report);
   if (skillName === 'pair-review') {
     const ids = [];
@@ -2153,6 +2188,342 @@ async function auditFinish(desc, args, report) {
   report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}`;
 }
 
+// ---- Preflight: sealed pass-1 lists and the two-call auditor ----
+
+const pfDir = (desc) => path.join(desc.runDir, 'preflight');
+const pfAuditResult = (desc) => path.join(pfDir(desc), 'audit-result.json');
+const pfStage = (desc, n) => path.join(auditInputDir(desc), `stage${n}`);
+
+// The pass-1 text as the seat wrote it: the pre-exchange copy when the exchange ran.
+async function passOneText(desc, role) {
+  const original = path.join(desc.runDir, 'phase1', 'original', `${role}-findings.md`);
+  return fs.readFile((await exists(original)) ? original : canonicalPath(desc, 'phase1', role), 'utf8');
+}
+
+async function pfWrite(file, data) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+}
+
+// The step ids of the staged plan's Steps table; null when the plan is free text (no inventory to reconcile against).
+async function planStepIds(desc) {
+  const ctx = preflightContext(desc);
+  const dir = path.join(ctx.seatDirs.A, 'plan');
+  const ids = [];
+  let structured = false;
+  for (const name of (await fs.readdir(dir).catch(() => [])).sort()) {
+    if (!/\.md$/i.test(name)) continue;
+    const checked = checkPlan(await fs.readFile(path.join(dir, name), 'utf8'), { kind: ctx.planType === 'implementation' ? 'implementation' : 'change' });
+    if (checked.structured) { structured = true; ids.push(...checked.steps.map((s) => s.id)); }
+  }
+  return structured ? ids : null;
+}
+
+// The policy obligation ids that apply to this run's plan type and effects.
+async function policyObligationIds(desc) {
+  const ctx = preflightContext(desc);
+  const staged = path.join(ctx.seatDirs.A, 'policy', 'preflight-policy.json');
+  const policy = loadPolicy((await exists(staged)) ? staged : undefined);
+  return obligationsFor({ planType: ctx.planType, effects: await runEffects(desc.runDir, { policy }) }, policy).map((o) => o.id);
+}
+
+// What the auditor's stage 2 file must cover: the policy obligations, every sealed pass-1 claim (as its blind id), every gap, every stage 1 item.
+async function pfExpected(desc, mapping, stage1Text) {
+  const claims = [];
+  const gaps = [];
+  for (const role of SEATS) {
+    const label = mapping[role] ?? role;
+    claims.push(...((await readResultAt(path.join(pfDir(desc), `seal-${role}.json`)))?.claimIds ?? []).map((id) => `${label}${id.slice(1)}`));
+    for (const g of (await readResultAt(path.join(pfDir(desc), `reconciliation-${role}.json`)))?.gaps ?? []) gaps.push(`${label}-${g.id}`);
+  }
+  return expectedInventory({ obligations: await policyObligationIds(desc), claims, gaps, stage1: stage1Items(stage1Text) });
+}
+
+// Each seat's pass-1 text, read once and checked against its seal; any difference is INCOMPLETE. The returned text is what gets staged.
+async function pfSealedTexts(desc, report, calls = []) {
+  const texts = {};
+  for (const role of SEATS) {
+    const seal = await readResultAt(path.join(pfDir(desc), `seal-${role}.json`));
+    if (!seal) await pfFail(desc, report, [`seat ${role}'s obligation list was never sealed (phase1 --wait seals it)`], calls);
+    texts[role] = await passOneText(desc, role);
+    const same = verifySeal(texts[role], seal);
+    if (!same.ok) await pfFail(desc, report, [`seat ${role}: ${same.reason}`], calls);
+  }
+  return texts;
+}
+
+// Each seat's pass-1 file is sealed at the end of Phase 1, before the exchange: the "## Obligations" block, the claim ids and the claims text; a later change is INCOMPLETE.
+async function sealPass1(desc, report) {
+  const failures = [];
+  const done = [];
+  const gaps = [];
+  const planSteps = await planStepIds(desc);
+  const policyIds = await policyObligationIds(desc);
+  for (const role of SEATS) {
+    const text = await passOneText(desc, role);
+    const sealed = sealObligations(text);
+    if (!sealed.ok) { failures.push(`seat ${role}: ${sealed.problems[0]}`); continue; }
+    for (const p of checkProposedStates(text, { ids: policyIds })) failures.push(`seat ${role}: ${p}`);
+    const file = path.join(pfDir(desc), `seal-${role}.json`);
+    const earlier = await readResultAt(file);
+    if (earlier) {
+      const same = verifySeal(text, earlier);
+      if (!same.ok) failures.push(`seat ${role}: ${same.reason}`);
+    } else {
+      await pfWrite(file, { role, sha256: sealed.sha256, bytes: sealed.bytes, count: sealed.obligations.length, ids: sealed.obligations.map((o) => o.id), claimsSha256: sealed.claimsSha256, claimIds: sealed.claimIds, at: new Date().toISOString() });
+    }
+    const rec = reconcile(text, sealed.obligations, { planSteps });
+    await pfWrite(path.join(pfDir(desc), `reconciliation-${role}.json`), { role, ok: rec.ok, problems: rec.problems, gaps: rec.gaps, explained: rec.explained });
+    for (const p of rec.problems) failures.push(`seat ${role}: ${p}`);
+    gaps.push(rec.gaps.length);
+    done.push(`${role} ${sealed.obligations.length} (${sealed.sha256.slice(0, 8)})`);
+  }
+  if (failures.length > 0) {
+    throw Object.assign(new StepError('sealed obligations', `INCOMPLETE: ${failures.join('; ').slice(0, 400)}`), { next: `the seat's pass must be written again in the Preflight format (review-run switch-seat, or a new run); the sealed lists in ${pfDir(desc)} are not changed` });
+  }
+  report.lines.push(`sealed obligations: ${done.join(', ')}; unexplained reconciliation gaps: A ${gaps[0]}, B ${gaps[1]}`);
+}
+
+async function pfFail(desc, report, failures, calls = []) {
+  await pfWrite(pfAuditResult(desc), buildAuditResult({ protocolFailures: failures, calls }));
+  throw Object.assign(new StepError('INCOMPLETE', failures.join('; ').slice(0, 500)), { next: `the review is INCOMPLETE (${pfAuditResult(desc)}); start a new Preflight run once the cause is fixed` });
+}
+
+const pfChannel = (desc) => channelFor(desc.auditor, desc.host);
+const pfPayloadsFile = (desc) => path.join(pfDir(desc), 'payloads.json');
+
+// An auditor payload as it will be sent: secret-screened, then digested and recorded; a hit or a later change is INCOMPLETE.
+async function pfFreeze(desc, report, name, dir, calls = []) {
+  const screen = await screenFolder(dir);
+  if (!screenClean(screen)) await pfFail(desc, report, [`the secret screen stopped the ${name} payload: ${formatScreen(screen).split('\n')[0]}`], calls);
+  const frozen = await digestFolder(dir);
+  await pfWrite(pfPayloadsFile(desc), { ...((await readResultAt(pfPayloadsFile(desc))) ?? {}), [name]: { digest: frozen.digest, files: frozen.files.length, at: new Date().toISOString() } });
+}
+
+async function pfVerifyPayload(desc, report, name, dir, calls = []) {
+  const recorded = (await readResultAt(pfPayloadsFile(desc)))?.[name];
+  const now = await digestFolder(dir).then((d) => d.digest, () => null);
+  if (!recorded || now !== recorded.digest) await pfFail(desc, report, [`the ${name} payload ${recorded ? 'changed after it was screened' : 'was never screened'}: not sent`], calls);
+}
+
+async function pfAuditPrepare(desc, args, report) {
+  const exchange = path.join(desc.runDir, 'phase2', 'exchange-result.json');
+  if (!(await finishedRecord(exchange))) {
+    throw Object.assign(new StepError('audit-prep', 'the exchange has not finished: a Preflight audit needs both seats\' rebuttals first'), { next: `run: review-run phase2 --run-dir ${cmdPath(desc.runDir)} --start, then --wait, then audit --prepare` });
+  }
+  const unfinished = (await readResultAt(exchange))?.incomplete;
+  if (Array.isArray(unfinished) && unfinished.length > 0) await pfFail(desc, report, [`the exchange is incomplete (seat ${unfinished.join(', ')} gave no rebuttals): INCOMPLETE`]);
+  if (!isCli(desc.auditor)) {
+    await pfFail(desc, report, ['the auditor route cannot make two separate calls (a native auditor is one session): INCOMPLETE']);
+  }
+  const ctx = preflightContext(desc);
+  for (const role of SEATS) {
+    const seal = await readResultAt(path.join(pfDir(desc), `seal-${role}.json`));
+    if (!seal) await pfFail(desc, report, [`seat ${role}'s obligation list was never sealed (phase1 --wait seals it)`]);
+    const same = verifySeal(await passOneText(desc, role), seal);
+    if (!same.ok) await pfFail(desc, report, [`seat ${role}: ${same.reason}`]);
+  }
+  const mapping = mappingFile(desc);
+  await fs.mkdir(path.dirname(mapping), { recursive: true });
+  if (!(await exists(mapping))) await runScript('flip', 'blind-relabel.mjs', ['flip', '--out', mapping]);
+  const inputs = path.join(pfStage(desc, 1), 'inputs');
+  if (await exists(path.join(auditDispatchDir(desc), 'stage1', 'result.json'))) {
+    await pfVerifyPayload(desc, report, 'stage1', inputs);
+    report.lines.push('auditor stage 1 was already dispatched: its folder is verified against the digest recorded before the call, not staged again');
+    report.next = `run: review-run audit --run-dir ${cmdPath(desc.runDir)} --finish`;
+    return;
+  }
+  await stageSources({ fromDir: ctx.seatDirs.A, dest: inputs });
+  const hits = await leakScan(inputs);
+  if (hits.length > 0) await pfFail(desc, report, [`leak scan hit before dispatch: ${leakLines(hits)}`]);
+  await pfFreeze(desc, report, 'stage1', inputs);
+  const found = { blocks: [], malformed: [] };
+  for (const role of SEATS) {
+    const raw = path.join(desc.runDir, 'phase2', `${role}-rebuttals-raw.md`);
+    if (!(await exists(raw))) continue;
+    const got = extractNewEvidence(await fs.readFile(raw, 'utf8'), { peer: role === 'A' ? 'B' : 'A' });
+    found.blocks.push(...got.blocks);
+    found.malformed.push(...got.malformed);
+  }
+  await pfWrite(path.join(pfDir(desc), 'new-evidence.json'), found);
+  report.lines.push(`auditor stage 1 folder staged (${(await walkNames(inputs)).length} files, leak scan clean); new-evidence blocks: ${found.blocks.length}${found.malformed.length > 0 ? `, ${found.malformed.length} malformed (not passed on)` : ''}`);
+  report.next = `run: review-run audit --run-dir ${cmdPath(desc.runDir)} --finish`;
+}
+
+async function walkNames(dir, prefix = '') {
+  const out = [];
+  for (const entry of await fs.readdir(path.join(dir, prefix), { withFileTypes: true })) {
+    const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+    if (entry.isDirectory()) out.push(...await walkNames(dir, rel));
+    else out.push(rel);
+  }
+  return out;
+}
+
+// One auditor call: its own folder, its own brief, no resumed session; the record names the result file and session.
+async function pfAuditorCall(desc, args, { stage, cwd, outDir, outFile, brief, resultDir }) {
+  const auditor = desc.auditor;
+  const unsafe = screenProblem(brief, `the stage ${stage} auditor brief`);
+  if (unsafe !== null) await pfFail(desc, { lines: [] }, [`${unsafe}; not sent`]);
+  await fs.mkdir(resultDir, { recursive: true });
+  await fs.mkdir(outDir, { recursive: true });
+  const briefPath = path.join(resultDir, 'brief.txt');
+  await fs.writeFile(briefPath, `${brief}\n`, 'utf8');
+  const result = path.join(resultDir, 'result.json');
+  const dispatcher = dispatcherFor(auditor);
+  const startedAt = new Date().toISOString();
+  if (!(await exists(result))) {
+    const argv = auditor.runtime === 'claude'
+      ? ['--brief', briefPath, '--cd', cwd, '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), '--out-dir', outDir, '--evidence-only', ...timeoutFlags(desc),
+        ...(channelFor(auditor, desc.host) === 'final-message' ? ['--final-message-out', outFile] : []), '--detach']
+      : ['--brief', briefPath, '--cd', cwd, '--sandbox', 'read-only', '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), ...timeoutFlags(desc), '--final-message-out', outFile, '--detach'];
+    await runScript(`auditor stage ${stage}`, dispatcher, argv);
+  }
+  const waited = await runScript('auditor wait', dispatcher, ['--wait', result, '--max-wait', String(args.maxWait)], { allow: [0, 3] });
+  if (waited.status === 3) throw new StillRunning('the auditor is still running; rerun this command');
+  const rec = await readResultAt(result);
+  if (rec?.status !== 'completed') throw new StepError(`auditor stage ${stage}`, `the auditor call ended with status ${rec?.status ?? 'unknown'} (${result})`);
+  const clash = await auditorCallProblem(desc, stage, rec.modelResolved ?? null);
+  if (clash !== null) await pfFail(desc, { lines: [] }, [`auditor stage ${stage}: ${clash}; no further paid call was made`]);
+  return { stage, resultPath: result, sessionId: rec.sessionId ?? null, threadId: rec.threadId ?? null, model: rec.modelResolved ?? null, startedAt: rec.startedAt ?? startedAt, finishedAt: rec.finishedAt ?? new Date().toISOString() };
+}
+
+// Publishes the one verified run record (preflight/result.json) and puts its headline into the step's lines.
+async function pfPublish(desc, args, report) {
+  const drift = await auditorDrift(desc);
+  if (drift !== null) throw Object.assign(new StepError('result', `INCOMPLETE: ${drift}`), { next: 'nothing was published; start a new Preflight run' });
+  try {
+    const { record } = await finalizeRun(desc.runDir, { desc, plansDirPath: args.plansDir });
+    const shown = await currentHeadline(record, { plansDirPath: args.plansDir });
+    report.lines.push(`headline: ${shown.text}`, `verified result: ${path.join(pfDir(desc), 'result.json')}`);
+    const open = record.questions.filter((q) => q.answered !== true);
+    if (open.length > 0) report.lines.push(`open questions (answer with preflight.mjs answer --run-dir ${cmdPath(desc.runDir)} --question <id> --reason <text> --evidence <text>): ${open.map((q) => q.id).join(', ')}`);
+    return record;
+  } catch (err) {
+    if (!(err instanceof ResultError)) throw err;
+    throw Object.assign(new StepError('result', err.message), { next: `nothing was published; fix what is reported, then rerun: review-run audit --run-dir ${cmdPath(desc.runDir)} --finish` });
+  }
+}
+
+// The audit finish ends with a headline: a finished audit and an INCOMPLETE stop both publish the verified record.
+async function pfAuditFinish(desc, args, report) {
+  try {
+    await pfAuditFinishRun(desc, args, report);
+  } catch (err) {
+    if (err instanceof StepError && err.step === 'INCOMPLETE' && (await exists(pfAuditResult(desc)))) await pfPublish(desc, args, report).catch((e) => report.lines.push(`result not published: ${e.message}`));
+    throw err;
+  }
+  const record = await pfPublish(desc, args, report);
+  report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}${record.headline === 'READY FOR APPROVAL' ? '' : '; then fix what the reasons list and run preflight.mjs recheck'}`;
+}
+
+async function pfBuildStage2(desc, report, { ctx, inputs2, mapping, stage1File, calls }) {
+  const texts = await pfSealedTexts(desc, report, calls);
+  await stageSources({ fromDir: ctx.seatDirs.A, dest: inputs2 });
+  await fs.mkdir(path.join(inputs2, 'stage1'), { recursive: true });
+  await fs.copyFile(stage1File, path.join(inputs2, 'stage1', 'stage1.md'));
+  await fs.mkdir(path.join(inputs2, 'claims'), { recursive: true });
+  const gapLines = [];
+  for (const role of SEATS) {
+    await fs.writeFile(path.join(inputs2, 'claims', `${mapping[role] ?? role}-pass1.md`), anonymize(texts[role], mapping), 'utf8');
+    const rec = await readResultAt(path.join(pfDir(desc), `reconciliation-${role}.json`));
+    for (const g of rec?.gaps ?? []) gapLines.push(`- ${mapping[role] ?? role}-${g.id}: ${anonymize(g.summary, mapping)}`);
+  }
+  await fs.writeFile(path.join(inputs2, 'gaps.md'), `# Unexplained reconciliation gaps\n\n${gapLines.length > 0 ? gapLines.join('\n') : 'None.'}\n`, 'utf8');
+  const evidence = (await readResultAt(path.join(pfDir(desc), 'new-evidence.json'))) ?? { blocks: [] };
+  await fs.writeFile(path.join(inputs2, 'new-evidence.md'), renderNewEvidence(evidence.blocks, mapping), 'utf8');
+  // A recheck keeps the earlier findings beside the packet; only stage 2 receives them.
+  const earlierFindings = await fs.readFile(path.join(pfDir(desc), 'earlier-findings.md'), 'utf8').catch(() => null);
+  if (earlierFindings !== null) await fs.writeFile(path.join(inputs2, 'earlier-findings.md'), anonymize(earlierFindings, mapping), 'utf8');
+  // An effect removal counts only when the auditor was shown it: it is staged here, so it is sealed with the stage 2 payload.
+  const removals = (await readResultAt(path.join(pfDir(desc), 'effects-input.json')))?.removals;
+  if (Array.isArray(removals) && removals.length > 0) await fs.writeFile(path.join(inputs2, 'effect-removals.json'), `${JSON.stringify(removals.map(stagedRemoval), null, 2)}\n`, 'utf8');
+  const hits = await leakScan(inputs2, { extraTokens: [desc.seatA.model, desc.seatB.model], rawClaimIdFiles: ['claims/', 'gaps.md', 'new-evidence.md', 'earlier-findings.md'] });
+  if (hits.length > 0) await pfFail(desc, report, [`leak scan hit before dispatch: ${leakLines(hits)}`], calls);
+  await pfFreeze(desc, report, 'stage2', inputs2, calls);
+}
+
+async function pfAuditFinishRun(desc, args, report) {
+  const existing = await readResultAt(pfAuditResult(desc));
+  if (existing?.complete === true) {
+    report.lines.push(`auditor already finished (${pfAuditResult(desc)})`);
+    return;
+  }
+  const ctx = preflightContext(desc);
+  const inputs1 = path.join(pfStage(desc, 1), 'inputs');
+  if (!(await exists(inputs1))) throw Object.assign(new StepError('auditor stage 1', 'the stage 1 folder was not staged'), { next: `run: review-run audit --run-dir ${cmdPath(desc.runDir)} --prepare` });
+  const callsFile = path.join(pfDir(desc), 'auditor-calls.json');
+  const calls = (await readResultAt(callsFile)) ?? [];
+  const stage1File = path.join(pfStage(desc, 1), 'out', 'stage1.md');
+  const sealFile = path.join(pfDir(desc), 'auditor-stage1.json');
+  let seal = await readResultAt(sealFile);
+  await pfSealedTexts(desc, report, calls);
+  await pfVerifyPayload(desc, report, 'stage1', inputs1, calls);
+  if (!seal) {
+    const call = await pfAuditorCall(desc, args, { stage: 1, cwd: inputs1, outDir: path.dirname(stage1File), outFile: stage1File, brief: stage1Brief({ outFile: stage1File, channel: pfChannel(desc) }), resultDir: path.join(auditDispatchDir(desc), 'stage1') });
+    const text = await fs.readFile(stage1File, 'utf8').catch(() => '');
+    const problems = text === '' ? ['stage 1 wrote no output'] : checkStage1(text);
+    if (problems.length > 0) await pfFail(desc, report, problems, [...calls, call]);
+    seal = { ...sealText(text), at: new Date().toISOString() };
+    calls.push(call);
+    await pfWrite(sealFile, seal);
+    await pfWrite(callsFile, calls);
+  } else if (sealText(await fs.readFile(stage1File, 'utf8').catch(() => '')).sha256 !== seal.sha256) {
+    await pfFail(desc, report, ['the stage 1 output changed after it was sealed'], calls);
+  }
+  const mapping = (await readResultAt(mappingFile(desc))) ?? {};
+  const inputs2 = path.join(pfStage(desc, 2), 'inputs');
+  // A stage 2 call that was made keeps the folder it received: it is verified against the recorded digest, never rebuilt or frozen again.
+  if (!(await exists(path.join(auditDispatchDir(desc), 'stage2', 'result.json')))) await pfBuildStage2(desc, report, { ctx, inputs2, mapping, stage1File, calls });
+  const out2 = path.join(pfStage(desc, 2), 'out');
+  const stage2File = path.join(out2, 'stage2.json');
+  const stage1Text = await fs.readFile(stage1File, 'utf8').catch(() => '');
+  if (sealText(stage1Text).sha256 !== seal.sha256) await pfFail(desc, report, ['the stage 1 output changed after it was sealed'], calls);
+  const expected = await pfExpected(desc, mapping, stage1Text);
+  let doc = null;
+  let problems = [];
+  for (let i = calls.length - 1; i >= 0; i--) if (calls[i].stage === 2) calls.splice(i, 1);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt === 1) await fs.rename(stage2File, path.join(out2, 'stage2.attempt-1.json')).catch(() => {});
+    await pfVerifyPayload(desc, report, 'stage2', inputs2, calls);
+    const call = await pfAuditorCall(desc, args, { stage: 2, cwd: inputs2, outDir: out2, outFile: stage2File, brief: stage2Brief({ channel: pfChannel(desc), outFile: stage2File, stage1Sha256: seal.sha256, repairProblems: problems, expected }), resultDir: path.join(auditDispatchDir(desc), attempt === 0 ? 'stage2' : 'stage2-repair') });
+    calls.push(call);
+    await pfWrite(callsFile, calls);
+    try {
+      doc = JSON.parse((await fs.readFile(stage2File, 'utf8')).replace(/^﻿/, ''));
+    } catch (err) {
+      doc = null;
+      problems = [`the stage 2 file is not readable JSON: ${err.message}`];
+    }
+    if (doc !== null) {
+      try {
+        problems = validateStage2(doc, { stage1Sha256: seal.sha256, expected });
+      } catch (err) {
+        problems = [`the stage 2 file could not be checked: ${err.message}`];
+      }
+    }
+    if (problems.length === 0) break;
+  }
+  const failures = problems.length > 0 ? [`stage 2 output malformed after one repair: ${problems.slice(0, 3).join('; ')}`] : checkTwoCalls(calls, { stage1Sha256: seal.sha256, doc });
+  const gaps = [];
+  for (const role of SEATS) gaps.push(...((await readResultAt(path.join(pfDir(desc), `reconciliation-${role}.json`)))?.gaps ?? []).map((g) => ({ ...g, seat: mapping[role] ?? role })));
+  const seals = {};
+  for (const role of SEATS) seals[mapping[role] ?? role] = await readResultAt(path.join(pfDir(desc), `seal-${role}.json`));
+  // Malformed stage 2 output still keeps its FAILED states and defect findings: a failed check is never lost to a format error.
+  const kept = problems.length > 0 ? salvageStage2(doc) : doc;
+  const result = { ...buildAuditResult({ stage1: { ...seal, file: stage1File }, doc: kept, calls, protocolFailures: failures, gaps, expected, seals }), ...(problems.length === 0 && doc?.raisedEffects !== undefined ? { raisedEffects: doc.raisedEffects } : {}) };
+  await pfWrite(pfAuditResult(desc), result);
+  const plan = candidatePlan(result);
+  await pfWrite(path.join(pfDir(desc), 'candidates.json'), { candidates: result.candidates, material: plan.material.map((c) => c.id), verifierCap: plan.cap, note: 'a verifier call is paid and runs only when the operator approves it' });
+  report.lines.push(`auditor stage 1 sealed (${seal.sha256.slice(0, 8)}); stage 2 set ${result.obligationStates.length} obligation state(s) and ${result.findings.length} finding(s)${failures.length > 0 ? `; INCOMPLETE: ${failures[0]}` : ''}`);
+  report.lines.push(`candidates: ${result.candidates.length}, material and open: ${plan.cap}${plan.cap > 0 ? ` (confirming them costs at most ${plan.cap} verifier call(s), only if you approve; none was started)` : ''}`);
+  report.lines.push(`machine-readable result: ${pfAuditResult(desc)}`);
+  if (failures.length > 0) throw Object.assign(new StepError('INCOMPLETE', failures.join('; ').slice(0, 500)), { next: `the review is INCOMPLETE (${pfAuditResult(desc)}); start a new Preflight run once the cause is fixed` });
+  report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}`;
+}
+
+const PREFLIGHT_AUDIT = { prepare: pfAuditPrepare, finish: pfAuditFinish };
+
 const HANDLERS = {
   phase1: { start: phase1Start, wait: phase1Wait },
   phase2: { start: phase2Start, wait: phase2Wait },
@@ -2813,6 +3184,8 @@ async function assertKeptBrief(desc, role) {
   const probe = path.join(desc.runDir, `brief-check-${role}.tmp`);
   try {
     await runScript(`rebuild seat ${role} brief`, 'build-brief.mjs', phase1BriefArgs(desc, role, probe, ['--no-record']));
+    const packet = await fs.readFile(path.join(desc.runDir, 'task-packet.md'), 'utf8').catch(() => '');
+    if (packetPreflight(packet) !== null) await fs.appendFile(probe,`\n${SEAT_FORMAT_RULES}\n`, 'utf8');
     const now = await fs.readFile(probe, 'utf8');
     // The run folder spelled in another case changes the embedded paths and the hashed scratch name, not the rules.
     const runRe = new RegExp([desc.runDir, desc.runDir.replace(/\\/g, '/')].map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi');
@@ -3012,7 +3385,17 @@ async function switchSeat(args, report, io) {
     throw refusal(`after the switch the auditor or a verifier no longer runs on seat A's provider (${next.seatA.provider})`,
       'one switch cannot move seat A to another provider together with the auditor and verifiers that follow it: start a new run (review-config seats, then ready check) with the pairing you want');
   }
-  const inRepo = await runFolderInRepo(desc.targetDir, desc.runDir, next, (await readJson(path.join(desc.runDir, 'target-copy.json')).catch(() => null))?.copied === true);
+  let moved = null;
+  try {
+    moved = await checkSwitch({ desc, next, dir: io.plansDir });
+  } catch (err) {
+    if (err instanceof PreflightError) throw refusal(err.message, err.next ?? 'fix the Preflight record, then rerun this command');
+    throw err;
+  }
+  if (moved !== null && !moved.ok) {
+    throw refusal(`${who} cannot move to ${next[key].model}: ${moved.refusal}`, `pick a model that is none of the writer's, seat ${role === 'A' ? 'B' : 'A'}'s or the auditor's (${next.seatA.model}, ${next.seatB.model}, ${next.auditor.model}); nothing was changed`);
+  }
+  const inRepo = await runFolderInRepo(desc.targetDir, desc.runDir, next,(await readJson(path.join(desc.runDir, 'target-copy.json')).catch(() => null))?.copied === true);
   if (inRepo) throw refusal(`"${inRepo}" is inside the git repository that holds the target and is not git-ignored; a Claude CLI actor snapshots that whole repository, so the run's own files would be copied into its snapshot`, 'start a new run with the run folder (and the evidence and work folders) outside the repository, or in a folder the repository ignores');
   const rows = evaluateSupport(next);
   const unsupported = rows.find((r) => r.status === 'unsupported');
@@ -3095,6 +3478,30 @@ async function run(argv, io = {}) {
         return 1;
       }
     }
+    // A Preflight run has no phase3/findings.json: its manifest and report come from the verified preflight/result.json.
+    if (['manifest', 'report'].includes(args.command) && at >= 0 && args.forward[at + 1]) {
+      const runDir = path.resolve(args.forward[at + 1]);
+      const saysPreflight = packetPreflight(await fs.readFile(path.join(runDir, 'task-packet.md'), 'utf8').catch(() => '')) !== null;
+      const bound = (await readResultAt(path.join(runDir, 'preflight-binding.json')))?.reviewType === 'preflight' || (await exists(path.join(runDir, 'preflight-stage.json')));
+      if (bound && !saysPreflight) {
+        errOut.write(`review-run: ${args.command}: this run was bound to Preflight, but its packet is unreadable or no longer says "Review type: preflight"; a code-review ${args.command} would describe another review. No file was written\n`);
+        out.write('next: restore the packet, or start a new run: the review type does not change inside a run\n');
+        return 1;
+      }
+      if (saysPreflight) {
+        const outAt = args.forward.indexOf('--out');
+        try {
+          const step = await preflightStep(args.command, runDir, { out: outAt >= 0 ? args.forward[outAt + 1] ?? null : null, json: args.forward.includes('--json'), plansDirPath: io.plansDir });
+          out.write(step.text);
+          return 0;
+        } catch (err) {
+          if (!(err instanceof ResultError)) throw err;
+          errOut.write(`review-run: ${args.command}: ${err.message}\n`);
+          out.write(`next: run review-run audit --run-dir ${cmdPath(runDir)} --finish (it publishes the verified result), then rerun this command\n`);
+          return 1;
+        }
+      }
+    }
     // The step's own refusal goes to stderr, its output to stdout; its exit code is review-run's.
     const r = await FORWARD[args.command](args.forward, { tty: out.isTTY === true });
     out.write(r.stdout);
@@ -3164,7 +3571,16 @@ async function run(argv, io = {}) {
     if (desc.skill !== skillName) throw new StepError('run.json', `run.json was made for ${desc.skill}, but this is ${skillName}'s review-run`);
     // A step that starts or prepares work, or waits on Phase 1, does not run over an unfinished switch-seat.
     if (args.half === 'start' || args.half === 'prepare' || (args.command === 'phase1' && args.half === 'wait')) await assertNoPendingSwitch(desc, args.command);
-    await HANDLERS[args.command][args.half](desc, args, report);
+    try {
+      const ctx = await preflightGate({ desc, command: args.command, half: args.half, allowSameAuthor: args.allowSameAuthor === true, dir: io.plansDir });
+      if (ctx !== null) report.lines.push(`preflight: plan ${ctx.planId}, ${ctx.planType}; ${ctx.check.assurance} assurance${ctx.check.readyPossible ? '' : '; READY not possible (preflight-check.json)'}`);
+    } catch (err) {
+      if (err instanceof PreflightError) throw Object.assign(new StepError('preflight', err.message), err.next ? { next: err.next } : {});
+      throw err;
+    }
+    const handler = args.command === 'audit' && preflightContext(desc) !== null ? PREFLIGHT_AUDIT[args.half] : HANDLERS[args.command][args.half];
+    args.plansDir = io.plansDir;
+    await handler(desc, args, report);
     print(report, out);
     return 0;
   } catch (err) {

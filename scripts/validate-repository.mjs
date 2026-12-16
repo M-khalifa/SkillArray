@@ -116,6 +116,22 @@ async function main() {
   assert(pairVersion === reviews.version, "pair-review version differs from plugin version");
   assert(crossVersion === reviews.version, "cross-review version differs from plugin version");
 
+  // The /preflight front door ships in the cross-review plugin, starts only when named, and carries the plugin's version.
+  const preflightVersion = await readSkillVersion("plugins/cross-review/skills/preflight/SKILL.md", "preflight");
+  assert(preflightVersion === reviews.version, "preflight version differs from plugin version");
+  assert(
+    /^disable-model-invocation: true$/m.test(await readFile(await requireFile("plugins/cross-review/skills/preflight/SKILL.md"), "utf8")),
+    "preflight SKILL.md must set disable-model-invocation: true",
+  );
+  assert(
+    /allow_implicit_invocation: false/.test(await readFile(await requireFile("plugins/cross-review/skills/preflight/agents/openai.yaml"), "utf8")),
+    "preflight agents/openai.yaml must set allow_implicit_invocation: false",
+  );
+  assert(
+    !/Forwarding file/.test(await readFile(await requireFile("plugins/cross-review/skills/cross-review/scripts/preflight.mjs"), "utf8")),
+    "scripts/preflight.mjs must be the Preflight front door, not the old ready.mjs forwarder",
+  );
+
   {
     // phase-3-scorecard.md previously referenced a "confidence-floor rule" review-protocol.md
     // never defined (a survivor of an old Verdict/Basis/Confidence schema) and used
@@ -314,6 +330,11 @@ async function main() {
     "references/review-profiles.md",
     "references/configuration.md",
     "references/model-capabilities.md",
+    "references/preflight.md",
+    "references/preflight-policy.json",
+    "references/plan-templates/implementation.md",
+    "references/plan-templates/change.md",
+    "references/plan-templates/recovery.md",
     "CHANGELOG.md",
   ]) {
     const pair = await readFile(

@@ -6,7 +6,7 @@ description: >-
   Supports collaborative, adversarial, and independent passes, first-run
   model setup, saved preferences, and changing models anytime.
   Use for pair review, two Claude or two OpenAI reviewers, or /pair-review.
-argument-hint: "[setup | config | reset | code | architecture | document | collaborate | adversarial | none] -- <what to review>"
+argument-hint: "[setup | config | reset | preflight | code | architecture | document | collaborate | adversarial | none] -- <what to review>"
 disable-model-invocation: true
 license: MIT
 compatibility: >-
@@ -181,6 +181,11 @@ also updates setup. These commands configure only; they do not launch a review.
 
 A first word `code`, `architecture` or `document` sets the packet's Profile line (Code, Architecture, Document); join two
 with `+` (`architecture+code`). Without it, pick the profile from the target as before (review-profiles.md).
+
+`/pair-review preflight <word> -- <plan>` reviews a plan before anyone runs it, with two models of one vendor (`/preflight`
+picks the skill; `/cross-review preflight` forces two vendors). Words: `implementation`, `change`, `migration`,
+`recovery`, `recheck`. Run `scripts/preflight.mjs` first (secret screen, plan record, writer record, route check, packet
+header; no model call), then follow [references/preflight.md](references/preflight.md). Mode `none` is refused for Preflight.
 
 The skill starts only when named: `/pair-review` on Claude Code, `$pair-review` on Codex. It is not chosen from
 a plain request, and the switch is not a spending boundary.
