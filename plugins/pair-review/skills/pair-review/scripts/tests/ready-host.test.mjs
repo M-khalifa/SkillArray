@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { runFolderInRepo, resolveHost,missingDispatchers, leanFlagGaps, codexSandboxFailure, codexSandboxProbe, pluginCopyDrift, packetReach, packetPorts, readReviewRules, reviewRulesEarlyWarnings, peerLabelLines, packetProfile, isCodeProfile } from '../ready.mjs';
+import { runFolderInRepo, resolveHost,missingDispatchers, leanFlagGaps, codexSandboxFailure, codexSandboxProbe, pluginCopyDrift, packetReach, packetPorts, readReviewRules, reviewRulesEarlyWarnings, peerLabelLines, packetProfile, isCodeProfile, targetVendorWarning } from '../ready.mjs';
 import { readRunDescriptor } from '../run-descriptor.mjs';
 import { approvedRulesFile } from '../review-config.mjs';
 import { createHash } from 'node:crypto';
@@ -326,6 +326,16 @@ test('peerLabelLines: a bare P1, or one after an undeclared prefix, is named; a 
   assert.deepEqual(peerLabelLines(text), ['P1: never log secrets.', 'See CHK-P2 and CHK-P3-P4.', 'OTHER-P5 applies.']);
   assert.deepEqual(peerLabelLines(text, ['CHK']), ['P1: never log secrets.', 'OTHER-P5 applies.']);
   assert.deepEqual(peerLabelLines(['item A2', 'option X3', 'AC-2 and H4', 'B52 bomber', 'Y2K', ''].join('\n')), ['item A2', 'option X3', 'B52 bomber']);
+});
+
+test('targetVendorWarning: a document target that names the seats\' AI tools gets a warning naming them and the line rule', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vendor-warn-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, 'resume.md'), 'Skills\nBuilt tooling with Claude Code and Codex.\n', 'utf8');
+  const warning = await targetVendorWarning(dir);
+  assert.match(warning, /^the target text names (claude, codex)\b.*resume\.md.*line number or exact quote, never paraphrase it/s);
+  await fs.writeFile(path.join(dir, 'resume.md'), 'Plain text, codex-dispatch.mjs only.\n', 'utf8');
+  assert.equal(await targetVendorWarning(dir), null);
 });
 
 test('closing round 4 F5: the task-packet template\'s own lines raise no claim-label warning', async () => {
