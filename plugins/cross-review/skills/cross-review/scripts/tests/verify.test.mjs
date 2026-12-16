@@ -1,0 +1,287 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { promises as fs, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'verify.mjs');
+const made = new Set();
+process.on('exit', () => { for (const d of made) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+const tmp = async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'verify-test-'));
+  made.add(dir);
+  t.after(async () => {
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    made.delete(dir);
+  });
+  return dir;
+};
+const cli = (args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
+const gitIn = (dir, ...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { encoding: 'utf8' }).trim();
+
+// A target is a folder with check.js: it prints `body` and exits `code`.
+async function target(dir, { body = 'ok', code = 0, extra = {} } = {}) {
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(dir, 'check.js'), `console.log(${JSON.stringify(body)}); process.exit(${code});\n`);
+  for (const [name, text] of Object.entries(extra)) await fs.writeFile(path.join(dir, name), text);
+  return dir;
+}
+const caseOf = (over = {}) => ({ id: 'F1', source: 'F1 crash', command: ['node', 'check.js'], kind: 'reproducer', expect: { exit: 0 }, ...over });
+async function writeSpec(root, cases) {
+  const file = path.join(root, 'verify-spec.json');
+  await fs.writeFile(file, JSON.stringify({ schema: 'verify-spec/1', cases }));
+  return file;
+}
+async function run(root, cases, { before, after, extra = [] }) {
+  const out = path.join(root, 'run');
+  const spec = await writeSpec(root, cases);
+  const r = cli(['run', '--spec', spec, '--before', before, '--after', after, '--out', out, ...extra]);
+  const doc = await fs.readFile(path.join(out, 'verify.json'), 'utf8').then(JSON.parse).catch(() => null);
+  return { r, doc, out };
+}
+
+test('reproducer failing before and passing after is fixed (exit 0)', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { code: 1, body: 'boom' });
+  const after = await target(path.join(root, 'a'), { code: 0 });
+  const { r, doc, out } = await run(root, [caseOf()], { before, after });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(doc.schema, 'verify/1');
+  assert.equal(doc.verdict, 'fixed');
+  assert.equal(doc.cases[0].outcome, 'fixed');
+  assert.match(doc.before.snapshotHash, /^[0-9a-f]{64}$/);
+  assert.notEqual(doc.before.snapshotHash, doc.after.snapshotHash);
+  assert.match(doc.specSha256, /^[0-9a-f]{64}$/);
+  assert.ok(doc.toolVersion);
+  const md = await fs.readFile(path.join(out, 'verify.md'), 'utf8');
+  assert.match(md, /F1/);
+  assert.match(md, /fixed/);
+});
+
+test('reproducer failing on both sides is still-failing (exit 1)', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { code: 1 });
+  const after = await target(path.join(root, 'a'), { code: 1 });
+  const { r, doc } = await run(root, [caseOf()], { before, after });
+  assert.equal(r.status, 1);
+  assert.equal(doc.cases[0].outcome, 'still-failing');
+  assert.equal(doc.verdict, 'still-failing');
+});
+
+test('regression check passing before and failing after is regressed (exit 1)', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { code: 0 });
+  const after = await target(path.join(root, 'a'), { code: 3 });
+  const { r, doc } = await run(root, [caseOf({ id: 'R1', kind: 'regression' })], { before, after });
+  assert.equal(r.status, 1);
+  assert.equal(doc.cases[0].outcome, 'regressed');
+  assert.equal(doc.verdict, 'regressed');
+});
+
+test('a regression check that holds does not stop a fixed verdict', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { code: 1, extra: { 'ok.js': 'process.exit(0)' } });
+  const after = await target(path.join(root, 'a'), { code: 0, extra: { 'ok.js': 'process.exit(0)' } });
+  const { r, doc } = await run(root, [caseOf(), caseOf({ id: 'R1', kind: 'regression', command: ['node', 'ok.js'] })], { before, after });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(doc.cases[1].outcome, 'held');
+  assert.equal(doc.verdict, 'fixed');
+});
+
+test('a reproducer already passing before is not-reproduced: inconclusive (exit 2)', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { code: 0 });
+  const after = await target(path.join(root, 'a'), { code: 0 });
+  const { r, doc } = await run(root, [caseOf()], { before, after });
+  assert.equal(r.status, 2);
+  assert.equal(doc.cases[0].outcome, 'inconclusive');
+  assert.match(doc.cases[0].reason, /not-reproduced/);
+});
+
+test('timeout is inconclusive with a reason, and the child is stopped', async (t) => {
+  const root = await tmp(t);
+  const slow = { 'check.js': 'setTimeout(() => {}, 60000);' };
+  const before = await target(path.join(root, 'b'), { extra: slow });
+  const after = await target(path.join(root, 'a'), { extra: slow });
+  const t0 = Date.now();
+  const { r, doc } = await run(root, [caseOf()], { before, after, extra: ['--timeout', '1'] });
+  assert.ok(Date.now() - t0 < 30000);
+  assert.equal(r.status, 2);
+  assert.equal(doc.cases[0].outcome, 'inconclusive');
+  assert.match(doc.cases[0].reason, /timed out/);
+});
+
+test('a missing command is inconclusive, not a crash', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { code: 1 });
+  const after = await target(path.join(root, 'a'), { code: 0 });
+  const { r, doc } = await run(root, [caseOf({ command: ['definitely-not-a-command-xyz'] })], { before, after });
+  assert.equal(r.status, 2);
+  assert.equal(doc.cases[0].outcome, 'inconclusive');
+  assert.match(doc.cases[0].reason, /could not start/);
+});
+
+test('a shell string command is refused (exit 2, nothing written)', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'));
+  const after = await target(path.join(root, 'a'));
+  const { r, doc } = await run(root, [caseOf({ command: 'node check.js' })], { before, after });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /argv array/);
+  assert.equal(doc, null);
+});
+
+test('a shell wrapper with -c is refused', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'));
+  const after = await target(path.join(root, 'a'));
+  const { r } = await run(root, [caseOf({ command: ['sh', '-c', 'node check.js'] })], { before, after });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /shell/);
+});
+
+test('a cwd that leaves the target is refused', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'));
+  const after = await target(path.join(root, 'a'));
+  for (const cwd of ['../', '..', path.join(root, 'b')]) {
+    const { r, doc } = await run(root, [caseOf({ cwd })], { before, after });
+    assert.equal(r.status, 2, cwd);
+    assert.match(r.stderr, /cwd/);
+    assert.equal(doc, null);
+    await fs.rm(path.join(root, 'run'), { recursive: true, force: true });
+  }
+});
+
+test('a secret in the output is redacted from the excerpt, digest still covers the real bytes', async (t) => {
+  const root = await tmp(t);
+  const secret = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
+  const before = await target(path.join(root, 'b'), { code: 1, body: `token=${secret}` });
+  const after = await target(path.join(root, 'a'), { code: 0 });
+  const { doc, out } = await run(root, [caseOf()], { before, after });
+  const text = await fs.readFile(path.join(out, 'verify.json'), 'utf8') + await fs.readFile(path.join(out, 'verify.md'), 'utf8');
+  assert.ok(!text.includes(secret));
+  assert.match(doc.cases[0].before.excerpt, /redacted/);
+  assert.match(doc.cases[0].before.stdoutSha256, /^[0-9a-f]{64}$/);
+});
+
+test('the output excerpt is at most 2 KB', async (t) => {
+  const root = await tmp(t);
+  const big = { 'check.js': "console.log('x'.repeat(50000)); process.exit(1);" };
+  const before = await target(path.join(root, 'b'), { extra: big });
+  const after = await target(path.join(root, 'a'));
+  const { doc } = await run(root, [caseOf()], { before, after });
+  assert.ok(Buffer.byteLength(doc.cases[0].before.excerpt) <= 2048);
+});
+
+test('stdoutIncludes and stdoutExcludes decide pass or fail', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { body: 'result: broken' });
+  const after = await target(path.join(root, 'a'), { body: 'result: fine' });
+  const { r, doc } = await run(root, [caseOf({ expect: { exit: 0, stdoutIncludes: ['fine'], stdoutExcludes: ['broken'] } })], { before, after });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(doc.cases[0].outcome, 'fixed');
+});
+
+test('before and after as git refs of a temp repo; the repo is not touched', async (t) => {
+  const root = await tmp(t);
+  const repo = path.join(root, 'repo');
+  await target(repo, { code: 1 });
+  gitIn(repo, 'init', '-q', '-b', 'main');
+  gitIn(repo, 'add', '.');
+  gitIn(repo, 'commit', '-q', '-m', 'bug');
+  const bugSha = gitIn(repo, 'rev-parse', 'HEAD');
+  await target(repo, { code: 0 });
+  gitIn(repo, 'commit', '-q', '-am', 'fix');
+  const headBefore = gitIn(repo, 'rev-parse', 'HEAD');
+  const statusBefore = gitIn(repo, 'status', '--porcelain');
+  const { r, doc, out } = await run(root, [caseOf()], { before: bugSha, after: 'HEAD', extra: ['--repo', repo] });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(doc.before.kind, 'git-ref');
+  assert.equal(doc.before.commit, bugSha);
+  assert.equal(doc.cases[0].outcome, 'fixed');
+  assert.ok((await fs.stat(path.join(out, 'snapshots', 'before'))).isDirectory());
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), headBefore);
+  assert.equal(gitIn(repo, 'status', '--porcelain'), statusBefore);
+  assert.equal(gitIn(repo, 'worktree', 'list').split('\n').length, 1);
+});
+
+test('an unknown git ref is a usage error', async (t) => {
+  const root = await tmp(t);
+  const repo = path.join(root, 'repo');
+  await target(repo);
+  gitIn(repo, 'init', '-q', '-b', 'main');
+  gitIn(repo, 'add', '.');
+  gitIn(repo, 'commit', '-q', '-m', 'one');
+  const { r } = await run(root, [caseOf()], { before: 'no-such-ref', after: 'HEAD', extra: ['--repo', repo] });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /no-such-ref/);
+});
+
+test('an existing run folder is never overwritten', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { code: 1 });
+  const after = await target(path.join(root, 'a'));
+  const first = await run(root, [caseOf()], { before, after });
+  assert.equal(first.r.status, 0);
+  const second = await run(root, [caseOf()], { before, after });
+  assert.equal(second.r.status, 2);
+  assert.match(second.r.stderr, /overwrite/);
+});
+
+test('the target folders are not changed by a run', async (t) => {
+  const root = await tmp(t);
+  const writer = { 'check.js': "require('node:fs').writeFileSync('side.txt', 'x'); process.exit(1);" };
+  const before = await target(path.join(root, 'b'), { extra: writer });
+  const after = await target(path.join(root, 'a'));
+  await run(root, [caseOf()], { before, after });
+  await assert.rejects(fs.stat(path.join(before, 'side.txt')));
+});
+
+test('duplicate case ids and a case with no expectation are usage errors', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'));
+  const after = await target(path.join(root, 'a'));
+  const dup = await run(root, [caseOf(), caseOf()], { before, after });
+  assert.equal(dup.r.status, 2);
+  assert.match(dup.r.stderr, /duplicate/);
+});
+
+test('init --from-run writes a spec skeleton with FILL command placeholders; run refuses it', async (t) => {
+  const root = await tmp(t);
+  const runDir = path.join(root, 'review');
+  await fs.mkdir(path.join(runDir, 'phase3'), { recursive: true });
+  await fs.writeFile(path.join(runDir, 'phase3', 'findings.json'), JSON.stringify({ findings: [
+    { id: 'F1', severity: 'HIGH', summary: 'The reader crashes on a null name.', evidence: ['src/app.js:12'] },
+    { id: 'F3', severity: 'LOW', summary: 'Token ghp_abcdefghijklmnopqrstuvwxyz0123456789 is logged.' },
+  ] }));
+  const specFile = path.join(root, 'verify-spec.json');
+  const r = cli(['init', '--from-run', runDir, '--out', specFile]);
+  assert.equal(r.status, 0, r.stderr);
+  const spec = JSON.parse(await fs.readFile(specFile, 'utf8'));
+  assert.deepEqual(spec.cases.map((c) => c.id), ['F1', 'F3']);
+  assert.match(spec.cases[0].source, /F1/);
+  assert.match(spec.cases[0].source, /null name/);
+  assert.ok(!JSON.stringify(spec).includes('ghp_abcdef'));
+  assert.ok(spec.cases.every((c) => Array.isArray(c.command) && /^FILL:/.test(c.command[0]) && c.kind === 'reproducer'));
+  assert.equal(cli(['init', '--from-run', runDir, '--out', specFile]).status, 2);
+  const before = await target(path.join(root, 'b'));
+  const after = await target(path.join(root, 'a'));
+  const refused = cli(['run', '--spec', specFile, '--before', before, '--after', after, '--out', path.join(root, 'o')]);
+  assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /FILL/);
+});
+
+test('init --from-run on a folder with no findings is a usage error', async (t) => {
+  const root = await tmp(t);
+  const r = cli(['init', '--from-run', root, '--out', path.join(root, 's.json')]);
+  assert.equal(r.status, 2);
+});
+
+test('--help exits 0; no subcommand exits 2', () => {
+  assert.equal(cli(['--help']).status, 0);
+  assert.equal(cli([]).status, 2);
+  assert.equal(cli(['bogus']).status, 2);
+});

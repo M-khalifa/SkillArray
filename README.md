@@ -54,8 +54,9 @@ also needs the [Codex CLI](https://github.com/openai/codex), installed and signe
    ```
 
    Add `/plugin install skillarray@skillarray` for `/blueprint` (design to plan), `/preflight` (plan review),
-   `/snaptrail` (change paperwork) and `/logtop` (log error digest). The first three run the review engine of
-   `cross-review` or `pair-review`, so install at least one of those too; `/logtop` needs nothing else.
+   `/snaptrail` (change paperwork), `/verify` (replay a review's reproducers before and after a fix) and `/logtop`
+   (log error digest). All but `/logtop` run the engine of `cross-review` or `pair-review`, so install at least one
+   of those too; `/logtop` needs nothing else.
    Claude Code may show them as `/skillarray:preflight` and so on.
 
    Then turn on auto-update once, so new versions arrive by themselves: `/plugin`, Marketplaces, skillarray, Enable

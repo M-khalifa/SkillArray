@@ -120,8 +120,8 @@ async function main() {
   const logtopVersion = await readSkillVersion("plugins/skillarray/skills/logtop/SKILL.md", "logtop");
   assert(logtopVersion === reviews.version, "logtop version differs from plugin version");
 
-  // The /preflight, /snaptrail and /blueprint entry skills ship in the skillarray plugin, start only when named, and carry the plugin's version.
-  for (const entry of ["preflight", "snaptrail", "blueprint"]) {
+  // The /preflight, /snaptrail, /blueprint and /verify entry skills ship in the skillarray plugin, start only when named, and carry the plugin's version.
+  for (const entry of ["preflight", "snaptrail", "blueprint", "verify"]) {
     const dir = `plugins/skillarray/skills/${entry}`;
     assert((await readSkillVersion(`${dir}/SKILL.md`, entry)) === reviews.version, `${entry} version differs from plugin version`);
     assert(
@@ -331,6 +331,8 @@ async function main() {
     "scripts/tests/build-brief.test.mjs",
     "scripts/snapshot-utils.mjs",
     "scripts/tests/snapshot-utils.test.mjs",
+    "scripts/verify.mjs",
+    "scripts/tests/verify.test.mjs",
     "references/review-protocol.md",
     "references/task-packet-template.md",
     "references/change-plan-template.md",
