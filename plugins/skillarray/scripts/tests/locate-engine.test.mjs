@@ -5,7 +5,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSyn
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compareVersions, locateEngine } from '../locate-engine.mjs';
+import { compareVersions, locateEngine, manifestFromFiles } from '../locate-engine.mjs';
 
 const tool = fileURLToPath(new URL('../locate-engine.mjs', import.meta.url));
 
@@ -31,6 +31,27 @@ function layout(t) {
   const cache = path.join(home, 'cache', 'skillarray');
   const pluginRoot = install(cache, 'skillarray', '1.3.0', []);
   return { home, cache, pluginRoot, env: {}, cwd: path.join(home, 'empty-cwd') };
+}
+
+// A bundled engine: <pluginRoot>/engine with scripts/, references/ and a MANIFEST.json that names every file.
+function bundle(pluginRoot, extra = {}) {
+  const files = {
+    'scripts/preflight.mjs': '// stub\n',
+    'scripts/snaptrail.mjs': '// stub\n',
+    'scripts/blueprint.mjs': '// stub\n',
+    'scripts/plan-record.mjs': '// engine marker\n',
+    'references/preflight.md': 'text\n',
+    ...extra,
+  };
+  const dir = path.join(pluginRoot, 'engine');
+  const buffers = new Map();
+  for (const [rel, text] of Object.entries(files)) {
+    mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    writeFileSync(path.join(dir, rel), text);
+    buffers.set(rel, Buffer.from(text));
+  }
+  writeFileSync(path.join(dir, 'MANIFEST.json'), `${JSON.stringify(manifestFromFiles(buffers), null, 2)}\n`);
+  return dir;
 }
 
 const find = (l, need = 'preflight.mjs') => locateEngine({ need, pluginRoot: l.pluginRoot, home: l.home, cwd: l.cwd, env: l.env });
@@ -61,7 +82,8 @@ test('not found: names the plugin to install and makes no guess', (t) => {
   const l = layout(t);
   const r = find(l);
   assert.equal(r.ok, false);
-  assert.match(r.message, /Install the cross-review plugin/);
+  assert.match(r.message, /no bundled engine/);
+  assert.match(r.message, /install the cross-review plugin/);
   assert.match(r.message, /pair-review/);
   assert.deepEqual(r.rejected, []);
 });
@@ -210,4 +232,139 @@ test('command line: refuses a path as the script name', () => {
   const r = spawnSync(process.execPath, [tool, '--need', '../x.mjs'], { encoding: 'utf8' });
   assert.equal(r.status, 2);
   assert.match(r.stderr, /usage/);
+});
+
+test('bundled engine wins over an installed cross-review and pair-review', (t) => {
+  const l = layout(t);
+  install(l.cache, 'cross-review', '1.3.0');
+  install(l.cache, 'pair-review', '1.3.0');
+  const dir = bundle(l.pluginRoot);
+  const r = find(l);
+  assert.equal(r.ok, true);
+  assert.equal(r.bundled, true);
+  assert.equal(r.plugin, 'skillarray');
+  assert.equal(r.skillDir, dir);
+  assert.equal(r.script, path.join(dir, 'scripts', 'preflight.mjs'));
+  assert.equal(r.scriptsDir, path.join(dir, 'scripts'));
+  assert.deepEqual(r.others, []);
+  assert.deepEqual(r.warnings ?? [], []);
+});
+
+test('bundled engine: found with nothing else installed, and a route needs no other plugin', (t) => {
+  const l = layout(t);
+  bundle(l.pluginRoot);
+  assert.equal(find(l, 'blueprint.mjs').bundled, true);
+  const r = locateEngine({ need: 'preflight.mjs', pluginRoot: l.pluginRoot, home: l.home, cwd: l.cwd, env: {}, route: 'pair' });
+  assert.equal(r.bundled, true);
+  assert.deepEqual(r.warnings ?? [], []);
+});
+
+test('bundled engine: a changed file is refused and the sibling plugin is not used instead', (t) => {
+  const l = layout(t);
+  install(l.cache, 'cross-review', '1.3.0');
+  const dir = bundle(l.pluginRoot);
+  writeFileSync(path.join(dir, 'scripts', 'preflight.mjs'), '// tampered\n');
+  const r = find(l);
+  assert.equal(r.ok, false);
+  assert.match(r.message, /scripts\/preflight\.mjs/);
+  assert.match(r.message, /MANIFEST\.json/);
+  assert.match(r.message, /Reinstall|reinstall/);
+});
+
+test('bundled engine: an extra, a missing and a manifest-less bundle are refused', (t) => {
+  const l = layout(t);
+  const dir = bundle(l.pluginRoot);
+  writeFileSync(path.join(dir, 'scripts', 'extra.mjs'), '// extra\n');
+  assert.match(find(l).message, /scripts\/extra\.mjs.*not in MANIFEST\.json/);
+  rmSync(path.join(dir, 'scripts', 'extra.mjs'));
+  rmSync(path.join(dir, 'references', 'preflight.md'));
+  assert.match(find(l).message, /references\/preflight\.md.*missing/);
+  rmSync(path.join(dir, 'MANIFEST.json'));
+  const r = find(l);
+  assert.equal(r.ok, false);
+  assert.match(r.message, /MANIFEST\.json/);
+});
+
+test('bundled engine: CRLF line endings do not count as a change', (t) => {
+  const l = layout(t);
+  const dir = bundle(l.pluginRoot);
+  writeFileSync(path.join(dir, 'scripts', 'snaptrail.mjs'), '// stub\r\n');
+  assert.equal(find(l, 'snaptrail.mjs').ok, true);
+});
+
+test('bundled engine: a script the bundle lacks is not found, and the message says the bundle is missing it', (t) => {
+  const l = layout(t);
+  bundle(l.pluginRoot);
+  const r = find(l, 'verify.mjs');
+  assert.equal(r.ok, false);
+  assert.match(r.message, /verify\.mjs/);
+});
+
+test('a lookalike skills folder in the working directory is never used', (t) => {
+  const l = layout(t);
+  const scripts = path.join(l.cwd, '.agents', 'skills', 'cross-review', 'scripts');
+  mkdirSync(scripts, { recursive: true });
+  writeFileSync(path.join(scripts, 'preflight.mjs'), '// planted\n');
+  writeFileSync(path.join(scripts, 'plan-record.mjs'), '// engine marker\n');
+  const r = find(l);
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.rejected, []);
+  bundle(l.pluginRoot);
+  assert.equal(find(l).bundled, true);
+});
+
+test('home skills folder is used only when the bundled engine is missing', (t) => {
+  const l = layout(t);
+  const scripts = path.join(l.home, '.claude', 'skills', 'cross-review', 'scripts');
+  mkdirSync(scripts, { recursive: true });
+  writeFileSync(path.join(scripts, 'preflight.mjs'), '// stub\n');
+  writeFileSync(path.join(scripts, 'plan-record.mjs'), '// engine marker\n');
+  assert.match(find(l).plugin, /skills folder/);
+  bundle(l.pluginRoot);
+  assert.equal(find(l).plugin, 'skillarray');
+});
+
+test('route pair with only cross-review found: ok, but a warning names both engines', (t) => {
+  const l = layout(t);
+  install(l.cache, 'cross-review', '1.3.0');
+  const r = locateEngine({ need: 'preflight.mjs', pluginRoot: l.pluginRoot, home: l.home, cwd: l.cwd, env: {}, route: 'pair' });
+  assert.equal(r.ok, true);
+  assert.equal(r.plugin, 'cross-review');
+  assert.equal(r.warnings.length, 1);
+  assert.match(r.warnings[0], /pair-review/);
+  assert.match(r.warnings[0], /cross-review/);
+});
+
+test('route cross with cross-review found gives no warning', (t) => {
+  const l = layout(t);
+  install(l.cache, 'cross-review', '1.3.0');
+  const r = locateEngine({ need: 'preflight.mjs', pluginRoot: l.pluginRoot, home: l.home, cwd: l.cwd, env: {}, route: 'cross' });
+  assert.deepEqual(r.warnings, []);
+});
+
+test('SKILLARRAY_ENGINE_DIR still wins over the bundled engine', (t) => {
+  const l = layout(t);
+  bundle(l.pluginRoot);
+  const own = path.join(l.home, 'mine');
+  mkdirSync(path.join(own, 'scripts'), { recursive: true });
+  writeFileSync(path.join(own, 'scripts', 'preflight.mjs'), '// stub\n');
+  writeFileSync(path.join(own, 'scripts', 'plan-record.mjs'), '// engine marker\n');
+  l.env = { SKILLARRAY_ENGINE_DIR: own };
+  const r = find(l);
+  assert.equal(r.skillDir, own);
+  assert.equal(r.bundled, undefined);
+});
+
+test('command line: bundled engine is printed, and a route warning goes to stderr', (t) => {
+  const dir = scratch(t);
+  const pluginRoot = path.join(dir, 'skillarray');
+  mkdirSync(path.join(pluginRoot, 'scripts'), { recursive: true });
+  copyFileSync(tool, path.join(pluginRoot, 'scripts', 'locate-engine.mjs'));
+  const engine = bundle(pluginRoot);
+  const r = spawnSync(process.execPath, [path.join(pluginRoot, 'scripts', 'locate-engine.mjs'), '--need', 'preflight.mjs', '--route', 'pair'], { encoding: 'utf8', cwd: dir, env: { ...process.env, SKILLARRAY_ENGINE_DIR: '' } });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.skillDir, engine);
+  assert.equal(out.bundled, true);
+  assert.equal(r.stderr, '');
 });

@@ -54,9 +54,9 @@ also needs the [Codex CLI](https://github.com/openai/codex), installed and signe
    ```
 
    Add `/plugin install skillarray@skillarray` for `/blueprint` (design to plan), `/preflight` (plan review),
-   `/snaptrail` (change paperwork) and `/logtop` (log error digest). The first three run the review engine of
-   `cross-review` or `pair-review`, so install at least one of those too; `/logtop` needs nothing else.
-   Claude Code may show them as `/skillarray:preflight` and so on.
+   `/snaptrail` (change paperwork) and `/logtop` (log error digest). `skillarray` works from that one install: it
+   carries its own copy of the engine scripts, so no other plugin is needed. Claude Code may show its skills as
+   `/skillarray:preflight` and so on. See [what each plugin gives](#what-each-plugin-gives).
 
    Then turn on auto-update once, so new versions arrive by themselves: `/plugin`, Marketplaces, skillarray, Enable
    auto-update. Claude Code leaves it off for this marketplace; see [updates](#updates) below for the settings-file way.
@@ -102,13 +102,31 @@ after your first message in a session, and the new version loads after `/reload-
 `FORCE_AUTOUPDATE_PLUGINS=1` is also set. A review report also ends with a one-line notice when the local marketplace copy
 holds a newer version than the one that ran; nothing is fetched from the network for it.
 
-To update by hand in a session: `/plugin`, Marketplaces, skillarray, Update marketplace (it also updates both installed
-plugins), then `/reload-plugins`. When the marketplace is already up to date, update each plugin: `/plugin manage`,
-pair-review (then cross-review), Update now. From a shell: `claude plugin marketplace update skillarray`, then
-`claude plugin update pair-review@skillarray` and `claude plugin update cross-review@skillarray`. While two builds carry
+To update by hand in a session: `/plugin`, Marketplaces, skillarray, Update marketplace (it also updates every installed
+plugin), then `/reload-plugins`. When the marketplace is already up to date, update each plugin: `/plugin manage`,
+pair-review (then cross-review, then skillarray), Update now. From a shell: `claude plugin marketplace update skillarray`, then
+`claude plugin update pair-review@skillarray`, `claude plugin update cross-review@skillarray` and
+`claude plugin update skillarray@skillarray`. While two builds carry
 the same version number, the updater may not see a change; then uninstall and install again.
 
 If it catches something for you, a star on this repository helps others find it.
+
+### What each plugin gives
+
+| Plugin | Gives you | Needs another plugin? | Claude Code | Codex |
+|---|---|---|---|---|
+| `skillarray` | `/blueprint`, `/preflight`, `/snaptrail`, `/logtop` | No. The engine scripts they use are bundled in the plugin and checked against a manifest before use. | `/plugin install skillarray@skillarray` | `codex plugin add skillarray@skillarray` |
+| `cross-review` | `/cross-review`: a Claude reviewer and an OpenAI reviewer (needs the Codex CLI) | No | `/plugin install cross-review@skillarray` | `codex plugin add cross-review@skillarray` |
+| `pair-review` | `/pair-review`: two models from one vendor | No | `/plugin install pair-review@skillarray` | `codex plugin add pair-review@skillarray` |
+
+- `skillarray` works from its own install. `/preflight` also needs reviewer seats set up and qualified (`/cross-review setup`
+  or `/pair-review setup`) before it can run the two-reviewer review; the other three skills need no reviewer.
+- Plugin install versus copying skill folders: a plugin install brings the whole plugin folder, including the bundled engine
+  and the locator script that the skillarray skills call. Copying a skill folder by hand (the Codex section below) works for
+  `cross-review` and `pair-review`, which are self-contained skills. Do not copy a skillarray skill folder alone: it would
+  lack the plugin's `scripts/` and `engine/`. Use the plugin, or point `SKILLARRAY_ENGINE_DIR` at an engine folder.
+- The bundled engine is generated from the shared review files in this repository (`node scripts/build-packages.mjs`;
+  `--check` fails when it is out of date).
 
 ## How a review works
 
@@ -197,11 +215,14 @@ codex plugin add pair-review@skillarray
 codex plugin add skillarray@skillarray
 ```
 
-`skillarray` holds `/preflight` and `/snaptrail`; it needs `cross-review` or `pair-review` installed beside it.
+`skillarray` holds `/blueprint`, `/preflight`, `/snaptrail` and `/logtop` and works alone: its engine scripts are bundled
+inside the plugin. Install `cross-review` and `pair-review` only when you want `/cross-review` and `/pair-review` themselves.
+See [what each plugin gives](#what-each-plugin-gives).
 
-`codex plugin list` then shows both as installed and enabled. Codex has no auto-update setting for this marketplace. To
-update, run `codex plugin marketplace upgrade skillarray` (both plugins load from that marketplace copy), then start a
-new Codex session. Or copy the skill folders yourself:
+`codex plugin list` then shows each installed plugin as installed and enabled. Codex has no auto-update setting for this
+marketplace. To update, run `codex plugin marketplace upgrade skillarray` (every plugin loads from that marketplace copy),
+then start a new Codex session. Or copy the review skill folders yourself (only `cross-review` and `pair-review` can be
+copied this way; use the plugin for `skillarray`):
 
 Codex reads skills from `.agents/skills` in the repository, or from `~/.agents/skills` for every project. Copy each complete
 skill folder, including its `scripts` and `references` directories. See
@@ -312,7 +333,8 @@ each skill's `references/hosts/codex.md`.
 
 ```text
 SkillArray/
-|-- plugins/skillarray/skills/                  the /preflight and /snaptrail entry skills
+|-- plugins/skillarray/skills/                  the /blueprint, /preflight, /snaptrail and /logtop skills
+|-- plugins/skillarray/engine/                  generated copy of the shared engine (node scripts/build-packages.mjs)
 |-- plugins/cross-review/skills/cross-review/   the cross-review skill
 |-- plugins/pair-review/skills/pair-review/    the pair-review skill
 |-- bench/                                 benchmark tooling (not installed)
