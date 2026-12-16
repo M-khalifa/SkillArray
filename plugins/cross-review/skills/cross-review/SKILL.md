@@ -5,7 +5,7 @@ description: >-
   cross-examines their findings. Supports Claude/Fable and OpenAI Codex,
   with first-run model setup, saved preferences, and changing models anytime.
   Use for cross-vendor review, Claude plus Codex review, or /cross-review.
-argument-hint: "[setup | config | reset | lite | code | architecture | document] -- <what to review>"
+argument-hint: "[setup | config | reset | lite | preflight | code | architecture | document] -- <what to review>"
 disable-model-invocation: true
 license: MIT
 compatibility: >-
@@ -197,6 +197,11 @@ high-risk changes. `lite` is not `--preset quick`, which only lowers effort.
 
 A first word `code`, `architecture` or `document` sets the packet's Profile line (Code, Architecture, Document); join two
 with `+` (`architecture+code`). Without it, pick the profile from the target as before (review-profiles.md).
+
+`/cross-review preflight <word> -- <plan>` reviews a plan before anyone runs it, with two vendors (`/preflight` picks the
+skill; `/pair-review preflight` forces one vendor). Words: `implementation`, `change`, `migration`, `recovery`, `recheck`.
+Run `scripts/preflight.mjs` first (secret screen, plan record, writer record, route check, packet header; no model call),
+then follow [references/preflight.md](references/preflight.md). `lite` is refused for Preflight.
 
 Use the delimiter when task text could look like a model selector. Existing
 positional calls remain supported when unambiguous. IDs containing colons must

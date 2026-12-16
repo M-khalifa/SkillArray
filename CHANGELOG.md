@@ -12,7 +12,8 @@
 - Optional `phase1 --start --forecast` prints a token forecast from earlier runs of the same repository and models; new `--max-tokens` (turns the forecast on, as does `--runs-root`) refuses to start above it.
 - Phase 2 writes `phase2/flip-log.json` (each CONCEDE and whether it cites new evidence); the manifest copies `exchange.flips` and the report notes a concession without new evidence.
 - `review-run report --sarif <file>` writes the audited findings as SARIF 2.1.0 for CI.
-- The setup check is now `ready.mjs` (messages say `ready:`); `preflight.mjs` still works for one release.
+- The setup check is now `ready.mjs` (messages say `ready:`); `preflight.mjs` is now the Preflight front door, so old `preflight.mjs` calls print where the check moved.
+- New `/preflight <word> -- <plan>` (also `/cross-review preflight`, `/pair-review preflight`): plan review with a secret screen, plan record, four-model check and `recheck`; see `references/preflight.md`.
 - change-plan template: recovery strategy per step, data written after cutover, RPO and RTO, partial failure, retry safety, timeouts, rollback failure, latest safe abort time, observation period.
 - `--exec` warning in SKILL.md and SECURITY.md: it runs the target's own code with no OS sandbox.
 - A profile counts as Code only when a profile name is "code" (names split on `+`, `,`, `/`, `&`, "and"); "Infrastructure-as-code" no longer switches on the code-only steps.

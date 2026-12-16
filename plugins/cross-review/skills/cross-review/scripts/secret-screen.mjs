@@ -1,0 +1,91 @@
+// Preflight secret screen: scans every file of an inputs folder for credential patterns before any paid call.
+// It reports rule, file and line, never the matched text, and never redacts or edits a file.
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+
+export class SecretScreenError extends Error {}
+
+const MAX_FILE_BYTES = 16 * 1024 * 1024;
+const NAME = '(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth(?:orization)?|credential)s?';
+const PLACEHOLDER = /^(?:<[^>]*>|\$\{[^}]*\}|\$\([^)]*\)|\{\{[^}]*\}\}|%[^%]*%|\*{3,}|x{3,}|\.{3,}|\[?redacted\]?|changeme|none|null|true|false|example|your[-_ ]?\w*|\$\w+|\d+|<.*)$/i;
+
+// Each rule: id, regex over one line, and an optional check on the match that can clear it (a placeholder value).
+const RULES = [
+  { id: 'private-key', re: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/ },
+  { id: 'aws-access-key-id', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  { id: 'github-token', re: /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/ },
+  { id: 'slack-token', re: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/ },
+  { id: 'api-key-token', re: /\b(?:sk|rk|pk)-[A-Za-z0-9_-]{24,}\b/ },
+  { id: 'jwt', re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/ },
+  { id: 'url-with-credentials', re: /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@'"]+:([^\s/@'"]+)@[^\s/'"]+/i, value: 1 },
+  { id: 'connection-string-secret', re: /\b(?:password|pwd)\s*=\s*([^;\s'"]+)\s*;/i, value: 1 },
+  { id: 'bearer-token', re: /\bBearer\s+([A-Za-z0-9._~+/=-]{20,})/, value: 1 },
+  { id: 'secret-assignment', re: new RegExp(`\\b[A-Za-z0-9_.-]*${NAME}[A-Za-z0-9_.-]*["']?\\s*(?::|=|=>)\\s*["']?([^\\s"',;]{6,})`, 'i'), value: 1 },
+];
+
+const isPlaceholder = (value) => PLACEHOLDER.test(String(value).trim());
+
+// Hits in one text: { rule, line }. The matched text is never part of a hit.
+export function screenText(text) {
+  const hits = [];
+  String(text).split(/\r?\n/).forEach((line, i) => {
+    for (const rule of RULES) {
+      const m = rule.re.exec(line);
+      if (!m) continue;
+      if (rule.value !== undefined && isPlaceholder(m[rule.value])) continue;
+      hits.push({ rule: rule.id, line: i + 1 });
+      break;
+    }
+  });
+  return hits;
+}
+
+// A sentence naming the first hit (rule and line, never the matched text) in a text that is about to be sent; null when it is clean.
+export function screenProblem(text, label) {
+  const hits = screenText(text);
+  return hits.length === 0 ? null : `the secret screen stopped ${label}: ${hits[0].rule} at line ${hits[0].line}${hits.length > 1 ? ` (and ${hits.length - 1} more)` : ''}; replace the credential with a placeholder, then start again`;
+}
+
+async function* walk(dir) {
+  for (const entry of (await fs.readdir(dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) yield* walk(full);
+    else yield { full, entry };
+  }
+}
+
+// Scans every file under dir. Returns { files, hits: [{ file, line, rule }], skipped: [{ file, why }] }; a file too large to scan is a skip the caller must treat as a stop.
+export async function screenFolder(dir) {
+  const root = path.resolve(dir);
+  const stat = await fs.stat(root).catch(() => null);
+  if (stat === null || !stat.isDirectory()) throw new SecretScreenError(`${root} is not a folder`);
+  const out = { files: 0, hits: [], skipped: [] };
+  for await (const { full, entry } of walk(root)) {
+    const rel = path.relative(root, full).split(path.sep).join('/');
+    if (!entry.isFile()) {
+      out.skipped.push({ file: rel, why: 'not a regular file (a link or other entry is not scanned and not staged)' });
+      continue;
+    }
+    const size = (await fs.stat(full)).size;
+    if (size > MAX_FILE_BYTES) {
+      out.skipped.push({ file: rel, why: `larger than ${MAX_FILE_BYTES} bytes: not scanned` });
+      continue;
+    }
+    out.files += 1;
+    const text = (await fs.readFile(full)).toString('latin1');
+    for (const h of screenText(text)) out.hits.push({ file: rel, ...h });
+  }
+  return out;
+}
+
+// One line per hit, "file:line rule", then the instruction; empty when the folder is clean.
+export function formatScreen(result) {
+  const lines = [
+    ...result.hits.map((h) => `${h.file}:${h.line} ${h.rule}`),
+    ...result.skipped.map((s) => `${s.file} ${s.why}`),
+  ];
+  if (lines.length === 0) return '';
+  return `${lines.join('\n')}\nreplace each file with a sanitized copy (no automatic redaction), then start again`;
+}
+
+export const screenClean = (result) => result.hits.length === 0 && result.skipped.length === 0;

@@ -469,6 +469,23 @@ function diffSinceCommit(rev, target) {
   return r.stdout;
 }
 
+// A Preflight run keeps its result in preflight/result.json (the verified record), else the auditor's preflight/audit-result.json.
+export function preflightResultFile(run) {
+  return ['result.json', 'audit-result.json'].map((n) => path.join(run, 'preflight', n)).find((f) => existsSync(f)) ?? null;
+}
+
+// The earlier Preflight findings in the shape the drafter reads: { findings: [{ id, severity, title, summary, final_state }] }.
+export function preflightFindingsDoc(doc) {
+  const findings = doc?.findings ?? doc?.audit?.findings;
+  if (!Array.isArray(findings)) throw new PacketError('the previous Preflight result has no "findings" list');
+  return {
+    findings: findings.map((f) => ({
+      id: String(f?.id ?? 'F?'), severity: f?.severity ?? 'unknown', title: f?.title ?? f?.summary ?? '', summary: f?.summary ?? f?.title ?? '',
+      final_state: f?.effect ?? f?.final_state ?? 'unknown',
+    })),
+  };
+}
+
 async function packet(argv) {
   const args = parseArgs(argv);
   const run = path.resolve(args.fromRun);
@@ -489,7 +506,10 @@ async function packet(argv) {
     }
   };
   const oldPacket = await read(path.join(run, 'task-packet.md'), 'the previous task packet');
-  const findingsDoc = await readJson(path.join(run, 'phase3', 'findings.json'), 'the previous findings');
+  const codeFindings = path.join(run, 'phase3', 'findings.json');
+  const findingsDoc = !existsSync(codeFindings) && preflightResultFile(run) !== null
+    ? preflightFindingsDoc(await readJson(preflightResultFile(run), 'the previous Preflight result'))
+    : await readJson(codeFindings, 'the previous findings');
   // The first --since-dirs pair is the target; each later pair is another repository, its paths under its folder name.
   const rawDiff = args.sinceDiff ? await read(path.resolve(args.sinceDiff), '--since-diff')
     : args.sinceCommit ? diffSinceCommit(args.sinceCommit, args.target ?? await oldTargetOf(run))

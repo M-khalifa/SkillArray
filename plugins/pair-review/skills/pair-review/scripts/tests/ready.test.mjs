@@ -1458,21 +1458,14 @@ test('computeSnapshotHash and fingerprintFiles: an untracked, not ignored cache 
   assert.deepEqual(Object.keys((await fingerprintFiles(dir)).files), ['new.py']);
 });
 
-test('preflight.mjs forwards to ready.mjs: same stdout and exit code, one stderr line, old imports still resolve', async () => {
+test('preflight.mjs is the Preflight front door: setup-check options are refused with a pointer to ready.mjs and run no check', () => {
   const scripts = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
   const via = (name, args) => spawnSync(process.execPath, [path.join(scripts, name), ...args], { encoding: 'utf8' });
-  for (const args of [['--help'], ['--bogus-flag']]) {
-    const direct = via('ready.mjs', args);
+  for (const args of [['--cd', '.'], ['--bogus-flag'], ['--host', 'claude-code', '--cd', '.', '--run-dir', 'x']]) {
     const old = via('preflight.mjs', args);
-    assert.equal(old.status, direct.status);
-    assert.equal(old.stdout, direct.stdout);
-    assert.equal(old.stderr, direct.stderr, 'no notice when stderr is not a terminal (PowerShell 5.1 reads any stderr line as an error)');
+    assert.equal(old.status, 1, args.join(' '));
+    assert.equal(old.stdout, '', 'no setup-check output');
+    assert.match(old.stderr, /the setup check is ready\.mjs/);
   }
-  const oldModule = await import('../preflight.mjs');
-  const newModule = await import('../ready.mjs');
-  assert.deepEqual(Object.keys(oldModule).filter((k) => k !== 'hostPreflight').sort(), Object.keys(newModule).sort());
-  assert.equal(oldModule.packetProfile, newModule.packetProfile);
-  const names124 = ["POWERSHELL_CONSTRAINED_WARNING","RelayError","SEAT_TOOLS","actorWithDefaults","assertNodeVersion","changeSizeWarning","checkStale","claudeProjectsWritable","codexPowerShellConstrained","codexSandboxFailure","codexSandboxProbe","codexToolProbe","compactTier2","compareVersions","computeFingerprint","computeSnapshotHash","copyDriftWarning","copyTarget","driftedFiles","findReviewArtifacts","fingerprintFiles","freshnessWarnings","hostPreflight","hostToolPath","isCodeProfile","isGitRepo","jobLeftovers","leanFlagGaps","missingDispatchers","outsideReadWarning","packetPorts","packetProfile","packetReach","parseArgs","peerLabelLines","pluginCopyDrift","pluginUpdateCheck","readRegularFile","readReviewRules","repoFreshness","resolveHost","reviewRulesEarlyWarnings","run","runCapture","runFolderInRepo","runTier1","runTier2","runWithTimeout","sandboxArgs","snapshotMatches","stopLeftovers","stopOnSignal","summaryLine","toolProbeWarnings"];
-  for (const name of names124) assert.ok(name in oldModule, `1.2.4 export ${name} still resolves from preflight.mjs`);
-  assert.equal(oldModule.hostPreflight, newModule.hostReady);
+  assert.equal(via('ready.mjs', ['--help']).status, 0);
 });

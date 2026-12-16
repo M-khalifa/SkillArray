@@ -40,7 +40,7 @@ Usage:
        [--effort <level>] [--session <id>] [--out-dir <seat output directory>]
        [--source-dir <read directory>] [--worktree <path>] [--no-isolate] [--web]
        [--timeout <seconds>] [--env-mode filtered|inherit] [--env-passthrough NAME,NAME]
-       [--use-api-key] [--final-message-out <path>] [--replace-completed] [--run-dir <review run directory>] [--detach]
+       [--evidence-only] [--use-api-key] [--final-message-out <path>] [--replace-completed] [--run-dir <review run directory>] [--detach]
   node claude-dispatch.mjs --wait <result.json> [--max-wait <seconds>]
   node claude-dispatch.mjs --wait-retry <result.json> [--max-wait <seconds>]
 
@@ -57,6 +57,7 @@ with git -C <target> worktree remove --force <worktree>, then remove the marker.
 dispatch is refused before any worktree is built (use it for the auditor and every verifier).
 Submodules require --no-isolate. Non-git targets run in the target directory.
 File-tool writes are scoped to the output directory; shell writes are prompt-only.
+--evidence-only (a Preflight seat) removes the Bash tool and the web tools; Read, Grep, Glob, Edit and Write stay.
 UNC paths are refused: use a mapped drive. No UNC permission syntax is assumed.
 --timeout defaults to 3600 seconds; 0 is unlimited. Timeout and signals kill the tree.
 A claude still running 30 s after a successful result (REVIEW_ANSWER_GRACE_MS overrides) is
@@ -111,7 +112,7 @@ function parseArgs(argv) {
     brief: null, cd: null, model: null, effort: null, session: null,
     outDir: null, sourceDirs: [], worktree: null, isolate: true,
     timeout: DEFAULT_TIMEOUT_S, envMode: 'filtered', envPassthrough: [],
-    useApiKey: false, web: false, detach: false, replaceCompleted: false, finalMessageOut: null, runDir: null,
+    useApiKey: false, web: false, evidenceOnly: false, detach: false, replaceCompleted: false, finalMessageOut: null, runDir: null,
   };
   const isolationFlags = new Set();
   for (let i = 0; i < argv.length; i++) {
@@ -145,6 +146,7 @@ function parseArgs(argv) {
       case '--env-passthrough': args.envPassthrough = takeValue().split(',').map(s => s.trim()).filter(Boolean); args.envGiven = true; break;
       case '--use-api-key': args.useApiKey = true; args.envGiven = true; break;
       case '--web': args.web = true; break;
+      case '--evidence-only': args.evidenceOnly = true; break;
       case '--detach': args.detach = true; break;
       case '--replace-completed': args.replaceCompleted = true; break;
       case '--final-message-out': args.finalMessageOut = takeValue(); break;
@@ -182,19 +184,21 @@ function buildChildEnv({ envMode, envPassthrough = [], useApiKey = false, platfo
   return env;
 }
 
-function buildClaudeArgs({ model, effort, session, outDir, sourceDirs = [], web = false }) {
+// evidenceOnly (a Preflight seat): no Bash and no web tools, whatever --web says.
+function buildClaudeArgs({ model, effort, session, outDir, sourceDirs = [], web = false, evidenceOnly = false }) {
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', model];
   if (effort) args.push('--effort', effort);
   if (session) args.push('--resume', session);
+  if (evidenceOnly) web = false;
   args.push('--permission-mode', 'dontAsk', '--restricted', '--setting-sources', 'project', '--settings', SEAT_SETTINGS, '--strict-mcp-config', '--disable-slash-commands',
-    '--tools', 'Read,Grep,Glob,Edit,Write,Bash' + (web ? ',WebFetch,WebSearch' : ''));
+    '--tools', evidenceOnly ? 'Read,Grep,Glob,Edit,Write' : 'Read,Grep,Glob,Edit,Write,Bash' + (web ? ',WebFetch,WebSearch' : ''));
   // The brief names the typed path, which an allow rule must match as written and as resolved
   // (macOS /tmp is /private/tmp), so both spellings are granted.
   // A mapped network drive resolves to a UNC path, which no permission rule can name; its drive-letter spelling is kept.
   const outSpellings = pathSpellingsOf(outDir).filter((dir) => !/^(?:\\\\|\/\/)/.test(dir));
   for (const dir of outSpellings) args.push('--add-dir', dir);
   for (const dir of sourceDirs) args.push('--add-dir', dir);
-  args.push('--allowedTools', 'Read', 'Grep', 'Glob', 'Bash', ...outSpellings.map((dir) => `Edit(${permissionPath(dir)}/**)`));
+  args.push('--allowedTools', 'Read', 'Grep', 'Glob', ...(evidenceOnly ? [] : ['Bash']), ...outSpellings.map((dir) => `Edit(${permissionPath(dir)}/**)`));
   if (web) args.push('WebFetch', 'WebSearch');
   args.push('--append-system-prompt', SEAT_RULES);
   return args;
@@ -248,7 +252,8 @@ function runningRecord(args, { startedAt, worker = null, sessionId = null, model
     modelRequested: args.model, effortRequested: args.effort, modelResolved, effortResolved: null,
     selectionNote: 'modelResolved comes from system/init; the stream does not verify effective effort.',
     isolated: false, worktreePath: null, isolationNote: null, ...isolation,
-    readOnly: { fileTools: 'enforced', shell: 'prompt-only', cwd: isolation.isolated ? 'worktree' : 'target' },
+    readOnly: { fileTools: 'enforced', shell: args.evidenceOnly ? 'none' : 'prompt-only', cwd: isolation.isolated ? 'worktree' : 'target' },
+    ...(args.evidenceOnly ? { evidenceOnly: true } : {}),
     host: null, transport: 'cli', webAccess: args.web, usageSemantics: 'per-call',
     usage: buildUsageField(null), costUsd: null, permissionDenials: null,
     status: 'running', startedAt, finishedAt: null, durationMs: null, timeoutS: args.timeout,
