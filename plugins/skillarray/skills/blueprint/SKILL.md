@@ -9,10 +9,10 @@ argument-hint: "<plan | revise> -- <design file>"
 disable-model-invocation: true
 license: MIT
 compatibility: >-
-  Requires Node.js 22+ and the cross-review or pair-review skill (same plugin
-  or skills folder) for its scripts.
+  Requires Node.js 22+ and the cross-review or pair-review plugin installed
+  next to this one (its scripts are the engine).
 metadata:
-  version: 1.3.0
+  version: 1.2.4
 ---
 
 # Blueprint
@@ -38,7 +38,7 @@ Plan writer. Approved design in, traceable plan out, structure checks clean, inp
 
 ## Setup
 
-1. Find `scripts/blueprint-trace.mjs`, `scripts/blueprint.mjs` and `scripts/plan-check.mjs` in the `cross-review` skill folder (or the `pair-review` folder: the files are the same). <!-- UPDATE AT MERGE: use the engine locator of the skillarray plugin instead of "next to this one". --> Read `references/blueprint.md` and the template `references/plan-templates/<kind>.md` there.
+1. Find the engine. On Claude Code run `node "${CLAUDE_PLUGIN_ROOT}/scripts/locate-engine.mjs" --need blueprint.mjs`. On Codex run `node ../../scripts/locate-engine.mjs --need blueprint.mjs` from this skill's folder (use the full path to this folder). It prints one JSON line; `skillDir` is the cross-review or pair-review skill folder (the files are the same in both). If it exits 2, show its message to the user and stop: it names the plugin to install. Below, `scripts/` and `references/` mean those folders in `skillDir`. Read `references/blueprint.md` and the template `references/plan-templates/<kind>.md` there.
 2. Ask the user for: the approved design file (and who approved it: you cannot prove approval), the plan kind (`implementation`, `change` or `recovery`), the repository path (implementation plans), the folder for `blueprint-run/` (outside the owner's inputs folder), the owner's inputs folder, and your own model id for `--writer-model` (self-reported). Optional: the design's own review report.
 
 ## /blueprint plan

@@ -2,6 +2,8 @@
 
 ## 1.3.0 - Unreleased
 
+- New `skillarray` plugin with the entry skills `/preflight` (moved from the cross-review plugin), `/snaptrail` and `/blueprint`; they find the installed cross-review or pair-review engine.
+- New `/blueprint plan` and `/blueprint revise`: an approved design becomes a plan whose steps trace to its requirements, checked by `blueprint-trace.mjs` and `plan-check.mjs`, then handed to Preflight; it never approves or accepts a risk. Plan templates gain a Requirements table and a `Serves` column.
 - New `logtop` plugin: ranked error digest from log files with candidate commits, no model call and no log text in the output (`plugins/logtop`).
 - `ready.mjs` warns when a non-Code target names the words the blinding scan flags (a paraphrase of them is not exempt); the report adds one caveat for findings that hold a `[redacted: <what>, line N]` placeholder.
 - `/cross-review lite`: blind passes and the auditor, no exchange (mode `none`, as in pair-review); the full run stays the default.
@@ -23,7 +25,8 @@
 - `snaptrail.mjs history --dir <folder>`: one line per recorded change, newest first (`--oldest-first` gives a timeline).
 - `snaptrail.mjs compare --a <record> --b <record>`: what moved between two records (status, fixed findings, files, tests).
 - `snaptrail.mjs changes --dir <folder>`: which files appear in the most records, with lines added and deleted.
-- `snaptrail.mjs export --dir <folder> --format csv|json|md --out <file>`: one flat table of all records, secrets masked, never overwrites.
+- `snaptrail.mjs export --dir <folder> --format csv|json|md --out <file>`: one flat table of all records, secrets masked, never overwrites (copies when the drive has no hard links).
+- SnapTrail views: `changes` shows unknown line counts as `?`; `compare` warns on missing or repeated finding ids and marks a changed title as a different finding; the folder walk reads 3 levels below `--dir` and warns about deeper ones; one warning at the 5000-record cap; read errors show the error code, not the path.
 - New change-plan template (`references/change-plan-template.md`) for infrastructure change reviews.
 - Preflight recheck: auditor stage 2 is told what `earlier-findings.md` is (context, not evidence), and findings read from an unpublished `audit-result.json` carry a "Not verified" line there.
 

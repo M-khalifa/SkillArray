@@ -2,6 +2,8 @@
 
 ## 1.3.0 - Unreleased
 
+- New `skillarray` plugin with the entry skills `/preflight` (moved from the cross-review plugin), `/snaptrail` and `/blueprint`; they find the installed cross-review or pair-review engine.
+- New `/blueprint plan` and `/blueprint revise`: an approved design becomes a plan whose steps trace to its requirements, checked by `blueprint-trace.mjs` and `plan-check.mjs`, then handed to Preflight; it never approves or accepts a risk. Plan templates gain a Requirements table and a `Serves` column.
 - New `logtop` plugin: ranked error digest from log files with candidate commits, no model call and no log text in the output (`plugins/logtop`).
 - `ready.mjs` warns when a non-Code target names the words the blinding scan flags (a paraphrase of them is not exempt); the report adds one caveat for findings that hold a `[redacted: <what>, line N]` placeholder.
 - `/cross-review lite`: blind passes and the auditor, no exchange (mode `none`, as in pair-review); the full run stays the default.
