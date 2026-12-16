@@ -221,6 +221,7 @@ test('recheck keeps the plan id, bumps the revision on a changed plan, and keeps
   assert.equal(JSON.parse(await fs.readFile(path.join(path.dirname(out), 'previous-run.json'), 'utf8')).previousRun, run);
   await assert.rejects(() => fs.access(path.join(path.dirname(out), 'earlier-findings.md')));
   assert.match(earlier, /Step 3 has no abort check/);
+  assert.match(earlier, /Not verified: /);
   assert.ok(!/Not a previous finding|edge values/.test(earlier));
   assert.equal((await readPlanRecord(planId, { dir: plansDir(w.env) })).planRevision, 2);
   await assert.rejects(() => fs.access(path.join(run, 'earlier-findings.md')));

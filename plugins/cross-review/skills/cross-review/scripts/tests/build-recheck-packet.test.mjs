@@ -489,6 +489,31 @@ test('overnight r1 F7: when every previous finding was settled, the hypotheses s
   assert.match(buildRecheckPacket({ oldPacket, findingsDoc: { findings: [] } }).text, /the previous review had no findings/);
 });
 
+test('an unverified earlier result puts a "Not verified" line in the hypotheses, also when every finding was skipped', () => {
+  const oldPacket = '# Task packet: X\n\n## Scope\ns\n';
+  const findingsDoc = { findings: [{ id: 'F1', title: 'One.' }] };
+  assert.match(buildRecheckPacket({ oldPacket, findingsDoc, unverifiedSource: true }).text, /## Hypotheses to test\nNot verified: /);
+  assert.match(buildRecheckPacket({ oldPacket, findingsDoc, skip: ['F1'], unverifiedSource: true }).text, /## Hypotheses to test\nNot verified: /);
+  assert.doesNotMatch(buildRecheckPacket({ oldPacket, findingsDoc }).text, /Not verified/);
+});
+
+test('CLI: a Preflight run with only audit-result.json is labelled not verified; with result.json it is not', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcp-nv-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const make = async (name, file) => {
+    const run = path.join(root, name);
+    await fs.mkdir(path.join(run, 'preflight'), { recursive: true });
+    await fs.writeFile(path.join(run, 'task-packet.md'), '# Task packet: X\n\n## Scope\ns\n');
+    await fs.writeFile(path.join(run, 'preflight', file), JSON.stringify({ findings: [{ id: 'F1', severity: 'HIGH', effect: 'defect', summary: 'Step 3 has no abort check.' }] }));
+    const out = path.join(root, `${name}-out`, 'task-packet.md');
+    const r = await runCli(['--from-run', run, '--out', out]);
+    assert.equal(r.status, 0, r.stderr);
+    return fs.readFile(out, 'utf8');
+  };
+  assert.match(await make('a', 'audit-result.json'), /Not verified: /);
+  assert.doesNotMatch(await make('b', 'result.json'), /Not verified/);
+});
+
 test('review round: the line under the title counts up across rechecks (2 when the old packet has none), --round sets it, and the old line is not kept', () => {
   const findingsDoc = { findings: [{ id: 'F1', title: 'One.' }] };
   const first = buildRecheckPacket({ oldPacket: '# Task packet: X\n\n## Scope\ns\n', findingsDoc });

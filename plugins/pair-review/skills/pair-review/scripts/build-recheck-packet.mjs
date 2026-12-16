@@ -215,7 +215,7 @@ export function readyEvidence(result, file) {
   return lines.join('\n');
 }
 
-export function buildRecheckPacket({ oldPacket, findingsDoc, diffText = '', drift = [], previousRun = 'the previous run', title = null, skip = [], dropTags = [], outcomes = new Map(), round = null, evidenceText = null }) {
+export function buildRecheckPacket({ oldPacket, findingsDoc, diffText = '', drift = [], previousRun = 'the previous run', title = null, skip = [], dropTags = [], outcomes = new Map(), round = null, evidenceText = null, unverifiedSource = false }) {
   if (!findingsDoc || !Array.isArray(findingsDoc.findings)) throw new PacketError('findings.json has no "findings" array');
   // The hypotheses of a re-review packet are the previous findings (H1..Hn), so an H tag would delete a finding silently.
   const hypothesisTags = dropTags.filter((t) => /^H\d+$/i.test(t));
@@ -254,10 +254,11 @@ export function buildRecheckPacket({ oldPacket, findingsDoc, diffText = '', drif
   // From round 2 one more hypothesis: fixes keep missing the edge values of the fields they read.
   const edge = reviewRound >= 2 && isCodeProfile(packetProfile(oldPacket)) ? [`- [H${previous.length + 1}] Not a previous finding: some field the changed code reads is handled wrongly when it is null, missing, empty, zero or negative, or an invariant the code relies on does not hold across those input points. Try each of these values on every field the change reads; CONFIRMED names the field and value that break it, REFUTED means all of them hold.`] : [];
   const countLine = `The previous review had ${counts.total} finding(s): ${counts.carried} are the hypotheses below, ${counts.decided} were decided and are listed under Known deviations.${edge.length > 0 ? ' The last hypothesis is a check on input edge values, not a previous finding.' : ''}`;
+  const notVerified = unverifiedSource ? ['Not verified: these findings come from an auditor result that was never published as a verified result.json; treat them as unconfirmed claims.'] : [];
   const hypotheses = previous.length > 0
-    ? ['In `## Checks performed`, end each hypothesis line with CONFIRMED (the previous defect is still there), REFUTED (it is gone) or PARTLY CONFIRMED; the report prints that outcome.', countLine, ...previous.map((f, i) => findingHypothesis(f, i + 1, outcomes.get(f.id)?.word === 'pre-existing', files.map((d) => String(d.path ?? d.headerPath ?? '').replace(/\\/g, '/')))), ...edge].join('\n')
+    ? [...notVerified, 'In `## Checks performed`, end each hypothesis line with CONFIRMED (the previous defect is still there), REFUTED (it is gone) or PARTLY CONFIRMED; the report prints that outcome.', countLine, ...previous.map((f, i) => findingHypothesis(f, i + 1, outcomes.get(f.id)?.word === 'pre-existing', files.map((d) => String(d.path ?? d.headerPath ?? '').replace(/\\/g, '/')))), ...edge].join('\n')
     : findingsDoc.findings.length > 0
-      ? `- FILL: all ${findingsDoc.findings.length} previous finding(s) were settled (see Known deviations); list what to re-check, or delete this section.`
+      ? [...notVerified, `- FILL: all ${findingsDoc.findings.length} previous finding(s) were settled (see Known deviations); list what to re-check, or delete this section.`].join('\n')
       : '- FILL: the previous review had no findings; list what to re-check, or delete this section.';
 
   const evidence = evidenceText ?? "FILL: this run's ready check summary (HEAD, snapshotHash, test results and log paths). The previous run's hash and counts no longer apply.";
@@ -507,8 +508,10 @@ async function packet(argv) {
   };
   const oldPacket = await read(path.join(run, 'task-packet.md'), 'the previous task packet');
   const codeFindings = path.join(run, 'phase3', 'findings.json');
-  const findingsDoc = !existsSync(codeFindings) && preflightResultFile(run) !== null
-    ? preflightFindingsDoc(await readJson(preflightResultFile(run), 'the previous Preflight result'))
+  const pfFile = !existsSync(codeFindings) ? preflightResultFile(run) : null;
+  const unverified = pfFile !== null && path.basename(pfFile) === 'audit-result.json';
+  const findingsDoc = pfFile !== null
+    ? preflightFindingsDoc(await readJson(pfFile, 'the previous Preflight result'))
     : await readJson(codeFindings, 'the previous findings');
   // The first --since-dirs pair is the target; each later pair is another repository, its paths under its folder name.
   const rawDiff = args.sinceDiff ? await read(path.resolve(args.sinceDiff), '--since-diff')
@@ -554,7 +557,7 @@ async function packet(argv) {
   const nowTarget = args.target ?? oldTarget;
   const drift = oldPrint && nowTarget && existsSync(nowTarget) ? driftedFiles(oldPrint, await fingerprintFiles(nowTarget)) : [];
   const evidenceText = args.ready ? readyEvidence(await readJson(path.resolve(args.ready), '--ready'), path.resolve(args.ready)) : null;
-  const built = buildRecheckPacket({ oldPacket, findingsDoc, diffText, drift, previousRun: 'the previous review', title: args.title, skip: args.skip, dropTags: args.dropTags, outcomes: notesOutcomes(notesText), round, evidenceText });
+  const built = buildRecheckPacket({ oldPacket, findingsDoc, diffText, drift, previousRun: 'the previous review', title: args.title, skip: args.skip, dropTags: args.dropTags, outcomes: notesOutcomes(notesText), round, evidenceText, unverifiedSource: unverified });
   // Each old path in every spelling the packet may use (run.json and the packet's author can spell it differently).
   const spelled = (from, to) => pathSpellingsOf(from).map((s) => [s, path.resolve(to)]);
   // A target the packet spells through another link or junction than run.json is found by its real path.
