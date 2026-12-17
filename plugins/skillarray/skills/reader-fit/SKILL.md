@@ -2,6 +2,9 @@
 name: reader-fit
 description: Use when drafting, rewriting or cleaning up any text a person will read, such as ticket comments, status updates, PR descriptions, commit messages, emails, chat or text messages, reports, summaries, docstrings and code comments, including comments, docstrings or prose that "sound like AI" ("these docstrings sound like AI, clean them up"), and especially when the request does not say who the reader is ("write the update for ticket 123", "reply to them", "text Sam", "clean this up", "fix these docstrings"). Not for routine coding, debugging or code review unless the user also asks for written text.
 license: MIT
+compatibility: >-
+  No engine needed. The optional comment check in comments.md needs Python 3
+  and bash; without them it is reported as incomplete.
 metadata:
   version: 1.3.0
 ---
@@ -21,7 +24,7 @@ The default reader below is a fallback. If the user's own CLAUDE.md or project i
 | Destination | Reader | Shape |
 |---|---|---|
 | Ticket comment (Jira, GitHub issue, ADO or similar), status update, report | The team that runs and supports the product, not the authors of the code. Knows the product and its environment, not the source code. | For a routine update, state only the supplied facts. Describe a problem only if the notes report one. Then lead with its impact if known. A retest alone proves neither a change nor a fix. Put any requested action last, on its own line. |
-| PR description | Reviewers, including people who know the product but not the code | Few bullets, one fact each, about 20 words at most: what was wrong, what it does now. Say what the user sees, not how the fix works inside. A table or column name is fine; a function name is not. No test-count bullet and no ticket number. |
+| PR description | Reviewers, including people who know the product but not the code | Few bullets, one fact each, about 20 words at most: what was wrong, what it does now. Say what the user sees, not how the fix works inside. A table or column name is fine; a function name is not. Follow the repo's or user's conventions for ticket links and test evidence; otherwise leave them out. |
 | Commit message, code review, technical chat with a developer | Developer who knows the code | Question first if there is one. Keep relevant exact technical names and known test evidence. |
 | Customer or partner email | Business reader who may not be a native English speaker | Answer in the first sentence. Short sentences, no idioms, acronyms spelled out. Never include credentials, ports or internal names, even if requested. End with a next step only if confirmed. Never promise access, delivery or a date on anyone's behalf. |
 | Text or chat message to a colleague | Colleague reading on a phone | 1 to 3 short sentences. The news first, then any action. No greeting line, headings, bullets or sign-off. |
