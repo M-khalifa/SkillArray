@@ -89,6 +89,9 @@ export async function checkAuthorization(desc) {
 export async function ensureAuthorization(desc) {
   if (await readAuthorization(desc.runDir) === null) {
     if (desc.dispatchProtocol === 2) {
+      if (!(await readAttempts(desc.runDir)).some((e) => e.event === 'begin')) {
+        throw new GateError(`the request record (${path.join(desc.runDir, AUTH_FILE)}) of this run does not exist yet: phase1 --start writes it, and nothing was started, so nothing was dispatched`, `run: review-run phase1 --run-dir ${cmd(desc.runDir)} --start (it writes the request record), then rerun this command`);
+      }
       throw new GateError(`the request record (${path.join(desc.runDir, AUTH_FILE)}) of this run is missing or was deleted, and a run made by this release always has one, so nothing was dispatched`, 'start a new run: review-config seats, then the ready check');
     }
     const { auth } = await writeAuthorization(desc);
@@ -102,35 +105,55 @@ export async function ensureAuthorization(desc) {
 let ownStart = null;
 
 // Only one waiter at a time removes a dead holder's lock, and it re-reads the lock first, so it never deletes a lock another waiter just took.
-async function takeOver(lock, staleRaw) {
+// A guard is removed only by its owner, or, when older than 5 s, by a waiter that moves it aside and finds it unchanged.
+export async function takeOver(lock, staleRaw, { onGuard = null } = {}) {
   const guard = `${lock}.takeover`;
+  const token = `${process.pid}:${randomUUID()}\n`;
   try {
-    await fs.writeFile(guard, `${process.pid}\n`, { flag: 'wx' });
+    await fs.writeFile(guard, token, { flag: 'wx' });
   } catch (err) {
     if (!['EEXIST', 'EPERM', 'EBUSY'].includes(err.code)) throw err;
+    const seen = await fs.readFile(guard, 'utf8').catch(() => null);
     const age = Date.now() - ((await fs.stat(guard).catch(() => null))?.mtimeMs ?? Date.now());
-    if (age > 5000) await fs.rm(guard, { force: true });
-    return;
+    if (seen !== null && age > 5000) {
+      const aside = `${guard}.stale-${randomUUID()}`;
+      if (await fs.rename(guard, aside).then(() => true, () => false)) {
+        if (await fs.readFile(aside, 'utf8').catch(() => null) !== seen) await fs.rename(aside, guard).catch(() => {});
+        else await fs.rm(aside, { force: true });
+      }
+    }
+    return err;
   }
   try {
+    if (onGuard) await onGuard();
     if ((await fs.readFile(lock, 'utf8').catch(() => null)) === staleRaw) await fs.rm(lock, { force: true });
   } finally {
-    await fs.rm(guard, { force: true });
+    if ((await fs.readFile(guard, 'utf8').catch(() => null)) === token) await fs.rm(guard, { force: true });
   }
+  return null;
 }
-export async function withRunLock(runDir, fn, { waitMs = 20000 } = {}) {
+export async function withRunLock(runDir, fn, { waitMs = 20000, onGuard = null } = {}) {
   const lock = path.join(runDir, RUN_LOCK_FILE);
   const owner = randomUUID();
   const deadline = Date.now() + waitMs;
   ownStart ??= { startedAt: new Date(processStartMs(process.pid) ?? Date.now() - process.uptime() * 1000).toISOString(), startToken: processStartToken(process.pid) };
   const mine = `${JSON.stringify({ owner, pid: process.pid, ...ownStart, at: new Date().toISOString() })}\n`;
+  let lastError = null;
+  let deniedSince = null;
   for (;;) {
     try {
       await fs.writeFile(lock, mine, { flag: 'wx' });
       break;
     } catch (err) {
-      // Windows reports EPERM or EBUSY while a removed lock is still open in another process.
       if (!['EEXIST', 'EPERM', 'EBUSY'].includes(err.code)) throw err;
+      lastError = err;
+      // Windows reports EPERM or EBUSY while a removed lock is still open in another process; with no lock file left to wait for it is a real error.
+      if (err.code !== 'EEXIST' && !(await fs.stat(lock).then(() => true, () => false))) {
+        deniedSince ??= Date.now();
+        if (Date.now() - deniedSince > 2000) throw err;
+      } else {
+        deniedSince = null;
+      }
     }
     const raw = await fs.readFile(lock, 'utf8').catch(() => null);
     let held = null;
@@ -142,10 +165,10 @@ export async function withRunLock(runDir, fn, { waitMs = 20000 } = {}) {
     const age = Date.now() - ((await fs.stat(lock).catch(() => null))?.mtimeMs ?? Date.now());
     const holderGone = Number.isInteger(held?.pid) ? !workerIsLive(held.pid, held.startedAt, { recordedToken: held.startToken }) && age > 1000 : age > 3000;
     if (raw !== null && holderGone) {
-      await takeOver(lock, raw);
-      continue;
+      const guardError = await takeOver(lock, raw, { onGuard });
+      if (guardError && !['EEXIST'].includes(guardError.code)) lastError = guardError;
     }
-    if (Date.now() > deadline) throw new GateError(`the run lock ${lock} is held${held?.pid ? ` by pid ${held.pid}` : ''} and did not free in ${Math.round(waitMs / 1000)} s, so nothing was dispatched`, `check that no review-run is stuck, then delete ${lock} and rerun`);
+    if (Date.now() > deadline) throw new GateError(`the run lock ${lock} is held${held?.pid ? ` by pid ${held.pid}` : ''}${lastError && lastError.code !== 'EEXIST' ? ` (last error ${lastError.code})` : ''} and did not free in ${Math.round(waitMs / 1000)} s, so nothing was dispatched`, `check that no review-run is stuck, then delete ${lock} and rerun`);
     await new Promise((resolve) => setTimeout(resolve, 15));
   }
   try {

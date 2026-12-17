@@ -533,6 +533,22 @@ test('each attempt keeps its own result.run-<startedAt>.json; a late write of an
   assert.equal(JSON.parse(await fs.readFile(file, 'utf8')).durationMs, 5);
 });
 
+test('the worker record supersedes its detaching launcher record: the launcher result.run file does not stay "running" beside the real result', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'launcher sidecar '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'result.json');
+  const log = path.join(dir, 'dispatch-worker.log');
+  await atomicWriteJson(file, { status: 'running', startedAt: '2026-12-17T13:34:00.506Z', workerPid: null, workerLog: log });
+  await atomicWriteJson(file, { status: 'running', startedAt: '2026-12-17T13:34:03.588Z', workerPid: 5, workerLog: log });
+  await atomicWriteJson(file, { status: 'completed', startedAt: '2026-12-17T13:34:03.588Z', workerPid: 5, workerLog: log });
+  assert.deepEqual((await fs.readdir(dir)).filter((n) => /^result\.run-/.test(n)), ['result.run-20261217T133403588Z.json']);
+  assert.equal(JSON.parse(await fs.readFile(path.join(dir, 'result.run-20261217T133403588Z.json'), 'utf8')).status, 'completed');
+  // A "running" record of another attempt (no shared worker log) is never removed.
+  await atomicWriteJson(file, { status: 'running', startedAt: '2026-12-17T14:00:00.000Z', workerPid: null, workerLog: path.join(dir, 'other.log') });
+  await atomicWriteJson(file, { status: 'running', startedAt: '2026-12-17T14:00:03.000Z', workerPid: 6, workerLog: log });
+  assert.ok((await fs.readdir(dir)).includes('result.run-20261217T140000000Z.json'));
+});
+
 test('macOS reads ps by its path, so the process checks do not depend on PATH; elsewhere ps is looked up on PATH', () => {
   assert.equal(psBinary('darwin'), '/bin/ps');
   assert.equal(psBinary('linux'), 'ps');

@@ -51,6 +51,7 @@ const FOLDER_SKILL = REVIEW_SKILL_NAMES.includes(path.basename(path.dirname(SCRI
 let skillName = FOLDER_SKILL;
 let engineDir = SCRIPTS;
 let redispatchConsent = false;
+let activeRunsDir = path.join(os.tmpdir(), 'skillarray-active-runs');
 let activeReport = null;
 let stepsOverride = null;
 const MAX_LINES = 10;
@@ -415,6 +416,16 @@ export async function endedBadlyNow(file, record) {
   return endedBadly(fresh) ? fresh : null;
 }
 
+// What the limited call left behind, so the user can weigh the duplicate charge: files it wrote and the tokens it recorded.
+function limitFacts(record) {
+  const u = record?.usage ?? {};
+  const n = (v) => (Number.isFinite(v) ? v : 0);
+  const total = n(u.input_tokens) + n(u.cached_input_tokens) + n(u.cache_write_input_tokens) + n(u.output_tokens);
+  const files = Array.isArray(record?.touchedFiles) ? record.touchedFiles.length : null;
+  const wrote = files === null ? 'it left no list of written files' : files === 0 ? 'it wrote no file' : `it wrote ${files} file(s)`;
+  return `${wrote}; it recorded ${total > 0 ? `${total} tokens (${n(u.output_tokens)} output)` : 'no token count'}`;
+}
+
 // A usage limit ends a call cleanly; running the next --wait at once only burns a new session against the same limit.
 // With no reset time this script can read, only the user knows when the limit is over: --limit-passed says so.
 function rateLimitGate(label, role, record, args, next, alt = '') {
@@ -425,12 +436,12 @@ function rateLimitGate(label, role, record, args, next, alt = '') {
   const started = rateLimitedStarted(record);
   if (deadline && Date.now() < deadline.getTime() && !passed) {
     throw new StillRunning(started
-      ? `${label} hit a usage limit until ${record.retryAfter} (this machine's clock); its limited call had started, so after that time it needs --redispatch (a new session may be charged again: possible duplicate charge); rerun this command with --redispatch after that time (or now with ${flag} --redispatch, if the user says the limit is over)`
+      ? `${label} hit a usage limit until ${record.retryAfter} (this machine's clock); its limited call had started (${limitFacts(record)}), so after that time it needs --redispatch (a new session may be charged again: possible duplicate charge); rerun this command with --redispatch after that time (or now with ${flag} --redispatch, if the user says the limit is over)`
       : `${label} hit a usage limit until ${record.retryAfter} (this machine's clock); rerun this command after that time, it dispatches a new session then (or now with ${flag}, if the user says the limit is over)`);
   }
   if (!deadline && !passed) {
     const printed = record.retryAfter ? ` (the CLI said it resets ${JSON.stringify(record.retryAfter)})` : '';
-    throw Object.assign(new StepError(label, `${label} hit a usage limit with no reset time this script can read${printed}, so it is not dispatched again`),
+    throw Object.assign(new StepError(label, `${label} hit a usage limit with no reset time this script can read${printed}, so it is not dispatched again${started ? `; its limited call had started (${limitFacts(record)}), so --redispatch is required: a new session may be charged again` : ''}`),
       { next: `once the limit is over, rerun ${next} ${flag}${started ? ' --redispatch' : ''}${alt}; or report the review incomplete (rule 4: review-run manifest, then report)` });
   }
 }
@@ -940,9 +951,15 @@ function assertSessionShape(session, file) {
   if (typeof session !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(session)) throw new StepError('resume', `${file} holds a session id that is not an id (${JSON.stringify(String(session).slice(0, 80))}); it is not resumed`);
 }
 
+// A Claude seat's snapshot worktree goes beside the run folder, not into the OS temp folder; a path too long for Windows keeps the dispatcher's short temp default.
+async function runWorktree(desc, role) {
+  const wanted = path.join(`${desc.runDir}-worktrees`, role);
+  return wanted.length <= 100 && await isGitRepo(desc.targetDir).catch(() => false) ? wanted : null;
+}
+
 async function previousSession(desc, role, phase, resume = phase !== 'phase1', previousResult = null) {
   const actor = desc[`seat${role}`];
-  if (!resume) return { session: null, previous: null, worktree: (await readResultAt(resultFile(desc, 'phase1', role)))?.worktreePath ?? actor.worktreePath };
+  if (!resume) return { session: null, previous: null, worktree: (await readResultAt(resultFile(desc, 'phase1', role)))?.worktreePath ?? actor.worktreePath ?? (actor.runtime === 'claude' ? await runWorktree(desc, role) : null) };
   const current = resultFile(desc, 'phase1', role);
   for (const file of previousResult ? [previousResult, current] : [current]) {
     const record = (await readResultAt(file)) ?? {};
@@ -1025,8 +1042,7 @@ async function neverSpawned(dir, beganAt, err) {
 
 // After a redispatch, a result.json that began before the newest attempt is an older attempt's late write: it is kept as
 // result.late-<n>.json (listed, never credited or merged) and the step stops; the newest attempt writes its own record.
-async function absorbLate(desc, phase, role) {
-  const file = resultFile(desc, phase, role);
+async function absorbLate(desc, phase, role, { file = resultFile(desc, phase, role), sidecarsOnly = false } = {}) {
   let events;
   try {
     events = await readAttempts(desc.runDir);
@@ -1039,25 +1055,37 @@ async function absorbLate(desc, phase, role) {
   if (!newest || newest.generation < 2) return;
   // An older attempt that finishes after the newest began keeps its record in result.run-<startedAt>.json; result.json stays the newest's.
   const dir = path.dirname(file);
-  const logged = new Set(events.filter((e) => e.event === 'late' && typeof e.source === 'string').map((e) => e.source));
+  const lateKey = (name) => `${phase}|${role}|${name}`;
+  const logged = new Map(events.filter((e) => e.event === 'late' && e.phase === phase && e.role === role && typeof e.source === 'string').map((e) => [lateKey(e.source), path.join(dir, e.file)]));
   for (const name of (await fs.readdir(dir).catch(() => [])).filter((n) => /^result\.run-.+\.json$/.test(n)).sort()) {
-    if (logged.has(name)) continue;
+    if (logged.has(lateKey(name))) continue;
     const own = await readRecordAt(path.join(dir, name)).catch(() => null);
     const ownStarted = Date.parse(own?.startedAt ?? '');
     const written = (await fs.stat(path.join(dir, name)).catch(() => null))?.mtimeMs;
     if (!own || own.status === 'running' || Number.isNaN(ownStarted) || ownStarted >= Date.parse(newest.at) - 1000 || !(written >= Date.parse(newest.at))) continue;
     const older = [...mine].reverse().find((e) => Date.parse(e.at) - 1000 <= ownStarted) ?? mine[0];
-    await recordLate(desc, { phase, role, dir, record: own, key: older.key, source: name });
+    logged.set(lateKey(name), await recordLate(desc, { phase, role, dir, record: own, key: older.key, source: name }));
   }
+  if (sidecarsOnly) return;
   const record = await readRecordAt(file);
   const started = Date.parse(record?.startedAt ?? '');
   if (!record || Number.isNaN(started) || started >= Date.parse(newest.at) - 1000) return;
   const older = [...mine].reverse().find((e) => Date.parse(e.at) - 1000 <= started) ?? mine[0];
-  const kept = await recordLate(desc, { phase, role, dir: path.dirname(file), record, key: older.key });
+  // The same attempt may already be kept from its result.run sidecar: it is not kept or logged a second time.
+  const ownName = `result.run-${record.startedAt.replace(/[^0-9A-Za-z]/g, '')}.json`;
+  const kept = logged.get(lateKey(ownName)) ?? await recordLate(desc, { phase, role, dir: path.dirname(file), record, key: older.key, source: ownName });
   const now = new Date().toISOString();
   await writeJsonFile(file, { status: 'error', error: `the record of attempt ${newest.key} was replaced by a late result of an earlier attempt (kept as ${path.basename(kept)})`, startedAt: newest.at, finishedAt: now, touchedFiles: [], dispatch: { state: 'receipt', at: now } });
   throw Object.assign(new StepError(`seat ${role}`, `a late result of an earlier attempt of seat ${role} replaced the record of its newest attempt (${newest.key}); it is kept as ${path.basename(kept)} and is not merged or credited again`),
     { next: `rerun review-run ${phase} --run-dir ${cmdPath(desc.runDir)} --wait once the newest attempt has written its own result.json, or add --redispatch to start it again (possible duplicate charge)` });
+}
+
+// One scan of every CLI actor's folder for late results, so a result that landed after the last wait is still kept and listed.
+async function sweepLate(desc, { phases = ['phase1', 'phase2'], auditor = true, sidecarsOnly = true } = {}) {
+  for (const phase of phases) {
+    for (const role of SEATS) if (isCli(desc[`seat${role}`])) await absorbLate(desc, phase, role, { sidecarsOnly });
+  }
+  if (auditor && desc.auditor && isCli(desc.auditor)) await absorbLate(desc, 'audit', 'auditor', { file: path.join(auditDispatchDir(desc), 'result.json'), sidecarsOnly });
 }
 
 async function waitCli(desc, role, phase, maxWait) {
@@ -1323,10 +1351,35 @@ async function forecastGate(desc, args, report) {
   }
 }
 
+// Other review runs on this machine with a paid CLI worker still alive: each run leaves a marker in a shared folder, and a run
+// counts only while one of its result.json files says "running" with a live worker. A warning, never a refusal.
+async function warnParallelPaidRuns(desc, report) {
+  const mine = path.resolve(desc.runDir);
+  const busy = [];
+  for (const name of await fs.readdir(activeRunsDir).catch(() => [])) {
+    const marker = path.join(activeRunsDir, name);
+    const other = (await readResultAt(marker))?.runDir;
+    if (typeof other !== 'string' || path.resolve(other) === mine) continue;
+    if (!(await exists(other))) {
+      await fs.rm(marker, { force: true });
+      continue;
+    }
+    const files = [...['phase1', 'phase2'].flatMap((p) => SEATS.map((r) => ({ who: `seat ${r}`, file: path.join(other, p, r, 'result.json') }))), { who: 'auditor', file: path.join(`${other}-audit-dispatch`, 'result.json') }];
+    for (const { who, file } of files) {
+      const rec = await readResultAt(file);
+      if (rec?.status === 'running' && Number.isInteger(rec.workerPid) && workerIsLive(rec.workerPid, rec.workerStartedAt, { recordedToken: rec.workerStartToken })) busy.push(`${who} of ${other}`);
+    }
+  }
+  if (busy.length > 0) report.lines.push(`warning: another review run on this machine is dispatching paid seats (${busy.slice(0, 3).join(', ')}${busy.length > 3 ? ', ...' : ''}); parallel paid reviews draw on the same usage window and can use up a 5-hour limit; wait for it unless the seats use different accounts`);
+  await fs.mkdir(activeRunsDir, { recursive: true });
+  await fs.writeFile(path.join(activeRunsDir, `${createHash('sha256').update(comparablePath(mine)).digest('hex').slice(0, 16)}.json`), `${JSON.stringify({ runDir: mine, at: new Date().toISOString() })}\n`, 'utf8');
+}
+
 async function phase1Start(desc, args, report) {
   await assertGrantsIsolated(desc);
   await assertFingerprint(desc);
   await forecastGate(desc, args, report);
+  await warnParallelPaidRuns(desc, report).catch((err) => report.lines.push(`warning: the check for other running reviews failed (${err.code ?? err.message})`));
   const task = path.join(desc.runDir, 'task-packet.md');
   await requireFile('phase1 briefs', task, 'the task packet');
   try {
@@ -1619,6 +1672,7 @@ async function laterStepDone(desc, phase, report) {
 async function phase1Wait(desc, args, report) {
   if (await laterStepDone(desc, 'phase1', report)) return;
   await waitSeats(desc, 'phase1', SEATS, args.maxWait, report, (role) => canonicalPath(desc, 'phase1', role), args.nativeDone, args.nativeAgents, args);
+  await sweepLate(desc, { phases: ['phase1'], auditor: false, sidecarsOnly: false });
   await assertDescriptorUnchanged(desc);
   await assertFingerprint(desc, { report, step: 'phase1' });
   for (const role of SEATS) {
@@ -1878,6 +1932,7 @@ async function phase2Wait(desc, args, report) {
     else report.lines.push(`seat ${role}: no delta brief, nothing to wait for`);
   }
   await waitSeats(desc, 'phase2', roles, args.maxWait, report, (role) => canonicalPath(desc, 'phase2', role), args.nativeDone, args.nativeAgents, args);
+  await sweepLate(desc, { phases: ['phase2'], auditor: false, sidecarsOnly: false });
   await assertFingerprint(desc, { report, step: 'phase2' });
   const finished = await runScript('exchange finish', 'exchange.mjs', ['finish', '--run-dir', desc.runDir, '--target-dir', desc.targetDir, ...sourceFlags(desc), ...checklistFlags(desc), ...(args.incompleteSeat ? ['--incomplete-seats', args.incompleteSeat] : [])]);
   let summary = '';
@@ -2253,6 +2308,7 @@ async function auditFinish(desc, args, report) {
   }
   if (cliAuditor) {
     await dispatchAuditor(desc, args, report, briefPath, await exists(audited));
+    await sweepLate(desc, { phases: [], sidecarsOnly: true });
     if (!(await exists(audited))) {
       const result = path.join(path.dirname(briefPath), 'result.json');
       throw new StepError('auditor output', `the CLI auditor completed but did not write ${audited}; either save the finalMessage from ${result} as that file with a script, or remove ${result} so the next run dispatches the auditor again`);
@@ -3645,6 +3701,7 @@ async function run(argv, io = {}) {
   }
   skillName = io.skill ?? args.skill ?? FOLDER_SKILL;
   redispatchConsent = args.redispatch === true;
+  activeRunsDir = io.activeRunsDir ?? path.join(os.tmpdir(), 'skillarray-active-runs');
   if (args.help) {
     out.write(USAGE);
     return 0;
@@ -3664,6 +3721,14 @@ async function run(argv, io = {}) {
         errOut.write(`review-run: ${args.command}: the switch of seat ${p.role} to ${p.to?.model} did not finish; finish it before the ${args.command}\n`);
         out.write(`next: rerun: ${switchCommand({ runDir }, p)}\n`);
         return 1;
+      }
+    }
+    // A result that landed after the last wait is kept and listed before the manifest reads attempts.jsonl.
+    if (args.command === 'manifest' && at >= 0 && args.forward[at + 1] && await exists(path.join(path.resolve(args.forward[at + 1]), 'run.json'))) {
+      try {
+        await sweepLate(await readRunDescriptor(path.resolve(args.forward[at + 1])));
+      } catch (err) {
+        errOut.write(`review-run: manifest: late results were not scanned (${err.message})\n`);
       }
     }
     // A Preflight run has no phase3/findings.json: its manifest and report come from the verified preflight/result.json.
