@@ -83,7 +83,7 @@ test('full run writes all five files from the run, git diff and evidence', async
   const commit = await read(s.out, 'commit-message.txt');
   assert.match(commit, /^fix\(Parser\): The reader crashes with a TypeError when name is null \| not absent\.\n\n- F1: /);
   assert.match(commit, /- Changed src\/app\.js \(\+2\/-0\)\n- Changed src\/new\.js \(\+1\/-0\)\n/);
-  assert.match(commit, /\nTested with FILL: simulator \| real env: `node --test`: exit 0, 14 passed, 0 failed\.\n$/);
+  assert.match(commit, /\nTested with FILL: simulator \| real env \(you write: [^)]+\): `node --test`: exit 0, 14 passed, 0 failed\.\n$/);
   assert.doesNotMatch(commit, /FILL: (type|component|short summary)/);
   const pr = await read(s.out, 'pr.md');
   for (const h of ['## Root cause', '## Fix summary', '## Testing evidence', '## Files changed', '## Review', '## Work item']) assert.ok(pr.includes(h), h);
@@ -129,8 +129,10 @@ test('missing inputs give FILL: lines and warnings on stderr, exit 0', async (t)
   assert.equal(r.status, 0, r.stderr);
   for (const w of ['no --evidence', 'no --ticket', 'no --type', 'no --component', 'no finding is marked fixed|no outcome is recorded|report-notes']) assert.match(r.stderr, new RegExp(w), w);
   const commit = await read(out, 'commit-message.txt');
-  assert.match(commit, /^FILL: type\(FILL: component\): FILL: short summary\n/);
-  assert.match(commit, /Tested with FILL: simulator \| real env: FILL: test command/);
+  assert.match(commit, /^FILL: type\(FILL: component\): FILL: short summary \(you write: one line on what the change does\)\n/);
+  assert.match(commit, /Tested with FILL: simulator \| real env \(you write: which one the tests ran against\): FILL: test command/);
+  assert.match(commit, /- FILL: what changed[^\n]*\(you write: one line per change\)/);
+  assert.match(await read(out, 'ado-comment.md'), /Commit: FILL: commit link \(you write: [^)]+\)\n- PR: FILL: PR link \(you write: [^)]+\)/);
   assert.match(await read(out, 'pr.md'), /## Work item\n\n- FILL: work item id/);
   assert.match(await read(out, 'before-after.md'), /FILL: rows/);
   const rec = JSON.parse(await read(out, 'snaptrail.json'));
@@ -148,6 +150,50 @@ test('refuses to overwrite and writes nothing new', async (t) => {
   assert.equal(await read(s.out, 'pr.md'), 'mine');
   assert.deepEqual(await fs.readdir(s.out), ['pr.md']);
   assert.equal(cli(s.args.map((a) => (a === s.out ? path.join(s.root, 'out2') : a))).status, 0);
+});
+
+test('byte-identical copies under one name are listed as one file with their copies; different content stays separate', async (t) => {
+  const s = await fullSetup(t);
+  for (const d of ['a', 'b', 'c']) await fs.mkdir(path.join(s.repo, 'plugins', d), { recursive: true });
+  await fs.writeFile(path.join(s.repo, 'plugins', 'a', 'tool.mjs'), 'same\n');
+  await fs.writeFile(path.join(s.repo, 'plugins', 'b', 'tool.mjs'), 'same\n');
+  await fs.writeFile(path.join(s.repo, 'plugins', 'c', 'tool.mjs'), 'different\n');
+  const r = cli(s.args, s.root);
+  assert.equal(r.status, 0, r.stderr);
+  const commit = await read(s.out, 'commit-message.txt');
+  assert.match(commit, /- Changed plugins\/a\/tool\.mjs \(new, untracked\) \(\+ 1 identical copy: plugins\/b\/tool\.mjs\)\n/);
+  assert.match(commit, /- Changed plugins\/c\/tool\.mjs \(new, untracked\)\n/);
+  assert.doesNotMatch(commit, /- Changed plugins\/b\/tool\.mjs/);
+  const rec = JSON.parse(await read(s.out, 'snaptrail.json'));
+  assert.deepEqual(rec.fields.files.value.find((x) => x.file === 'plugins/a/tool.mjs').copies, ['plugins/b/tool.mjs']);
+});
+
+test('without --evidence, the ready-check result named in the run task packet supplies the test line', async (t) => {
+  const s = await fullSetup(t);
+  s.evidence = path.join(s.root, 'ready.json');
+  await fs.writeFile(s.evidence, JSON.stringify(evidenceDoc()));
+  await fs.writeFile(path.join(s.run, 'task-packet.md'), `## Evidence\nResult file \`${s.evidence.replaceAll('\\', '/')}\`.\n`);
+  const args = s.args.filter((a, i) => a !== '--evidence' && s.args[i - 1] !== '--evidence');
+  const r = cli(args, s.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /task packet names/);
+  assert.doesNotMatch(r.stderr, /FILL: placeholder\n/);
+  assert.match(await read(s.out, 'commit-message.txt'), /`node --test`: exit 0, 14 passed, 0 failed\.\n$/);
+  const rec = JSON.parse(await read(s.out, 'snaptrail.json'));
+  assert.ok(rec.sources.some((x) => x.includes('ready.json')));
+});
+
+test('evidence named in the task packet is refused when its snapshotHash is not the run\'s', async (t) => {
+  const s = await fullSetup(t);
+  s.evidence = path.join(s.root, 'ready.json');
+  await fs.writeFile(s.evidence, JSON.stringify({ ...evidenceDoc(), snapshotHash: 'aaa' }));
+  await fs.writeFile(path.join(s.run, 'run.json'), JSON.stringify({ fingerprint: { snapshotHash: 'bbb' } }));
+  await fs.writeFile(path.join(s.run, 'task-packet.md'), `Result file \`${s.evidence.replaceAll('\\', '/')}\`\n`);
+  const args = s.args.filter((a, i) => a !== '--evidence' && s.args[i - 1] !== '--evidence');
+  const r = cli(args, s.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /not usable[^\n]*snapshotHash differs/);
+  assert.match(await read(s.out, 'commit-message.txt'), /FILL: test command/);
 });
 
 test('exit 2: missing --run-dir, unreadable run, bad --type, bad evidence JSON', async (t) => {

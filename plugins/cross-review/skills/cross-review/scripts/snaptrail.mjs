@@ -5,7 +5,7 @@
 import { promises as fs, statSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadRun, generatorLine, outcomeOf, evidenceLocations, groupFindings } from './build-report.mjs';
@@ -128,7 +128,7 @@ const code = (text) => {
 const cell = (text) => oneLine(text).replace(/\\(?=\|)/g, '\\\\').replace(/\|/g, '\\|');
 // "<" never reaches markdown raw; the redaction marker is ours.
 const mdOut = (text) => text.replace(/</g, '&lt;').replaceAll('&lt;redacted>', MARK);
-const fill = (what) => `FILL: ${what}`;
+const fill = (what, write = null) => `FILL: ${what}${write ? ` (you write: ${write})` : ''}`;
 
 async function readJsonFile(file, what) {
   let text;
@@ -245,6 +245,33 @@ export function caveatLines(report) {
   return lines.map(oneLine);
 }
 
+// The ready-check result file a review run's task packet names ("Result file `.../ready.json`"), when it exists.
+async function recordedEvidence(runDir) {
+  const packet = await fs.readFile(path.join(runDir, 'task-packet.md'), 'utf8').catch(() => '');
+  for (const m of packet.matchAll(/`([^`\n]*ready\.json)`/g)) {
+    const file = path.resolve(m[1]);
+    if (existsFile(file)) return file;
+  }
+  return null;
+}
+
+// Files that are byte-identical copies under the same name (twin plugins, generated bundles) become one entry with `copies`.
+async function groupIdenticalCopies(files, roots) {
+  const locate = (f) => roots.map((r) => path.resolve(r, f)).find((p) => existsFile(p)) ?? null;
+  const groups = new Map();
+  const out = [];
+  for (const x of files) {
+    const p = x.from === null ? locate(x.file) : null;
+    const buf = p ? await fs.readFile(p).catch(() => null) : null;
+    if (buf === null || buf.length === 0) { out.push(x); continue; }
+    const key = `${path.posix.basename(x.file.replaceAll('\\', '/'))}\0${createHash('sha256').update(buf).digest('hex')}`;
+    const first = groups.get(key);
+    if (first) first.copies.push(x.file);
+    else { const g = { ...x, copies: [] }; groups.set(key, g); out.push(g); }
+  }
+  return out;
+}
+
 export async function buildSnapTrail(args, warn) {
   const runDir = path.resolve(args.runDir);
   try {
@@ -269,8 +296,24 @@ export async function buildSnapTrail(args, warn) {
     warn(`phase3/findings.json not readable (${err.message}); file:line and failure text fall back to the report titles`);
   }
   let evidence = null;
-  if (args.evidence) evidence = await readJsonFile(path.resolve(args.evidence), '--evidence file');
-  else warn('no --evidence file: the test line is a FILL: placeholder');
+  let evidencePath = args.evidence ? path.resolve(args.evidence) : null;
+  if (evidencePath) evidence = await readJsonFile(evidencePath, '--evidence file');
+  else {
+    evidencePath = await recordedEvidence(runDir);
+    if (evidencePath) {
+      try {
+        evidence = await readJsonFile(evidencePath, 'evidence file named in the run');
+        const runHash = (await readJsonFile(path.join(runDir, 'run.json'), 'run.json').catch(() => null))?.fingerprint?.snapshotHash;
+        if (runHash && evidence.snapshotHash && runHash !== evidence.snapshotHash) throw new Error('its snapshotHash differs from the run\'s');
+        warn(`no --evidence file: using the ready-check result the run's task packet names (${homeRel(evidencePath)})`);
+      } catch (err) {
+        warn(`the run's task packet names ${homeRel(evidencePath)} but it is not usable (${err.message})`);
+        evidence = null;
+        evidencePath = null;
+      }
+    }
+    if (!evidence) warn('no --evidence file: the test line is a FILL: placeholder');
+  }
 
   const repoDir = args.repo ? path.resolve(args.repo) : null;
   let targetDir = null;
@@ -330,18 +373,21 @@ export async function buildSnapTrail(args, warn) {
   }
   if (!files && Array.isArray(evidence?.tier1?.changedFiles)) {
     files = evidence.tier1.changedFiles.map((file) => ({ file, from: null, added: null, deleted: null, note: null }));
-    filesSource = path.resolve(args.evidence);
+    filesSource = evidencePath;
     filesVia = 'tier1.changedFiles of the evidence file';
   }
   if (!files) warn('no changed-file list found: the file lines are FILL: placeholders');
+  else if (repoDir && !filesSource) {
+    try { files = await groupIdenticalCopies(files, [git(repoDir, ['rev-parse', '--show-toplevel']), repoDir]); } catch (err) { warn(`could not group identical copies: ${flat(err.stderr || err.message)}`); }
+  }
   const fileText = (x) => {
     const name = x.from ? `${oneLine(x.from)} -> ${oneLine(x.file)}` : oneLine(x.file);
-    return `${name}${x.added === null ? '' : ` (+${x.added}/-${x.deleted})`}${x.note ? ` (${x.note})` : ''}`;
+    return `${name}${x.added === null ? '' : ` (+${x.added}/-${x.deleted})`}${x.note ? ` (${x.note})` : ''}${x.copies?.length ? ` (+ ${x.copies.length} identical cop${x.copies.length === 1 ? 'y' : 'ies'}: ${x.copies.map(oneLine).join(', ')})` : ''}`;
   };
   const diffRange = baseCommit && files && !filesSource ? { range: `${baseCommit}..working tree`, head: 'working tree', headCommit: head } : null;
 
   const tests = evidence ? testLines(evidence) : [];
-  const evidenceSrc = args.evidence ? [path.resolve(args.evidence)] : null;
+  const evidenceSrc = evidence ? [evidencePath] : null;
   if (evidence && tests.length === 0) warn('the evidence file holds no test command result (no --exec was run?)');
   const testSummary = tests.length > 0 ? tests.join('; ') : fill('test command and result (no evidence file or no command in it)');
 
@@ -350,7 +396,7 @@ export async function buildSnapTrail(args, warn) {
   const component = args.component ? oneLine(args.component) : fill('component');
   if (!args.type) warn('no --type: FILL: placeholder in the subject');
   if (!args.component) warn('no --component: FILL: placeholder in the subject');
-  const summary = fixed.length === 1 ? titleOf(fixed[0]) : fixed.length > 1 ? `address ${fixed.length} review findings (${fixed.map((f) => oneLine(f.id)).join(', ')})` : fill('short summary');
+  const summary = fixed.length === 1 ? titleOf(fixed[0]) : fixed.length > 1 ? `address ${fixed.length} review findings (${fixed.map((f) => oneLine(f.id)).join(', ')})` : fill('short summary', 'one line on what the change does');
   const subject = set('subject', `${type}(${component}): ${summary}`, fixed.length > 0 ? [findingsFile, notesFile] : null);
 
   const bullets = [
@@ -358,8 +404,8 @@ export async function buildSnapTrail(args, warn) {
     ...(files ? files.slice(0, MAX_FILE_BULLETS).map((x) => `- Changed ${fileText(x)}`) : [`- ${fill('list of changed files')}`]),
     ...(files && files.length > MAX_FILE_BULLETS ? [`- ... and ${files.length - MAX_FILE_BULLETS} more files`] : []),
   ];
-  if (fixed.length === 0) bullets.unshift(`- ${fill('what changed (no finding is marked fixed)')}`);
-  const commitMessage = set('commit_message', `${subject}\n\n${bullets.join('\n')}\n\nTested with ${fill('simulator | real env')}: ${testSummary}.\n`, [...(fixed.length > 0 ? [findingsFile, notesFile] : []), ...(filesSource ? [filesSource] : []), ...(evidenceSrc ?? [])], filesVia);
+  if (fixed.length === 0) bullets.unshift(`- ${fill('what changed (no finding is marked fixed)', 'one line per change')}`);
+  const commitMessage = set('commit_message', `${subject}\n\n${bullets.join('\n')}\n\nTested with ${fill('simulator | real env', 'which one the tests ran against')}: ${testSummary}.\n`, [...(fixed.length > 0 ? [findingsFile, notesFile] : []), ...(filesSource ? [filesSource] : []), ...(evidenceSrc ?? [])], filesVia);
 
   const attribution = generatorLine(report.generator);
   const c = report.counts;
@@ -378,25 +424,25 @@ export async function buildSnapTrail(args, warn) {
 
   const fileList = files ? files.map((x) => `- ${fileText(x)}`).join('\n') || '- (no changed files)' : `- ${fill('list of changed files')}`;
   const rangeLine = diffRange ? `Diff range: ${diffRange.range} (HEAD ${head})\n\n` : '';
-  const rootCause = fixed.length > 0 ? fixed.map((f) => `- ${oneLine(f.id)}: ${oneLine(rawById.get(f.id)?.summary ?? f.title)}`).join('\n') : `- ${fill('root cause (no finding is marked fixed)')}`;
-  const fixSummary = fixed.length > 0 ? fixed.map((f) => `- ${oneLine(f.id)}: marked fixed by the author${noteOf(f) ? ` (${noteOf(f)})` : ''}.`).join('\n') : `- ${fill('fix summary')}`;
+  const rootCause = fixed.length > 0 ? fixed.map((f) => `- ${oneLine(f.id)}: ${oneLine(rawById.get(f.id)?.summary ?? f.title)}`).join('\n') : `- ${fill('root cause (no finding is marked fixed)', 'why it went wrong')}`;
+  const fixSummary = fixed.length > 0 ? fixed.map((f) => `- ${oneLine(f.id)}: marked fixed by the author${noteOf(f) ? ` (${noteOf(f)})` : ''}.`).join('\n') : `- ${fill('fix summary', 'what the fix does')}`;
   const testingBlock = tests.length > 0 ? tests.map((t) => `- ${t}`).join('\n') : `- ${testSummary}`;
   const prTitle = `${component} - ${summary}`;
   const pr = mdOut(`# ${prTitle}\n\n## Root cause\n\n${rootCause}\n\n## Fix summary\n\n${fixSummary}\n\n## Testing evidence\n\n${testingBlock}\n\n## Files changed\n\n${rangeLine}${fileList}\n\n## Review\n\n${reviewLines.join('\n')}\n${caveatBlock ? `\n## Caveats\n\n${caveatBlock}\n` : ''}\n## Work item\n\n- ${ticket}\n`);
   set('pr_title', prTitle, fixed.length > 0 ? [findingsFile, notesFile] : null);
 
-  const ado = mdOut(`**${summary}**\n\n- Fixed: ${fixed.length > 0 ? fixed.map((f) => `${oneLine(f.id)} ${titleOf(f)}`).join('; ') : fill('what was fixed')}\n- Tested: ${testSummary}\n- Review: ${report.status}, ${report.total} finding(s) (${severityText}); outcomes: ${outcomeText}\n${caveatBlock ? `\n**Caveats**\n\n${caveatBlock}\n\n` : ''}- Commit: ${fill('commit link')}\n- PR: ${fill('PR link')}\n`);
+  const ado = mdOut(`**${summary}**\n\n- Fixed: ${fixed.length > 0 ? fixed.map((f) => `${oneLine(f.id)} ${titleOf(f)}`).join('; ') : fill('what was fixed', 'what you fixed')}\n- Tested: ${testSummary}\n- Review: ${report.status}, ${report.total} finding(s) (${severityText}); outcomes: ${outcomeText}\n${caveatBlock ? `\n**Caveats**\n\n${caveatBlock}\n\n` : ''}- Commit: ${fill('commit link', 'the link after you commit')}\n- PR: ${fill('PR link', 'the link after you open the PR')}\n`);
 
   const rows = fixed.map((f) => {
     const raw = rawById.get(f.id) ?? {};
-    const where = oneLine(locationOf(raw, searchRoots) ?? fill('file:line'));
+    const where = oneLine(locationOf(raw, searchRoots) ?? fill('file:line', 'file and line of the fix'));
     const before = oneLine(raw.summary ?? f.title);
     const after = `fixed${noteOf(f) ? ` (${noteOf(f)})` : ''}; ${tests.length > 0 ? `tests: ${tests.join('; ')}` : `tests: ${fill('test evidence')}`}`;
     return { id: oneLine(f.id), where, before, after };
   });
   const table = rows.length > 0
     ? ['| Finding | File:line | Before | After |', '|---|---|---|---|', ...rows.map((r) => `| ${r.id} | ${cell(r.where)} | ${cell(r.before)} | ${cell(r.after)} |`)].join('\n')
-    : `No finding is marked fixed in the run's outcome records; ${fill('rows')}`;
+    : `No finding is marked fixed in the run's outcome records; ${fill('rows', 'one row per fix: finding, file:line, before, after')}`;
   const beforeAfter = mdOut(`# Before and after\n\n${table}\n`);
   set('before_after', rows, rows.length > 0 ? [findingsFile, notesFile, ...(evidenceSrc ?? [])] : null);
   set('ticket', args.ticket ? oneLine(args.ticket) : null, null);

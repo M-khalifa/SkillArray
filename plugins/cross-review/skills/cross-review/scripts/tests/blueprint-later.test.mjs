@@ -74,6 +74,47 @@ test('discover: a plain folder works through a walk; a missing repo is a usage e
   assert.equal((await call(['discover', '--repo', path.join(root, 'nope'), '--design', design, '--out', path.join(root, 'x.md')])).code, 2);
 });
 
+test('discover: a bare or partial file name in several folders is ambiguous, not missing', async (t) => {
+  const root = await world(t);
+  const repo = path.join(root, 'repo');
+  for (const d of ['a', 'b', 'c/deep']) await fs.mkdir(path.join(repo, d), { recursive: true });
+  await fs.writeFile(path.join(repo, 'a', 'ready.mjs'), 'x\n');
+  await fs.writeFile(path.join(repo, 'b', 'ready.mjs'), 'x\n');
+  await fs.writeFile(path.join(repo, 'c', 'deep', 'only.mjs'), 'x\n');
+  const design = path.join(root, 'd.md');
+  await fs.writeFile(design, 'See `ready.mjs`, `only.mjs`, `deep/only.mjs` and `nothere.mjs`.\n');
+  const out = path.join(root, 'o.md');
+  assert.equal((await call(['discover', '--repo', repo, '--design', design, '--out', out])).code, 0);
+  const md = await fs.readFile(out, 'utf8');
+  assert.match(md, /`ready\.mjs`[^\n]*ambiguous[^\n]*a\/ready\.mjs[^\n]*b\/ready\.mjs/);
+  assert.match(md, /`only\.mjs`[^\n]*found[^\n]*c\/deep\/only\.mjs/);
+  assert.match(md, /`deep\/only\.mjs`[^\n]*found/);
+  const json = JSON.parse(await fs.readFile(out.replace(/\.md$/, '.json'), 'utf8'));
+  assert.deepEqual(json.missing.map((m) => m.name), ['nothere.mjs']);
+  assert.deepEqual(json.ambiguous.map((m) => m.name), ['ready.mjs']);
+  assert.deepEqual(json.ambiguous[0].matches, ['a/ready.mjs', 'b/ready.mjs']);
+});
+
+test('discover: a symbol shows its code hit first, then the doc hits; (new) and placeholders are not missing', async (t) => {
+  const root = await world(t);
+  const repo = path.join(root, 'repo');
+  await fs.mkdir(path.join(repo, 'docs'), { recursive: true });
+  await fs.writeFile(path.join(repo, 'docs', 'a.md'), 'mentions snapHash here\n');
+  await fs.writeFile(path.join(repo, 'z.mjs'), 'const snapHash = 1;\n');
+  const design = path.join(root, 'd.md');
+  await fs.writeFile(design, 'Use `snapHash`. Create `out/new-file.json` (new). Write `<run>/changed.json` at run time.\n');
+  const out = path.join(root, 'o.md');
+  assert.equal((await call(['discover', '--repo', repo, '--design', design, '--out', out])).code, 0);
+  const md = await fs.readFile(out, 'utf8');
+  assert.match(md, /`snapHash`[^\n]*found[^\n]*z\.mjs[^\n]*docs\/a\.md/);
+  assert.match(md, /`out\/new-file\.json`[^\n]*new/);
+  assert.match(md, /`<run>\/changed\.json`[^\n]*placeholder/);
+  const json = JSON.parse(await fs.readFile(out.replace(/\.md$/, '.json'), 'utf8'));
+  assert.deepEqual(json.missing, []);
+  assert.deepEqual(json.new, ['out/new-file.json']);
+  assert.equal(json.found[0].file, 'z.mjs');
+});
+
 test('diagram: Mermaid flowchart of steps and dependencies from the plan', async (t) => {
   const root = await world(t);
   const plan = path.join(root, 'plan.md');
@@ -122,6 +163,31 @@ test('compare: a step whose Serves changed is a changed step', async (t) => {
   await fs.writeFile(b, planText({ serves2: 'R1' }));
   const doc = JSON.parse((await call(['compare', '--plan', a, '--plan', b, '--json'])).out);
   assert.deepEqual(doc.steps.changed.map((x) => x.id), ['2']);
+});
+
+test('compare: a changed step names the changed column with old and new value', async (t) => {
+  const root = await world(t);
+  const a = path.join(root, 'a.md');
+  const b = path.join(root, 'b.md');
+  await fs.writeFile(a, planText());
+  await fs.writeFile(b, planText().replace('do b | why', 'do b better | why'));
+  const r = await call(['compare', '--plan', a, '--plan', b]);
+  assert.match(r.out, /- step 2: Step: "do b" -> "do b better"/);
+  assert.doesNotMatch(r.out, /serves R2 -> R2/);
+  const doc = JSON.parse((await call(['compare', '--plan', a, '--plan', b, '--json'])).out);
+  assert.deepEqual(doc.steps.changed[0].fields, [{ name: 'Step', from: 'do b', to: 'do b better' }]);
+});
+
+test('compare: a design file (no Requirements or Steps table) is refused, not "no differences"', async (t) => {
+  const root = await world(t);
+  const a = path.join(root, 'a.md');
+  const d = path.join(root, 'design.md');
+  await fs.writeFile(a, planText());
+  await fs.writeFile(d, '# Design\n\n1. Do the thing.\n');
+  const r = await call(['compare', '--plan', d, '--plan', d]);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /design\.md[^\n]*no Requirements or Steps table/);
+  assert.equal((await call(['compare', '--plan', a, '--plan', d])).code, 2);
 });
 
 async function freezeWorld(t) {
