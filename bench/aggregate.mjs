@@ -106,7 +106,7 @@ export function verdictFor(meanDiff, { lower, upper }) {
 
 async function readJson(file) {
   try {
-    return JSON.parse((await readFile(file, 'utf8')).replace(/^﻿/, ''));
+    return JSON.parse((await readFile(file, 'utf8')).replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
   } catch (err) {
     throw new AggregateError(`failed to read/parse "${file}": ${err.message}`);
   }

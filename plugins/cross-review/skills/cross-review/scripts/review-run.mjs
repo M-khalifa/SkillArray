@@ -2629,7 +2629,7 @@ async function pfAuditFinishRun(desc, args, report) {
     calls.push(call);
     await pfWrite(callsFile, calls);
     try {
-      doc = JSON.parse((await fs.readFile(stage2File, 'utf8')).replace(/^﻿/, ''));
+      doc = JSON.parse((await fs.readFile(stage2File, 'utf8')).replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
     } catch (err) {
       doc = null;
       problems = [`the stage 2 file is not readable JSON: ${err.message}`];

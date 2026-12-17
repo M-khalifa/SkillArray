@@ -84,7 +84,7 @@ export async function readChecklist(dir, name) {
     if (err.code === 'ENOENT') throw new Error(`No checklist "${name}" in ${dir}`);
     throw err;
   }
-  const items = text.replace(/^﻿/, '').split(/\r?\n/).map((l) => /^\s*[-*]\s+(.+?)\s*$/.exec(l)?.[1]).filter(Boolean);
+  const items = text.replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), '').split(/\r?\n/).map((l) => /^\s*[-*]\s+(.+?)\s*$/.exec(l)?.[1]).filter(Boolean);
   return { name, items };
 }
 

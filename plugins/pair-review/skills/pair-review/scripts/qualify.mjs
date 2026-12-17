@@ -318,7 +318,7 @@ export async function runQualification({ skill, runtime, os, cliVersion, route, 
 export function writeQualification(file, record) {
   let list = [];
   if (fs.existsSync(file)) {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, ''));
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
     if (!Array.isArray(parsed)) throw new Error(`${file} is not a list of records`);
     list = parsed;
   }

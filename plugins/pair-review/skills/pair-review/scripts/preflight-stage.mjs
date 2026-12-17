@@ -65,7 +65,7 @@ async function readPolicy(skillDir) {
   const file = path.join(skillDir, 'references', POLICY_NAME);
   try {
     const text = await fs.readFile(file, 'utf8');
-    const version = JSON.parse(text.replace(/^﻿/, ''))?.policyVersion;
+    const version = JSON.parse(text.replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''))?.policyVersion;
     return { file, policyVersion: typeof version === 'string' || typeof version === 'number' ? String(version) : null };
   } catch {
     return null;

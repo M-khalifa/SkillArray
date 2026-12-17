@@ -194,7 +194,7 @@ async function readEarlierFindings(runDir) {
     const text = await fs.readFile(path.join(runDir, 'preflight', name), 'utf8').catch(() => null);
     if (text === null) continue;
     let doc;
-    try { doc = JSON.parse(text.replace(/^﻿/, '')); } catch (e) { throw new UsageError(`${path.join(runDir, 'preflight', name)} is not valid JSON: ${e.message}`); }
+    try { doc = JSON.parse(text.replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), '')); } catch (e) { throw new UsageError(`${path.join(runDir, 'preflight', name)} is not valid JSON: ${e.message}`); }
     const list = doc?.findings ?? doc?.audit?.findings;
     if (Array.isArray(list)) return { name, list };
   }
@@ -222,7 +222,7 @@ async function checkDispositions(args, io) {
   const file = need(args, '--file');
   const planText = await readText(path.resolve(need(args, '--plan')), '--plan');
   let doc;
-  try { doc = JSON.parse((await readText(file, '--file')).replace(/^﻿/, '')); } catch (e) { throw new UsageError(`${file} is not valid JSON: ${e.message}`); }
+  try { doc = JSON.parse((await readText(file, '--file')).replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), '')); } catch (e) { throw new UsageError(`${file} is not valid JSON: ${e.message}`); }
   const stepIds = new Set(traceBlueprint(planText).steps.map((s) => s.id));
   const problems = [];
   const add = (code, id, message) => problems.push(`ERROR [${code}] ${id}: ${message}`);

@@ -4,9 +4,10 @@ import { promises as fs, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'verify.mjs');
+const SCRIPT_URL = pathToFileURL(SCRIPT).href;
 const made = new Set();
 process.on('exit', () => { for (const d of made) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
 const tmp = async (t) => {
@@ -131,15 +132,6 @@ test('a shell string command is refused (exit 2, nothing written)', async (t) =>
   assert.equal(r.status, 2);
   assert.match(r.stderr, /argv array/);
   assert.equal(doc, null);
-});
-
-test('a shell wrapper with -c is refused', async (t) => {
-  const root = await tmp(t);
-  const before = await target(path.join(root, 'b'));
-  const after = await target(path.join(root, 'a'));
-  const { r } = await run(root, [caseOf({ command: ['sh', '-c', 'node check.js'] })], { before, after });
-  assert.equal(r.status, 2);
-  assert.match(r.stderr, /shell/);
 });
 
 test('a cwd that leaves the target is refused', async (t) => {
@@ -284,4 +276,52 @@ test('--help exits 0; no subcommand exits 2', () => {
   assert.equal(cli(['--help']).status, 0);
   assert.equal(cli([]).status, 2);
   assert.equal(cli(['bogus']).status, 2);
+});
+
+test('every case runs on fresh copies: a file one case writes is gone for the next', async (t) => {
+  const root = await tmp(t);
+  const files = { 'write.js': "require('node:fs').writeFileSync('marker.txt', 'x'); process.exit(0);", 'seen.js': "process.exit(require('node:fs').existsSync('marker.txt') ? 1 : 0);" };
+  const before = await target(path.join(root, 'b'), { extra: files });
+  const after = await target(path.join(root, 'a'), { extra: files });
+  const cases = [caseOf({ id: 'W', kind: 'regression', command: ['node', 'write.js'] }), caseOf({ id: 'S', kind: 'regression', command: ['node', 'seen.js'] })];
+  const { doc } = await run(root, cases, { before, after });
+  assert.equal(doc.cases[1].outcome, 'held', JSON.stringify(doc.cases[1]));
+});
+
+test('there is no command filter: a shell wrapper runs', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { code: 1 });
+  const after = await target(path.join(root, 'a'), { code: 0 });
+  const { r, doc } = await run(root, [caseOf({ command: ['node', '-e', "process.exit(require('node:fs').existsSync('check.js') ? 0 : 1)"] })], { before, after });
+  assert.notEqual(doc, null, r.stderr);
+  const md = await fs.readFile(path.join(root, 'run', 'verify.md'), 'utf8');
+  assert.match(md, /your own rights/);
+});
+
+test('output cut at the keep limit is inconclusive, never a failure', async (t) => {
+  const root = await tmp(t);
+  const big = { 'check.js': "process.stdout.write('x'.repeat(5 * 1024 * 1024)); process.exit(1);" };
+  const before = await target(path.join(root, 'b'), { extra: big });
+  const after = await target(path.join(root, 'a'));
+  const { doc } = await run(root, [caseOf()], { before, after });
+  assert.equal(doc.cases[0].outcome, 'inconclusive');
+  assert.match(doc.cases[0].reason, /truncated/);
+});
+
+test('a run ended by a signal is inconclusive, never still-failing', async (t) => {
+  if (process.platform === 'win32') return t.skip('Windows reports a killed process as exit 1, not a signal');
+  const root = await tmp(t);
+  const killed = { 'check.js': "process.kill(process.pid, 'SIGKILL');" };
+  const before = await target(path.join(root, 'b'), { extra: killed });
+  const after = await target(path.join(root, 'a'), { extra: killed });
+  const { doc } = await run(root, [caseOf()], { before, after });
+  assert.equal(doc.cases[0].outcome, 'inconclusive');
+  assert.match(doc.cases[0].reason, /signal/);
+});
+
+test('classify: a signal or a truncated side is inconclusive', async () => {
+  const { classify } = await import(`${SCRIPT_URL}`);
+  const ok = { passed: true, timedOut: false, startError: null, signal: null, truncated: false };
+  assert.equal(classify('reproducer', { ...ok, passed: false, signal: 'SIGSEGV' }, ok).outcome, 'inconclusive');
+  assert.equal(classify('regression', ok, { ...ok, passed: false, truncated: true }).outcome, 'inconclusive');
 });

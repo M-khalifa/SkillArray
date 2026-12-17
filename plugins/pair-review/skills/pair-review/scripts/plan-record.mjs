@@ -91,7 +91,7 @@ export async function readPlanRecord(planId, { dir = plansDir() } = {}) {
     throw new PlanRecordError(err.code === 'ENOENT' ? `no plan record ${file}; create it at the first Preflight of the plan` : `cannot read ${file}: ${err.code ?? err.message}`);
   }
   let record;
-  try { record = JSON.parse(text.replace(/^﻿/, '')); } catch (err) { throw new PlanRecordError(`${file} is not valid JSON: ${err.message}`); }
+  try { record = JSON.parse(text.replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), '')); } catch (err) { throw new PlanRecordError(`${file} is not valid JSON: ${err.message}`); }
   if (record?.planId !== planId || !Number.isInteger(record.planRevision) || !validDigests(record.digests)) throw new PlanRecordError(`${file} is not a plan record for ${planId}`);
   return record;
 }
