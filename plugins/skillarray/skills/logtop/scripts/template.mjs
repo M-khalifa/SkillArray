@@ -325,6 +325,18 @@ const WIDE_SEP_RE = /[：﹕∶꞉＝﹦]/;
 const WIDE_SEP_G = new RegExp(WIDE_SEP_RE.source, 'g');
 const WIDE_EQ = new Set(['＝', '﹦']);
 
+// A path with a file name before a sentence colon (`C:\a\SKILL.md:`, `/etc/app.conf:`) is a location, not a key whose value is dropped.
+const PATH_CHUNK_RE = /^(?:[A-Za-z]:)?[^\s=]*[\\/][^\s=\\/]*\.[A-Za-z0-9]{1,8}:$/;
+
+// A whole folder or file name inside a path token (`\sessions\`, `/token.json`) is not a key: the path token becomes <*> and the words after it stay.
+function isPathSegment(s, from, to) {
+  const before = s[from - 1];
+  const after = s[to];
+  if (before !== '/' && before !== '\\') return false;
+  if (after !== undefined && after !== '/' && after !== '\\' && after !== '.' && !isWs(s.charCodeAt(to))) return false;
+  return true;
+}
+
 // Returns { text, cut, variable }: cut = a secret-like key ended the template, variable = some token was replaced.
 function templateOf(input) {
   let s = String(input ?? '');
@@ -335,7 +347,7 @@ function templateOf(input) {
   if (HINT_ANY_RE.test(s.toLowerCase())) {
     RUN_RE.lastIndex = 0;
     for (let m; (m = RUN_RE.exec(s)) !== null;) {
-      if (isHint(m[0])) {
+      if (isHint(m[0]) && !isPathSegment(s, m.index, m.index + m[0].length)) {
         cut = m.index;
         hintRun = m[0];
         break;
@@ -427,6 +439,12 @@ function templateOf(input) {
       let v = i + eq + 1;
       while (v < j && (head[v] === '=' || head[v] === '>')) v++;
       i = drop(v);
+      hdr = false;
+      cand = false;
+    } else if (chunk.endsWith(':') && PATH_CHUNK_RE.test(chunk)) {
+      push(PH, sp);
+      variable = true;
+      i = j;
       hdr = false;
       cand = false;
     } else if (chunk.endsWith(':')) {

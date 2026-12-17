@@ -86,7 +86,11 @@ function fromMap(map, line, deps, kind) {
     rawLevel = MONGO_LEVELS[map.get('s')] ?? 'debug';
   }
   if (kind === 'logfmt' && !(typeof rawLevel === 'string' && KNOWN_LEVEL_WORDS.has(rawLevel.trim().toLowerCase()) && map.has('msg'))) return null;
-  const level = levelFromValue(rawLevel);
+  let level = levelFromValue(rawLevel);
+  // A CLI result object has no level key: is_error / an HTTP-style api_error_status of 400 or more marks the error.
+  const status = map.get('api_error_status');
+  const flagged = kind === 'json' && level === null && (map.get('is_error') === true || (typeof status === 'number' && status >= 400));
+  if (flagged) level = 'ERROR';
   const rawTs = firstOf(map, TS_KEYS);
   let ts = rawTs === undefined ? null : tsFromValue(rawTs, deps.parseIso);
   const badTime = Number.isNaN(ts);
@@ -96,9 +100,13 @@ function fromMap(map, line, deps, kind) {
     if (lead) ts = lead.ms;
   }
   const rawMsg = firstOf(map, MSG_KEYS);
-  const msg = asText(rawMsg);
-  if (msg === null && rawLevel === undefined) return null;
-  if (rawLevel === undefined && ts === null) return null;
+  let msg = asText(rawMsg);
+  if (flagged) {
+    const code = map.get('api_error');
+    msg = [typeof code === 'string' ? code : null, msg ?? asText(map.get('result'))].filter(Boolean).join(' ') || null;
+  }
+  if (msg === null && rawLevel === undefined && !flagged) return null;
+  if (rawLevel === undefined && ts === null && !flagged) return null;
   const hostRaw = firstOf(map, HOST_KEYS);
   const stackRaw = firstOf(map, STACK_KEYS) ?? (rawMsg && typeof rawMsg === 'object' ? rawMsg : undefined);
   return {

@@ -83,11 +83,11 @@ test('UTF-16 LE and BE files with a BOM are decoded; UTF-8 BOM still works', asy
   });
 });
 
-test('a directory passed as --log is a clear error', async () => {
+test('an empty directory passed as --log is a clear error', async () => {
   await withTmp(async (dir) => {
-    await assert.rejects(scanLogs([dir]), (e) => e instanceof DigestError && /directory/.test(e.message));
+    await assert.rejects(scanLogs([dir]), (e) => e instanceof DigestError && /hold no files/.test(e.message));
     const r = spawnSync(process.execPath, [DIGEST, '--log', dir, '--out', path.join(dir, 'o.json')]);
     assert.equal(r.status, 1);
-    assert.match(r.stderr.toString(), /directory/);
+    assert.match(r.stderr.toString(), /hold no files/);
   });
 });
