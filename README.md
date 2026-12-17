@@ -15,7 +15,7 @@ missed 28% of them, an OpenAI reviewer alone 43%. One Claude model ran every fin
 
 SkillArray is three Claude Code and Codex plugins. Two of them (`cross-review` and `pair-review`) review your code, design
 documents or other documents with two AI models instead of one; the third (`skillarray`) adds `/blueprint`, `/preflight`,
-`/snaptrail`, `/verify` and `/logtop` around those reviews. Each model reviews on its own. Then each one sees the other's findings, with names removed, and has
+`/snaptrail`, `/verify`, `/logtop` and `/reader-fit` around those reviews. Each model reviews on its own. Then each one sees the other's findings, with names removed, and has
 to accept them or prove them wrong with evidence. A fresh session that never saw who wrote what makes the final call.
 
 <p align="center">
@@ -37,7 +37,7 @@ each with a Claude reviewer and an OpenAI reviewer.
 |---|---|---|---|
 | `cross-review` | `/cross-review` | Two vendors: a Claude reviewer and a Codex reviewer | Adversarial (default), or lite per run (no exchange) |
 | `pair-review` | `/pair-review` (deprecated, still works) | Two models of one vendor: two Claude models, or two OpenAI models through Codex | Collaborate (default), adversarial, or none (no exchange) |
-| `skillarray` | `/blueprint`, `/preflight`, `/snaptrail`, `/verify`, `/logtop` | None of its own; `/preflight` uses the reviewers of `cross-review` or `pair-review` | n/a |
+| `skillarray` | `/blueprint`, `/preflight`, `/snaptrail`, `/verify`, `/logtop`, `/reader-fit` | None of its own; `/preflight` uses the reviewers of `cross-review` or `pair-review` | n/a |
 
 Both review plugins end with the same fresh audit and the same report. For high-stakes work, prefer `cross-review`: two
 models of one vendor can share a blind spot.
@@ -58,7 +58,7 @@ nothing but Claude Code; install it only if you have no Codex CLI.
 
    Add `/plugin install skillarray@skillarray` for `/blueprint` (design to plan), `/preflight` (plan review),
    `/snaptrail` (change paperwork), `/verify` (replay a review's reproducers before and after a fix) and `/logtop`
-   (log error digest). `/blueprint`, `/snaptrail`, `/verify` and `/logtop` work from that one install: it carries its own copy of the
+   (log error digest). `/reader-fit` (write or clean up text for its reader) is in the same install and needs no engine. `/blueprint`, `/snaptrail`, `/verify` and `/logtop` work from that one install: it carries its own copy of the
    engine scripts. `/preflight` prepares and checks the plan packet from that install too, but running the
    two-reviewer review (Phase 1 onward) needs `cross-review` or `pair-review` installed as well. Claude Code may show its skills as `/skillarray:preflight` and so on. See
    [what each plugin gives](#what-each-plugin-gives).
@@ -133,7 +133,7 @@ If it catches something for you, a star on this repository helps others find it.
 
 | Plugin | Gives you | Needs another plugin? | Claude Code | Codex |
 |---|---|---|---|---|
-| `skillarray` | `/blueprint`, `/preflight`, `/snaptrail`, `/verify`, `/logtop` | Only for the `/preflight` review itself (Phase 1 onward needs `cross-review` or `pair-review`). The engine scripts are bundled in the plugin and checked against a manifest before use. | `/plugin install skillarray@skillarray` | `codex plugin add skillarray@skillarray` |
+| `skillarray` | `/blueprint`, `/preflight`, `/snaptrail`, `/verify`, `/logtop`, `/reader-fit` | Only for the `/preflight` review itself (Phase 1 onward needs `cross-review` or `pair-review`). The engine scripts are bundled in the plugin and checked against a manifest before use. | `/plugin install skillarray@skillarray` | `codex plugin add skillarray@skillarray` |
 | `cross-review` | `/cross-review`: a Claude reviewer and an OpenAI reviewer (needs the Codex CLI) | No | `/plugin install cross-review@skillarray` | `codex plugin add cross-review@skillarray` |
 | `pair-review` | `/pair-review`: two models from one vendor | No | `/plugin install pair-review@skillarray` | `codex plugin add pair-review@skillarray` |
 
@@ -233,7 +233,7 @@ codex plugin add pair-review@skillarray
 codex plugin add skillarray@skillarray
 ```
 
-`skillarray` holds `/blueprint`, `/preflight`, `/snaptrail`, `/verify` and `/logtop`. Its engine scripts are bundled inside
+`skillarray` holds `/blueprint`, `/preflight`, `/snaptrail`, `/verify`, `/logtop` and `/reader-fit`. Its engine scripts are bundled inside
 the plugin, so `/blueprint`, `/snaptrail`, `/verify` and `/logtop` need no other plugin. `/preflight` prepares and checks the
 plan packet from that install too, but its two-reviewer review (Phase 1 onward) needs `cross-review` or `pair-review`
 installed as well, with seats set up and qualified (see the first run of `/preflight`, above). Install `cross-review` and
@@ -354,7 +354,7 @@ each skill's `references/hosts/codex.md`.
 
 ```text
 SkillArray/
-|-- plugins/skillarray/skills/                  the /blueprint, /preflight, /snaptrail, /verify and /logtop skills
+|-- plugins/skillarray/skills/                  the /blueprint, /preflight, /snaptrail, /verify, /logtop and /reader-fit skills
 |-- plugins/skillarray/engine/                  generated copy of the shared engine (node scripts/build-packages.mjs)
 |-- plugins/cross-review/skills/cross-review/   the cross-review skill
 |-- plugins/pair-review/skills/pair-review/    the pair-review skill
