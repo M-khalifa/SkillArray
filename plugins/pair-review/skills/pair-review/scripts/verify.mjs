@@ -109,11 +109,37 @@ function git(args, cwd) {
   return { code: r.status, stdout: (r.stdout ?? '').trim(), stderr: (r.stderr ?? '').trim() };
 }
 
+// Copies a tree and keeps links as links. A link that points outside the tree (or is absolute) is refused, so a case can never write through it.
+async function copyTree(src, dest, keep = () => true) {
+  const root = path.resolve(src);
+  const links = [];
+  await fs.cp(root, dest, {
+    recursive: true,
+    filter: async (file) => {
+      if (!keep(file)) return false;
+      if (!(await fs.lstat(file)).isSymbolicLink()) return true;
+      links.push(file);
+      return false;
+    },
+  });
+  for (const file of links) {
+    const target = await fs.readlink(file);
+    const rel = path.relative(root, file);
+    if (path.isAbsolute(target) || !isInsidePath(path.resolve(path.dirname(file), target), root)) {
+      throw new UsageError(`${root} has a link that points outside it (${rel.replace(/\\/g, '/')} -> ${target}); Verify will not copy it, because a case could write through it. Remove the link or run on a copy without it`);
+    }
+    const isDir = await fs.stat(file).then((s) => s.isDirectory()).catch(() => false);
+    await fs.symlink(target, path.join(dest, rel), isDir ? 'dir' : 'file').catch((err) => {
+      throw new UsageError(`cannot recreate the link ${rel.replace(/\\/g, '/')} in the copy (${err.code}); creating links may need extra rights on this system`);
+    });
+  }
+}
+
 // Copies a folder (without .git) or checks a git ref out of a clone of --repo into dest; the source is only read.
 async function materialize(input, dest, repo) {
   const asDir = await fs.stat(input).then((s) => s.isDirectory()).catch(() => false);
   if (asDir) {
-    await fs.cp(path.resolve(input), dest, { recursive: true, filter: (src) => path.basename(src) !== '.git' });
+    await copyTree(path.resolve(input), dest, (src) => path.basename(src) !== '.git');
     return { kind: 'directory', input };
   }
   if (input.startsWith('-')) throw new UsageError(`"${input}" is neither a folder nor a git ref`);
@@ -205,11 +231,13 @@ function passes(res, expect) {
   return !expect.stdoutExcludes.some((s) => res.stdout.includes(s));
 }
 
-export function classify(kind, before, after) {
+export function classify(kind, before, after, expect = null) {
+  const readsOutput = expect === null || expect.stdoutIncludes.length > 0 || expect.stdoutExcludes.length > 0;
+  const crashFixed = kind === 'reproducer' && before.signal && !before.timedOut && before.startError === null && after.passed && !after.signal && !after.timedOut && after.startError === null;
   const trouble = (side, r) => (r.timedOut ? `${side}: timed out`
     : r.startError !== null ? `${side}: could not start (${r.startError})`
-      : r.signal ? `${side}: ended by signal ${r.signal}`
-        : r.truncated ? `${side}: output truncated (over ${KEEP_BYTES} bytes kept)` : null);
+      : r.signal ? (side === 'before' && crashFixed ? null : `${side}: ended by signal ${r.signal}`)
+        : r.truncated && readsOutput ? `${side}: output truncated (over ${KEEP_BYTES} bytes kept)` : null);
   const why = [trouble('before', before), trouble('after', after)].filter(Boolean);
   if (why.length > 0) return { outcome: 'inconclusive', reason: why.join('; ') };
   const b = before.passed;
@@ -248,7 +276,7 @@ function renderMarkdown(doc) {
     '| Case | Source | Kind | Before | After | Outcome | What it means |',
     '|---|---|---|---|---|---|---|',
   ];
-  const side = (r) => (r.timedOut ? 'timed out' : r.startError !== null ? 'did not start' : r.signal ? `signal ${r.signal}` : r.truncated ? 'output truncated' : `${r.passed ? 'passed' : 'failed'} (exit ${r.exit})`);
+  const side = (r) => (r.timedOut ? 'timed out' : r.startError !== null ? 'did not start' : r.signal ? `signal ${r.signal}` : `${r.passed ? 'passed' : 'failed'} (exit ${r.exit})${r.truncated ? ', output cut' : ''}`);
   for (const c of doc.cases) {
     lines.push(`| ${cell(c.id)} | ${cell(c.source)} | ${c.kind} | ${side(c.before)} | ${side(c.after)} | ${c.outcome} | ${cell(c.reason ?? WORDS[c.outcome])} |`);
   }
@@ -260,8 +288,8 @@ const trim = (r, passed) => ({ passed, exit: r.exit, signal: r.signal, timedOut:
 
 async function replay(snapshotDir, workDir, c, timeoutSec) {
   await fs.rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  await fs.cp(snapshotDir, workDir, { recursive: true });
   try {
+    await copyTree(snapshotDir, workDir);
     const root = realPath(workDir);
     const cwd = path.resolve(workDir, c.cwd);
     const stat = await fs.stat(cwd).catch(() => null);
@@ -289,12 +317,13 @@ async function runMain(args, io) {
     sides[name] = { ...info, snapshotHash: inv.snapshotHash, fileCount: Object.keys(inv.files).length };
   }
   const results = [];
-  for (const c of cases) {
+  for (const [i, c] of cases.entries()) {
+    io.out(`verify: case ${c.id} (${i + 1} of ${cases.length})\n`);
     const b = await replay(path.join(out, 'snapshots', 'before'), path.join(out, 'work', 'before'), c, args.timeout);
     const a = await replay(path.join(out, 'snapshots', 'after'), path.join(out, 'work', 'after'), c, args.timeout);
     const before = trim(b, passes(b, c.expect));
     const after = trim(a, passes(a, c.expect));
-    results.push({ id: c.id, source: c.source, kind: c.kind, command: c.command, cwd: c.cwd, expect: c.expect, ...classify(c.kind, before, after), before, after });
+    results.push({ id: c.id, source: c.source, kind: c.kind, command: c.command, cwd: c.cwd, expect: c.expect, ...classify(c.kind, before, after, c.expect), before, after });
   }
   const { verdict, reason } = overall(results);
   const doc = { schema: SCHEMA, toolVersion: generatorInfo().version, createdAt: new Date().toISOString(), specSha256, timeoutSec: args.timeout, before: sides.before, after: sides.after, verdict, ...(reason ? { verdictReason: reason } : {}), cases: results };
