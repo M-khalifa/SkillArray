@@ -225,10 +225,24 @@ export async function renameRetrying(from, to, { rename = fs.rename, tries = 10,
 }
 
 // result.json through a temp file and a rename, so a reader never sees a half-written record.
+// A result.json record that names its startedAt is also kept in its own result.run-<startedAt>.json, and result.json is only
+// replaced by an attempt that did not start before the one it holds, so a late worker never overwrites a newer attempt's record.
 export async function atomicWriteJson(filePath, data, { rename } = {}) {
-  const tmpPath = path.join(path.dirname(filePath), `.result.json.tmp-${process.pid}`);
-  await fs.writeFile(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
-  await renameRetrying(tmpPath, filePath, { rename });
+  const dir = path.dirname(filePath);
+  const tmpPath = path.join(dir, `.result.json.tmp-${process.pid}`);
+  const write = async (target) => {
+    await fs.writeFile(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    await renameRetrying(tmpPath, target, { rename });
+  };
+  const started = path.basename(filePath) === 'result.json' && typeof data?.startedAt === 'string' ? Date.parse(data.startedAt) : NaN;
+  if (Number.isNaN(started)) return write(filePath);
+  const ownName = `result.run-${data.startedAt.replace(/[^0-9A-Za-z]/g, '')}.json`;
+  await write(path.join(dir, ownName));
+  const current = await fs.readFile(filePath, 'utf8').then((t) => JSON.parse(t), () => null);
+  if (Date.parse(current?.startedAt ?? '') > started) return false;
+  await write(filePath);
+  await fs.writeFile(path.join(dir, 'result.current.json'), `${JSON.stringify({ file: ownName, startedAt: data.startedAt })}\n`, 'utf8');
+  return true;
 }
 
 // --final-message-out: the seat's final message as UTF-8 without BOM, via temp file + rename,

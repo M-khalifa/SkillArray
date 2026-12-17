@@ -41,7 +41,7 @@ import { readRunDescriptor, RunDescriptorError, writeRunDescriptor, seatOutputDi
 import { evaluateSupport, hostStatusOf } from './host-support.mjs';
 import { projectsDir } from './native-agent.mjs';
 import { approvedRulesFile, readApprovedRules } from './review-config.mjs';
-import { unresolvedModels } from './model-identity.mjs';
+import { experimentalWarnings } from './model-identity.mjs';
 import { findCopies, duplicateCopyProblem } from './copy-detect.mjs';
 import { currentOwner } from './dispatch-gate.mjs';
 import { compareVersions, comparablePath, realPath, expandPathVars, expandWorkingFolderForms, probeFoldsCase, setFoldsCase, decodeFileUrls, DIFF_PLAIN, entryKey, entryPath, entrySha256, GIT_C_LOCALE, gitNames, GIT_PLAIN, gitRepoFromProbe, isInsidePath, isMainModule, nameBytes } from './path-utils.mjs';
@@ -2222,10 +2222,7 @@ async function hostReady(args) {
     const copies = duplicateCopyProblem(await findCopies({ skill, home: process.env.REVIEW_SKILLS_HOME || homedir() }), { running: path.dirname(SCRIPTS_DIR), useCopy: args.useCopy });
     if (copies !== null) throw new RelayError(`host ${host} refused: ${copies}; nothing was run`);
   }
-  const unresolved = unresolvedModels({ A: seats.seatA, B: seats.seatB, auditor: seats.auditor });
-  if (unresolved.length > 0) {
-    throw new RelayError(`host ${host} refused: ${unresolved.map((u) => `${u.role === 'auditor' ? 'the auditor' : `seat ${u.role}`} model "${u.model}" is no catalog model and no known alias`).join('; ')}; an alias that cannot be resolved cannot be shown distinct from the other seats. Use a model from review-config catalog or its family alias (opus, sonnet, haiku, fable, claude-opus-5-5); nothing was run`);
-  }
+  for (const warning of experimentalWarnings({ A: seats.seatA, B: seats.seatB, auditor: seats.auditor })) process.stderr.write(`ready: WARNING: ${warning}\n`);
   const missing = missingDispatchers(seats, SCRIPTS_DIR);
   if (missing.length > 0) throw new RelayError(`host ${host} refused: ${skill}'s scripts folder lacks ${missing.join(', ')}`);
   // A --cd whose files git neither tracks nor lists (its repository ignores them) has a snapshot hash that never changes, and a
@@ -2303,7 +2300,7 @@ async function hostReady(args) {
   const profile = packetProfile(packetText);
   const skipRules = !isCodeProfile(profile);
   if (skipRules) process.stderr.write(`ready: REVIEW.md not read: the packet's profile is ${profile}; REVIEW.md rules are for code reviews${nl}`);
-  else if (packetText && profile === null) process.stderr.write(`ready: WARNING: the task packet has no Profile line, so REVIEW.md was read as for a code review${nl}`);
+  else if (packetText && profile === null) process.stderr.write(`ready: WARNING: the task packet has no Profile line, so REVIEW.md was read as for a code review and Claude CLI seats will run without Bash; add a "Profile: Code" line to the packet if they need the shell${nl}`);
   if (skipRules) {
     const vendorWarning = await targetVendorWarning(cdAbs);
     if (vendorWarning) process.stderr.write(`ready: WARNING: ${vendorWarning}${nl}`);
@@ -2316,6 +2313,7 @@ async function hostReady(args) {
   const descriptor = {
     skill,
     owner: currentOwner(skill, SCRIPTS_DIR),
+    dispatchProtocol: 2,
     skillDir: path.dirname(SCRIPTS_DIR),
     targetDir: cdAbs,
     host,

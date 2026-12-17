@@ -12,7 +12,7 @@ import {
   RunDescriptorError, readRunDescriptor, rewriteRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
   assertGrantsIsolated, DEFAULT_TIMEOUT_S, allowedRecipients, REAUTHORIZE,
 } from './run-descriptor.mjs';
-import { unresolvedModels } from './model-identity.mjs';
+import { experimentalWarnings, inferProviderByPrefix } from './model-identity.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { actorWithDefaults, runFolderInRepo, computeSnapshotHash, snapshotMatches, driftedFiles, fingerprintFiles, isCodeProfile, isGitRepo, outsideReadWarning, packetProfile, packetReach, readReviewRules } from './ready.mjs';
 import { approvedRulesFile, defaultRuntimeOf, inferProvider, readApprovedRules, validateConfig } from './review-config.mjs';
@@ -40,7 +40,7 @@ import { checkPlan } from './plan-check.mjs';
 import { loadPolicy, obligationsFor } from './preflight-policy.mjs';
 import { anonymize, buildAuditResult, candidatePlan, checkStage1, checkTwoCalls, expectedInventory, leakLines, leakScan, sealText, stage1Brief, stage1Items, stage2Brief, stageSources, validateStage2 } from './auditor-stage.mjs';
 
-import { GateError, adoptRun, beginLaunch, checkAuthorization, checkOwner, currentOwner, endLaunch, readAttempts, readAuthorization, recordLate, writeAuthorization } from './dispatch-gate.mjs';
+import { GateError, adoptRun, beginLaunch, ensureAuthorization, checkOwner, currentOwner, endLaunch, readAttempts, readAuthorization, recordLate, writeAuthorization } from './dispatch-gate.mjs';
 import { writeCoverage } from './coverage-ledger.mjs';
 import { blindAudit, summarizeBlind } from './blind-audit.mjs';
 
@@ -91,7 +91,11 @@ Usage:
 
 phase1 --start builds both Phase 1 briefs, starts every CLI seat detached and prints the brief of
 each native seat. With --forecast it first prints a token forecast from earlier runs of this repository and models under --runs-root
-(default: the folder holding the run folder); --runs-root alone also turns it on; --max-tokens <n> (which turns the forecast on) refuses to start when the forecast is above n or cannot be made. --wait waits for every seat, publishes file-channel seat output, checks that a
+(default: the folder holding the run folder); --runs-root alone also turns it on; --max-tokens <n> (which turns the forecast on) sets a forecast ceiling: it refuses to start when the forecast is above n or cannot be made (it does not limit later calls).
+phase1 --start writes the request record auth.json (this command writes it, a person does not confirm it): the vendors that may see the target and, with --max-calls <n>, a call limit.
+The call limit counts one attempt per CLI launch and one per native prompt file (written when phase1, phase2 or audit prints a native agent's prompt); a failed launch is only freed when it is proven that no CLI ran.
+Only a launch checks the record; a run started before request records existed gets one written, with a note, at its first launch. --adopt is kept for compatibility: a run belongs to its skill, and a changed engine path only prints a warning.
+--wait waits for every seat, publishes file-channel seat output, checks that a
 pair-review's seats are distinct, and runs blind-relabel validate.
 phase2 --start runs exchange prepare and resumes every CLI seat on its Phase 1 session.
 --wait waits, then runs exchange finish. Mode none (pair-review, cross-review lite) skips Phase 2.
@@ -354,9 +358,9 @@ export function failureDetail(text) {
 
 async function runScript(step, name, argv, { allow = [0] } = {}) {
   const r = await callStep(name, argv);
-  if (r.error) throw new StepError(step, `could not start ${name}: ${r.error.message}`);
+  if (r.error) throw Object.assign(new StepError(step, `could not start ${name}: ${r.error.message}`), { notStarted: true });
   if (!allow.includes(r.status)) {
-    const err = new StepError(step, `${name} exited ${r.status}: ${tail(r.stderr || r.stdout)}${failureDetail(r.stderr || r.stdout)}`);
+    const err = Object.assign(new StepError(step, `${name} exited ${r.status}: ${tail(r.stderr || r.stdout)}${failureDetail(r.stderr || r.stdout)}`), { exitStatus: r.status });
     // The whole last line, for a message that must not be cut (the reason sent back to the auditor).
     err.lastLine = outputLines(r.stderr || r.stdout).at(-1) ?? '';
     throw err;
@@ -691,6 +695,14 @@ async function pfScreenBrief(desc, briefPath, label) {
 async function writePrompt(desc, kind, role, brief, output) {
   await pfScreenBrief(desc, brief, `the brief for ${role === 'auditor' ? 'the auditor' : `seat ${role}`} (${kind})`);
   const file = path.join(desc.runDir, kind === 'auditor' ? 'phase3' : kind, `prompt-${role}.txt`);
+  // A native agent is a paid call too: issuing its prompt counts one attempt (same prompt again attaches, --redispatch counts another).
+  try {
+    const begun = await beginLaunch(desc, { phase: kind === 'auditor' ? 'audit' : kind, role, dir: path.dirname(brief), payload: `native:${kind}:${role}`, kind: 'native', redispatch: redispatchConsent, provider: actorOf(desc, role)?.provider ?? null });
+    noteMigrated(begun.migrated);
+  } catch (err) {
+    if (err instanceof GateError) throw Object.assign(new StepError(`native ${role === 'auditor' ? 'auditor' : `seat ${role}`}`, err.message), err.next ? { next: err.next } : {});
+    throw err;
+  }
   await fs.mkdir(path.dirname(file), { recursive: true });
   await fs.writeFile(file, PROMPTS[kind](brief, output) + String.fromCharCode(10), 'utf8');
   return file;
@@ -954,9 +966,10 @@ async function startSeat(desc, role, phase, brief, { resume = phase !== 'phase1'
   let argv;
   if (actor.runtime === 'claude') {
     const evidenceOnly = preflightContext(desc) !== null;
-    // A packet whose Profile has no Code (an Architecture or Document review) needs no shell; one with no Profile line reads as Code.
+    // A packet whose Profile has no Code (an Architecture or Document review) needs no shell; one with no Profile line gets none either.
     const packet = await fs.readFile(path.join(desc.runDir, 'task-packet.md'), 'utf8').catch(() => '');
-    const noShell = !evidenceOnly && !isCodeProfile(packetProfile(packet));
+    const profile = packetProfile(packet);
+    const noShell = !evidenceOnly && (profile === null || !isCodeProfile(profile));
     argv = ['--brief', brief, '--cd', seatCwd(desc, role), '--model', actor.model, ...effortFlags(actor), ...envFlags(actor), '--out-dir', seatOutputDir(desc, phase, role),
       ...sourceFlags(desc), ...repoSourceFlags(desc, actor), ...(session ? ['--session', session] : []), ...(worktree ? ['--worktree', worktree] : []), ...(web && !evidenceOnly ? ['--web'] : []), ...(evidenceOnly ? ['--evidence-only'] : []), ...(noShell ? ['--no-shell'] : []), ...timeoutFlags(desc),
       ...(channelFor(actor, desc.host) === 'final-message' ? ['--final-message-out', raw] : []), '--detach'];
@@ -969,18 +982,26 @@ async function startSeat(desc, role, phase, brief, { resume = phase !== 'phase1'
   await launchOnce(desc, { phase, role, dir: dispatchDir(desc, phase, role), briefFile: brief, step: `start seat ${role}`, dispatcher: dispatcherFor(actor), argv });
 }
 
-// Every dispatcher launch of the run goes through here: authorization checked, the attempt appended before the launch,
+const actorOf = (desc, role) => (role === 'auditor' ? desc.auditor : desc[`seat${role}`]);
+
+// Notes a request record written now for a run that started before request records existed.
+function noteMigrated(migrated, report = activeReport) {
+  if (migrated) report?.lines.push(`note: this run had no request record (auth.json); ${migrated.id} was written now for ${migrated.recipients.join(', ')} (no call limit), because paid work is being admitted`);
+}
+
+// Every dispatcher launch of the run goes through here: vendor and request record checked, the attempt appended before the launch,
 // the same operation (run, phase, role, generation) with the same payload attached to instead of launched twice.
 async function launchOnce(desc, { phase, role, dir, briefFile, step, dispatcher, argv }) {
   const brief = await fs.readFile(briefFile).catch(() => Buffer.alloc(0));
   const payload = createHash('sha256').update(JSON.stringify({ brief: createHash('sha256').update(brief).digest('hex'), argv })).digest('hex');
   let begun;
   try {
-    begun = await beginLaunch(desc, { phase, role, dir, payload, redispatch: redispatchConsent });
+    begun = await beginLaunch(desc, { phase, role, dir, payload, redispatch: redispatchConsent, provider: actorOf(desc, role)?.provider ?? null });
   } catch (err) {
     if (err instanceof GateError) throw Object.assign(new StepError(step, err.message), err.next ? { next: err.next } : {});
     throw err;
   }
+  noteMigrated(begun.migrated);
   if (begun.attached) {
     activeReport?.lines.push(`${role}: attached to the launch recorded at ${begun.since} (${begun.key}); not launched again, rerun with --redispatch to open a new attempt`);
     return;
@@ -988,10 +1009,18 @@ async function launchOnce(desc, { phase, role, dir, briefFile, step, dispatcher,
   try {
     await runScript(step, dispatcher, argv);
   } catch (err) {
-    await endLaunch(desc, begun.key, 'failed');
+    await endLaunch(desc, begun.key, await neverSpawned(dir, begun.at, err) ? 'failed' : 'unproven');
     throw err;
   }
   await endLaunch(desc, begun.key, 'launched');
+}
+
+// A failed dispatcher frees its budget only when it is proven that no child ran: the script refused before work (exit 2, or it could
+// not start), or the record it left since this attempt began says its CLI was never sent or rejected the call.
+async function neverSpawned(dir, beganAt, err) {
+  const record = await readRecordAt(path.join(dir, 'result.json')).catch(() => null);
+  if (record && Date.parse(record.startedAt ?? '') >= Date.parse(beganAt) - 1000) return ['never-sent', 'rejected'].includes(dispatchOutcome(record));
+  return err.notStarted === true || err.exitStatus === 2;
 }
 
 // After a redispatch, a result.json that began before the newest attempt is an older attempt's late write: it is kept as
@@ -1290,9 +1319,9 @@ async function phase1Start(desc, args, report) {
   await requireFile('phase1 briefs', task, 'the task packet');
   try {
     const { created, auth } = await writeAuthorization(desc, { tokenLimit: args.maxTokens ?? null, callLimit: args.maxCalls ?? null });
-    if (created) report.lines.push(`authorization ${auth.id} recorded (${auth.recipients.join(', ')}; call limit ${auth.callLimit ?? 'none'}, token limit ${auth.tokenLimit ?? 'none'}; expires ${auth.expiresAt})`);
+    if (created) report.lines.push(`request record ${auth.id} written (${auth.recipients.join(', ')}; call limit ${auth.callLimit ?? 'none'}, forecast ceiling ${auth.tokenLimit ?? 'none'}); the record is written by this command, not confirmed by a person; the call limit counts one attempt per CLI launch and one per native prompt file`);
   } catch (err) {
-    if (err instanceof GateError) throw Object.assign(new StepError('authorization', err.message), err.next ? { next: err.next } : {});
+    if (err instanceof GateError) throw Object.assign(new StepError('request record', err.message), err.next ? { next: err.next } : {});
     throw err;
   }
   if (desc.flags.repoOnly !== true && /web verification is off/i.test(await fs.readFile(task, 'utf8').catch(() => ''))) {
@@ -1866,7 +1895,7 @@ async function zeroClaimRun(ai) {
 async function recordLedger(desc, report) {
   try {
     const auth = await readAuthorization(desc.runDir);
-    const snapshotOk = !desc.fingerprint?.snapshotHash || await snapshotMatches(desc.targetDir, desc.fingerprint.snapshotHash);
+    const snapshotOk = desc.fingerprint?.snapshotHash ? await snapshotMatches(desc.targetDir, desc.fingerprint.snapshotHash) : null;
     return { auth, ledger: await writeCoverage(desc, { auth, snapshotOk }) };
   } catch (err) {
     report.lines.push(`warning: the coverage ledger was not written (${err.message})`);
@@ -3405,7 +3434,11 @@ async function switchSeat(args, report, io) {
   if (skillName === null) throw refusal('this engine folder is not named cross-review or pair-review, so switch-seat cannot tell which skill the run moves to', 'rerun the same command with --skill cross-review or --skill pair-review');
   const me = currentOwner(skillName, engineDir);
   try {
-    await checkOwner(desc, me);
+    const { warning } = await checkOwner(desc, me);
+    if (warning) {
+      await adoptRun(desc, me);
+      report.lines.push(warning);
+    }
   } catch (err) {
     if (!(err instanceof GateError)) throw err;
     // Moving a run to the other skill is the one command that already names the new owner.
@@ -3471,7 +3504,8 @@ async function switchSeat(args, report, io) {
     throw refusal(`${who}'s dispatch is running and has not recorded a worker pid yet`, 'wait a minute for it to record its pid or end, then rerun this command');
   }
   try {
-    await checkAuthorization(desc);
+    const { migrated } = await ensureAuthorization(desc);
+    noteMigrated(migrated, report);
   } catch (err) {
     if (err instanceof GateError) throw refusal(err.message, err.next ?? 'start a new run');
     throw err;
@@ -3484,12 +3518,12 @@ async function switchSeat(args, report, io) {
   await assertFingerprint(desc, { step: 'switch' });
   let provider;
   try {
-    provider = inferProvider(args.model, args.provider ?? undefined);
+    provider = inferProvider(args.model, args.provider ?? undefined) ?? inferProviderByPrefix(args.model) ?? undefined;
   } catch (err) {
     throw refusal(err.message, 'leave --provider out to take the catalog provider, or pick a model of the provider you named');
   }
-  if (inferProvider(args.model) === undefined && (args.provider === null || args.runtime === null)) {
-    throw refusal(`model ${args.model} is not listed under exactly one provider in the catalog`, 'give both --provider and --runtime (review-config.mjs catalog lists them)');
+  if (provider === undefined) {
+    throw refusal(`model ${args.model} is not in the catalog and its provider cannot be told from its name`, 'give --provider (anthropic or openai; review-config.mjs catalog lists them)');
   }
   const runtime = args.runtime ?? defaultRuntimeOf(provider);
   const actor = actorWithDefaults({
@@ -3502,9 +3536,8 @@ async function switchSeat(args, report, io) {
     throw refusal(`${who} on ${routeText(actor)} would send the target to ${actor.provider}, which this run was not authorized to (recipients: ${recipients.join(', ')}); nothing was changed or dispatched`,
       `${REAUTHORIZE}, naming ${actor.provider}; or pick a model of ${recipients.join(' or ')}`);
   }
-  // An effort-only switch keeps the model that already ran; only a new model name has to resolve.
-  const unresolved = actor.model === old.model ? [] : unresolvedModels({ [role]: actor });
-  if (unresolved.length > 0) throw refusal(`${who} model "${actor.model}" is no catalog model and no known alias, so it cannot be shown distinct from the other seat`, 'pick a model from review-config catalog or its family alias (opus, sonnet, haiku, fable, claude-opus-5-5)');
+  // A model outside the catalog still runs; the report line says it is experimental.
+  const experimental = experimentalWarnings({ [role]: actor }).map((w) => `warning: ${w}`);
   if (sameRoute(actor, old)) throw refusal(`${who} already runs ${old.model}; nothing to switch`, 'pick another --model, or the same model with another --effort');
   const skillDir = io.skillDir ?? path.dirname(SCRIPTS);
   const next = { ...desc, skill: skillName, skillDir, flags: { ...desc.flags, mode }, [key]: actor };
@@ -3551,7 +3584,7 @@ async function switchSeat(args, report, io) {
   }
   const checked = new Map();
   for (const kept of SEATS.filter((r) => r !== role)) checked.set(kept, await assertKeptBrief(desc, kept));
-  const warnings = [];
+  const warnings = [...experimental];
   if (runtime === 'codex' && !(await exists(path.join(desc.runDir, 'seat-tools.json')))) {
     warnings.push(`warning: this run's ready check never probed the Codex CLI (no seat-tools.json), so the Codex sandbox tools and codex doctor checks were skipped; run them with ready.mjs --host ${desc.host} --cd ${cmdPath(desc.targetDir)} --run-dir <a new folder> --seats <seats file>`);
   }
@@ -3716,22 +3749,20 @@ async function run(argv, io = {}) {
     activeReport = report;
     const me = currentOwner(skillName, engineDir);
     try {
-      await checkOwner(desc, me);
+      const { warning } = await checkOwner(desc, me);
+      if (warning) {
+        await adoptRun(desc, me);
+        report.lines.push(warning);
+      } else if (args.adopt === true) {
+        report.lines.push('note: --adopt is no longer needed; a run belongs to its skill, and a changed engine path only prints a warning');
+      }
     } catch (err) {
       if (!(err instanceof GateError)) throw err;
       if (args.adopt !== true) throw Object.assign(new StepError('run owner', err.message), { next: err.next });
       await adoptRun(desc, me);
       report.lines.push(`adopted this run folder for ${me.skill}, engine ${me.engine}`);
     }
-    // Only phase1 --start writes the record; every other step that can dispatch needs it, unexpired and for this request, first.
-    if (!(args.command === 'phase1' && args.half === 'start')) {
-      try {
-        await checkAuthorization(desc);
-      } catch (err) {
-        if (err instanceof GateError) throw Object.assign(new StepError('authorization', err.message), err.next ? { next: err.next } : {});
-        throw err;
-      }
-    }
+    // The request record is checked where paid work is admitted (every launch and every native prompt), never on a read-only step.
     // A step that starts or prepares work, or waits on Phase 1, does not run over an unfinished switch-seat.
     if (args.half === 'start' || args.half === 'prepare' || (args.command === 'phase1' && args.half === 'wait')) await assertNoPendingSwitch(desc, args.command);
     try {
@@ -3788,4 +3819,4 @@ if (isMainModule(import.meta.url)) {
   });
 }
 
-export { parseArgs, run };
+export { parseArgs, run, neverSpawned };
