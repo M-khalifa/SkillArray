@@ -9,6 +9,8 @@ import process from 'node:process';
 import { byteRange, lineIndex, snapshotFiles, unionLength } from './coverage-ledger.mjs';
 import { beginLaunch, endLaunch, readAttempts } from './dispatch-gate.mjs';
 import { readRunDescriptor } from './run-descriptor.mjs';
+import { inferProvider } from './review-config.mjs';
+import { inferProviderByPrefix } from './model-identity.mjs';
 import { isMainModule } from './path-utils.mjs';
 
 export const BLIND_FILE = 'blind-audit.json';
@@ -201,7 +203,9 @@ export async function blindAudit(desc, { auth = null, coverage = null } = {}) {
 
 // Records the launch of the blind auditor in attempts.jsonl (the same gate as every other launch) and rewrites the brief with the launch id and model the
 // answer must carry. The host calls it before it starts the auditor. Returns { key, model }.
-export async function recordBlindLaunch(desc, { model, redispatch = false }) {
+export async function recordBlindLaunch(desc, { model, provider = undefined, redispatch = false }) {
+  const vendor = inferProvider(model, provider) ?? inferProviderByPrefix(model);
+  if (vendor === undefined || vendor === null) throw new Error(`model ${model} is not in the catalog and its provider cannot be told from its name: give --provider (anthropic or openai)`);
   const stored = await readBlindAudit(desc.runDir);
   if (stored === null || stored.samples.length === 0) throw new Error('there is no blind audit sample to launch an auditor for (run review-run audit on a no-findings run first)');
   const p3 = path.join(desc.runDir, 'phase3');
@@ -212,7 +216,7 @@ export async function recordBlindLaunch(desc, { model, redispatch = false }) {
     if (!bytes || sha(bytes) !== s.sha256) throw new Error(`the target changed since the sample was drawn (${s.file}:${s.startLine}-${s.endLine}); the brief was not rewritten and no launch was recorded`);
     texts.set(s.id, bytes.toString('utf8'));
   }
-  const begun = await beginLaunch(desc, { phase: BLIND_PHASE, role: BLIND_ROLE, dir: p3, payload: JSON.stringify({ model, sample: sampleDigest(stored.samples) }), kind: BLIND_PHASE, redispatch });
+  const begun = await beginLaunch(desc, { phase: BLIND_PHASE, role: BLIND_ROLE, dir: p3, payload: JSON.stringify({ model, sample: sampleDigest(stored.samples) }), kind: BLIND_PHASE, redispatch, provider: vendor });
   if (!begun.attached) await endLaunch(desc, begun.key, 'launched');
   await fs.writeFile(path.join(p3, BLIND_BRIEF), briefText(stored, texts, path.join(p3, BLIND_ANSWER), desc.targetDir, { key: begun.key, model }), 'utf8');
   return { key: begun.key, model };
@@ -243,12 +247,12 @@ export function summarizeBlind(doc) {
 async function main(argv) {
   const flag = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
   if (argv[0] !== 'launch' || !flag('--run-dir') || !flag('--model') || !/^[A-Za-z0-9][A-Za-z0-9._:+/-]*$/.test(flag('--model'))) {
-    process.stderr.write('usage: node blind-audit.mjs launch --run-dir <run folder> --model <model id of the blind auditor> [--redispatch]\n');
+    process.stderr.write('usage: node blind-audit.mjs launch --run-dir <run folder> --model <model id of the blind auditor> [--provider anthropic|openai] [--redispatch]\n');
     return 2;
   }
   try {
     const desc = await readRunDescriptor(path.resolve(flag('--run-dir')));
-    const r = await recordBlindLaunch(desc, { model: flag('--model'), redispatch: argv.includes('--redispatch') });
+    const r = await recordBlindLaunch(desc, { model: flag('--model'), provider: flag('--provider'), redispatch: argv.includes('--redispatch') });
     process.stdout.write(`recorded launch ${r.key} (model ${r.model}); the brief phase3/${BLIND_BRIEF} now names them; the answer file must carry both\n`);
     return 0;
   } catch (err) {

@@ -77,15 +77,26 @@ async function run(t, { seed = 'f00dbeef' } = {}) {
   await fs.writeFile(path.join(targetDir, 'a.js'), lines(70));
   await fs.writeFile(path.join(targetDir, 'b.js'), lines(20));
   await fs.writeFile(path.join(targetDir, 'c.js'), lines(5));
-  return { base, targetDir, runDir, desc: { runDir, targetDir, fingerprint: { snapshotHash: 'snap-1' } }, auth: { id: 'auth-1', roles: ['A', 'B'], blindAuditSeed: seed } };
+  return { base, targetDir, runDir, desc: { runDir, targetDir, recipients: ['anthropic'], seatA: { role: 'A', provider: 'anthropic' }, seatB: { role: 'B', provider: 'anthropic' }, auditor: { role: 'auditor', provider: 'anthropic' }, fingerprint: { snapshotHash: 'snap-1' } }, auth: { id: 'auth-1', roles: ['A', 'B'], blindAuditSeed: seed } };
 }
 
 // Records the gated launch of the blind auditor and returns the fields its answer file must carry.
 async function launched(f, doc, model = 'aud-model') {
   await writeAuthorization(f.desc, {});
-  const l = await recordBlindLaunch(f.desc, { model });
+  const l = await recordBlindLaunch(f.desc, { model, provider: 'anthropic' });
   return { launch: l.key, model, sample: sampleDigest(doc.samples) };
 }
+
+test('the launch takes the vendor from the model id, the gate still refuses an unknown or unapproved vendor', async (t) => {
+  const f = await run(t);
+  const doc = await blindAudit(f.desc, { auth: f.auth });
+  f.desc.recipients = ['anthropic'];
+  await writeAuthorization(f.desc, {});
+  await assert.rejects(recordBlindLaunch(f.desc, { model: 'aud-model' }), /provider cannot be told from its name/);
+  await assert.rejects(recordBlindLaunch(f.desc, { model: 'gpt-5' }), /provider "openai", which this run was not approved for/);
+  assert.equal((await recordBlindLaunch(f.desc, { model: 'claude-sonnet-5' })).model, 'claude-sonnet-5');
+  assert.equal(sampleDigest(doc.samples).length, 64);
+});
 
 test('fixture 10 zero-findings-run: blindAudit draws the sample, stores the seed and writes a brief with the span text and no seat identity', async (t) => {
   const f = await run(t);
@@ -220,7 +231,7 @@ test('an empty sample is CANNOT_ASSESS: not DONE, not none flagged, even with an
   const line = summarizeBlind(again).line;
   assert.match(line, /^CANNOT_ASSESS: no file of the target could be sampled/);
   assert.doesNotMatch(line, /DONE|none flagged checked/);
-  await assert.rejects(recordBlindLaunch(f.desc, { model: 'm' }), /no blind audit sample/);
+  await assert.rejects(recordBlindLaunch(f.desc, { model: 'claude-sonnet-5' }), /no blind audit sample/);
 });
 
 test('summarizeBlind gives one line per status', async (t) => {
