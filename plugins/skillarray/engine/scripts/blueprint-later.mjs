@@ -36,7 +36,7 @@ const jsonSibling = (file) => (/\.md$/i.test(file) ? file.replace(/\.md$/i, '.js
 // ---- discover ----
 async function listRepoFiles(repo) {
   try {
-    const raw = execFileSync('git', ['-C', repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024 });
+    const raw = execFileSync('git', ['-C', repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024, windowsHide: true });
     const names = raw.toString('utf8').split('\0').filter(Boolean);
     const present = [];
     for (const n of names) if (await fs.stat(path.join(repo, n)).then((s) => s.isFile(), () => false)) present.push(n);

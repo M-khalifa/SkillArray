@@ -182,7 +182,7 @@ async function readEarlierResult(runDir, plansDirPath, io) {
     if (text === null) continue;
     let doc;
     try {
-      doc = JSON.parse(text.replace(/^﻿/, ''));
+      doc = JSON.parse(text.replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
     } catch (err) {
       throw new UsageError(`${path.join(runDir, 'preflight', name)} is not valid JSON: ${err.message}`);
     }

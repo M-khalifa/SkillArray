@@ -20,7 +20,7 @@ const USAGE = `Usage: node snaptrail.mjs snapshot --target <dir> --label <name> 
        node snaptrail.mjs link --snapshot <snapshot file> (--run <review run dir> | --plan <plan file>)
        node snaptrail.mjs check --snapshot <snapshot file> --target <dir>
 A snapshot stores paths, sizes and sha256 digests only (never file contents) in <store>/<label>.snapshot.json, and is never overwritten.
-Secret-like names (.env, *.pem, *.key, id_rsa*, credentials*) are listed by name only. check exits 1 when the target no longer matches.`;
+Secret-like names (.env, *.pem, *.key, id_rsa*, credentials*) are listed by name only. check reports freshness and link validity on separate lines; it exits 1 when the target no longer matches or a linked review was made on other bytes.`;
 
 const VALUE_FLAGS = { snapshot: ['--target', '--label', '--out'], delta: ['--from', '--to', '--out'], link: ['--snapshot', '--run', '--plan'], check: ['--snapshot', '--target'] };
 const BOOL_FLAGS = { delta: ['--json'] };
@@ -51,7 +51,7 @@ export function treeDigestOf(files) {
 
 async function listTarget(dir) {
   try {
-    const raw = execFileSync('git', ['-C', dir, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024 });
+    const raw = execFileSync('git', ['-C', dir, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024, windowsHide: true });
     return { names: [...new Set(raw.toString('utf8').split('\0').filter(Boolean))], source: 'git ls-files' };
   } catch { /* not a git repository */ }
   const names = [];
@@ -84,7 +84,7 @@ export async function buildManifest(dir) {
 async function readSnapshot(file) {
   const resolved = path.resolve(file);
   let doc;
-  try { doc = JSON.parse((await fs.readFile(resolved, 'utf8')).replace(/^﻿/, '')); } catch (e) { throw new SnapUsageError(`cannot read snapshot ${file}: ${e.message}`); }
+  try { doc = JSON.parse((await fs.readFile(resolved, 'utf8')).replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), '')); } catch (e) { throw new SnapUsageError(`cannot read snapshot ${file}: ${e.message}`); }
   if (doc?.schema !== SNAPSHOT_SCHEMA || !Array.isArray(doc.files)) throw new SnapUsageError(`${file} is not a ${SNAPSHOT_SCHEMA} snapshot`);
   if (treeDigestOf(doc.files) !== doc.treeDigest) throw new SnapUsageError(`snapshot ${file} is damaged: its treeDigest does not match its file list`);
   return { doc, file: resolved };
@@ -118,7 +118,19 @@ async function readyHashOf(dir) {
   } catch { return null; }
 }
 function headOf(dir) {
-  try { return execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8').trim(); } catch { return null; }
+  try { return execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).toString('utf8').trim(); } catch { return null; }
+}
+
+export async function buildSnapshotDoc(target, label, { hashOf = readyHashOf } = {}) {
+  const readyHash = await hashOf(target);
+  const { source, files } = await buildManifest(target);
+  if ((await hashOf(target)) !== readyHash) throw new SnapUsageError(`${target} changed while the snapshot was taken; run it again on a quiet target`);
+  return {
+    schema: SNAPSHOT_SCHEMA, label, createdAt: new Date().toISOString(), targetName: path.basename(target), source,
+    headCommit: headOf(target), readyHash, fileCount: files.length,
+    secretLikeCount: files.filter((f) => f.secretLike).length, treeDigest: treeDigestOf(files), files,
+    note: 'Manifest only: paths, sizes and sha256 digests. No file contents. Secret-like names have no digest, so a change inside them is not detected.',
+  };
 }
 
 async function snapshot(a, io) {
@@ -129,13 +141,8 @@ async function snapshot(a, io) {
   if (!(await isDir(target))) throw new SnapUsageError(`--target ${target} is not a folder`);
   const file = path.join(store, `${label}.snapshot.json`);
   if (await exists(file)) throw new SnapUsageError(`refusing to overwrite ${file}: the snapshot store is write-once; choose another --label or --out`);
-  const { source, files } = await buildManifest(target);
-  const doc = {
-    schema: SNAPSHOT_SCHEMA, label, createdAt: new Date().toISOString(), targetName: path.basename(target), source,
-    headCommit: headOf(target), readyHash: await readyHashOf(target), fileCount: files.length,
-    secretLikeCount: files.filter((f) => f.secretLike).length, treeDigest: treeDigestOf(files), files,
-    note: 'Manifest only: paths, sizes and sha256 digests. No file contents. Secret-like names have no digest, so a change inside them is not detected.',
-  };
+  const doc = await buildSnapshotDoc(target, label);
+  const { files } = doc;
   await writeOnce(file, `${JSON.stringify(doc, null, 2)}\n`, { readOnly: true });
   io.out(`snaptrail: snapshot ${label}: ${files.length} file(s), tree ${doc.treeDigest.slice(0, 12)}, written to ${file}\n`);
   return 0;
@@ -179,7 +186,7 @@ async function link(a, io) {
   if (run !== undefined) {
     const dir = path.resolve(run);
     if (!(await isDir(dir))) throw new SnapUsageError(`--run ${run} is not a folder`);
-    const desc = await fs.readFile(path.join(dir, 'run.json'), 'utf8').then((t) => JSON.parse(t.replace(/^﻿/, ''))).catch(() => null);
+    const desc = await fs.readFile(path.join(dir, 'run.json'), 'utf8').then((t) => JSON.parse(t.replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''))).catch(() => null);
     const runHash = typeof desc?.fingerprint?.snapshotHash === 'string' ? desc.fingerprint.snapshotHash : null;
     const ours = snap.doc.readyHash ?? null;
     const match = runHash === null || ours === null ? 'unknown' : runHash === ours ? 'match' : 'mismatch';
@@ -207,6 +214,7 @@ async function check(a, io) {
   const d = diffFiles(snap.doc.files, now.files);
   const stale = d.added.length + d.removed.length + d.changed.length > 0;
   const links = await readLinks(snap.file);
+  const mismatched = links.filter((l) => l.kind === 'review' && l.hashMatch === 'mismatch');
   const lines = [];
   if (!stale) lines.push(`snaptrail: fresh: ${target} matches snapshot ${snap.doc.label} (${snap.doc.fileCount} files, tree ${snap.doc.treeDigest.slice(0, 12)}); ${links.length} linked record(s)`);
   else {
@@ -218,9 +226,10 @@ async function check(a, io) {
       lines.push(`  evidence stale: ${l.kind === 'plan' ? 'plan' : 'review run'} ${n} (${l.runName ?? l.planName ?? 'record'}, linked ${l.linkedAt}) is tied to a snapshot that no longer matches the target`);
     }
   }
+  if (mismatched.length) lines.push(`snaptrail: link mismatch: ${mismatched.length} linked review record(s) were made on bytes that differ from this snapshot (${mismatched.map((l) => l.runName ?? 'record').join(', ')}); the review may not be of this snapshot`);
   if (d.secretLikePresent.length) lines.push(`  note: ${d.secretLikePresent.length} secret-like file(s) are compared by name only`);
   io.out(`${lines.join('\n')}\n`);
-  return stale ? 1 : 0;
+  return stale || mismatched.length > 0 ? 1 : 0;
 }
 
 export async function runSnapshotCommand(command, argv, io) {

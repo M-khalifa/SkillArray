@@ -19,8 +19,6 @@ const DEFAULT_TIMEOUT_SEC = 120;
 const MAX_TIMEOUT_SEC = 3600;
 const EXCERPT_BYTES = 2048;
 const KEEP_BYTES = 4 * 1024 * 1024;
-const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe']);
-const SHELL_FLAG_RE = /^(?:-[A-Za-z]*c|\/[cCkK]|-command|-encodedcommand)$/i;
 const RANK = { regressed: 4, 'still-failing': 3, inconclusive: 2, held: 0, fixed: 0 };
 
 class UsageError extends Error {}
@@ -28,7 +26,9 @@ class UsageError extends Error {}
 const USAGE = `Usage: node verify.mjs run --spec <verify-spec.json> --before <dir|git ref> --after <dir|git ref> --out <new run dir>
                           [--repo <git repo, for refs; default: current folder>] [--timeout <seconds, default ${DEFAULT_TIMEOUT_SEC}>]
        node verify.mjs init --from-run <review run dir> --out <new spec file>
-run replays each case on both snapshots (copies; the target is never touched) and writes verify.json and verify.md into --out.
+run replays each case on a fresh copy of both snapshots (the target itself is never touched) and writes verify.json and verify.md into --out.
+There is no command filter: the commands in the spec run with your own rights, so read the spec before you run it.
+A run ended by a signal, a timeout or cut output is inconclusive, never a failure.
 A --before/--after value that is an existing folder is copied; anything else is read as a git ref of --repo.
 Exit 0: fixed. 1: still-failing or regressed. 2: inconclusive, or a usage error.
 init writes a spec skeleton (ids and labels from the review's findings; every command is a "FILL:" placeholder you must replace).`;
@@ -87,8 +87,6 @@ export function parseSpec(text) {
     if (!Array.isArray(raw.command)) throw new UsageError(`${label}: command must be an argv array such as ["node", "test.js"], never a shell string`);
     if (raw.command.length === 0 || raw.command.some((a) => typeof a !== 'string' || a === '')) throw new UsageError(`${label}: command must be a non-empty argv array of non-empty strings`);
     if (raw.command.some((a) => a.startsWith('FILL:'))) placeholders.push(raw.id);
-    const exe = path.basename(raw.command[0].replace(/\\/g, '/')).toLowerCase();
-    if (SHELLS.has(exe) && raw.command.slice(1).some((a) => SHELL_FLAG_RE.test(a))) throw new UsageError(`${label}: a shell with a command string is not allowed; give the program and its arguments directly`);
     const cwd = raw.cwd ?? '.';
     if (!lexicallyInside(cwd)) throw new UsageError(`${label}: cwd must be a relative folder inside the target, got "${cwd}"`);
     const expect = raw.expect ?? { exit: 0 };
@@ -160,7 +158,7 @@ function runCommand(command, cwd, timeoutSec) {
   return new Promise((resolve) => {
     const started = Date.now();
     const exe = command[0] === 'node' ? process.execPath : command[0];
-    const out = { exit: null, signal: null, timedOut: false, startError: null, durationMs: 0, stdout: '', stderr: '', stdoutSha256: sha256(''), stderrSha256: sha256('') };
+    const out = { exit: null, signal: null, timedOut: false, truncated: false, startError: null, durationMs: 0, stdout: '', stderr: '', stdoutSha256: sha256(''), stderrSha256: sha256('') };
     let child;
     try {
       child = spawn(exe, command.slice(1), { cwd, env: buildChildEnv({ envMode: 'filtered' }), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -169,12 +167,14 @@ function runCommand(command, cwd, timeoutSec) {
       resolve(out);
       return;
     }
-    const sinks = { stdout: { hash: createHash('sha256'), chunks: [], size: 0 }, stderr: { hash: createHash('sha256'), chunks: [], size: 0 } };
+    const sinks = { stdout: { hash: createHash('sha256'), chunks: [], size: 0, seen: 0 }, stderr: { hash: createHash('sha256'), chunks: [], size: 0, seen: 0 } };
     for (const name of ['stdout', 'stderr']) {
       child[name].on('data', (chunk) => {
         const s = sinks[name];
         s.hash.update(chunk);
         if (s.size < KEEP_BYTES) { s.chunks.push(chunk); s.size += chunk.length; }
+        s.seen += chunk.length;
+        if (s.seen > KEEP_BYTES) out.truncated = true;
       });
     }
     let done = false;
@@ -206,7 +206,10 @@ function passes(res, expect) {
 }
 
 export function classify(kind, before, after) {
-  const trouble = (side, r) => (r.timedOut ? `${side}: timed out` : r.startError !== null ? `${side}: could not start (${r.startError})` : null);
+  const trouble = (side, r) => (r.timedOut ? `${side}: timed out`
+    : r.startError !== null ? `${side}: could not start (${r.startError})`
+      : r.signal ? `${side}: ended by signal ${r.signal}`
+        : r.truncated ? `${side}: output truncated (over ${KEEP_BYTES} bytes kept)` : null);
   const why = [trouble('before', before), trouble('after', after)].filter(Boolean);
   if (why.length > 0) return { outcome: 'inconclusive', reason: why.join('; ') };
   const b = before.passed;
@@ -245,24 +248,30 @@ function renderMarkdown(doc) {
     '| Case | Source | Kind | Before | After | Outcome | What it means |',
     '|---|---|---|---|---|---|---|',
   ];
-  const side = (r) => (r.timedOut ? 'timed out' : r.startError !== null ? 'did not start' : `${r.passed ? 'passed' : 'failed'} (exit ${r.exit})`);
+  const side = (r) => (r.timedOut ? 'timed out' : r.startError !== null ? 'did not start' : r.signal ? `signal ${r.signal}` : r.truncated ? 'output truncated' : `${r.passed ? 'passed' : 'failed'} (exit ${r.exit})`);
   for (const c of doc.cases) {
     lines.push(`| ${cell(c.id)} | ${cell(c.source)} | ${c.kind} | ${side(c.before)} | ${side(c.after)} | ${c.outcome} | ${cell(c.reason ?? WORDS[c.outcome])} |`);
   }
-  lines.push('', 'Output excerpts (secrets removed, 2 KB at most) and output digests are in verify.json. Nothing in the target was changed.', '');
+  lines.push('', 'These commands ran with your own rights; only the target was copied (a fresh copy for every case). There is no command filter.', 'Output excerpts (secrets removed, 2 KB at most) and output digests are in verify.json. Nothing in the target was changed.', '');
   return lines.join('\n');
 }
 
-const trim = (r, passed) => ({ passed, exit: r.exit, signal: r.signal, timedOut: r.timedOut, startError: r.startError, durationMs: r.durationMs, stdoutSha256: r.stdoutSha256, stderrSha256: r.stderrSha256, excerpt: excerptOf(r.stdout, r.stderr) });
+const trim = (r, passed) => ({ passed, exit: r.exit, signal: r.signal, timedOut: r.timedOut, truncated: r.truncated === true, startError: r.startError, durationMs: r.durationMs, stdoutSha256: r.stdoutSha256, stderrSha256: r.stderrSha256, excerpt: excerptOf(r.stdout, r.stderr) });
 
-async function replay(snapshotDir, c, timeoutSec) {
-  const root = realPath(snapshotDir);
-  const cwd = path.resolve(snapshotDir, c.cwd);
-  const stat = await fs.stat(cwd).catch(() => null);
-  if (stat === null || !stat.isDirectory() || !isInsidePath(realPath(cwd), root)) {
-    return { exit: null, signal: null, timedOut: false, startError: `cwd "${c.cwd}" is not a folder inside the snapshot`, durationMs: 0, stdout: '', stderr: '', stdoutSha256: sha256(''), stderrSha256: sha256('') };
+async function replay(snapshotDir, workDir, c, timeoutSec) {
+  await fs.rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  await fs.cp(snapshotDir, workDir, { recursive: true });
+  try {
+    const root = realPath(workDir);
+    const cwd = path.resolve(workDir, c.cwd);
+    const stat = await fs.stat(cwd).catch(() => null);
+    if (stat === null || !stat.isDirectory() || !isInsidePath(realPath(cwd), root)) {
+      return { exit: null, signal: null, timedOut: false, truncated: false, startError: `cwd "${c.cwd}" is not a folder inside the snapshot`, durationMs: 0, stdout: '', stderr: '', stdoutSha256: sha256(''), stderrSha256: sha256('') };
+    }
+    return await runCommand(c.command, cwd, timeoutSec);
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
-  return runCommand(c.command, cwd, timeoutSec);
 }
 
 async function runMain(args, io) {
@@ -281,8 +290,8 @@ async function runMain(args, io) {
   }
   const results = [];
   for (const c of cases) {
-    const b = await replay(path.join(out, 'snapshots', 'before'), c, args.timeout);
-    const a = await replay(path.join(out, 'snapshots', 'after'), c, args.timeout);
+    const b = await replay(path.join(out, 'snapshots', 'before'), path.join(out, 'work', 'before'), c, args.timeout);
+    const a = await replay(path.join(out, 'snapshots', 'after'), path.join(out, 'work', 'after'), c, args.timeout);
     const before = trim(b, passes(b, c.expect));
     const after = trim(a, passes(a, c.expect));
     results.push({ id: c.id, source: c.source, kind: c.kind, command: c.command, cwd: c.cwd, expect: c.expect, ...classify(c.kind, before, after), before, after });
