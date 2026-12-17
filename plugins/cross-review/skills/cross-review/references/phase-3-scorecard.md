@@ -191,6 +191,10 @@ and a rerun of `audit --finish` reads it again. Delete it with the run folder. F
 `audit --finish` prints the brief path; rerun it with `--native-agent auditor=<agent id>` (or
 `--native-done auditor` once its agent replied "written").
 
+The blind audit (`phase3/blind-audit-brief.md`, a sample of spans for an auditor who sees no findings) is answered by an agent you start yourself. Record its launch first:
+`node "<skill-dir>/scripts/blind-audit.mjs" launch --run-dir "<run-dir>" --model <model id> [--provider <anthropic|openai>]`
+(it writes no model call; it records the launch and the model in `attempts.jsonl` and fills both into the brief). The answer file must carry the launch key and the model; without a recorded launch the answer is `ANSWER_INVALID: unbound answer`.
+
 An auditor that hit a usage limit cannot be switched: rerun `audit --finish` after the limit resets (with `--limit-passed` when
 the user says it is over before the printed time, or the CLI printed no time the script can read), or start a new run.
 

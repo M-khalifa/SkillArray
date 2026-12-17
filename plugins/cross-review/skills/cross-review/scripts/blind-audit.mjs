@@ -235,7 +235,7 @@ export function summarizeBlind(doc) {
   } else if (doc.status === 'ANSWER_INVALID') {
     line = `ANSWER_INVALID: ${(doc.problems ?? [])[0] ?? 'the answer file was refused'}${(doc.problems ?? []).length > 1 ? ` (and ${doc.problems.length - 1} more)` : ''}`;
   } else {
-    line = `PENDING: ${doc.samples?.length ?? 0} spans sampled (${c.uniform ?? 0} uniform, ${c.risk ?? 0} risk) from ${c.eligible ?? 0} files; no auditor has checked them yet (brief ${doc.brief ?? `phase3/${BLIND_BRIEF}`})`;
+    line = `PENDING: ${doc.samples?.length ?? 0} spans sampled (${c.uniform ?? 0} uniform, ${c.risk ?? 0} risk) from ${c.eligible ?? 0} files; no auditor has checked them yet (brief ${doc.brief ?? `phase3/${BLIND_BRIEF}`}; first record the launch: node blind-audit.mjs launch --run-dir <run-dir> --model <model id>)`;
   }
   return {
     status: doc.status, sampled: doc.samples?.length ?? 0, uniform: c.uniform ?? 0, risk: c.risk ?? 0, files: c.eligible ?? 0, checked: doc.checked ?? 0,

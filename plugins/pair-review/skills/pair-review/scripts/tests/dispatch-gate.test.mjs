@@ -143,6 +143,18 @@ test('a run without a request record gets one when paid work is admitted, and th
   assert.equal((await beginLaunch(f.desc, seat(f))).migrated, null, 'the note is printed once');
 });
 
+test('a run made by this release whose request record was deleted is refused, not given a new record without a call limit', async (t) => {
+  const f = await folder(t);
+  const desc = { ...f.desc, dispatchProtocol: 2 };
+  await writeAuthorization(desc, { callLimit: 1 });
+  await beginLaunch(desc, seat(f));
+  await assert.rejects(beginLaunch(desc, { ...seat(f), role: 'B', dir: path.join(f.runDir, 'phase1', 'B') }), /call limit 1/);
+  await fs.rm(path.join(f.runDir, 'auth.json'));
+  await assert.rejects(beginLaunch(desc, { ...seat(f), role: 'B', dir: path.join(f.runDir, 'phase1', 'B') }), (e) => e instanceof GateError && /request record/.test(e.message) && /deleted|missing/.test(e.message));
+  assert.equal(await readAuthorization(f.runDir), null, 'no record was invented');
+  assert.equal((await readAttempts(f.runDir)).filter((e) => e.event === 'begin').length, 1);
+});
+
 test('a request record that no longer matches the request still stops the launch', async (t) => {
   const f = await folder(t);
   await writeAuthorization(f.desc, {});
@@ -211,6 +223,46 @@ test('processes racing for the last call: the run-wide lock admits one', async (
   const outs = await Promise.all([run('A'), run('B'), run('auditor')]);
   assert.equal(outs.filter((o) => o === 'ADMITTED').length, 1, outs.join(' | '));
   assert.equal((await readAttempts(f.runDir)).filter((e) => e.event === 'begin').length, 1);
+});
+
+async function staleLock(f, content) {
+  const lock = path.join(f.runDir, 'run.lock');
+  await fs.writeFile(lock, content);
+  const old = new Date(Date.now() - 60000);
+  await fs.utimes(lock, old, old);
+  return lock;
+}
+
+test('an empty or unparsable run lock older than the grace is taken over, not waited for', async (t) => {
+  const { withRunLock } = await import('../dispatch-gate.mjs');
+  for (const content of ['', '{"owner":']) {
+    const f = await folder(t);
+    await staleLock(f, content);
+    const began = Date.now();
+    assert.equal(await withRunLock(f.runDir, async () => 'ran', { waitMs: 5000 }), 'ran');
+    assert.ok(Date.now() - began < 3000, `took ${Date.now() - began} ms`);
+  }
+});
+
+test('waiters taking over the same dead holder never hold the run lock together', async (t) => {
+  const { withRunLock } = await import('../dispatch-gate.mjs');
+  const { spawnSync } = await import('node:child_process');
+  const gone = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))']);
+  const deadPid = Number(gone.stdout.toString());
+  for (let round = 0; round < 10; round += 1) {
+    const f = await folder(t);
+    await staleLock(f, `${JSON.stringify({ owner: 'dead', pid: deadPid, startedAt: new Date(Date.now() - 3600000).toISOString(), startToken: '', at: new Date(Date.now() - 60000).toISOString() })}\n`);
+    let inside = 0;
+    let overlap = 0;
+    const work = async () => {
+      inside += 1;
+      if (inside > 1) overlap += 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      inside -= 1;
+    };
+    await Promise.all(Array.from({ length: 6 }, () => withRunLock(f.runDir, work, { waitMs: 10000 })));
+    assert.equal(overlap, 0, `round ${round}: two holders at once`);
+  }
 });
 
 test('endLaunch: only a proven never-spawned attempt frees its budget; anything else stays counted', async (t) => {

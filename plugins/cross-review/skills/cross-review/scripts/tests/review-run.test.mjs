@@ -4724,7 +4724,7 @@ test('pair-then-switch-to-codex: a pair run switched to a Codex seat stops befor
     const before = (await pair.calls()).length;
     const r = await switchB(pair, '--provider', 'openai', '--runtime', 'codex', '--model', 'gpt-6.2-sol');
     assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /FAILED switch-seat: seat B on gpt-6\.2-sol \(openai\/codex, cli, effort default\) would send the target to openai, which this run was not authorized to \(recipients: anthropic\); nothing was changed or dispatched/, runAs);
+    assert.match(r.out, /FAILED switch-seat: seat B on gpt-6\.2-sol \(openai\/codex, cli, effort default\) would send the target to openai, which is not allowed by the request record of this run \(recipients: anthropic\); nothing was changed or dispatched/, runAs);
     assert.match(r.lines.at(-1), /^next: start a new run: review-config seats, then ready check, with the seats you want, naming openai; or pick a model of anthropic$/);
     assert.equal((await runJson(pair)).seatB.model, 'model-B');
     assert.equal((await pair.calls()).length, before, 'no script ran');
@@ -4948,7 +4948,7 @@ test('switch-seat keeps seat letters: an OpenAI pair-review pair whose B moves t
     s.state.runAs = runAs;
     const r = await switchB(s, '--model', 'fable');
     assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /FAILED switch-seat: seat B on fable \(anthropic\/claude, cli, effort default\) would send the target to anthropic, which this run was not authorized to \(recipients: openai\)/, runAs);
+    assert.match(r.out, /FAILED switch-seat: seat B on fable \(anthropic\/claude, cli, effort default\) would send the target to anthropic, which is not allowed by the request record of this run \(recipients: openai\)/, runAs);
     assert.match(r.lines.at(-1), /^next: start a new run: review-config seats, then ready check/);
   }
   assert.equal((await runJson(s)).seatB.model, 'gpt-6.2-sol');
@@ -5084,7 +5084,7 @@ test('moving seat A of an OpenAI pair-review run to Claude says to start a new r
   s.state.runAs = 'cross-review';
   const r = await switchAs(s, 'A', '--model', 'fable');
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /FAILED switch-seat: seat A on fable .* would send the target to anthropic, which this run was not authorized to \(recipients: openai\)/);
+  assert.match(r.out, /FAILED switch-seat: seat A on fable .* would send the target to anthropic, which is not allowed by the request record of this run \(recipients: openai\)/);
   assert.match(r.lines.at(-1), /^next: start a new run: review-config seats, then ready check/);
 });
 
@@ -6285,6 +6285,46 @@ test('M2 a run without a request record gets one, with a printed note, where pha
   assert.equal((await runJson(early)).seatB.model, 'gpt-6.2-sol');
 });
 
+test('M2 a late result of an older attempt (kept in result.run-<startedAt>.json) is found by the wait step and listed in the manifest', async (t) => {
+  const s = await prepared(t);
+  const dir = path.join(s.run, 'phase1', 'A');
+  await fs.mkdir(dir, { recursive: true });
+  const id = JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8')).id;
+  const at = (secondsAgo) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+  const begin = (generation, secondsAgo) => JSON.stringify({ event: 'begin', key: `${id}:phase1:A:${generation}`, phase: 'phase1', role: 'A', kind: 'start', generation, payload: 'p', dir: 'A', at: at(secondsAgo) });
+  await fs.writeFile(path.join(s.run, 'attempts.jsonl'), `${begin(1, 600)}\n${begin(2, 300)}\n`);
+  await fs.writeFile(path.join(dir, 'result.run-old.json'), JSON.stringify({ status: 'completed', startedAt: at(590), usage: { input_tokens: 5 } }));
+  await fs.writeFile(path.join(dir, 'result.run-same.json'), JSON.stringify({ status: 'completed', startedAt: at(290) }));
+  await s.ctl({ claudeWait: 1 });
+  await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  const late = (await fs.readFile(path.join(s.run, 'attempts.jsonl'), 'utf8')).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.event === 'late');
+  assert.equal(late.length, 1, 'only the result that began before the newest attempt is late');
+  assert.equal(late[0].key, `${id}:phase1:A:1`);
+  assert.ok(await fs.stat(path.join(dir, late[0].file)));
+  await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.equal((await fs.readFile(path.join(s.run, 'attempts.jsonl'), 'utf8')).split('\n').filter((l) => l.includes('"late"')).length, 1, 'a late result is kept once');
+  let err = '';
+  const code = await runInProcess(['manifest', '--run-dir', s.run], { stdout: { write: () => {} }, stderr: { write: (c) => { err += c; } } });
+  assert.equal(code, 0, err);
+  const manifest = JSON.parse(await fs.readFile(path.join(s.run, 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.late_results?.map((l) => l.actor), ['A']);
+  assert.match(err, /WARNING: LATE_RESULT: A \(phase1\/A\/result\.late-1\.json\)/);
+});
+
+test('M2 a run made by this release that lost its request record is refused at phase2 --start and gets no new record', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '4')).code, 0);
+  const file = path.join(s.run, 'run.json');
+  await fs.writeFile(file, JSON.stringify({ ...JSON.parse(await fs.readFile(file, 'utf8')), dispatchProtocol: 2 }, null, 2));
+  await fs.rm(path.join(s.run, 'auth.json'));
+  await fs.writeFile(path.join(s.run, 'phase1-done.json'), '{}\n');
+  s.state.noAuthorize = true;
+  const r = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /request record/);
+  await assert.rejects(fs.stat(path.join(s.run, 'auth.json')), { code: 'ENOENT' });
+});
+
 test('M2 read-only steps need no request record: --wait collecting finished results, status and manifest never write or refuse over auth.json', async (t) => {
   const s = await setup(t);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
@@ -6419,6 +6459,10 @@ test('M2 two-installs-two-dirs: a changed engine path of the same skill is a pri
   const back = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
   assert.match(back.out, /warning: this run was last used by another cross-review installation/);
   assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'run.json'), 'utf8')).owner.engine, currentOwner('cross-review', one).engine, 'run.json is never rewritten');
+  const adopts = async () => (await fs.readFile(path.join(s.run, 'attempts.jsonl'), 'utf8')).split('\n').filter((l) => l.includes('"adopt"')).length;
+  const before = await adopts();
+  assert.match((await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1')).out, /warning: this run was last used by another cross-review installation/, 'the wait step did not adopt, so the warning stays');
+  assert.equal(await adopts(), before, 'a wait step writes no adopt line');
 });
 
 test('M2 a run folder without an owner field is accepted by any engine of its skill', async (t) => {
