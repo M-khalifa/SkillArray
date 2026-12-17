@@ -98,7 +98,7 @@ test('a model outside the catalog runs with a warning but blocks a qualified REA
 test('the Pair-Review notice is one text, only for pair-review, and review-config show/setup print it on stdout [slow]', async (t) => {
   assert.equal(deprecationFor('cross-review'), null);
   assert.equal(deprecationFor('pair-review'), PAIR_REVIEW_DEPRECATION);
-  assert.match(PAIR_REVIEW_DEPRECATION, /^Pair-Review is deprecated and still works in this release\. For new reviews use Cross-Array and pick two different models from the same vendor\./);
+  assert.match(PAIR_REVIEW_DEPRECATION, /^Pair-Review is deprecated and still works in this release\. For new reviews use \/cross-review and pick two different models from the same vendor\./);
   const dir = await tmp(t);
   const env = { ...process.env, REVIEW_SKILLS_CONFIG_DIR: dir, REVIEW_SKILLS_HOME: dir };
   const run = (...args) => spawnSync(process.execPath, [path.join(SCRIPTS, 'review-config.mjs'), ...args], { encoding: 'utf8', env });

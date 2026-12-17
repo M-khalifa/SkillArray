@@ -15,12 +15,12 @@ compatibility: >-
   Claude seats need the Claude CLI or Claude Code agents, OpenAI seats need the
   Codex CLI. Claude Code is the primary target. Model access depends on the user's account.
 metadata:
-  version: 1.2.4
+  version: 1.3.0
 ---
 
 # Pair Review
 
-Pair-Review is deprecated and still works in this release. For new reviews use Cross-Array (`/cross-review`) and pick two
+Pair-Review is deprecated and still works in this release. For new reviews use `/cross-review` and pick two
 different models from the same vendor. The notice is in `review-config` output and the report footer; existing reports stay readable.
 
 Two distinct models from one vendor independently review the same target, then exchange

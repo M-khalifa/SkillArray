@@ -9,7 +9,7 @@ license: MIT
 compatibility: >-
   Requires Node.js 22+. Git is needed only for candidate commits (--repo).
 metadata:
-  version: 1.2.4
+  version: 1.3.0
 ---
 
 # Logtop

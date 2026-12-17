@@ -84,25 +84,13 @@ async function main() {
   }
 
   {
-    // CHANGELOG's top RELEASED header (skipping a leading "- Unreleased"
-    // section, which documents in-progress work for a version plugin.json
-    // has not been bumped to yet) is another place a version could silently
-    // drift from plugin.json's, the actual source of truth -- checked here
-    // instead of a hardcoded literal, which itself needed hand-editing on
-    // every version bump.
+    // CHANGELOG's top version header, released or "Unreleased", must name plugin.json's version.
     const changelog = (await readFile(await requireFile("CHANGELOG.md"))).toString("utf8");
-    // The negative lookahead must sit right after the full version match, not
-    // merely after "\d+\.\d+\.\d+": a backtracking-friendly pattern like
-    // (?! - Unreleased) placed after the digits lets the regex engine
-    // backtrack the last \d+ (e.g. "10" -> "1") to satisfy the lookahead,
-    // silently matching a truncated version on any two-digit patch/minor
-    // (e.g. "## 1.3.10 - Unreleased" would wrongly match "1.3.1"). Anchoring
-    // "(?!Unreleased)" immediately after a literal " - " closes that hole.
-    const releasedHeader = changelog.match(/^## (\d+\.\d+\.\d+) - (?!Unreleased)/m);
-    assert(releasedHeader, "CHANGELOG.md: missing a top-level released ## <version> header");
+    const topHeader = changelog.match(/^## (\d+\.\d+\.\d+) - /m);
+    assert(topHeader, "CHANGELOG.md: missing a top-level ## <version> header");
     assert(
-      releasedHeader[1] === reviews.version,
-      `CHANGELOG.md's top released header is ${releasedHeader[1]}, but plugin.json's version is ${reviews.version}`,
+      topHeader[1] === reviews.version,
+      `CHANGELOG.md's top header is ${topHeader[1]}, but plugin.json's version is ${reviews.version}`,
     );
   }
 

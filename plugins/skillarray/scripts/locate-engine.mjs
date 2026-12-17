@@ -187,17 +187,23 @@ function usableAt(skillDir, need) {
 }
 
 export function notFoundMessage(need, rejected, hasBundle = false) {
-  const old = rejected.length > 0
-    ? ` Found but too old for ${need}: ${rejected.map((r) => `${r.plugin}${r.version ? ` ${r.version}` : ''}`).join(', ')}. Update the plugin.`
+  const outside = rejected.filter((r) => !r.bundled);
+  const old = outside.length > 0
+    ? ` Found but too old for ${need}: ${outside.map((r) => `${r.plugin}${r.version ? ` ${r.version}` : ''}`).join(', ')}. Update the plugin.`
     : '';
-  if (hasBundle) return `No review engine found for ${need}: the engine bundled in the skillarray plugin has no scripts/${need}. Update the skillarray plugin, or set SKILLARRAY_ENGINE_DIR to a folder that has it.${old}`;
+  if (hasBundle) return `No review engine found for ${need}: scripts/${need} is not part of the bundled engine in the skillarray plugin (some scripts stay outside it on purpose). Check the script name, or set SKILLARRAY_ENGINE_DIR to a folder that has it.${old}`;
   return `No review engine found for ${need}: the skillarray plugin has no bundled engine folder (a damaged or old install). Reinstall or update the skillarray plugin, or install the cross-review plugin (/plugin install cross-review@skillarray, or codex plugin add cross-review@skillarray) or the pair-review plugin, or set SKILLARRAY_ENGINE_DIR to a cross-review or pair-review skill folder.${old}`;
 }
+
+const USAGE = `usage:
+  node locate-engine.mjs --need <script file name, e.g. preflight.mjs or snaptrail.mjs> [--route cross|pair]
+  node locate-engine.mjs --phase-skill cross|pair`;
 
 function main(argv) {
   let need = null;
   let route = null;
   let phase = null;
+  if (argv.includes('--help') || argv.includes('-h')) { process.stdout.write(`${USAGE}\n`); return 0; }
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--need') need = argv[++i] ?? null;
     else if (argv[i] === '--route') route = argv[++i] ?? null;
@@ -213,7 +219,7 @@ function main(argv) {
   }
   if (route !== null && !ROUTES[route]) { process.stderr.write('--route must be cross or pair\n'); return 2; }
   if (!need || need.startsWith('--') || /[\\/]/.test(need)) {
-    process.stderr.write('usage: node locate-engine.mjs --need <script file name, e.g. preflight.mjs or snaptrail.mjs> [--route cross|pair]\n');
+    process.stderr.write(`${USAGE}\n`);
     return 2;
   }
   const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

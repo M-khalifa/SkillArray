@@ -18,7 +18,7 @@ const MODES = ['collaborate', 'adversarial', 'none'];
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const EFFORT = /^[a-z][a-z0-9_-]*$/;
 
-export const PAIR_REVIEW_DEPRECATION = 'Pair-Review is deprecated and still works in this release. For new reviews use Cross-Array and pick two different models from the same vendor. Existing reports stay readable. Removal will be announced before a future major release.';
+export const PAIR_REVIEW_DEPRECATION = 'Pair-Review is deprecated and still works in this release. For new reviews use /cross-review and pick two different models from the same vendor. Existing reports stay readable. Removal will be announced before a future major release.';
 
 // The notice for a skill name; only Pair-Review has one.
 export function deprecationFor(skill) {

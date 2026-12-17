@@ -14,7 +14,7 @@ compatibility: >-
   pair-review plugin installed, and qualified reviewer seats (saved reviewer
   choices).
 metadata:
-  version: 1.2.4
+  version: 1.3.0
 ---
 
 # Preflight

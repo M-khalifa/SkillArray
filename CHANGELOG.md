@@ -2,10 +2,12 @@
 
 ## 1.3.0 - Unreleased
 
+- README names the real layout (three plugins, `/verify` in the Codex list and layout), starts with `cross-review`, and has a first-run block for `/preflight`; `locate-engine.mjs --help` prints usage, a script outside the bundle is reported as such (not "too old"), the Pair-Review notice names `/cross-review`, and `preflight.mjs --help` points to `ready.mjs` in one sentence.
+- All plugins, skills and tests carry version 1.3.0; the repository check accepts an "Unreleased" top CHANGELOG header that matches.
 - Every CLI launch (seat, auditor, hand-started verifier) is checked against the run's allowed vendors inside the gate, using its real provider; a refused launch is not logged, and a verifier folder launched without `--run-dir` is refused.
 - A run made by this release must carry `recipients` in `run.json`; deleting it is refused (older runs keep working).
 - One run-wide lock covers the call-limit check, the append and `--adopt`; a failed launch frees its call only when no child ran; a native seat or auditor prompt file counts one attempt; a native verifier is not counted. An empty or unreadable lock older than 3 s is taken over, and only one waiter at a time removes a dead holder's lock.
-- Each dispatcher attempt also writes `result.run-<startedAt>.json`, and a late result of an older attempt no longer replaces the newer `result.json`; the wait step still finds it, keeps it as `result.late-<n>.json` and lists it in the manifest and report.
+- Each dispatcher attempt also writes `result.run-<startedAt>.json`, and a late result of an older attempt no longer replaces the newer `result.json`; a late result that arrives while the wait step is waiting is kept as `result.late-<n>.json` and listed in the manifest and report (one that arrives after the last wait, and a late auditor result, are not covered yet).
 - `auth.json` is checked only where paid work is admitted (never on `--wait`, status, manifest or report), has no 168-hour expiry, and is written with a note only for a run made before request records existed; a run made by this release whose `auth.json` is gone is refused.
 - Wording: "authorization" is the "request record" and the `--max-tokens` "token limit" is the "forecast ceiling" in messages and `--help` (file names and JSON keys are unchanged).
 - A run belongs to its skill: a changed engine path prints a warning instead of refusing; `--adopt` stays as a no-op with a note; a `--wait` step writes no adopt line.

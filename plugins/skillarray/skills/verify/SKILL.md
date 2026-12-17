@@ -13,7 +13,7 @@ compatibility: >-
   Requires Node.js 22+. The engine scripts ship inside this plugin; no
   other plugin is needed. It runs your commands with your own rights.
 metadata:
-  version: 1.2.4
+  version: 1.3.0
 ---
 
 # Verify
