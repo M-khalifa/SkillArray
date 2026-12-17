@@ -61,7 +61,7 @@ unknown outcome is launched again only with --redispatch (a possible duplicate c
 Submodules require --no-isolate. Non-git targets run in the target directory.
 File-tool writes are scoped to the output directory; shell writes are prompt-only.
 --evidence-only (a Preflight seat) removes the Bash tool and the web tools; Read, Grep, Glob, Edit and Write stay.
---no-shell (a review whose packet Profile has no Code) removes the Bash tool and names it in --disallowedTools; web tools follow --web.
+--no-shell (a review whose packet Profile does not name Code, or has no Profile line) removes the Bash tool and names it in --disallowedTools; web tools follow --web.
 --restricted ignores the user's, the project's and the local settings files, so a project hook cannot load; the seat's own --settings file turns hooks off too.
 UNC paths are refused: use a mapped drive. No UNC permission syntax is assumed.
 --timeout defaults to 3600 seconds; 0 is unlimited. Timeout and signals kill the tree.

@@ -1184,6 +1184,18 @@ test('field northwind-1a: a usage window that starts after the first brief was w
   assert.equal(await warned({ total_tokens: 0, calls: 0 }), false, 'measured zeros count');
 });
 
+test('--init marks a seat whose model is outside the catalog as experimental and leaves a catalog seat unmarked', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  const descPath = path.join(runDir, 'run.json');
+  const desc = JSON.parse(await fs.readFile(descPath, 'utf8'));
+  desc.seatB.model = 'gpt-6.3-astra';
+  await fs.writeFile(descPath, JSON.stringify(desc));
+  const out = path.join(runDir, 'body.json');
+  await run(parseArgs(['--init', '--run-dir', runDir, '--out', out]));
+  const body = JSON.parse(await fs.readFile(out, 'utf8'));
+  assert.deepEqual(body.reviewers.map((r) => r.model_status), [undefined, 'not in the catalog: experimental, not qualified']);
+});
+
 test('--init writes the minimal body from run.json and refuses to overwrite it', async (t) => {
   const { runDir } = await fixtureRun(t);
   await fs.mkdir(path.join(runDir, 'phase3-private'), { recursive: true });

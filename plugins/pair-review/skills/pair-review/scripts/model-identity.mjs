@@ -15,9 +15,21 @@ export function normalizeModel(model) {
 }
 
 function guessProvider(norm) {
-  if (/^claude-/.test(norm) || ANTHROPIC_FAMILIES.some((f) => norm === f)) return 'anthropic';
+  if (/^claude-/.test(norm) || /^fable(?:$|[-_.:/0-9])/.test(norm) || ANTHROPIC_FAMILIES.some((f) => norm === f)) return 'anthropic';
   if (/^(?:gpt|o\d|codex)/.test(norm)) return 'openai';
   return null;
+}
+
+// The provider a model id's prefix points to (gpt-, o-series, codex -> openai; claude-, fable -> anthropic), else null.
+export function inferProviderByPrefix(model) {
+  return guessProvider(normalizeModel(model));
+}
+
+export const EXPERIMENTAL_NOTE = 'not in the catalog: experimental, not qualified';
+
+// Seats whose model is no catalog model and no family alias: they run, but only with this warning.
+export function experimentalWarnings(actors) {
+  return unresolvedModels(actors).map((u) => `${u.role === 'auditor' ? 'the auditor' : `seat ${u.role}`} model "${u.model}" is ${EXPERIMENTAL_NOTE}`);
 }
 
 // "sonnet", "claude-sonnet-5" and "claude-sonnet-5-5[1m]" are one identity; an OpenAI model is its own id.
@@ -70,7 +82,8 @@ export function checkModels({ seats, writer = null, allowSameAuthor = false }) {
   const refusal = blocking.length === 0 ? null
     : `not enough distinct models: ${blocking.map((c) => `${label(c.a)} and ${label(c.b)} are both ${c.id}`).join('; ')}; seat A, seat B, the auditor and the plan's writer must be four different models (three when a human wrote the plan)`;
   const advisory = conflicts.some((c) => c.kind === 'writer') && allowSameAuthor;
-  const readyBlockers = [...normalized.blockers, ...(advisory ? ['--allow-same-author: a reviewer shares the writer\'s model, so findings are advisory and READY is impossible'] : [])];
+  const experimental = roles.filter((r) => typeof r.model === 'string' && r.model.trim() !== '' && !r.known).map((r) => `${label(r.role)} model "${r.model}" is ${EXPERIMENTAL_NOTE}: READY is impossible until a catalog model is used`);
+  const readyBlockers = [...normalized.blockers, ...experimental, ...(advisory ? ['--allow-same-author: a reviewer shares the writer\'s model, so findings are advisory and READY is impossible'] : [])];
   return {
     ok: refusal === null,
     refusal,
@@ -114,8 +127,8 @@ export function aliasChanges(requested, resolved) {
   return changes;
 }
 
-// Roles whose model name resolves to no known identity (a name that is no catalog id and no family alias): a typo or an
-// alias the catalog does not know cannot be shown distinct, so the route is blocked before any dispatch.
+// Roles whose model name resolves to no known identity (a name that is no catalog id and no family alias): such a seat runs
+// as experimental and is never qualified.
 export function unresolvedModels(actors) {
   // An empty model or an unknown provider is the descriptor check's error to name, not an alias problem.
   return ROLE_ORDER.filter((role) => typeof actors[role]?.model === 'string' && actors[role].model.trim() !== '' && isSupportedPair(actors[role].provider, actors[role].runtime))
