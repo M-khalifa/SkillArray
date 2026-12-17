@@ -240,7 +240,7 @@ export async function changedFilesOf(desc) {
   let list = desc.fingerprint?.changedFiles;
   if (!Array.isArray(list)) {
     try {
-      const doc = JSON.parse((await fs.readFile(path.join(desc.runDir, 'changed-files.json'), 'utf8')).replace(/^﻿/, ''));
+      const doc = JSON.parse((await fs.readFile(path.join(desc.runDir, 'changed-files.json'), 'utf8')).replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
       list = Array.isArray(doc) ? doc : doc?.files;
     } catch {
       return null;

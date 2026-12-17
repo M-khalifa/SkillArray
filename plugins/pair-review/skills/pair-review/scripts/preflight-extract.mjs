@@ -9,7 +9,7 @@ const GAP_TARGETS = new Set(['', 'none', '-', '--', 'n/a', 'na', 'missing', 'no 
 const PLACEHOLDER = /^(?:<[^>]*>|tbd|tbc|todo|\.\.\.|…|\?+|-+)$/i;
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
-const lineList = (text) => String(text ?? '').replace(/^﻿/, '').split(/\r?\n/);
+const lineList = (text) => String(text ?? '').replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), '').split(/\r?\n/);
 const heading2 = (line) => /^##[ \t]+(.*?)[ \t#]*$/.exec(line)?.[1] ?? null;
 
 // Fenced code is not structure: a "## " line inside a fence is text.

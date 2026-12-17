@@ -126,7 +126,7 @@ async function applyAnswer(runDir, stored) {
   const bad = (list) => ({ ...base, status: 'ANSWER_INVALID', problems: list.slice(0, PROBLEMS_KEPT) });
   let parsed;
   try {
-    parsed = JSON.parse(raw.replace(/^﻿/, ''));
+    parsed = JSON.parse(raw.replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
   } catch (err) {
     return bad([`${BLIND_ANSWER} is not valid JSON (${err.message})`]);
   }

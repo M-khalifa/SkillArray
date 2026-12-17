@@ -32,7 +32,7 @@ const clean = (x) => Math.round(x * 1e6) / 1e6;
 // ---- Markdown reading ----
 export function readLines(text) {
   let fence = null;
-  return String(text).replace(/^﻿/, '').split(/\r?\n/).map((raw, i) => {
+  return String(text).replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), '').split(/\r?\n/).map((raw, i) => {
     const f = /^ {0,3}(`{3,}|~{3,})/.exec(raw);
     let inFence = fence !== null;
     if (f) {

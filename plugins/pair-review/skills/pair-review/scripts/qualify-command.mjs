@@ -32,7 +32,7 @@ function tomlString(s) {
 }
 
 function claudeSettingsFor(plan) {
-  const base = JSON.parse(fs.readFileSync(SEAT_SETTINGS, 'utf8').replace(/^﻿/, ''));
+  const base = JSON.parse(fs.readFileSync(SEAT_SETTINGS, 'utf8').replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
   if (!plan.settingsExtra) return base;
   return { ...base, permissions: { ...(base.permissions ?? {}), allow: [...(base.permissions?.allow ?? []), ...plan.settingsExtra.permissions.allow] } };
 }

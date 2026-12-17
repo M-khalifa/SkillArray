@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { main } from '../snaptrail.mjs';
+import { buildSnapshotDoc } from '../snaptrail-snapshot.mjs';
 
 async function world(t) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'snap-')));
@@ -208,4 +209,26 @@ test('unknown subcommand still exits 2 naming capture; --help lists the snapshot
   const h = await call(['--help']);
   assert.equal(h.code, 0);
   for (const c of ['snapshot --target', 'delta --from', 'link --snapshot', 'check --snapshot']) assert.ok(h.out.includes(c), c);
+});
+
+test('check: a link mismatch is reported on its own line and fails the check even when the files are fresh', async (t) => {
+  const root = await world(t);
+  const dir = await gitTarget(root);
+  const store = path.join(root, 'store');
+  await call(['snapshot', '--target', dir, '--label', 's', '--out', store]);
+  const snap = path.join(store, 's.snapshot.json');
+  await call(['link', '--snapshot', snap, '--run', await fakeRun(root, 'f'.repeat(64))]);
+  const r = await call(['check', '--snapshot', snap, '--target', dir]);
+  assert.match(r.out, /^snaptrail: fresh:/m);
+  assert.match(r.out, /link mismatch: 1 linked review record/);
+  assert.equal(r.code, 1);
+});
+
+test('snapshot: a target that changes while the snapshot is taken is refused', async (t) => {
+  const root = await world(t);
+  const dir = await gitTarget(root);
+  let n = 0;
+  await assert.rejects(() => buildSnapshotDoc(dir, 's', { hashOf: async () => `hash-${n++}` }), /changed while/);
+  const doc = await buildSnapshotDoc(dir, 's', { hashOf: async () => 'same' });
+  assert.equal(doc.readyHash, 'same');
 });

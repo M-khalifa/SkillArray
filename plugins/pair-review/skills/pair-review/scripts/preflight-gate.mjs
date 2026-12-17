@@ -71,7 +71,7 @@ export function preflightContext(desc) {
 
 async function readJsonFile(file) {
   try {
-    return JSON.parse((await fs.readFile(file, 'utf8')).replace(/^﻿/, ''));
+    return JSON.parse((await fs.readFile(file, 'utf8')).replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
   } catch {
     return null;
   }

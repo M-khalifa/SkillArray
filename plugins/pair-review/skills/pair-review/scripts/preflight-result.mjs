@@ -23,7 +23,7 @@ const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
 async function readJson(file) {
   try {
-    return JSON.parse((await fs.readFile(file, 'utf8')).replace(/^﻿/, ''));
+    return JSON.parse((await fs.readFile(file, 'utf8')).replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
   } catch {
     return null;
   }
@@ -307,7 +307,7 @@ export async function gatherRun(runDir, { desc: given = null, plansDirPath = pla
   const auditText = await fs.readFile(auditFile, 'utf8').catch(() => null);
   let audit = null;
   try {
-    audit = auditText === null ? null : JSON.parse(auditText.replace(/^﻿/, ''));
+    audit = auditText === null ? null : JSON.parse(auditText.replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
   } catch (err) {
     extraFailures.push(`the auditor result is not valid JSON: ${err.message}`);
   }
@@ -405,7 +405,7 @@ export async function readVerifiedResult(runDir, { policy = loadPolicy(), plansD
   const resultText = await fs.readFile(path.join(pf, 'result.json'), 'utf8').catch(() => null);
   let record = null;
   try {
-    record = resultText === null ? null : JSON.parse(resultText.replace(/^﻿/, ''));
+    record = resultText === null ? null : JSON.parse(resultText.replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
   } catch {
     record = null;
   }
