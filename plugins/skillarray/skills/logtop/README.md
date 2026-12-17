@@ -33,13 +33,14 @@ digest to a SkillArray review.
 ## Usage
 
 ```
-node scripts/digest.mjs --log app.log [--log other.log] --out digest.json \
+node scripts/digest.mjs --log <file or folder> [--log ...] [--log-list <file>] --out digest.json \
   [--md digest.md] [--repo <git repo> [--since <ISO time or commit>]] \
   [--max-signatures 200] [--year 2025] [--time-budget 540] [--baseline earlier-digest.json]
 ```
 
 Example: `node scripts/digest.mjs --log web.log.gz --log app.log --repo . --out digest.json --md digest.md`.
-Exit 0 ok, 1 runtime error (unreadable log, a directory as `--log`, not a git repo, bad
+A folder given to `--log` is read with its subfolders, in name order; `--log-list` takes one path per line (blank and `#` lines skipped).
+Exit 0 ok, 1 runtime error (unreadable log, an empty folder as `--log`, not a git repo, bad
 `--since`, bad `--baseline`), 2 bad arguments (also the removed `--no-mask` and `--max-sample-lines`). `--since`: full ISO time (no zone = UTC), a date, or a git ref.
 Tests: `node --test scripts/tests/*.test.mjs` (run the files one at a time if the machine is slow).
 
