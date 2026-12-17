@@ -125,7 +125,7 @@ function validateRecipients(data, file) {
   const labelled = [['seatA', data.seatA], ['seatB', data.seatB], ['auditor', data.auditor], ...data.verifiers.map((v, i) => [`verifiers[${i}]`, v])];
   for (const [label, actor] of labelled) {
     if (!data.recipients.includes(actor.provider)) {
-      throw new RunDescriptorError(`run descriptor ${file}: actor "${label}" runs on provider "${actor.provider}", which this run was not authorized to send the target to (recipients: ${data.recipients.join(', ')}); nothing was dispatched. To add a vendor, ${REAUTHORIZE}`);
+      throw new RunDescriptorError(`run descriptor ${file}: actor "${label}" runs on provider "${actor.provider}", which is not allowed by the request record of this run (recipients: ${data.recipients.join(', ')}); nothing was dispatched. To add a vendor, ${REAUTHORIZE}`);
     }
   }
 }

@@ -237,7 +237,7 @@ test('an empty sample is CANNOT_ASSESS: not DONE, not none flagged, even with an
 test('summarizeBlind gives one line per status', async (t) => {
   const f = await run(t);
   const doc = await blindAudit(f.desc, { auth: f.auth });
-  assert.match(summarizeBlind(doc).line, /^PENDING: 3 spans sampled \(3 uniform, 0 risk\) from 3 files; no auditor has checked them yet/);
+  assert.match(summarizeBlind(doc).line, /^PENDING: 3 spans sampled \(3 uniform, 0 risk\) from 3 files; no auditor has checked them yet \(brief [^;]+; first record the launch: node blind-audit\.mjs launch --run-dir <run-dir> --model <model id>\)/);
   const done = summarizeBlind({ ...doc, status: 'DONE', checked: 3, launch: 'k:blind-audit:blind-audit:1', model: 'm1', flagged: [{ id: 'S2', file: 'a.js', startLine: 1, endLine: 5, note: 'n' }] });
   assert.match(done.line, /^DONE: 3 of 3 sampled spans checked blind \(launch k:blind-audit:blind-audit:1, model m1\); 1 flagged \(S2 a\.js:1-5\)/);
   assert.match(summarizeBlind({ ...doc, status: 'DONE', checked: 3, flagged: [] }).line, /older run: the answer is not bound to a launch/);

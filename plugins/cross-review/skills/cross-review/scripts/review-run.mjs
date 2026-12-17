@@ -1027,9 +1027,6 @@ async function neverSpawned(dir, beganAt, err) {
 // result.late-<n>.json (listed, never credited or merged) and the step stops; the newest attempt writes its own record.
 async function absorbLate(desc, phase, role) {
   const file = resultFile(desc, phase, role);
-  const record = await readRecordAt(file);
-  const started = Date.parse(record?.startedAt ?? '');
-  if (!record || Number.isNaN(started)) return;
   let events;
   try {
     events = await readAttempts(desc.runDir);
@@ -1039,7 +1036,22 @@ async function absorbLate(desc, phase, role) {
   }
   const mine = events.filter((e) => e.event === 'begin' && e.phase === phase && e.role === role);
   const newest = mine.at(-1);
-  if (!newest || newest.generation < 2 || started >= Date.parse(newest.at) - 1000) return;
+  if (!newest || newest.generation < 2) return;
+  // An older attempt that finishes after the newest began keeps its record in result.run-<startedAt>.json; result.json stays the newest's.
+  const dir = path.dirname(file);
+  const logged = new Set(events.filter((e) => e.event === 'late' && typeof e.source === 'string').map((e) => e.source));
+  for (const name of (await fs.readdir(dir).catch(() => [])).filter((n) => /^result\.run-.+\.json$/.test(n)).sort()) {
+    if (logged.has(name)) continue;
+    const own = await readRecordAt(path.join(dir, name)).catch(() => null);
+    const ownStarted = Date.parse(own?.startedAt ?? '');
+    const written = (await fs.stat(path.join(dir, name)).catch(() => null))?.mtimeMs;
+    if (!own || own.status === 'running' || Number.isNaN(ownStarted) || ownStarted >= Date.parse(newest.at) - 1000 || !(written >= Date.parse(newest.at))) continue;
+    const older = [...mine].reverse().find((e) => Date.parse(e.at) - 1000 <= ownStarted) ?? mine[0];
+    await recordLate(desc, { phase, role, dir, record: own, key: older.key, source: name });
+  }
+  const record = await readRecordAt(file);
+  const started = Date.parse(record?.startedAt ?? '');
+  if (!record || Number.isNaN(started) || started >= Date.parse(newest.at) - 1000) return;
   const older = [...mine].reverse().find((e) => Date.parse(e.at) - 1000 <= started) ?? mine[0];
   const kept = await recordLate(desc, { phase, role, dir: path.dirname(file), record, key: older.key });
   const now = new Date().toISOString();
@@ -3533,7 +3545,7 @@ async function switchSeat(args, report, io) {
   // The vendors that may see the target were frozen when the run was written; a switch cannot add one.
   const recipients = allowedRecipients(desc);
   if (!recipients.includes(actor.provider)) {
-    throw refusal(`${who} on ${routeText(actor)} would send the target to ${actor.provider}, which this run was not authorized to (recipients: ${recipients.join(', ')}); nothing was changed or dispatched`,
+    throw refusal(`${who} on ${routeText(actor)} would send the target to ${actor.provider}, which is not allowed by the request record of this run (recipients: ${recipients.join(', ')}); nothing was changed or dispatched`,
       `${REAUTHORIZE}, naming ${actor.provider}; or pick a model of ${recipients.join(' or ')}`);
   }
   // A model outside the catalog still runs; the report line says it is experimental.
@@ -3751,7 +3763,7 @@ async function run(argv, io = {}) {
     try {
       const { warning } = await checkOwner(desc, me);
       if (warning) {
-        await adoptRun(desc, me);
+        if (args.half !== 'wait') await adoptRun(desc, me);
         report.lines.push(warning);
       } else if (args.adopt === true) {
         report.lines.push('note: --adopt is no longer needed; a run belongs to its skill, and a changed engine path only prints a warning');

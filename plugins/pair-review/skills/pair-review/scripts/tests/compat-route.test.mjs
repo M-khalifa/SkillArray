@@ -157,7 +157,7 @@ test('hand-edited-auditor-vendor: an auditor on a vendor the run was not authori
   await fs.writeFile(file, JSON.stringify(edited));
   await assert.rejects(readRunDescriptor(runDir), (err) => {
     assert.ok(err instanceof RunDescriptorError);
-    assert.match(err.message, /actor "auditor" runs on provider "openai", which this run was not authorized to send the target to \(recipients: anthropic\)/);
+    assert.match(err.message, /actor "auditor" runs on provider "openai", which is not allowed by the request record of this run \(recipients: anthropic\)/);
     assert.match(err.message, /start a new run: review-config seats, then ready check/);
     return true;
   });

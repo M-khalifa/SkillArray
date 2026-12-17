@@ -45,7 +45,7 @@ export async function readAuthorization(runDir) {
   }
   try {
     const auth = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
-    if (auth === null || typeof auth !== 'object' || typeof auth.id !== 'string' || typeof auth.digest !== 'string') throw new Error('not an authorization record');
+    if (auth === null || typeof auth !== 'object' || typeof auth.id !== 'string' || typeof auth.digest !== 'string') throw new Error('not a request record');
     return auth;
   } catch (err) {
     throw new GateError(`${file} cannot be read (${err.message}), so nothing was dispatched`);
@@ -88,6 +88,9 @@ export async function checkAuthorization(desc) {
 // Where new paid work is admitted: the same check, but a run started before request records existed gets one written now.
 export async function ensureAuthorization(desc) {
   if (await readAuthorization(desc.runDir) === null) {
+    if (desc.dispatchProtocol === 2) {
+      throw new GateError(`the request record (${path.join(desc.runDir, AUTH_FILE)}) of this run is missing or was deleted, and a run made by this release always has one, so nothing was dispatched`, 'start a new run: review-config seats, then the ready check');
+    }
     const { auth } = await writeAuthorization(desc);
     return { auth: await checkAuthorization(desc), migrated: auth };
   }
@@ -97,6 +100,24 @@ export async function ensureAuthorization(desc) {
 // One run-wide lock for the ledger: a read-check-append, an adoption or a vendor check never interleaves with another process's.
 // The sections are short, so a holder that is alive is waited for; a lock whose process is gone is taken over.
 let ownStart = null;
+
+// Only one waiter at a time removes a dead holder's lock, and it re-reads the lock first, so it never deletes a lock another waiter just took.
+async function takeOver(lock, staleRaw) {
+  const guard = `${lock}.takeover`;
+  try {
+    await fs.writeFile(guard, `${process.pid}\n`, { flag: 'wx' });
+  } catch (err) {
+    if (!['EEXIST', 'EPERM', 'EBUSY'].includes(err.code)) throw err;
+    const age = Date.now() - ((await fs.stat(guard).catch(() => null))?.mtimeMs ?? Date.now());
+    if (age > 5000) await fs.rm(guard, { force: true });
+    return;
+  }
+  try {
+    if ((await fs.readFile(lock, 'utf8').catch(() => null)) === staleRaw) await fs.rm(lock, { force: true });
+  } finally {
+    await fs.rm(guard, { force: true });
+  }
+}
 export async function withRunLock(runDir, fn, { waitMs = 20000 } = {}) {
   const lock = path.join(runDir, RUN_LOCK_FILE);
   const owner = randomUUID();
@@ -108,7 +129,8 @@ export async function withRunLock(runDir, fn, { waitMs = 20000 } = {}) {
       await fs.writeFile(lock, mine, { flag: 'wx' });
       break;
     } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
+      // Windows reports EPERM or EBUSY while a removed lock is still open in another process.
+      if (!['EEXIST', 'EPERM', 'EBUSY'].includes(err.code)) throw err;
     }
     const raw = await fs.readFile(lock, 'utf8').catch(() => null);
     let held = null;
@@ -118,8 +140,9 @@ export async function withRunLock(runDir, fn, { waitMs = 20000 } = {}) {
       held = null;
     }
     const age = Date.now() - ((await fs.stat(lock).catch(() => null))?.mtimeMs ?? Date.now());
-    if (raw !== null && Number.isInteger(held?.pid) && !workerIsLive(held.pid, held.startedAt, { recordedToken: held.startToken }) && age > 1000) {
-      if ((await fs.readFile(lock, 'utf8').catch(() => null)) === raw) await fs.rm(lock, { force: true });
+    const holderGone = Number.isInteger(held?.pid) ? !workerIsLive(held.pid, held.startedAt, { recordedToken: held.startToken }) && age > 1000 : age > 3000;
+    if (raw !== null && holderGone) {
+      await takeOver(lock, raw);
       continue;
     }
     if (Date.now() > deadline) throw new GateError(`the run lock ${lock} is held${held?.pid ? ` by pid ${held.pid}` : ''} and did not free in ${Math.round(waitMs / 1000)} s, so nothing was dispatched`, `check that no review-run is stuck, then delete ${lock} and rerun`);
@@ -218,13 +241,13 @@ export async function endLaunch(desc, key, outcome) {
 }
 
 // A result of an older attempt that arrived after a newer one began: kept beside the attempt, listed, never credited again.
-export async function recordLate(desc, { phase, role, dir, record, key }) {
+export async function recordLate(desc, { phase, role, dir, record, key, source = null }) {
   let n = 1;
   for (;;) {
     const file = path.join(dir, `result.late-${n}.json`);
     try {
       await fs.writeFile(file, `${JSON.stringify(record, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
-      await appendEvent(desc.runDir, { event: 'late', key, phase, role, file: path.basename(file) });
+      await appendEvent(desc.runDir, { event: 'late', key, phase, role, file: path.basename(file), ...(source ? { source } : {}) });
       return file;
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
