@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { run, runCases, loadCase, parseArgs, validateArmResult, RunComparisonError, KNOWN_ARMS, aggregateArms } from '../run-comparison.mjs';
+import { run, runCases, loadCase, parseArgs, validateArmResult, RunComparisonError, KNOWN_ARMS, DEFAULT_ARMS, KNOWN_STATUSES, aggregateArms } from '../run-comparison.mjs';
 import { makeFakeAdapter } from '../adapters/fake.mjs';
 
 const CASE_DIR = fileURLToPath(new URL('../cases/fixture-trivial-defect', import.meta.url));
@@ -40,10 +40,46 @@ test('parseArgs: --trials must be a positive integer', () => {
   assert.equal(parseArgs(['--case', 'x', '--out', 'y', '--adapter', 'fake', '--trials', '3']).trials, 3);
 });
 
-test('parseArgs: defaults to all four known arms and 1 trial', () => {
+test('parseArgs: defaults to the four default arms (union-verify is opt-in) and 1 trial', () => {
   const args = parseArgs(['--case', 'x', '--out', 'y', '--adapter', 'fake']);
-  assert.deepEqual(args.arms, KNOWN_ARMS);
+  assert.deepEqual(args.arms, DEFAULT_ARMS);
+  assert.deepEqual(DEFAULT_ARMS, ['claude-alone', 'codex-alone', 'union', 'skillarray']);
+  assert.ok(KNOWN_ARMS.includes('union-verify') && !DEFAULT_ARMS.includes('union-verify'));
   assert.equal(args.trials, 1);
+  assert.equal(args.pluginDir, null);
+  assert.deepEqual(parseArgs(['--case', 'x', '--out', 'y', '--adapter', 'fake', '--arms', 'union,union-verify']).arms, ['union', 'union-verify']);
+});
+
+test('parseArgs: --plugin-dir is read, and run() hands it to the adapter as config.pluginDir', async (t) => {
+  assert.equal(parseArgs(['--case', 'x', '--out', 'y', '--adapter', 'fake', '--plugin-dir', 'some/plugin']).pluginDir, 'some/plugin');
+  assert.throws(() => parseArgs(['--case', 'x', '--out', 'y', '--adapter', 'fake', '--plugin-dir']), /requires a value/);
+  const out = await withTmpOut(t);
+  const seen = [];
+  const runArm = async ({ config }) => { seen.push(config); return COMPLETED_EMPTY; };
+  await run({ case: CASE_DIR, out, adapter: 'fake', arms: ['skillarray'], trials: 1, pluginDir: 'C:\\plugins\\cross-review' }, { runArm });
+  assert.deepEqual(seen, [{ pluginDir: 'C:\\plugins\\cross-review' }]);
+});
+
+test('a rate_limited arm result is a valid status: recorded, never scored, counted apart from failures', async (t) => {
+  assert.ok(KNOWN_STATUSES.includes('rate_limited'));
+  const out = await withTmpOut(t);
+  const limited = { status: 'rate_limited', findings: null, error: 'hit the limit', usage: { source: 'unavailable' }, artifacts: [], deviations: [] };
+  const summary = await run({ case: CASE_DIR, out, adapter: 'fake', arms: ['claude-alone'], trials: 2 }, { runArm: makeFakeAdapter({ 'claude-alone': limited }) });
+  assert.equal(summary.trials[0].arms[0].status, 'rate_limited');
+  assert.equal(summary.trials[0].arms[0].score, null);
+  assert.equal(summary.aggregate['claude-alone'].rate_limited, 2);
+  assert.equal(summary.aggregate['claude-alone'].completed, 0);
+  assert.doesNotThrow(() => validateArmResult(limited, 'claude-alone'));
+  assert.throws(() => validateArmResult({ ...limited, findings: [] }, 'claude-alone'), /must not report findings/);
+});
+
+test('run(): the plugin record an adapter returns reaches result.json and the summary', async (t) => {
+  const out = await withTmpOut(t);
+  const plugin = { requested: { name: 'cross-review', version: '1.0.0', sha256: 'abc' }, used_matches_requested: true };
+  const summary = await run({ case: CASE_DIR, out, adapter: 'fake', arms: ['skillarray'], trials: 1 }, { runArm: makeFakeAdapter({ skillarray: { ...COMPLETED_EMPTY, plugin } }) });
+  assert.deepEqual(summary.trials[0].arms[0].plugin, plugin);
+  const saved = JSON.parse(await readFile(path.join(out, 'trial-1', 'skillarray', 'result.json'), 'utf8'));
+  assert.deepEqual(saved.plugin, plugin);
 });
 
 test('run(): case loading fails closed on a missing case.json/ground-truth.json', async (t) => {
@@ -223,7 +259,7 @@ test('aggregateArms: score mean and spread over completed runs, p50/p95 wall tim
   assert.equal(a.recall.mean, 0.75);
   assert.equal(Number(a.recall.stddev.toFixed(4)), 0.3536);
   assert.deepEqual(a.duration_ms, { p50: 2000, p95: 3000 });
-  assert.deepEqual(a.new_tokens, { mean: 30, stddev: Number(a.new_tokens.stddev), n: 2, metered_runs: 2 });
+  assert.deepEqual(a.new_tokens, { mean: 30, stddev: Number(a.new_tokens.stddev), n: 2, metered_runs: 2, partial_runs: 0 });
   assert.equal(Number(a.new_tokens.stddev.toFixed(4)), 14.1421);
   const one = aggregateArms([{ trial: 1, arms: [arm('timed_out', null, 5)] }]).skillarray;
   assert.deepEqual([one.recall.mean, one.recall.stddev, one.new_tokens.metered_runs], [null, null, 0]);
@@ -233,7 +269,7 @@ test('aggregateArms: new tokens of a cache-inclusive (Codex) record are input mi
   const one = (usage) => aggregateArms([{ trial: 1, arms: [{ arm: 'codex-alone', status: 'completed', score: { recall: 1, precision: 1, f1: 1 }, duration_ms: 1, usage }] }])['codex-alone'].new_tokens;
   assert.equal(one({ source: 'provider', input_tokens: 100, cached_input_tokens: 80, output_tokens: 10 }).mean, 30);
   assert.equal(one({ source: 'provider', input_tokens: 100000, cached_input_tokens: 90000, cache_write_input_tokens: 0, output_tokens: 2000 }).mean, 12000);
-  assert.deepEqual(one({ source: 'provider', input_tokens: 10, cached_input_tokens: 80, output_tokens: 10 }), { mean: null, stddev: null, n: 0, metered_runs: 0 }, 'more cached than input is not this shape');
+  assert.deepEqual(one({ source: 'provider', input_tokens: 10, cached_input_tokens: 80, output_tokens: 10 }), { mean: null, stddev: null, n: 0, metered_runs: 0, partial_runs: 0 }, 'more cached than input is not this shape');
 });
 
 test('aggregateArms: new tokens of a separate-cache (Claude) record are input plus the cache write plus output; the cache read is not counted', () => {

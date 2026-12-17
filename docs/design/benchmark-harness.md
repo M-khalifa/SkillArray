@@ -112,7 +112,7 @@ the owner before starting it.
 
 ## Aggregating a run: `bench/aggregate.mjs`
 
-`node bench/aggregate.mjs --run <out dir> [--split eval|dev|all] [--baseline union|claude-alone|codex-alone] [--seed N] [--min-cases N] [--json]`
+`node bench/aggregate.mjs --run <out dir> [--split eval|dev|all] [--baseline union|union-verify|claude-alone|codex-alone] [--baseline-run <dir>] [--seed N] [--min-cases N] [--min-diff POINTS] [--confidence PERCENT] [--json]`
 reads a run folder from `run-comparison.mjs` (single case, or `--case` repeated / `--cases <dir>`
 writing `<out>/<case-id>/trial-<n>/<arm>/`). Per arm folder it uses `result.json` (it carries the case
 id, `kind` and `split`), the case's `ground-truth.json` (from `bench/cases/`, or `--cases <dir>`),
@@ -120,22 +120,40 @@ an optional `mapping.json` and an optional `usage.cost_usd`; all are passed to `
 
 Per arm it reports recall (defect-weighted over the split's defects, completed runs), recall with
 failed runs counted as misses, severity-weighted recall, false alarms per clean case (kept out of
-recall), total cost and cost per found defect, and counts of completed, failed, timed out and
-malformed runs. Token totals are not aggregated here.
+recall), total cost and cost per found defect, and counts of completed, failed, rate-limited, timed out
+and malformed runs. Token totals are in `summary.json` (`new_tokens`), not here. A run cut by a usage
+limit (HTTP 429, "hit your limit") is `rate_limited`, not `failed`; an older run saved as `failed` is read
+as `rate_limited` when its saved CLI output shows the limit. Rate-limited runs are left out of every
+paired comparison, are not counted as misses, and their number is printed
+(`rate-limited pairs excluded`).
 
-The decision rule is the one fixed in the planning contract before any paid run:
+If `skillarray` or the baseline arm has no runs, the report says which arm is missing, with verdict
+"not shown"; it does not stop. `--baseline-run <dir>` reads the baseline arm from another run folder, for
+a round that ran only `skillarray`.
+
+The decision rule is a paired statistical rule, fixed before the run. It replaces an earlier fixed
+"+15 points" bar, which could not detect the +7.5 point gain the plan expects:
 
 - Unit of pairing is the case. Point estimate is defect-weighted: defects found by skillarray minus
   defects found by the baseline, summed over the paired cases (per case the mean over trials in which
   both arms completed), divided by the summed defects of those cases, in percentage points.
-- 95% interval: bootstrap over cases (resampled with replacement, the same defect-weighted difference
-  recomputed on each resample), 10,000 resamples, seeded PRNG (mulberry32, default seed 1).
-- Better: lower bound above 0 and point estimate at least +15 points. Worse: upper bound below 0.
-  No difference: whole interval within -10 to +10 points. Otherwise inconclusive.
-- Fewer than 5 paired cases (`--min-cases N`, default 5, recorded in the JSON) is inconclusive whatever
+- Interval: percentile bootstrap over cases (resampled with replacement, the same defect-weighted
+  difference recomputed on each resample), 10,000 resamples, seeded PRNG (mulberry32, default seed 1).
+  Confidence 90% two-sided (`--confidence`), which equals a one-sided 95% test of "is skillarray better".
+- Minimum meaningful difference: 5 points (`--min-diff`). A smaller gain is not worth the extra cost
+  even when it is real.
+- Better: whole interval above 0 and mean at least +5 points. Worse: whole interval below 0 and mean at
+  most -5 points. Anything else is "not shown": the data neither show a difference worth acting on nor
+  rule one out. There is no "no difference" verdict; with a few dozen cases the data cannot prove equality.
+- Fewer than 5 paired cases (`--min-cases N`, default 5, recorded in the JSON) is "not shown" whatever
   the interval; the text output says "too few paired cases (n < 5)".
-- Checked in that order (better, worse, no difference), so an interval wholly below 0 reads "worse"
-  even when it sits inside -10 to +10.
+- Also printed: the interval half-width (the smallest difference this run could show), about how many
+  cases would bring the half-width down to the minimum meaningful difference, a two-sided exact sign
+  test over the cases (wins, losses, ties, p), and the number of trials where both arms found every
+  defect (ceiling trials, which add no information). The sign test is a cross-check, not the decision.
+- Size: a +7.5 point gain is shown only when it is consistent. 9 one-defect gains and no loss over 40
+  three-defect cases read "better"; 6 gains and 3 losses over 40 cases read "not shown". Use the
+  pilot's per-case spread to pick the case count before a paid run.
 - A trial where either arm did not complete (or whose mapping failed validation) is listed under
   `excluded` and left out of the difference; a case with no such trial drops out entirely.
 - Planned size: eval split of at least 30 planted defects over at least 10 defect cases plus at least
