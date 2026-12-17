@@ -35,6 +35,15 @@ async function zipFixture(dir) {
   return p;
 }
 
+test('logs table: the parsed share column is called Parsed, not Read', async () => {
+  await withDir(async (dir) => {
+    const p = await zipFixture(dir);
+    const { md } = await cli(dir, [p]);
+    assert.ok(md.includes('| Log | From | Lines | Parsed | Error records |'), md);
+    assert.ok(!md.includes('| Lines | Read |'), md);
+  });
+});
+
 test('multi-log zip: headline, worst line, table order, one section per part, limits hold every warning code, no file names', async () => {
   await withDir(async (dir) => {
     const p = await zipFixture(dir);

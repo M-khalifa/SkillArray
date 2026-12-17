@@ -98,7 +98,7 @@ The report is built from the validated digest only (no log text, no file names, 
 | S004 | WARN | 1 | no time on the line | L2 | `<*> map is empty while ...` |
 
 ## Logs read
-| Log | From | Lines | Read | Error records |
+| Log | From | Lines | Parsed | Error records |
 |---|---|---|---|---|
 | L1 | Z1 | 46 | 98% | 1 |
 
@@ -113,7 +113,7 @@ The report is built from the validated digest only (no log text, no file names, 
 ```
 
 - Table rows are in rank order. A single record shows its one time; a longer span shows its length (ms, s, min, h, d).
-- "Read" is the share of lines parsed. "From" is the zip id (`Z1`) or `-` for a plain file.
+- "Parsed" is the share of lines parsed. "From" is the zip id (`Z1`) or `-` for a plain file.
 - Ranking reasons are plain words (`new` reads "appeared late in the log", `spike` "sudden spike"). The search phrase in
   "Where to look" is the longest run of literal words of the template, never a `<*>` slot or redacted token.
 - Only when given: `Changes since baseline` per pattern and a `## Baseline` summary with the gone list (`--baseline`);

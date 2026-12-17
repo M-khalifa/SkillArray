@@ -132,8 +132,8 @@ function describeWarning(w) {
 }
 
 function logRow(l) {
-  const read = l.parsed_share === null || l.parsed_share === undefined ? '-' : l.parsed_share < 1 && Math.round(l.parsed_share * 100) === 100 ? '99.9%' : `${Math.round(l.parsed_share * 100)}%`;
-  return `| ${l.id} | ${l.archive ?? '-'} | ${num(l.lines)} | ${read} | ${num(l.records)} |`;
+  const parsed = l.parsed_share === null || l.parsed_share === undefined ? '-' : l.parsed_share < 1 && Math.round(l.parsed_share * 100) === 100 ? '99.9%' : `${Math.round(l.parsed_share * 100)}%`;
+  return `| ${l.id} | ${l.archive ?? '-'} | ${num(l.lines)} | ${parsed} | ${num(l.records)} |`;
 }
 
 function renderMarkdown(d) {
@@ -164,7 +164,7 @@ function renderMarkdown(d) {
     for (const s of sigs) out.push(`| ${s.id} | ${s.level} | ${num(s.count)} | ${cell(whenText(s, false))} | ${s.logs.join(', ')} | ${cell(code(s.message))} |`);
     out.push('');
   }
-  out.push('## Logs read', '', '| Log | From | Lines | Read | Error records |', '|---|---|---|---|---|', ...d.logs.map(logRow), '');
+  out.push('## Logs read', '', '| Log | From | Lines | Parsed | Error records |', '|---|---|---|---|---|', ...d.logs.map(logRow), '');
   if (d.baseline) {
     const b = d.baseline;
     out.push(`## Baseline: ${b.new} new, ${b.rising} rising, ${b.falling} falling, ${b.resolved_reliable ? `${b.resolved_total} gone` : 'gone list not reliable (patterns were capped)'}`, '');

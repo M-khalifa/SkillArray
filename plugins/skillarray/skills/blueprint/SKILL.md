@@ -3,7 +3,8 @@ name: blueprint
 description: >-
   Turns an approved design into a traceable plan that Preflight can review
   (implementation, change or recovery), revises it after a Preflight review,
-  and grounds, drafts, compares, diagrams and freezes designs and plans.
+  and grounds, drafts, compares, diagrams designs and plans and records a
+  local approval note (freeze).
   It writes; it never reviews or approves. Use for plan writing or /blueprint.
 argument-hint: "<plan | revise | discover | design | challenge | compare | diagram | freeze> -- <files>"
 disable-model-invocation: true
@@ -71,7 +72,7 @@ Run the script with the engine located as in Setup. None calls a model.
 - `discover --repo <dir> --design <file> --out <report.md>`: which backticked paths and symbols of the design exist in the repository (exact match, `git ls-files`) and which are missing; also writes `<report>.json`. Use it before `plan` and put each MISSING name in `questions.md`.
 - `diagram --plan <plan> --out <file.md>`: Mermaid flowchart of steps, dependencies and the requirements each serves, from the plan tables.
 - `compare --plan <older> --plan <newer> [--out <report.md>] [--json]`: requirements and steps added, removed or changed.
-- `freeze --plan <plan> --approver "<name>" --approval-note <file> [--writer-model <id>]`: appends the human owner's approval of this exact plan digest to `<plan>.approvals.jsonl`. Only the owner runs it, in their own terminal. It refuses a missing approver, the writer model as approver, and a non-terminal run unless the owner passes `--i-am-the-approver`. `freeze --plan <plan> --check` says fresh or stale (exit 1): any plan change makes the approval stale. Never run it for the owner.
+- `freeze --plan <plan> --approver "<name>" --approval-note <file> [--writer-model <id>]`: appends a local approval note for this exact plan digest to `<plan>.approvals.jsonl`. The note is self-declared: the tool cannot prove who ran it, so it is a record, not an approval. Only the owner runs it, in their own terminal. It refuses a missing approver, the writer model as approver, and a non-terminal run unless the owner passes `--i-am-the-approver`. `freeze --plan <plan> --check` says fresh or stale (exit 1): any plan change makes the note stale. Never run it for the owner.
 
 ## /blueprint design and /blueprint challenge
 
