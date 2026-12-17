@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
-  GateError, requestDigest, writeAuthorization, readAuthorization, checkAuthorization, beginLaunch, endLaunch, readAttempts, recordLate, ownerOf, checkOwner, adoptRun, currentOwner,
+  GateError, gateHandLaunch, ungatedRoleRefusal, requestDigest, writeAuthorization, readAuthorization, checkAuthorization, beginLaunch, endLaunch, readAttempts, recordLate, ownerOf, checkOwner, adoptRun, currentOwner,
 } from '../dispatch-gate.mjs';
 
 async function folder(t) {
@@ -41,7 +41,7 @@ test('writeAuthorization is write-once: a second call with the same request atta
   assert.equal(first.auth.tokenLimit, 5000);
   assert.equal(first.auth.callLimit, 4);
   assert.match(first.auth.id, /^[0-9a-f-]{36}$/);
-  assert.ok(Date.parse(first.auth.expiresAt) > Date.now());
+  assert.equal(first.auth.expiresAt, undefined, 'a request record has no expiry');
   const again = await writeAuthorization(f.desc, { tokenLimit: 1, callLimit: 1 });
   assert.equal(again.created, false);
   assert.equal(again.auth.id, first.auth.id);
@@ -58,12 +58,14 @@ test('limits that were not given are recorded as null (unlimited)', async (t) =>
   assert.deepEqual(await readAuthorization(f.runDir), auth);
 });
 
-test('checkAuthorization stops a missing, expired or mismatched record before dispatch', async (t) => {
+test('checkAuthorization stops a missing or mismatched record before dispatch; an old expiresAt field is ignored', async (t) => {
   const f = await folder(t);
-  await assert.rejects(checkAuthorization(f.desc), (e) => e instanceof GateError && /no authorization record/.test(e.message) && /phase1 --run-dir .* --start/.test(e.next));
+  await assert.rejects(checkAuthorization(f.desc), (e) => e instanceof GateError && /no request record/.test(e.message) && /phase1 --run-dir .* --start/.test(e.next));
   const { auth } = await writeAuthorization(f.desc, {});
   assert.equal((await checkAuthorization(f.desc)).id, auth.id);
-  await assert.rejects(checkAuthorization(f.desc, { nowMs: Date.parse(auth.expiresAt) + 1 }), /expired/);
+  await fs.writeFile(path.join(f.runDir, 'auth.json'), JSON.stringify({ ...auth, expiresAt: '2020-01-01T00:00:00.000Z' }));
+  assert.equal((await checkAuthorization(f.desc)).id, auth.id, 'a record written with the old 168-hour expiry never expires');
+  await fs.writeFile(path.join(f.runDir, 'auth.json'), JSON.stringify(auth));
   await fs.writeFile(path.join(f.runDir, 'task-packet.md'), '# edited after authorization\n');
   await assert.rejects(checkAuthorization(f.desc), /request digest/);
   await fs.writeFile(path.join(f.runDir, 'task-packet.md'), '# packet\n');
@@ -131,10 +133,96 @@ test('an unreadable attempts.jsonl line stops the launch', async (t) => {
   await assert.rejects(beginLaunch(f.desc, seat(f)), /attempts\.jsonl line 1/);
 });
 
-test('without an authorization record beginLaunch refuses and writes nothing', async (t) => {
+test('a run without a request record gets one when paid work is admitted, and the launch says so', async (t) => {
   const f = await folder(t);
-  await assert.rejects(beginLaunch(f.desc, seat(f)), /no authorization record/);
+  assert.equal(await readAuthorization(f.runDir), null);
+  const begun = await beginLaunch(f.desc, seat(f));
+  assert.equal(begun.attached, false);
+  assert.ok(begun.migrated?.id, 'the caller is told a record was written');
+  assert.equal((await readAuthorization(f.runDir)).id, begun.migrated.id);
+  assert.equal((await beginLaunch(f.desc, seat(f))).migrated, null, 'the note is printed once');
+});
+
+test('a request record that no longer matches the request still stops the launch', async (t) => {
+  const f = await folder(t);
+  await writeAuthorization(f.desc, {});
+  await fs.writeFile(path.join(f.runDir, 'task-packet.md'), '# edited\n');
+  await assert.rejects(beginLaunch(f.desc, seat(f)), /request digest/);
   await assert.rejects(fs.stat(path.join(f.runDir, 'attempts.jsonl')), { code: 'ENOENT' });
+});
+
+test('every launcher is checked against the run vendors inside the gate; a refused launch is not logged', async (t) => {
+  const f = await folder(t);
+  const claudeOnly = { ...f.desc, recipients: ['anthropic'], seatB: { ...f.desc.seatB, provider: 'anthropic', runtime: 'claude' } };
+  await writeAuthorization(claudeOnly, {});
+  const verifier = { phase: 'verify', role: 'verifier-1', dir: path.join(f.runDir, 'phase3', 'verifier-1'), payload: 'v', kind: 'hand' };
+  await assert.rejects(beginLaunch(claudeOnly, { ...verifier, provider: 'openai' }), (e) => e instanceof GateError && /provider "openai"/.test(e.message) && /nothing was dispatched/.test(e.message));
+  await assert.rejects(beginLaunch(claudeOnly, { phase: 'audit', role: 'auditor', dir: f.runDir, payload: 'a', provider: 'openai' }), /provider "openai"/);
+  await assert.rejects(beginLaunch({ ...claudeOnly, auditor: { ...claudeOnly.auditor, provider: 'openai' } }, { phase: 'audit', role: 'auditor', dir: f.runDir, payload: 'a' }), /provider "openai"/, 'the actor of run.json counts too');
+  await assert.rejects(beginLaunch(claudeOnly, { ...verifier, role: 'verifier-9' }), /no known vendor/);
+  await assert.rejects(fs.stat(path.join(f.runDir, 'attempts.jsonl')), { code: 'ENOENT' });
+  assert.equal((await beginLaunch(claudeOnly, { ...verifier, provider: 'anthropic' })).attached, false);
+});
+
+test('gateHandLaunch refuses a verifier whose dispatcher vendor is not allowed and logs nothing', async (t) => {
+  const f = await folder(t);
+  const rd = await import('../run-descriptor.mjs');
+  const actor = (role, provider, runtime) => ({ role, provider, runtime, model: 'opus', effort: null, transport: 'cli', sessionId: null, resultPath: null, worktreePath: null, outputDir: path.join(f.runDir, role) });
+  const desc = { skill: 'cross-review', skillDir: f.base, targetDir: f.base, host: 'claude-code', flags: { falsification: false, mode: 'adversarial' }, fingerprint: null, dispatchProtocol: 2,
+    seatA: actor('A', 'anthropic', 'claude'), seatB: { ...actor('B', 'anthropic', 'claude'), model: 'sonnet' }, auditor: actor('auditor', 'anthropic', 'claude'), verifiers: [], recipients: ['anthropic'] };
+  await rd.writeRunDescriptor(f.runDir, desc);
+  const live = await rd.readRunDescriptor(f.runDir);
+  await writeAuthorization(live, {});
+  const vdir = path.join(f.runDir, 'phase3', 'verifier-1');
+  await fs.mkdir(vdir, { recursive: true });
+  await fs.writeFile(path.join(vdir, 'brief.txt'), 'verify');
+  await assert.rejects(gateHandLaunch({ runDir: f.runDir, brief: path.join(vdir, 'brief.txt'), model: 'gpt-6.2-sol', provider: 'openai' }), /provider "openai"/);
+  assert.deepEqual(await readAttempts(f.runDir), []);
+  assert.equal((await gateHandLaunch({ runDir: f.runDir, brief: path.join(vdir, 'brief.txt'), model: 'sonnet', provider: 'anthropic' })).attached, false);
+  assert.match(await ungatedRoleRefusal(path.join(vdir, 'brief.txt')), /needs --run-dir/);
+  assert.equal(await ungatedRoleRefusal(path.join(f.base, 'elsewhere', 'brief.txt')), null);
+  assert.equal(await ungatedRoleRefusal(path.join(f.runDir, 'phase1', 'A', 'brief.txt')), null, 'only a verifier folder is a hand launch');
+});
+
+test('two launches racing for the last call cannot both pass the call limit', async (t) => {
+  for (let round = 0; round < 8; round += 1) {
+    const f = await folder(t);
+    await writeAuthorization(f.desc, { callLimit: 1 });
+    const launch = (role) => beginLaunch(f.desc, { phase: 'phase1', role, dir: path.join(f.runDir, 'phase1', role), payload: role });
+    const results = await Promise.allSettled([launch('A'), launch('B')]);
+    assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1, `round ${round}: exactly one launch is admitted`);
+    assert.equal((await readAttempts(f.runDir)).filter((e) => e.event === 'begin').length, 1);
+  }
+});
+
+test('processes racing for the last call: the run-wide lock admits one', async (t) => {
+  const f = await folder(t);
+  await writeAuthorization(f.desc, { callLimit: 1 });
+  const url = new URL('../dispatch-gate.mjs', import.meta.url).href;
+  const body = (role) => `import { beginLaunch } from ${JSON.stringify(url)}; const desc = ${JSON.stringify(f.desc)};
+    try { await beginLaunch(desc, { phase: 'phase1', role: ${JSON.stringify(role)}, dir: ${JSON.stringify(path.join(f.runDir, 'phase1', role))}, payload: 'x' }); console.log('ADMITTED'); } catch (e) { console.log('REFUSED ' + e.message.slice(0, 40)); }`;
+  const { spawn } = await import('node:child_process');
+  const run = (role) => new Promise((resolve) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', body(role)]);
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.on('close', () => resolve(out.trim()));
+  });
+  const outs = await Promise.all([run('A'), run('B'), run('auditor')]);
+  assert.equal(outs.filter((o) => o === 'ADMITTED').length, 1, outs.join(' | '));
+  assert.equal((await readAttempts(f.runDir)).filter((e) => e.event === 'begin').length, 1);
+});
+
+test('endLaunch: only a proven never-spawned attempt frees its budget; anything else stays counted', async (t) => {
+  const f = await folder(t);
+  await writeAuthorization(f.desc, { callLimit: 1 });
+  const one = await beginLaunch(f.desc, seat(f));
+  await endLaunch(f.desc, one.key, 'unproven');
+  await assert.rejects(beginLaunch(f.desc, { ...seat(f), role: 'B', dir: path.join(f.runDir, 'phase1', 'B') }), /call limit 1/);
+  const again = await beginLaunch(f.desc, seat(f));
+  assert.equal(again.attached, true, 'the unproven attempt is still the same operation');
+  await endLaunch(f.desc, one.key, 'failed');
+  assert.equal((await beginLaunch(f.desc, { ...seat(f), role: 'B', dir: path.join(f.runDir, 'phase1', 'B') })).attached, false, 'a proven failure freed the budget');
 });
 
 test('recordLate keeps a late result beside the attempt and logs it once', async (t) => {
@@ -152,20 +240,23 @@ test('recordLate keeps a late result beside the attempt and logs it once', async
   assert.equal(events[0].key, 'k1');
 });
 
-test('run ownership: a run without an owner field belongs to its own skill; another engine needs adoption', async (t) => {
+test('run ownership is the skill name: another engine path is a warning, another skill is refused', async (t) => {
   const f = await folder(t);
   const mine = currentOwner('cross-review', path.join(f.base, 'engine-1'));
   const other = currentOwner('cross-review', path.join(f.base, 'engine-2'));
+  const pair = currentOwner('pair-review', path.join(f.base, 'engine-3'));
   assert.notEqual(mine.engine, other.engine);
-  assert.equal(await checkOwner(f.desc, mine), 'ok', 'an old run folder without the field is owned by the canonical skill');
-  assert.equal(await checkOwner({ ...f.desc, skill: 'pair-review' }, mine), 'ok');
+  assert.deepEqual(await checkOwner(f.desc, mine), { warning: null }, 'an old run folder without the field has no owner');
   const owned = { ...f.desc, owner: mine };
-  assert.equal(await checkOwner(owned, mine), 'ok');
+  assert.deepEqual(await checkOwner(owned, mine), { warning: null });
   assert.deepEqual(ownerOf(owned, []), mine);
-  await assert.rejects(checkOwner(owned, other), (e) => e instanceof GateError && /--adopt/.test(e.message) && /nothing was dispatched/.test(e.message));
+  const moved = await checkOwner(owned, other);
+  assert.match(moved.warning, /another cross-review installation/);
+  assert.match(moved.warning, /continuing/);
+  await assert.rejects(checkOwner(owned, pair), (e) => e instanceof GateError && /belongs to cross-review/.test(e.message) && /--adopt/.test(e.message));
   await writeAuthorization(owned, {});
   await adoptRun(owned, other);
-  assert.equal(await checkOwner(owned, other), 'ok');
-  await assert.rejects(checkOwner(owned, mine), /--adopt/, 'adoption moved the run: the first engine now needs to adopt it back');
+  assert.deepEqual(await checkOwner(owned, other), { warning: null }, 'after the warning the new engine is recorded and the warning stops');
+  assert.match((await checkOwner(owned, mine)).warning, /another cross-review installation/);
   assert.equal(JSON.parse(await fs.readFile(path.join(f.runDir, 'run.json'), 'utf8').catch(() => '{}')).owner, undefined, 'run.json is never rewritten');
 });

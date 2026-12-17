@@ -399,3 +399,22 @@ test('assertGrantsIsolated fails closed: a link inside an own folder, or a folde
   await Promise.all(Array.from({ length: 2100 }, (_, i) => fs.writeFile(path.join(bigOwn, `f${i}.txt`), '')));
   await assert.rejects(assertGrantsIsolated(await readRunDescriptor(big.root)), (e) => e instanceof RunDescriptorError && /more than 2000 entries/.test(e.message));
 });
+
+test('a run made by this release (dispatchProtocol 2) must carry recipients; a missing field is refused, a legacy run keeps its behaviour', async (t) => {
+  const legacy = await setup(t);
+  const old = await readRunDescriptor(legacy.root);
+  assert.equal(old.recipients, undefined);
+  const fresh = await setup(t, { dispatchProtocol: 2 });
+  await assert.rejects(readRunDescriptor(fresh.root), (e) => e instanceof RunDescriptorError && /"recipients" is missing from a run made by this release/.test(e.message));
+  const withList = await setup(t, { dispatchProtocol: 2, recipients: ['anthropic', 'openai'] });
+  assert.deepEqual((await readRunDescriptor(withList.root)).recipients, ['anthropic', 'openai']);
+});
+
+test('deleting recipients from run.json after the request record exists is refused; the auditor on another vendor cannot slip in', async (t) => {
+  const run = await setup(t, { recipients: ['anthropic', 'openai'] });
+  await fs.writeFile(path.join(run.root, 'auth.json'), '{}');
+  const edited = JSON.parse(await fs.readFile(path.join(run.root, 'run.json'), 'utf8'));
+  delete edited.recipients;
+  await fs.writeFile(path.join(run.root, 'run.json'), JSON.stringify(edited));
+  await assert.rejects(readRunDescriptor(run.root), (e) => e instanceof RunDescriptorError && /"recipients" is missing although .*auth\.json exists/.test(e.message));
+});

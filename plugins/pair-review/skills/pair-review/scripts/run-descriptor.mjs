@@ -115,7 +115,10 @@ const REAUTHORIZE = 'start a new run: review-config seats, then ready check, wit
 
 // An actor on a vendor outside the frozen list stops every script that reads run.json, before any dispatch.
 function validateRecipients(data, file) {
-  if (!present(data.recipients)) return;
+  if (!present(data.recipients)) {
+    if (data.dispatchProtocol === 2) throw new RunDescriptorError(`run descriptor ${file}: "recipients" is missing from a run made by this release, so the allowed vendors are unknown; nothing was dispatched. ${REAUTHORIZE}`);
+    return;
+  }
   if (!Array.isArray(data.recipients) || data.recipients.length === 0 || data.recipients.some((p) => typeof p !== 'string' || !Object.hasOwn(PROVIDERS, p))) {
     throw new RunDescriptorError(`run descriptor ${file}: "recipients" must be a non-empty list of providers (${Object.keys(PROVIDERS).join(', ')})`);
   }
@@ -184,6 +187,20 @@ function validate(data, file) {
   }
 }
 
+async function requestRecordFixesRecipients(runDir) {
+  let text;
+  try {
+    text = await fs.readFile(path.join(runDir, 'auth.json'), 'utf8');
+  } catch (err) {
+    return err.code !== 'ENOENT';
+  }
+  try {
+    return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text)?.legacyRun !== true;
+  } catch {
+    return true;
+  }
+}
+
 async function readRunDescriptor(runDir) {
   const resolved = path.resolve(runDir);
   const file = path.join(resolved, 'run.json');
@@ -201,6 +218,11 @@ async function readRunDescriptor(runDir) {
     throw new RunDescriptorError(`run descriptor ${file} is not valid JSON: ${err.message}`);
   }
   validate(data, file);
+  // A request record written for a run that had a vendor list means that list may not be deleted from run.json; a record the
+  // engine wrote for an older run (legacyRun) leaves that run as it was.
+  if (!present(data.recipients) && await requestRecordFixesRecipients(resolved)) {
+    throw new RunDescriptorError(`run descriptor ${file}: "recipients" is missing although ${path.join(resolved, 'auth.json')} exists, so the allowed vendors are unknown; nothing was dispatched. ${REAUTHORIZE}`);
+  }
   if (!present(data.flags.timeoutS)) data.flags.timeoutS = DEFAULT_TIMEOUT_S;
   return { ...data, runDir: resolved };
 }

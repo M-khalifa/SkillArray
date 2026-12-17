@@ -796,7 +796,7 @@ test('M2 --run-dir and --redispatch are accepted, and a hand launch without the 
     const { evaluateSupport } = await import('../host-support.mjs');
     const runDir = path.join(base, 'run');
     const actor = (role, extra = {}) => ({ role, provider: 'anthropic', runtime: 'claude', model: `m-${role}`, effort: null, transport: 'cli', sessionId: null, outputDir: path.join(runDir, role), resultPath: null, worktreePath: null, ...extra });
-    const desc = { skill: 'cross-review', skillDir: base, targetDir: base, host: 'claude-code', flags: { falsification: false, mode: 'adversarial' }, fingerprint: null, seatA: actor('A'), seatB: actor('B', { provider: 'openai', runtime: 'codex', model: 'gpt-5.5' }), auditor: actor('auditor'), verifiers: [actor('verifier-1', { provider: 'openai', runtime: 'codex', model: 'gpt-5.5' })] };
+    const desc = { skill: 'cross-review', skillDir: base, targetDir: base, host: 'claude-code', flags: { falsification: false, mode: 'adversarial' }, fingerprint: null, seatA: actor('A'), seatB: actor('B', { model: 'm-B2' }), auditor: actor('auditor'), verifiers: [actor('verifier-1')], recipients: ['anthropic'], dispatchProtocol: 2 };
     desc.support = evaluateSupport(desc).map(({ role, runtime, transport, status }) => ({ role, runtime, transport, status }));
     await writeRunDescriptor(runDir, desc);
     const brief = path.join(runDir, 'phase3', 'verifier-1', 'brief.txt');
@@ -805,8 +805,12 @@ test('M2 --run-dir and --redispatch are accepted, and a hand launch without the 
     const script = new URL('../codex-dispatch.mjs', import.meta.url);
     const r = spawnSync(process.execPath, [script.pathname.replace(/^\/([A-Za-z]:)/, '$1'), '--brief', brief, '--cd', base, '--model', 'gpt-5.5', '--run-dir', runDir], { encoding: 'utf8' });
     assert.equal(r.status, 2, r.stderr);
-    assert.match(r.stderr, /no authorization record/);
+    assert.match(r.stderr, /provider "openai"/, 'a Claude-only run does not admit a Codex verifier');
     await assert.rejects(fs.stat(path.join(path.dirname(brief), 'result.json')), { code: 'ENOENT' });
+    await assert.rejects(fs.stat(path.join(runDir, 'attempts.jsonl')), { code: 'ENOENT' }, 'a refused launch is not logged');
+    const bare = spawnSync(process.execPath, [script.pathname.replace(/^\/([A-Za-z]:)/, '$1'), '--brief', brief, '--cd', base, '--model', 'gpt-5.5'], { encoding: 'utf8' });
+    assert.equal(bare.status, 2, bare.stderr);
+    assert.match(bare.stderr, /needs --run-dir/);
   } finally {
     await fs.rm(base, { recursive: true, force: true });
   }

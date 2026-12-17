@@ -2316,6 +2316,7 @@ async function hostReady(args) {
   const descriptor = {
     skill,
     owner: currentOwner(skill, SCRIPTS_DIR),
+    dispatchProtocol: 2,
     skillDir: path.dirname(SCRIPTS_DIR),
     targetDir: cdAbs,
     host,

@@ -1,14 +1,14 @@
-// Authorization and attempt ledger of one run folder: auth.json (written once before any launcher starts) and attempts.jsonl
-// (append-only; every launch is recorded before it is made). Every launcher asks beginLaunch first.
+// Request record and attempt ledger of one run folder: auth.json (the request record, written once before paid work is admitted) and
+// attempts.jsonl (append-only; every launch is recorded before it is made). Every launcher asks beginLaunch first.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { allowedRecipients, readRunDescriptor } from './run-descriptor.mjs';
-import { dispatchOutcome, rateLimitedStarted, workerIsLive } from './detach-utils.mjs';
+import { allowedRecipients, readRunDescriptor, REAUTHORIZE } from './run-descriptor.mjs';
+import { dispatchOutcome, processStartMs, processStartToken, rateLimitedStarted, workerIsLive } from './detach-utils.mjs';
 
 export const AUTH_FILE = 'auth.json';
 export const ATTEMPTS_FILE = 'attempts.jsonl';
-export const DEFAULT_EXPIRY_HOURS = 168;
+export const RUN_LOCK_FILE = 'run.lock';
 
 export class GateError extends Error {
   constructor(message, next = null) {
@@ -53,11 +53,12 @@ export async function readAuthorization(runDir) {
 }
 
 // Writes auth.json with an exclusive create. An existing record for the same request is kept as written.
-export async function writeAuthorization(desc, { tokenLimit = null, callLimit = null, expiresHours = DEFAULT_EXPIRY_HOURS, nowMs = Date.now() } = {}) {
+export async function writeAuthorization(desc, { tokenLimit = null, callLimit = null, nowMs = Date.now() } = {}) {
   const digest = await requestDigest(desc);
   const auth = {
-    version: 1, id: randomUUID(), createdAt: new Date(nowMs).toISOString(), expiresAt: new Date(nowMs + expiresHours * 3600 * 1000).toISOString(),
+    version: 1, id: randomUUID(), createdAt: new Date(nowMs).toISOString(),
     digest, recipients: [...allowedRecipients(desc)], roles: ['A', 'B'], callLimit, tokenLimit, blindAuditSeed: randomBytes(16).toString('hex'),
+    ...(Array.isArray(desc.recipients) ? {} : { legacyRun: true }),
   };
   const file = path.join(desc.runDir, AUTH_FILE);
   try {
@@ -72,18 +73,75 @@ export async function writeAuthorization(desc, { tokenLimit = null, callLimit = 
   return { created: false, auth: existing };
 }
 
-// The record every launcher needs: present, unexpired, and for the request as it is now.
-export async function checkAuthorization(desc, { nowMs = Date.now() } = {}) {
+// The request record every launcher needs: present and for the request as it is now. It has no expiry (an old expiresAt field is ignored).
+export async function checkAuthorization(desc) {
   const auth = await readAuthorization(desc.runDir);
   if (auth === null) {
-    throw new GateError(`no authorization record (${path.join(desc.runDir, AUTH_FILE)}), so nothing was dispatched`, `run: review-run phase1 --run-dir ${cmd(desc.runDir)} --start (it records the authorization and starts only what is not started yet)`);
+    throw new GateError(`no request record (${path.join(desc.runDir, AUTH_FILE)}), so nothing was dispatched`, `run: review-run phase1 --run-dir ${cmd(desc.runDir)} --start (it writes the request record and starts only what is not started yet)`);
   }
-  const expires = Date.parse(auth.expiresAt ?? '');
-  if (Number.isNaN(expires) || nowMs > expires) throw new GateError(`the authorization ${auth.id} expired at ${auth.expiresAt ?? 'an unknown time'}, so nothing was dispatched`, 'start a new run: review-config seats, then the ready check');
   if (auth.digest !== await requestDigest(desc)) {
-    throw new GateError(`the request digest of authorization ${auth.id} no longer matches this run (the task packet, a seat's vendor, the snapshot or the recipients changed since it was written), so nothing was dispatched`, 'start a new run: review-config seats, then the ready check');
+    throw new GateError(`the request digest of request record ${auth.id} no longer matches this run (the task packet, a seat's vendor, the snapshot or the recipients changed since it was written), so nothing was dispatched`, 'start a new run: review-config seats, then the ready check');
   }
   return auth;
+}
+
+// Where new paid work is admitted: the same check, but a run started before request records existed gets one written now.
+export async function ensureAuthorization(desc) {
+  if (await readAuthorization(desc.runDir) === null) {
+    const { auth } = await writeAuthorization(desc);
+    return { auth: await checkAuthorization(desc), migrated: auth };
+  }
+  return { auth: await checkAuthorization(desc), migrated: null };
+}
+
+// One run-wide lock for the ledger: a read-check-append, an adoption or a vendor check never interleaves with another process's.
+// The sections are short, so a holder that is alive is waited for; a lock whose process is gone is taken over.
+let ownStart = null;
+export async function withRunLock(runDir, fn, { waitMs = 20000 } = {}) {
+  const lock = path.join(runDir, RUN_LOCK_FILE);
+  const owner = randomUUID();
+  const deadline = Date.now() + waitMs;
+  ownStart ??= { startedAt: new Date(processStartMs(process.pid) ?? Date.now() - process.uptime() * 1000).toISOString(), startToken: processStartToken(process.pid) };
+  const mine = `${JSON.stringify({ owner, pid: process.pid, ...ownStart, at: new Date().toISOString() })}\n`;
+  for (;;) {
+    try {
+      await fs.writeFile(lock, mine, { flag: 'wx' });
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+    const raw = await fs.readFile(lock, 'utf8').catch(() => null);
+    let held = null;
+    try {
+      held = raw === null ? null : JSON.parse(raw);
+    } catch {
+      held = null;
+    }
+    const age = Date.now() - ((await fs.stat(lock).catch(() => null))?.mtimeMs ?? Date.now());
+    if (raw !== null && Number.isInteger(held?.pid) && !workerIsLive(held.pid, held.startedAt, { recordedToken: held.startToken }) && age > 1000) {
+      if ((await fs.readFile(lock, 'utf8').catch(() => null)) === raw) await fs.rm(lock, { force: true });
+      continue;
+    }
+    if (Date.now() > deadline) throw new GateError(`the run lock ${lock} is held${held?.pid ? ` by pid ${held.pid}` : ''} and did not free in ${Math.round(waitMs / 1000)} s, so nothing was dispatched`, `check that no review-run is stuck, then delete ${lock} and rerun`);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  try {
+    return await fn();
+  } finally {
+    const raw = await fs.readFile(lock, 'utf8').catch(() => null);
+    if (raw === mine) await fs.rm(lock, { force: true });
+  }
+}
+
+// The launcher's vendor must be on the run's recipient list, whatever run.json says about the actor.
+function checkVendor(desc, role, provider) {
+  const actor = [desc.seatA, desc.seatB, desc.auditor, ...(desc.verifiers ?? [])].find((a) => a?.role === role);
+  const vendors = [...new Set([provider, actor?.provider].filter((p) => typeof p === 'string'))];
+  if (vendors.length === 0) throw new GateError(`${role} has no known vendor (it is not in run.json and the launcher named none), so nothing was dispatched`, 'launch it through the dispatcher with --run-dir');
+  const recipients = allowedRecipients(desc);
+  for (const vendor of vendors) {
+    if (!recipients.includes(vendor)) throw new GateError(`${role} would send the target to provider "${vendor}", which this run was not approved for (recipients: ${recipients.join(', ')}); nothing was dispatched`, `${REAUTHORIZE}, naming ${vendor}`);
+  }
 }
 
 export async function readAttempts(runDir) {
@@ -111,13 +169,21 @@ export async function readAttempts(runDir) {
 }
 
 async function appendEvent(runDir, event) {
-  await fs.appendFile(path.join(runDir, ATTEMPTS_FILE), `${JSON.stringify({ ...event, at: new Date().toISOString() })}\n`, 'utf8');
+  const at = new Date().toISOString();
+  await fs.appendFile(path.join(runDir, ATTEMPTS_FILE), `${JSON.stringify({ ...event, at })}\n`, 'utf8');
+  return at;
 }
 
 // A launch is live from its begin line until a failed line names its key. The next launch of the same actor is a new
 // generation once its predecessor was confirmed; an unconfirmed one (the launcher died between the two lines) is the same operation.
-export async function beginLaunch(desc, { phase, role, dir, payload, kind = 'start', redispatch = false, nowMs = Date.now() }) {
-  const auth = await checkAuthorization(desc, { nowMs });
+// The vendor check, the request record, the call limit and the append happen under one run-wide lock. provider is the launcher's own vendor.
+export async function beginLaunch(desc, args) {
+  checkVendor(desc, args.role, args.provider ?? null);
+  return withRunLock(desc.runDir, () => beginLaunchLocked(desc, args));
+}
+
+async function beginLaunchLocked(desc, { phase, role, dir, payload, kind = 'start', redispatch = false }) {
+  const { auth, migrated } = await ensureAuthorization(desc);
   const events = await readAttempts(desc.runDir);
   const open = new Map();
   const confirmed = new Set();
@@ -135,17 +201,20 @@ export async function beginLaunch(desc, { phase, role, dir, payload, kind = 'sta
   const same = mine.find((e) => e.key === key);
   if (same) {
     if (same.payload !== payload) throw new GateError(`operation ${key} was already recorded with a different payload; a changed request is not launched under the same key`, `rerun with --redispatch to open a new generation of ${role}, or start a new run`);
-    return { attached: true, key, since: same.at };
+    return { attached: true, key, since: same.at, migrated };
   }
   if (auth.callLimit !== null && live.length >= auth.callLimit) {
-    throw new GateError(`the call limit ${auth.callLimit} of authorization ${auth.id} is used (${live.length} launches recorded in ${ATTEMPTS_FILE}), so ${role} was not dispatched`, 'start a new run with a higher --max-calls, or report the review incomplete (rule 4: review-run manifest, then report)');
+    throw new GateError(`the call limit ${auth.callLimit} of request record ${auth.id} is used (${live.length} launches recorded in ${ATTEMPTS_FILE}), so ${role} was not dispatched`, 'start a new run with a higher --max-calls, or report the review incomplete (rule 4: review-run manifest, then report)');
   }
-  await appendEvent(desc.runDir, { event: 'begin', key, phase, role, kind, generation, payload, dir: path.basename(dir ?? '') });
-  return { attached: false, key };
+  const at = await appendEvent(desc.runDir, { event: 'begin', key, phase, role, kind, generation, payload, dir: path.basename(dir ?? '') });
+  return { attached: false, key, at, migrated };
 }
 
+// 'launched' confirms the launch; 'failed' frees its budget and is only for an attempt proven never to have spawned a child;
+// anything else ('unproven') stays counted.
 export async function endLaunch(desc, key, outcome) {
-  await appendEvent(desc.runDir, { event: outcome === 'launched' ? 'launched' : 'failed', key });
+  const event = outcome === 'launched' ? 'launched' : outcome === 'failed' ? 'failed' : 'unproven';
+  await withRunLock(desc.runDir, () => appendEvent(desc.runDir, { event, key }));
 }
 
 // A result of an older attempt that arrived after a newer one began: kept beside the attempt, listed, never credited again.
@@ -166,7 +235,7 @@ export async function recordLate(desc, { phase, role, dir, record, key }) {
 
 // A dispatcher started by hand for a run (a verifier: --run-dir, its brief in phase3/verifier-<n>/) takes the same gate as review-run's
 // own launches. An earlier attempt of the same verifier that did not complete needs consent unless it provably never reached the CLI.
-export async function gateHandLaunch({ runDir, brief, model, redispatch = false }) {
+export async function gateHandLaunch({ runDir, brief, model, provider = null, redispatch = false }) {
   const desc = await readRunDescriptor(runDir);
   const dir = path.dirname(path.resolve(brief));
   const role = path.basename(dir);
@@ -178,12 +247,25 @@ export async function gateHandLaunch({ runDir, brief, model, redispatch = false 
     throw new GateError(`${role} has an earlier attempt with an UNKNOWN OUTCOME (status ${record.status}): its CLI may have run and been charged, and a new launch is another paid call (possible duplicate charge); nothing was dispatched`, 'rerun the same command with --redispatch to launch it again');
   }
   const payload = sha(JSON.stringify({ brief: sha(await fs.readFile(brief).catch(() => Buffer.alloc(0))), model }));
-  const begun = await beginLaunch(desc, { phase: 'verify', role, dir, payload, kind: 'hand', redispatch });
+  const begun = await beginLaunch(desc, { phase: 'verify', role, dir, payload, kind: 'hand', redispatch, provider });
   if (!begun.attached) await endLaunch(desc, begun.key, 'launched');
   return begun;
 }
 
-// Which engine installation wrote or last adopted this run folder: the skill name and a digest of the scripts folder.
+// A verifier brief inside a run folder, launched without --run-dir, would skip the vendor check and the call limit: it is refused.
+export async function ungatedRoleRefusal(brief) {
+  const dir = path.dirname(path.resolve(brief));
+  const role = path.basename(dir);
+  if (!/^verifier-\d+$/.test(role)) return null;
+  for (let up = path.dirname(dir), i = 0; i < 4 && up !== path.dirname(up); up = path.dirname(up), i += 1) {
+    if (await fs.access(path.join(up, 'run.json')).then(() => true, () => false)) {
+      return `${role} belongs to the run folder ${up}, so it needs --run-dir ${up}: without it the vendor check and the call limit would be skipped; nothing was dispatched`;
+    }
+  }
+  return null;
+}
+
+// Which installation wrote or last adopted this run folder: the skill name and a digest of the scripts folder. The skill name owns the run.
 export function currentOwner(skill, engineDir) {
   return { skill, engine: sha(path.resolve(engineDir).toLowerCase()).slice(0, 16) };
 }
@@ -193,14 +275,18 @@ export function ownerOf(desc, events) {
   return adopted?.owner ?? desc.owner ?? null;
 }
 
-// An old run folder (no owner field) belongs to the canonical skill and any engine of that skill may run it; otherwise only the owning engine may.
+// A run folder belongs to its skill. Another skill is refused (--adopt moves it); another engine path of the same skill (a plugin
+// update, a handoff from Preflight) only returns a warning.
 export async function checkOwner(desc, me) {
   const owner = ownerOf(desc, await readAttempts(desc.runDir));
-  if (owner === null || (owner.skill === me.skill && owner.engine === me.engine)) return 'ok';
-  throw new GateError(`this run folder was created by another installation (${owner.skill}, engine ${owner.engine}); this one is ${me.skill}, engine ${me.engine}, so nothing was dispatched; --adopt takes the run over`,
-    'rerun the same command with --adopt (the other installation then needs --adopt to continue it)');
+  if (owner === null) return { warning: null };
+  if (owner.skill !== me.skill) {
+    throw new GateError(`this run folder belongs to ${owner.skill}; this is ${me.skill}, so nothing was dispatched; --adopt moves the run to ${me.skill}`,
+      'rerun the same command with --adopt (the other skill then needs --adopt to continue it)');
+  }
+  return { warning: owner.engine === me.engine ? null : `warning: this run was last used by another ${me.skill} installation (engine ${owner.engine}); this one is engine ${me.engine}; continuing, because a run belongs to its skill, not to an install path` };
 }
 
 export async function adoptRun(desc, me) {
-  await appendEvent(desc.runDir, { event: 'adopt', owner: me });
+  await withRunLock(desc.runDir, () => appendEvent(desc.runDir, { event: 'adopt', owner: me }));
 }

@@ -11,7 +11,7 @@ import { hashWriteInventory, diffInventories, DEPENDENCIES_NOTE } from './snapsh
 import { setupIsolatedWorktree } from './worktree-utils.mjs';
 import { createDetachHandlers, retryDeadline, processStartToken } from './detach-utils.mjs';
 import { RunDescriptorError, readRunDescriptor } from './run-descriptor.mjs';
-import { GateError, gateHandLaunch } from './dispatch-gate.mjs';
+import { GateError, gateHandLaunch, ungatedRoleRefusal } from './dispatch-gate.mjs';
 import { snapshotMatches } from './ready.mjs';
 import { spawnCli, killTree as killTreeShared, completedRunRefusal, preserveEarlierResult, writeFinalMessage, answerGraceMs, atomicWriteJson, readCliVersion } from './spawn-utils.mjs';
 import { runCli, installSignalForwarding as installSignalForwardingShared } from './cli-run.mjs';
@@ -55,8 +55,8 @@ Keep worktreePath and pass --worktree on Phase 2 to reuse it; drift refuses reus
 Worktrees and their .snapshot-complete markers remain for resume and manual cleanup
 with git -C <target> worktree remove --force <worktree>, then remove the marker.
 --run-dir names a review run: the target must still match the Phase 1 fingerprint in its run.json, or the
-dispatch is refused before any worktree is built (use it for the auditor and every verifier). It also needs the run's
-auth.json (written by review-run phase1 --start) and records the launch in attempts.jsonl; a verifier whose earlier attempt has an
+dispatch is refused before any worktree is built (use it for the auditor and every verifier; a verifier folder without it is refused). It also checks the run's
+request record auth.json and that Anthropic is an allowed vendor of the run, and records the launch in attempts.jsonl; a verifier whose earlier attempt has an
 unknown outcome is launched again only with --redispatch (a possible duplicate charge).
 Submodules require --no-isolate. Non-git targets run in the target directory.
 File-tool writes are scoped to the output directory; shell writes are prompt-only.
@@ -310,20 +310,21 @@ async function dispatch(argv, { worker = null } = {}) {
     log(error.message);
     process.exit(2);
   }
+  if (!args.runDir && !worker) {
+    const refusal = await ungatedRoleRefusal(args.brief);
+    if (refusal) { log(refusal); process.exit(2); }
+  }
   if (args.runDir && !worker) {
     try {
-      const gate = await gateHandLaunch({ runDir: args.runDir, brief: args.brief, model: args.model, redispatch: args.redispatch === true });
+      const gate = await gateHandLaunch({ runDir: args.runDir, brief: args.brief, model: args.model, provider: 'anthropic', redispatch: args.redispatch === true });
       if (gate.attached) {
         log(`attached to the launch recorded at ${gate.since} (${gate.key}); not launched again, add --redispatch to open a new attempt`);
         process.exit(0);
       }
     } catch (error) {
-      // An unreadable run.json is reported by the dispatch itself, as before.
-      if (!(error instanceof RunDescriptorError)) {
-        if (!(error instanceof GateError)) throw error;
-        log(`${error.message}${error.next ? `; next: ${error.next}` : ''}`);
-        process.exit(2);
-      }
+      if (!(error instanceof GateError) && !(error instanceof RunDescriptorError)) throw error;
+      log(`${error.message}${error.next ? `; next: ${error.next}` : ''}`);
+      process.exit(error instanceof GateError ? 2 : 1);
     }
   }
   if (args.detach && !worker) return runDetach(args, argv);

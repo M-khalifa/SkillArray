@@ -515,6 +515,24 @@ test('flake fix: a rename refused every time, or refused for another reason, thr
   }
 });
 
+test('each attempt keeps its own result.run-<startedAt>.json; a late write of an older attempt never replaces the newer result.json', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'late result '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'result.json');
+  const older = '2026-12-16T10:00:00.000Z';
+  const newer = '2026-12-16T10:30:00.000Z';
+  assert.equal(await atomicWriteJson(file, { status: 'running', startedAt: older }), true);
+  assert.equal(await atomicWriteJson(file, { status: 'completed', startedAt: newer, sessionId: 'new' }), true);
+  assert.equal(await atomicWriteJson(file, { status: 'completed', startedAt: older, costUsd: 9.99 }), false, 'the late worker of the older attempt is not written over the newer result');
+  const current = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.equal(current.sessionId, 'new');
+  assert.equal(current.costUsd, undefined);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dir, 'result.current.json'), 'utf8')), { file: 'result.run-20261216T103000000Z.json', startedAt: newer });
+  assert.equal(JSON.parse(await fs.readFile(path.join(dir, 'result.run-20261216T100000000Z.json'), 'utf8')).costUsd, 9.99, 'the late record is kept in its own attempt file');
+  assert.equal(await atomicWriteJson(file, { status: 'completed', startedAt: newer, sessionId: 'new', durationMs: 5 }), true, 'the same attempt may update its own record');
+  assert.equal(JSON.parse(await fs.readFile(file, 'utf8')).durationMs, 5);
+});
+
 test('macOS reads ps by its path, so the process checks do not depend on PATH; elsewhere ps is looked up on PATH', () => {
   assert.equal(psBinary('darwin'), '/bin/ps');
   assert.equal(psBinary('linux'), 'ps');
