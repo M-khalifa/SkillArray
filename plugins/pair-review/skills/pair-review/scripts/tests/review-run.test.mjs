@@ -2247,7 +2247,7 @@ test('M4 fixture 10 zero-findings-run: the audit still draws the blind sample, w
   const unbound = await s.rr('audit', '--run-dir', s.run, '--finish');
   assert.equal(unbound.code, 0, unbound.out);
   assert.ok(unbound.lines.some((l) => /^blind audit: ANSWER_INVALID: unbound answer: attempts\.jsonl records no launch/.test(l)), unbound.out);
-  const launch = await recordBlindLaunch(await readRunDescriptor(s.run), { model: 'aud-model' });
+  const launch = await recordBlindLaunch(await readRunDescriptor(s.run), { model: 'aud-model', provider: 'anthropic' });
   const written = JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'blind-audit.json'), 'utf8'));
   await fs.writeFile(answerFile, JSON.stringify({ launch: launch.key, model: 'aud-model', sample: sampleDigest(written.samples), answers: [{ id: 'S1', verdict: 'issue', note: 'x' }] }));
   const finish = await s.rr('audit', '--run-dir', s.run, '--finish');
