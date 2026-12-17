@@ -1032,7 +1032,7 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
     freshAuditor: m.exchange?.auditor ? String(m.exchange.auditor) : null,
     falsificationRequested: m.falsification?.requested ?? null,
     verifiersRun: verifiers ?? null,
-    ledger: typeof m.coverage?.line === 'string' ? { verdict: String(m.coverage.verdict), line: m.coverage.line } : null,
+    ledger: typeof m.coverage?.line === 'string' ? { verdict: String(m.coverage.verdict), failure: m.coverage.failure ?? null, snapshot: m.coverage.snapshot ?? null, rejected: Number(m.coverage.rejected) || 0, line: m.coverage.line } : null,
     blind: typeof m.blind_audit?.line === 'string' ? { status: String(m.blind_audit.status), line: m.blind_audit.line } : null,
   };
 
@@ -1059,12 +1059,14 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
   if (Array.isArray(m.late_results) && m.late_results.length > 0) {
     caveats.push(`LATE_RESULT: ${m.late_results.map((l) => `${l?.actor} (${String(l?.file).slice(0, 80)})`).join(', ')} arrived after a newer attempt began; it is kept, not merged, and its cost is not counted again.`);
   }
-  if (coverage.ledger && coverage.ledger.verdict !== 'COMPLETE') {
-    caveats.push(`Coverage is ${coverage.ledger.verdict}, not COMPLETE: ${coverage.ledger.line.replace(/^\w+: /, '')}. A file or role no seat cited was not reviewed, so a missing finding there is not a clean result.`);
+  if (coverage.ledger && (coverage.ledger.failure || coverage.ledger.rejected > 0 || coverage.ledger.snapshot !== 'matches')) {
+    caveats.push(`Coverage numbers need care: ${coverage.ledger.line}. They count what seats cited, not what was reviewed, so a missing finding in a file or role no seat cited is not a clean result.`);
   }
   const blind = m.blind_audit;
   if (coverage.blind && blind?.status === 'PENDING') {
     caveats.push(`Blind audit is PENDING: ${blind.sampled} sampled span(s) of this no-findings run were not checked by an auditor yet (brief ${String(blind.brief ?? 'phase3/blind-audit-brief.md').slice(0, 80)}), so the no-findings result is not confirmed.`);
+  } else if (coverage.blind && blind?.status === 'CANNOT_ASSESS') {
+    caveats.push('The blind audit could not assess this no-findings run: no file of the target could be sampled, so nothing was checked blind and the no-findings result is not confirmed.');
   } else if (coverage.blind && blind?.status === 'ANSWER_INVALID') {
     caveats.push(`The blind audit answer was refused (${String(blind.problems?.[0] ?? 'see phase3/blind-audit.json').slice(0, 120)}), so the no-findings result is not confirmed.`);
   } else if (coverage.blind && blind?.status === 'DONE' && Array.isArray(blind.flagged) && blind.flagged.length > 0) {

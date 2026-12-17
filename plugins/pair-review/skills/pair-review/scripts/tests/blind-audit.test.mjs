@@ -5,8 +5,9 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { BLIND_ANSWER, BLIND_BRIEF, BLIND_FILE, WINDOW_LINES, blindAudit, drawSample, readBlindAudit, sampleCounts, summarizeBlind } from '../blind-audit.mjs';
+import { BLIND_ANSWER, BLIND_BRIEF, BLIND_FILE, WINDOW_LINES, blindAudit, drawSample, readBlindAudit, recordBlindLaunch, sampleCounts, sampleDigest, summarizeBlind } from '../blind-audit.mjs';
 import { memoryFiles } from '../coverage-ledger.mjs';
+import { writeAuthorization } from '../dispatch-gate.mjs';
 
 const lines = (n, width = 10) => `${Array.from({ length: n }, (_, i) => `l${i + 1}`.padEnd(width, '.')).join('\n')}\n`;
 const sha = (data) => createHash('sha256').update(data).digest('hex');
@@ -79,6 +80,13 @@ async function run(t, { seed = 'f00dbeef' } = {}) {
   return { base, targetDir, runDir, desc: { runDir, targetDir, fingerprint: { snapshotHash: 'snap-1' } }, auth: { id: 'auth-1', roles: ['A', 'B'], blindAuditSeed: seed } };
 }
 
+// Records the gated launch of the blind auditor and returns the fields its answer file must carry.
+async function launched(f, doc, model = 'aud-model') {
+  await writeAuthorization(f.desc, {});
+  const l = await recordBlindLaunch(f.desc, { model });
+  return { launch: l.key, model, sample: sampleDigest(doc.samples) };
+}
+
 test('fixture 10 zero-findings-run: blindAudit draws the sample, stores the seed and writes a brief with the span text and no seat identity', async (t) => {
   const f = await run(t);
   const doc = await blindAudit(f.desc, { auth: f.auth });
@@ -117,12 +125,15 @@ test('the auditor answer is ingested: all clean, or some flagged', async (t) => 
   const answer = path.join(f.runDir, 'phase3', BLIND_ANSWER);
   assert.equal((await blindAudit(f.desc, { auth: f.auth })).status, 'PENDING', 'no answer yet');
   const all = (verdict) => doc.samples.map((s) => ({ id: s.id, verdict, ...(verdict === 'issue' ? { note: 'unchecked input' } : {}) }));
-  await fs.writeFile(answer, JSON.stringify({ answers: all('clean') }));
+  const bind = await launched(f, doc);
+  await fs.writeFile(answer, JSON.stringify({ ...bind, answers: all('clean') }));
   const clean = await blindAudit(f.desc, { auth: f.auth });
   assert.equal(clean.status, 'DONE');
   assert.deepEqual(clean.flagged, []);
   assert.equal(clean.checked, 3);
-  await fs.writeFile(answer, JSON.stringify({ answers: [...all('clean').slice(0, 2), { id: 'S3', verdict: 'issue', note: 'x'.repeat(500) }] }));
+  assert.equal(clean.launch, bind.launch);
+  assert.equal(clean.model, 'aud-model');
+  await fs.writeFile(answer, JSON.stringify({ ...bind, answers: [...all('clean').slice(0, 2), { id: 'S3', verdict: 'issue', note: 'x'.repeat(500) }] }));
   const flagged = await blindAudit(f.desc, { auth: f.auth });
   assert.equal(flagged.status, 'DONE');
   assert.deepEqual(flagged.flagged.map((x) => x.id), ['S3']);
@@ -134,10 +145,11 @@ test('an answer that does not cover the sample, names an unknown span or is not 
   const f = await run(t);
   const doc = await blindAudit(f.desc, { auth: f.auth });
   const answer = path.join(f.runDir, 'phase3', BLIND_ANSWER);
+  const bind = await launched(f, doc);
   const cases = [
-    [JSON.stringify({ answers: [{ id: 'S1', verdict: 'clean' }] }), /no answer for S2, S3/],
-    [JSON.stringify({ answers: [...doc.samples.map((s) => ({ id: s.id, verdict: 'clean' })), { id: 'S9', verdict: 'clean' }] }), /unknown span S9/],
-    [JSON.stringify({ answers: doc.samples.map((s) => ({ id: s.id, verdict: 'fine' })) }), /verdict "fine"/],
+    [JSON.stringify({ ...bind, answers: [{ id: 'S1', verdict: 'clean' }] }), /no answer for S2, S3/],
+    [JSON.stringify({ ...bind, answers: [...doc.samples.map((s) => ({ id: s.id, verdict: 'clean' })), { id: 'S9', verdict: 'clean' }] }), /unknown span S9/],
+    [JSON.stringify({ ...bind, answers: doc.samples.map((s) => ({ id: s.id, verdict: 'fine' })) }), /verdict "fine"/],
     ['{not json', /not valid JSON/],
   ];
   for (const [text, problem] of cases) {
@@ -148,13 +160,88 @@ test('an answer that does not cover the sample, names an unknown span or is not 
   }
 });
 
+test('an answer file that no gated launch is recorded for is refused as an unbound answer, however complete it is', async (t) => {
+  const f = await run(t);
+  const doc = await blindAudit(f.desc, { auth: f.auth });
+  const answer = path.join(f.runDir, 'phase3', BLIND_ANSWER);
+  const clean = doc.samples.map((s) => ({ id: s.id, verdict: 'clean' }));
+  await fs.writeFile(answer, JSON.stringify({ launch: 'x:blind-audit:blind-audit:1', model: 'aud-model', sample: sampleDigest(doc.samples), answers: clean }));
+  const none = await blindAudit(f.desc, { auth: f.auth });
+  assert.equal(none.status, 'ANSWER_INVALID');
+  assert.match(none.problems[0], /^unbound answer: attempts\.jsonl records no launch/);
+  assert.equal(none.checked, undefined);
+  assert.match(summarizeBlind(none).line, /^ANSWER_INVALID: unbound answer/);
+  const bind = await launched(f, doc);
+  const cases = [
+    [{ ...bind, launch: 'other-key' }, /unbound answer: it names launch "other-key"/],
+    [{ ...bind, model: 'another-model' }, /unbound answer: it names model "another-model", the recorded launch used aud-model/],
+    [{ launch: bind.launch, model: bind.model }, /unbound answer: its sample digest/],
+    [{ ...bind, sample: 'f'.repeat(64) }, /unbound answer: its sample digest/],
+  ];
+  for (const [fields, problem] of cases) {
+    await fs.writeFile(answer, JSON.stringify({ ...fields, answers: clean }));
+    const got = await blindAudit(f.desc, { auth: f.auth });
+    assert.equal(got.status, 'ANSWER_INVALID', JSON.stringify(fields));
+    assert.match(got.problems[0], problem);
+  }
+  await fs.writeFile(answer, JSON.stringify({ ...bind, answers: clean }));
+  assert.equal((await blindAudit(f.desc, { auth: f.auth })).status, 'DONE');
+});
+
+test('an answer file older than the recorded launch is refused, and the launch is written to the brief', async (t) => {
+  const f = await run(t);
+  const doc = await blindAudit(f.desc, { auth: f.auth });
+  const answer = path.join(f.runDir, 'phase3', BLIND_ANSWER);
+  await fs.writeFile(answer, JSON.stringify({ answers: [] }));
+  const old = new Date(Date.now() - 60000);
+  await fs.utimes(answer, old, old);
+  const bind = await launched(f, doc);
+  await fs.writeFile(answer, JSON.stringify({ ...bind, answers: doc.samples.map((s) => ({ id: s.id, verdict: 'clean' })) }));
+  await fs.utimes(answer, old, old);
+  const got = await blindAudit(f.desc, { auth: f.auth });
+  assert.equal(got.status, 'ANSWER_INVALID');
+  assert.match(got.problems[0], /older than the recorded launch/);
+  const brief = await fs.readFile(path.join(f.runDir, 'phase3', BLIND_BRIEF), 'utf8');
+  assert.ok(brief.includes(`"launch":"${bind.launch}"`) && brief.includes('"model":"aud-model"') && brief.includes(bind.sample), brief);
+});
+
+test('an empty sample is CANNOT_ASSESS: not DONE, not none flagged, even with an empty answer file', async (t) => {
+  const f = await run(t);
+  await fs.rm(path.join(f.targetDir, 'a.js'));
+  await fs.rm(path.join(f.targetDir, 'b.js'));
+  await fs.rm(path.join(f.targetDir, 'c.js'));
+  await fs.writeFile(path.join(f.targetDir, 'empty.txt'), '');
+  const doc = await blindAudit(f.desc, { auth: f.auth });
+  assert.equal(doc.samples.length, 0);
+  assert.equal(doc.status, 'CANNOT_ASSESS');
+  await fs.writeFile(path.join(f.runDir, 'phase3', BLIND_ANSWER), JSON.stringify({ answers: [] }));
+  const again = await blindAudit(f.desc, { auth: f.auth });
+  assert.equal(again.status, 'CANNOT_ASSESS');
+  const line = summarizeBlind(again).line;
+  assert.match(line, /^CANNOT_ASSESS: no file of the target could be sampled/);
+  assert.doesNotMatch(line, /DONE|none flagged checked/);
+  await assert.rejects(recordBlindLaunch(f.desc, { model: 'm' }), /no blind audit sample/);
+});
+
 test('summarizeBlind gives one line per status', async (t) => {
   const f = await run(t);
   const doc = await blindAudit(f.desc, { auth: f.auth });
   assert.match(summarizeBlind(doc).line, /^PENDING: 3 spans sampled \(3 uniform, 0 risk\) from 3 files; no auditor has checked them yet/);
-  const done = summarizeBlind({ ...doc, status: 'DONE', checked: 3, flagged: [{ id: 'S2', file: 'a.js', startLine: 1, endLine: 5, note: 'n' }] });
-  assert.match(done.line, /^DONE: 3 of 3 sampled spans checked blind; 1 flagged \(S2 a\.js:1-5\)/);
+  const done = summarizeBlind({ ...doc, status: 'DONE', checked: 3, launch: 'k:blind-audit:blind-audit:1', model: 'm1', flagged: [{ id: 'S2', file: 'a.js', startLine: 1, endLine: 5, note: 'n' }] });
+  assert.match(done.line, /^DONE: 3 of 3 sampled spans checked blind \(launch k:blind-audit:blind-audit:1, model m1\); 1 flagged \(S2 a\.js:1-5\)/);
+  assert.match(summarizeBlind({ ...doc, status: 'DONE', checked: 3, flagged: [] }).line, /older run: the answer is not bound to a launch/);
   assert.equal(done.flagged.length, 1);
   assert.match(summarizeBlind({ ...doc, status: 'ANSWER_INVALID', problems: ['no answer for S2'] }).line, /^ANSWER_INVALID: no answer for S2/);
   assert.equal(summarizeBlind(null), null);
+});
+
+test('node blind-audit.mjs launch refuses a missing model or run folder and says why', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const script = new URL('../blind-audit.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  const usage = spawnSync(process.execPath, [script, 'launch', '--run-dir', os.tmpdir()], { encoding: 'utf8' });
+  assert.equal(usage.status, 2);
+  assert.match(usage.stderr, /usage: node blind-audit\.mjs launch --run-dir/);
+  const missing = spawnSync(process.execPath, [script, 'launch', '--run-dir', path.join(os.tmpdir(), 'no-such-run-folder'), '--model', 'm1'], { encoding: 'utf8' });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /^blind-audit: /);
 });

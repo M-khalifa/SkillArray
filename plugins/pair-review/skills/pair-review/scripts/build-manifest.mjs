@@ -1108,11 +1108,15 @@ async function run(args) {
     const ledger = summarizeCoverage(await readJsonOrAbsent(path.join(p3, 'coverage.json')));
     if (ledger) {
       const { line, bytesTotal, bytesCovered, requiredCells, coveredCells, plannerFailure } = ledger;
+      // verdict and planner_failure stay for readers of older manifests: verdict is NUMBERS or UNKNOWN, never a review verdict.
       manifest.coverage = {
         verdict: ledger.verdict, failure: ledger.failure, files: ledger.files, roles: ledger.roles, required_cells: requiredCells, covered_cells: coveredCells,
         bytes_total: bytesTotal, bytes_covered: bytesCovered, rejected: ledger.rejected, planner_failure: plannerFailure, reasons: ledger.reasons, line, file: 'phase3/coverage.json',
+        bytes_quote_checked: ledger.bytesQuoteChecked, files_cited_by_role: ledger.filesCitedByRole, snapshot: ledger.snapshot, scope: ledger.scope, diff: ledger.diff,
+        ...(ledger.legacy_verdict ? { legacy_verdict: ledger.legacy_verdict } : {}),
       };
-      if (ledger.verdict !== 'COMPLETE') warnings.push(`COVERAGE_${ledger.verdict}: ${line.replace(/^\w+: /, '')}`);
+      const tag = ledger.failure ?? (ledger.snapshot === 'changed' ? 'SNAPSHOT_CHANGED' : ledger.snapshot === 'unknown' ? 'SNAPSHOT_UNKNOWN' : ledger.rejected > 0 ? 'REJECTED' : null);
+      if (tag) warnings.push(`COVERAGE_${tag}: ${line}`);
     }
     const blind = summarizeBlind(await readJsonOrAbsent(path.join(p3, 'blind-audit.json')));
     if (blind) {
