@@ -74,6 +74,7 @@
 - The coverage ledger gives numbers only, no `COMPLETE`/`PARTIAL`: files cited per role (x/y), bytes cited, bytes whose quote was found in the file, and the same over the changed files when the run lists them (`changed-files.json`), else "whole target"; a missing snapshot hash is "unknown", a role with no accepted span is `ROLE_NO_CITATION`; the manifest has `coverage` and the report a `Coverage ledger:` line and a caveat when the numbers need care.
 - `auth.json` also records the seat roles and a `blindAuditSeed`, written once; the request digest is unchanged.
 - A run where both seats report no findings draws a seeded blind-audit sample (uniform over files plus a risk stratum of uncited bytes) into `phase3/blind-audit.json` and a brief; `audit --finish` records the auditor's `blind-audit-answer.json` only when it names a launch recorded by `node blind-audit.mjs launch` (launch id, model id, sample digest), else it is refused as an unbound answer; an empty sample is `CANNOT_ASSESS`; manifest `blind_audit`, report line and caveat while pending, flagged or refused. No model is called.
+- Benchmark labels audited against the 12-12 trial: the ring-buffer overflow and pager big-integer claims were real bugs (since fixed in the targets); README gaps closed in gradebook, ring-buffer and text-wrap, gradebook rejects a NaN or infinite weight, and meeting-slots accepts a slot ending at local midnight when `workEndHour` is 24.
 
 ## 1.2.4 - 2026-12-11
 

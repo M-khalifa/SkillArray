@@ -32,8 +32,8 @@ def course_grade(categories: Dict[str, dict]) -> Optional[Decimal]:
     total_weight = Fraction(0)
     for name, cat in categories.items():
         weight = Decimal(str(cat["weight"]))
-        if weight < 0:
-            raise ValueError(f"negative weight in {name}")
+        if not weight.is_finite() or weight < 0:
+            raise ValueError(f"invalid weight in {name}")
         average = category_average(cat["scores"], cat.get("drop_lowest", 0))
         if average is None:
             continue

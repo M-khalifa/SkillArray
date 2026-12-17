@@ -28,10 +28,15 @@ function isBusy(slot, calendars) {
 function withinWorkingHours(slot, { workStartHour, workEndHour, tzOffsetMin }) {
   const start = localParts(slot.start, tzOffsetMin);
   const end = localParts(slot.end, tzOffsetMin);
+  let endMs = end.minutes * MINUTE + subMinuteMs(slot.end);
   if (start.date !== end.date) {
-    return false;
+    const nextDate = new Date(Date.parse(start.date) + 24 * 60 * MINUTE).toISOString().slice(0, 10);
+    if (end.date !== nextDate || endMs !== 0) {
+      return false;
+    }
+    endMs = 24 * 60 * MINUTE;
   }
-  return start.minutes * MINUTE + subMinuteMs(slot.start) >= workStartHour * 60 * MINUTE && end.minutes * MINUTE + subMinuteMs(slot.end) <= workEndHour * 60 * MINUTE;
+  return start.minutes * MINUTE + subMinuteMs(slot.start) >= workStartHour * 60 * MINUTE && endMs <= workEndHour * 60 * MINUTE;
 }
 
 export function findSlots(calendars, options) {
