@@ -119,3 +119,24 @@ test('the committed engine of this repository is up to date', () => {
   const r = spawnSync(process.execPath, [tool, '--check'], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
 });
+
+test('a script whose twin has other bytes fails the build and is named; a canonical-only script does not', (t) => {
+  const root = makeRoot(t);
+  put(root, `${CROSS}/scripts/b.mjs`, 'export const b = 2;\n');
+  const r = run(root);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /scripts\/b\.mjs/);
+  assert.match(r.stderr, /differs/);
+  assert.equal(existsSync(engine(root, 'MANIFEST.json')), false);
+  assert.equal(run(root, '--check').status, 1);
+  put(root, `${CROSS}/scripts/b.mjs`, 'export const b = 1;\n');
+  put(root, `${CROSS}/scripts/cross-only.mjs`, 'export {};\n');
+  assert.equal(run(root).status, 0);
+});
+
+test('reference files left out of the bundle are listed', (t) => {
+  const root = makeRoot(t);
+  const r = run(root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /left out of the bundle \(the twin differs or lacks them\): references\/hosts\.md/);
+});

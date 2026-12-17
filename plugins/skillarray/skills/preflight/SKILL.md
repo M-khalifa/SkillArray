@@ -10,8 +10,9 @@ disable-model-invocation: true
 license: MIT
 compatibility: >-
   Requires Node.js 22+. The engine scripts ship inside this plugin. Running
-  the two-reviewer review needs qualified reviewer seats (saved reviewer
-  choices) and the /cross-review or /pair-review skill's phase steps.
+  the two-reviewer review (Phase 1 onward) also needs the cross-review or
+  pair-review plugin installed, and qualified reviewer seats (saved reviewer
+  choices).
 metadata:
   version: 1.2.4
 ---
@@ -30,7 +31,7 @@ Words: `implementation`, `change`, `migration`, `recovery`, `recheck`. `lite` an
 2. Ask the user for the inputs folder (`plan/`, `basis/`, optional `ticket/`, `requirements/`, `evidence/`), who wrote the plan (human, or an AI and which model) and any ticket number.
 3. Run `node <script> prepare <word> --inputs <folder> --header-out <file> --writer <kind>` (add `--writer-model`, `--external-ref`, `--sync-data` as needed). It screens the inputs for secrets, creates the plan record, checks the models and names the route: stop and show its output if it refuses. A secret hit lists file and line; the user replaces the file, you never edit or redact it.
    If `skillDir` is not a folder named `cross-review` or `pair-review` (the bundled engine folder is named `engine`), pass `--skill cross-review` (or `--skill pair-review` for `--route pair`) to every engine command that sets up or shows a skill: `review-config.mjs`, `ready.mjs` and `review-run.mjs switch-seat`. `review-run.mjs phase1|phase2|audit` takes the skill from the run's `run.json`. Without the flag those commands refuse and name it.
-4. Write `task-packet.md` as the header it wrote plus the packet sections, then continue as the chosen skill (`/cross-review` or `/pair-review`, its Preflight steps), starting Phase 1 with the auditor the front door named. The independent review needs reviewer seats configured and qualified for that skill; the review rules are unchanged.
+4. Write `task-packet.md` as the header it wrote plus the packet sections. Phase 1 onward is run by the cross-review (or pair-review) plugin, which is a separate install: the bundled engine has the scripts but not the phase steps. Before continuing, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/locate-engine.mjs" --phase-skill cross` (`pair` for the pair route; on Codex use the path from step 1). If it exits 2, show its message to the user (it says to install `cross-review@skillarray` or `pair-review@skillarray`) and stop: the packet is ready, the review is not run. If it succeeds, continue as the chosen skill (`/cross-review` or `/pair-review`, its Preflight steps), starting Phase 1 with the auditor the front door named. The independent review needs reviewer seats configured and qualified for that skill; the review rules are unchanged.
 5. For `recheck`, run `node <script> recheck --from-run <earlier run dir> --inputs <folder> --out <new run dir>/task-packet.md`. Its output is a packet only, not reviewed, and shows no headline.
 
 `/cross-review preflight <word>` and `/pair-review preflight <word>` do the same with one skill forced; the checks are identical.

@@ -35,14 +35,16 @@ function sharedFiles(root, sub, skip) {
   const twin = path.join(root, TWIN);
   const shared = new Map();
   const differing = [];
+  const canonicalOnly = [];
   for (const rel of walk(path.join(canonical, sub), "", skip)) {
     const file = `${sub}/${rel}`;
     const mine = lf(file, readFileSync(path.join(canonical, file)));
     const theirs = existsSync(path.join(twin, file)) ? lf(file, readFileSync(path.join(twin, file))) : null;
     if (theirs !== null && mine.equals(theirs)) shared.set(file, mine);
+    else if (theirs === null) canonicalOnly.push(file);
     else differing.push(file);
   }
-  return { shared, differing };
+  return { shared, differing, canonicalOnly };
 }
 
 const stripComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
@@ -93,7 +95,8 @@ export function buildEngine(root) {
   const references = sharedFiles(root, "references", () => false);
   const files = new Map([...scripts.shared, ...references.shared]);
   const problems = traceNeeds(root, files);
-  return { files, problems, left: { scripts: scripts.differing, references: references.differing } };
+  for (const file of scripts.differing) problems.push(`${file} differs between cross-review and pair-review, so it would be left out of the bundle; make the twins byte-identical`);
+  return { files, problems, left: { scripts: scripts.canonicalOnly, references: [...references.differing, ...references.canonicalOnly].sort() } };
 }
 
 function expectedTree(files) {
@@ -123,7 +126,8 @@ function main(argv) {
     else if (argv[i] === "-h" || argv[i] === "--help") { process.stdout.write(USAGE); return 0; }
     else { process.stderr.write(`build-packages: unrecognized argument: ${argv[i]}\n${USAGE}`); return 2; }
   }
-  const { files, problems } = buildEngine(root);
+  const { files, problems, left } = buildEngine(root);
+  if (left.references.length > 0) process.stdout.write(`build-packages: left out of the bundle (the twin differs or lacks them): ${left.references.join(", ")}\n`);
   if (problems.length > 0) {
     process.stderr.write(`build-packages: the shared engine is incomplete:\n${problems.map((p) => `  ${p}`).join("\n")}\n`);
     return 1;

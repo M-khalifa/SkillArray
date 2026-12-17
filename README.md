@@ -55,8 +55,9 @@ also needs the [Codex CLI](https://github.com/openai/codex), installed and signe
 
    Add `/plugin install skillarray@skillarray` for `/blueprint` (design to plan), `/preflight` (plan review),
    `/snaptrail` (change paperwork), `/verify` (replay a review's reproducers before and after a fix) and `/logtop`
-   (log error digest). `skillarray` works from that one install: it carries its own copy of the engine scripts, so
-   no other plugin is needed. Claude Code may show its skills as `/skillarray:preflight` and so on. See
+   (log error digest). `/blueprint`, `/snaptrail`, `/verify` and `/logtop` work from that one install: it carries its own copy of the
+   engine scripts. `/preflight` prepares and checks the plan packet from that install too, but running the
+   two-reviewer review (Phase 1 onward) needs `cross-review` or `pair-review` installed as well. Claude Code may show its skills as `/skillarray:preflight` and so on. See
    [what each plugin gives](#what-each-plugin-gives).
 
    Then turn on auto-update once, so new versions arrive by themselves: `/plugin`, Marketplaces, skillarray, Enable
@@ -116,7 +117,7 @@ If it catches something for you, a star on this repository helps others find it.
 
 | Plugin | Gives you | Needs another plugin? | Claude Code | Codex |
 |---|---|---|---|---|
-| `skillarray` | `/blueprint`, `/preflight`, `/snaptrail`, `/logtop` | No. The engine scripts they use are bundled in the plugin and checked against a manifest before use. | `/plugin install skillarray@skillarray` | `codex plugin add skillarray@skillarray` |
+| `skillarray` | `/blueprint`, `/preflight`, `/snaptrail`, `/verify`, `/logtop` | Only for the `/preflight` review itself (Phase 1 onward needs `cross-review` or `pair-review`). The engine scripts are bundled in the plugin and checked against a manifest before use. | `/plugin install skillarray@skillarray` | `codex plugin add skillarray@skillarray` |
 | `cross-review` | `/cross-review`: a Claude reviewer and an OpenAI reviewer (needs the Codex CLI) | No | `/plugin install cross-review@skillarray` | `codex plugin add cross-review@skillarray` |
 | `pair-review` | `/pair-review`: two models from one vendor | No | `/plugin install pair-review@skillarray` | `codex plugin add pair-review@skillarray` |
 

@@ -5,7 +5,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSyn
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compareVersions, locateEngine, manifestFromFiles } from '../locate-engine.mjs';
+import { compareVersions, findPhaseSkill, locateEngine, manifestFromFiles } from '../locate-engine.mjs';
 
 const tool = fileURLToPath(new URL('../locate-engine.mjs', import.meta.url));
 
@@ -367,4 +367,41 @@ test('command line: bundled engine is printed, and a route warning goes to stder
   assert.equal(out.skillDir, engine);
   assert.equal(out.bundled, true);
   assert.equal(r.stderr, '');
+});
+
+// The phase steps (Phase 1 onward) live only in the cross-review or pair-review skill, never in the bundled engine.
+function withPhaseSteps(root, plugin) {
+  const refs = path.join(root, 'skills', plugin, 'references');
+  mkdirSync(refs, { recursive: true });
+  writeFileSync(path.join(refs, 'phase-1-independent-passes.md'), 'phase 1\n');
+}
+
+test('phase skill: a skillarray-only layout gets a clear install message', (t) => {
+  const l = layout(t);
+  bundle(l.pluginRoot);
+  const r = findPhaseSkill({ pluginRoot: l.pluginRoot, home: l.home, route: 'cross' });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /cross-review/);
+  assert.match(r.message, /\/plugin install cross-review@skillarray/);
+  assert.match(r.message, /Phase 1/);
+  const p = findPhaseSkill({ pluginRoot: l.pluginRoot, home: l.home, route: 'pair' });
+  assert.match(p.message, /pair-review@skillarray/);
+});
+
+test('phase skill: found when the plugin with the phase steps is installed; a stub without them is not enough', (t) => {
+  const l = layout(t);
+  bundle(l.pluginRoot);
+  const stub = install(l.cache, 'cross-review', '1.3.0');
+  assert.equal(findPhaseSkill({ pluginRoot: l.pluginRoot, home: l.home, route: 'cross' }).ok, false);
+  withPhaseSteps(stub, 'cross-review');
+  const r = findPhaseSkill({ pluginRoot: l.pluginRoot, home: l.home, route: 'cross' });
+  assert.equal(r.ok, true);
+  assert.equal(r.plugin, 'cross-review');
+  assert.equal(findPhaseSkill({ pluginRoot: l.pluginRoot, home: l.home, route: 'pair' }).ok, false);
+});
+
+test('command line: --phase-skill needs cross or pair and exits 2 with the message when the plugin is missing', () => {
+  const bad = spawnSync(process.execPath, [tool, '--phase-skill', 'both'], { encoding: 'utf8' });
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /--phase-skill/);
 });

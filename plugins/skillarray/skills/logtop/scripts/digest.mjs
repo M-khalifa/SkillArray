@@ -1243,7 +1243,7 @@ async function loadBaseline(file) {
   }
   let d;
   try {
-    d = JSON.parse(text.replace(/^﻿/, ''));
+    d = JSON.parse(text.replace(/^\uFEFF/, ''));
   } catch {
     throw new DigestError('the --baseline file is not valid JSON');
   }

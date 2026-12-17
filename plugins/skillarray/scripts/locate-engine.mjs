@@ -49,7 +49,7 @@ function listFilesUnder(dir, rel = '') {
 export function verifyEngine(dir) {
   let manifest;
   try {
-    manifest = JSON.parse(readFileSync(path.join(dir, MANIFEST_NAME), 'utf8').replace(/^﻿/, ''));
+    manifest = JSON.parse(readFileSync(path.join(dir, MANIFEST_NAME), 'utf8').replace(/^\uFEFF/, ''));
   } catch (err) {
     return [`${MANIFEST_NAME} cannot be read (${err.code ?? err.message})`];
   }
@@ -165,6 +165,23 @@ export function locateEngine({ need, pluginRoot, home = os.homedir(), env = proc
   return { ok: true, need, ...chosen, others: others.map((o) => o.skillDir), rejected, warnings };
 }
 
+// The phase steps (Phase 1 onward) are not in the bundled engine: they live in the cross-review or pair-review skill.
+export const PHASE_STEPS_FILE = 'references/phase-1-independent-passes.md';
+
+export function findPhaseSkill({ pluginRoot, home = os.homedir(), route }) {
+  const engine = ROUTES[route];
+  const hasSteps = (skillDir) => existsSync(path.join(skillDir, ...PHASE_STEPS_FILE.split('/')));
+  const candidates = [];
+  for (const base of pluginBases(pluginRoot)) candidates.push(...candidatesIn(base, engine));
+  for (const segments of STANDALONE_DIRS) {
+    const skillDir = path.join(home, ...segments, engine);
+    if (isDir(skillDir)) candidates.push({ plugin: `${engine} (skills folder)`, version: null, skillDir });
+  }
+  const found = candidates.find((c) => hasSteps(c.skillDir));
+  if (found) return { ok: true, plugin: found.plugin, version: found.version, skillDir: found.skillDir };
+  return { ok: false, message: `The review phases (Phase 1 onward) need the ${engine} plugin, which is not installed, or is too old to carry the phase steps. Install it with /plugin install ${engine}@skillarray (Codex: codex plugin add ${engine}@skillarray), then run /preflight again. The skillarray plugin alone prepares the plan packet but cannot run the two-reviewer review.` };
+}
+
 function usableAt(skillDir, need) {
   return existsSync(path.join(skillDir, 'scripts', need)) && existsSync(path.join(skillDir, 'scripts', ENGINE_MARKER));
 }
@@ -180,10 +197,19 @@ export function notFoundMessage(need, rejected, hasBundle = false) {
 function main(argv) {
   let need = null;
   let route = null;
+  let phase = null;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--need') need = argv[++i] ?? null;
     else if (argv[i] === '--route') route = argv[++i] ?? null;
+    else if (argv[i] === '--phase-skill') phase = argv[++i] ?? null;
     else { process.stderr.write(`unknown argument "${argv[i]}"\n`); return 2; }
+  }
+  if (phase !== null) {
+    if (!ROUTES[phase]) { process.stderr.write('--phase-skill must be cross or pair\n'); return 2; }
+    const found = findPhaseSkill({ pluginRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), route: phase });
+    if (!found.ok) { process.stderr.write(`${found.message}\n`); return 2; }
+    process.stdout.write(`${JSON.stringify({ plugin: found.plugin, version: found.version, skillDir: found.skillDir })}\n`);
+    return 0;
   }
   if (route !== null && !ROUTES[route]) { process.stderr.write('--route must be cross or pair\n'); return 2; }
   if (!need || need.startsWith('--') || /[\\/]/.test(need)) {
