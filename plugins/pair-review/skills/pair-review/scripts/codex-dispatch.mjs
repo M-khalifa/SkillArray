@@ -29,7 +29,7 @@ import {
   readCliVersion,
 } from './spawn-utils.mjs';
 import { runCli, installSignalForwarding as installSignalForwardingShared } from './cli-run.mjs';
-import { GateError, gateHandLaunch } from './dispatch-gate.mjs';
+import { GateError, gateHandLaunch, ungatedRoleRefusal } from './dispatch-gate.mjs';
 import { RunDescriptorError } from './run-descriptor.mjs';
 
 const DEFAULT_TIMEOUT_S = 3600;
@@ -170,8 +170,9 @@ Optional:
   --replace-completed    Run even though the --final-message-out file already exists. Without
                          it the dispatcher refuses (exit 2) before starting, so a duplicate
                          call never replaces a seat's finished answer.
-  --run-dir <dir>        A launch made by hand for a review run (a verifier): needs the run's
-                         auth.json, is recorded in attempts.jsonl before it starts, and an earlier
+  --run-dir <dir>        A launch made by hand for a review run (a verifier; a verifier folder
+                         without it is refused): checks the run's request record auth.json and
+                         that OpenAI is an allowed vendor of the run, is recorded in attempts.jsonl before it starts, and an earlier
                          attempt of the same actor with an unknown outcome is launched again only
                          with --redispatch (a possible duplicate charge).
   --keep-user-extensions Start the seat with the user's Codex sub-agents, plugins, apps,
@@ -861,9 +862,13 @@ async function dispatch(argv, { worker = null } = {}) {
     }
     throw err;
   }
+  if (!args.runDir && !worker) {
+    const refusal = await ungatedRoleRefusal(args.brief);
+    if (refusal) { log(refusal); process.exit(2); }
+  }
   if (args.runDir && !worker) {
     try {
-      const gate = await gateHandLaunch({ runDir: args.runDir, brief: args.brief, model: args.model, redispatch: args.redispatch === true });
+      const gate = await gateHandLaunch({ runDir: args.runDir, brief: args.brief, model: args.model, provider: 'openai', redispatch: args.redispatch === true });
       if (gate.attached) {
         log(`attached to the launch recorded at ${gate.since} (${gate.key}); not launched again, add --redispatch to open a new attempt`);
         process.exit(0);

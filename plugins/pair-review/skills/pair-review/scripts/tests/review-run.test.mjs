@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { readRunDescriptor, writeRunDescriptor, rewriteRunDescriptor } from '../run-descriptor.mjs';
 import { writeAuthorization, readAttempts, currentOwner } from '../dispatch-gate.mjs';
 import { seatScratchName } from '../build-brief.mjs';
-import { parseArgs, run as runInProcess, clockLine, seatDepth, shallowSeatNote, execFailureCount, formatElapsed, quietFor, seatStatusLines, otherPendingSeats, warnExtraRepos, failureDetail, tail, print, endedBadlyNow, widerRunsRoot } from '../review-run.mjs';
+import { parseArgs, neverSpawned, run as runInProcess, clockLine, seatDepth, shallowSeatNote, execFailureCount, formatElapsed, quietFor, seatStatusLines, otherPendingSeats, warnExtraRepos, failureDetail, tail, print, endedBadlyNow, widerRunsRoot } from '../review-run.mjs';
 import { computeSnapshotHash, readReviewRules, runFolderInRepo } from '../ready.mjs';
 import { runStep as relabelStep } from '../blind-relabel.mjs';
 import { evaluateSupport } from '../host-support.mjs';
@@ -167,11 +167,12 @@ async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = 
     verifiers, ...(owner ? { owner } : {}),
   };
   // probed: ready check's session probe passed, which turns a Claude CLI seat's probe row into a trial.
+  desc.recipients = [...new Set([desc.seatA, desc.seatB, desc.auditor, ...verifiers].map((a) => a.provider))].sort();
   desc.support = evaluateSupport(desc).map(({ role, runtime, transport, status }) => ({ role, runtime, transport, ...(probed && status === 'probe' ? { status: 'trial', probe: { ok: true } } : { status }) }));
   await writeRunDescriptor(run, desc);
   // phase1 --start records the authorization; a hand-built run that skips it gets, before its first command, the record that start would have written.
   const authorizeNow = async () => {
-    if (!authorize || await fs.stat(path.join(run, 'auth.json')).then(() => true, () => false)) return;
+    if (!authorize || state.noAuthorize || await fs.stat(path.join(run, 'auth.json')).then(() => true, () => false)) return;
     const current = await readRunDescriptor(run).catch(() => null);
     if (current !== null) await writeAuthorization({ ...current, runDir: run }, limits);
   };
@@ -4723,7 +4724,7 @@ test('pair-then-switch-to-codex: a pair run switched to a Codex seat stops befor
   // A run that froze both vendors may switch inside them; a frozen list is read from run.json.
   const both = await limitedB(t, {});
   const frozen = await runJson(both);
-  assert.equal(frozen.recipients, undefined, 'the fixture is a run from before recipients existed: its vendors are the ones its actors use');
+  assert.deepEqual(frozen.recipients, ['anthropic', 'openai'], 'the fixture froze the vendors its actors use');
   assert.equal((await switchB(both, '--model', 'gpt-6.2-sol')).code, 0);
 });
 
@@ -6234,7 +6235,9 @@ test('M2 phase1 --start writes auth.json before any seat starts and records each
   assert.equal(auth.callLimit, 4);
   assert.equal(auth.tokenLimit, null);
   assert.deepEqual(auth.recipients, ['anthropic', 'openai']);
-  assert.match(r.out, /authorization [0-9a-f-]{36} recorded/);
+  assert.match(r.out, /request record [0-9a-f-]{36} written/);
+  assert.match(r.out, /forecast ceiling none/);
+  assert.match(r.out, /one per native prompt file/);
   const events = await readAttempts(s.run);
   assert.deepEqual(events.map((e) => [e.event, e.role]), [['begin', 'A'], ['launched', undefined], ['begin', 'B'], ['launched', undefined]]);
   assert.match(events[0].key, new RegExp(`^${auth.id}:phase1:A:1$`));
@@ -6248,21 +6251,88 @@ test('M2 a call over the call limit stops before dispatch', async (t) => {
   const s = await setup(t, { authorize: false });
   const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '1');
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /call limit 1 of authorization .* is used/);
+  assert.match(r.out, /call limit 1 of request record .* is used/);
   assert.equal((await launches(s)).length, 1, 'seat A started, seat B did not');
 });
 
-test('M2 phase2 --start and switch-seat stop before any dispatch without an authorization record', async (t) => {
-  const s = await setup(t, { authorize: false });
+test('M2 a run without a request record gets one, with a printed note, where phase2 --start or switch-seat admits paid work', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  await fs.rm(path.join(s.run, 'auth.json'));
+  await fs.rm(path.join(s.run, 'attempts.jsonl'));
+  await fs.writeFile(path.join(s.run, 'phase1-done.json'), '{}\n');
+  s.state.noAuthorize = true;
   const r = await s.rr('phase2', '--run-dir', s.run, '--start');
-  assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /no authorization record/);
-  assert.equal((await launches(s)).length, 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /note: this run had no request record \(auth\.json\); [0-9a-f-]{36} was written now/);
+  assert.ok((await launches(s)).length > 0, 'the run was not told to start over');
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8')).callLimit, null);
   const early = await setup(t, { authorize: false, phase1Done: false });
   const sw = await switchB(early, '--model', 'gpt-6.2-sol');
-  assert.equal(sw.code, 1, sw.out);
-  assert.match(sw.out, /no authorization record/);
-  assert.equal((await runJson(early)).seatB.model, 'gpt-5.5', 'run.json is unchanged');
+  assert.equal(sw.code, 0, sw.out);
+  assert.match(sw.out, /no request record/);
+  assert.equal((await runJson(early)).seatB.model, 'gpt-6.2-sol');
+});
+
+test('M2 read-only steps need no request record: --wait collecting finished results, status and manifest never write or refuse over auth.json', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  await fs.rm(path.join(s.run, 'auth.json'));
+  s.state.noAuthorize = true;
+  const before = (await launches(s)).length;
+  const w = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.equal(w.code, 0, w.out);
+  assert.doesNotMatch(w.out, /request record/, w.out);
+  await assert.rejects(fs.stat(path.join(s.run, 'auth.json')), { code: 'ENOENT' }, 'nothing was admitted, so no record was written');
+  assert.equal((await launches(s)).length, before);
+});
+
+test('M2 an old expiresAt in auth.json is ignored: the launch is not refused', async (t) => {
+  const s = await setup(t, { authorize: false });
+  const { auth } = await writeAuthorization({ ...(await readRunDescriptor(s.run)) }, {});
+  await fs.writeFile(path.join(s.run, 'auth.json'), JSON.stringify({ ...auth, expiresAt: new Date(Date.now() - 3 * 3600 * 1000).toISOString() }));
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.doesNotMatch(r.out, /expired/);
+  assert.equal((await launches(s)).length, 2);
+});
+
+test('M2 a native prompt file counts one attempt; issuing the same prompt again does not count twice; the call limit applies to it', async (t) => {
+  const s = await setup(t, { seatA: { transport: 'native' }, authorize: false });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '2');
+  assert.equal(r.code, 0, r.out + r.err);
+  const begins = () => readAttempts(s.run).then((e) => e.filter((x) => x.event === 'begin'));
+  assert.deepEqual((await begins()).map((e) => [e.role, e.kind]), [['A', 'native'], ['B', 'start']]);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await begins()).length, 2, 'the same prompt again is the same attempt');
+  const limited = await setup(t, { seatA: { transport: 'native' }, authorize: false });
+  const over = await limited.rr('phase1', '--run-dir', limited.run, '--start', '--max-calls', '1');
+  assert.equal(over.code, 1, over.out);
+  assert.match(over.out, /call limit 1/);
+  assert.deepEqual((await launches(limited)).length, 0, 'the native prompt used the only call, so the CLI seat did not start');
+});
+
+test('M2 a dispatcher that fails after its CLI may have run stays counted; one proven never to have spawned frees its budget', async (t) => {
+  const s = await setup(t);
+  await s.ctl({ failStart: true });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '1');
+  assert.equal(r.code, 1, r.out);
+  const events = (await readAttempts(s.run)).map((e) => e.event);
+  assert.deepEqual(events, ['begin', 'unproven'], 'exit 1 with no record proves nothing, so the attempt stays counted');
+  const again = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '1');
+  assert.match(again.out, /attached to the launch recorded|call limit 1/);
+  const dir = path.join(s.run, 'phase1', 'A');
+  const began = new Date().toISOString();
+  const later = (record) => ({ ...record, startedAt: new Date(Date.now() + 5000).toISOString(), touchedFiles: [] });
+  const fail = (extra) => Object.assign(new Error('x'), extra);
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify(later({ status: 'error', error: 'boom', sessionId: 's-1', dispatch: { state: 'receipt', at: began } })));
+  assert.equal(await neverSpawned(dir, began, fail({ exitStatus: 1 })), false, 'a receipt means the CLI ran');
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify(later({ status: 'error', error: 'refused', dispatch: { state: 'not-spawned', at: began } })));
+  assert.equal(await neverSpawned(dir, began, fail({ exitStatus: 1 })), true);
+  await fs.rm(path.join(dir, 'result.json'));
+  assert.equal(await neverSpawned(dir, began, fail({ exitStatus: 2 })), true, 'a usage refusal (exit 2) wrote no record');
+  assert.equal(await neverSpawned(dir, began, fail({ notStarted: true })), true);
+  assert.equal(await neverSpawned(dir, began, fail({ exitStatus: 1 })), false);
 });
 
 test('M2 a task packet edited after the authorization stops the start', async (t) => {
@@ -6272,15 +6342,6 @@ test('M2 a task packet edited after the authorization stops the start', async (t
   const r = await s.rr('phase1', '--run-dir', s.run, '--start');
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /request digest/);
-  assert.equal((await launches(s)).length, 0);
-});
-
-test('M2 an expired authorization stops a launch', async (t) => {
-  const s = await setup(t, { authorize: false });
-  await writeAuthorization({ ...(await readRunDescriptor(s.run)) }, { expiresHours: 1, nowMs: Date.now() - 3 * 3600 * 1000 });
-  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
-  assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /expired/);
   assert.equal((await launches(s)).length, 0);
 });
 
@@ -6325,7 +6386,7 @@ test('M2 switch-seat after an unknown outcome needs --redispatch; with it the sw
   assert.equal((await runJson(s)).seatB.model, 'gpt-6.2-sol');
 });
 
-test('M2 two-installs-two-dirs: a run made by one engine folder is refused by another without --adopt, and adoption never launches a second time', async (t) => {
+test('M2 two-installs-two-dirs: a changed engine path of the same skill is a printed warning, not a refusal; --adopt is a no-op with a note; another skill is still refused', async (t) => {
   const one = path.join(os.tmpdir(), 'engine-one');
   const two = path.join(os.tmpdir(), 'engine-two');
   const s = await setup(t, { owner: currentOwner('cross-review', one) });
@@ -6333,18 +6394,19 @@ test('M2 two-installs-two-dirs: a run made by one engine folder is refused by an
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   assert.equal((await launches(s)).length, 2);
   s.state.engineDir = two;
-  const refused = await s.rr('phase1', '--run-dir', s.run, '--start');
-  assert.equal(refused.code, 1, refused.out);
-  assert.match(refused.out, /created by another installation/);
-  assert.match(refused.out, /--adopt/);
-  assert.equal((await launches(s)).length, 2);
-  const adopted = await s.rr('phase1', '--run-dir', s.run, '--start', '--adopt');
-  assert.equal(adopted.code, 0, adopted.out + adopted.err);
-  assert.match(adopted.out, /adopted this run folder/);
-  assert.match(adopted.out, /already started/);
+  const moved = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(moved.code, 0, moved.out + moved.err);
+  assert.match(moved.out, /warning: this run was last used by another cross-review installation/);
+  assert.doesNotMatch(moved.out, /--adopt/);
   assert.equal((await launches(s)).length, 2, 'the same request from the second install did not launch again');
+  const quiet = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.doesNotMatch(quiet.out, /warning: this run was last used/, 'the warning is printed once per move');
+  const adopt = await s.rr('phase1', '--run-dir', s.run, '--start', '--adopt');
+  assert.equal(adopt.code, 0, adopt.out + adopt.err);
+  assert.match(adopt.out, /--adopt is no longer needed/);
   s.state.engineDir = one;
-  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1')).code === 1, true, 'the first install now needs --adopt to continue');
+  const back = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.match(back.out, /warning: this run was last used by another cross-review installation/);
   assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'run.json'), 'utf8')).owner.engine, currentOwner('cross-review', one).engine, 'run.json is never rewritten');
 });
 
