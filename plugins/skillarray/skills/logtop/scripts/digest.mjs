@@ -4,7 +4,7 @@
 // generated ids only. No model calls, no network. Design: ../README.md.
 
 import { createReadStream } from 'node:fs';
-import { stat, writeFile, mkdir, readFile, open } from 'node:fs/promises';
+import { stat, writeFile, mkdir, readFile, open, readdir } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { createGunzip } from 'node:zlib';
 import path from 'node:path';
@@ -58,11 +58,12 @@ function errorCode(err) {
 
 function printUsageAndExit(code) {
   process.stderr.write(
-    `Usage: node scripts/digest.mjs --log <file> [--log <file>...] --out <digest.json>\n` +
+    `Usage: node scripts/digest.mjs --log <file or folder> [--log ...] [--log-list <list file>] --out <digest.json>\n` +
       `  [--md <digest.md>] [--repo <git repo> [--since <ISO time or commit>]]\n` +
       `  [--max-signatures N] [--year YYYY] [--time-budget SECONDS] [--baseline <earlier digest.json>]\n\n` +
       `The digest holds no original log text: messages become templates of common words, values and names are removed.\n` +
-      `--log: a log file, .gz or .zip archive; repeat for several. Read line by line, never loaded whole.\n` +
+      `--log: a log file, .gz or .zip archive, or a folder (every file in it, subfolders too, in name order); repeat for several. Read line by line, never loaded whole.\n` +
+      `--log-list: a text file with one log file or folder path per line (blank lines and lines starting with # are skipped); use it when there are too many --log arguments for the command line.\n` +
       `--out: digest JSON path (parent folders are created).\n` +
       `--md: also write a Markdown version.\n` +
       `--repo/--since: list candidate commits per signature; --since needs --repo.\n` +
@@ -77,7 +78,7 @@ function printUsageAndExit(code) {
 
 function parseArgs(argv) {
   const args = {
-    logs: [], out: null, md: null, repo: null, since: null,
+    logs: [], logLists: [], out: null, md: null, repo: null, since: null,
     maxSignatures: DEFAULT_MAX_SIGNATURES, year: null,
     timeBudgetMs: DEFAULT_TIME_BUDGET_MS, baseline: null,
   };
@@ -94,6 +95,7 @@ function parseArgs(argv) {
       return Number(v);
     };
     if (tok === '--log') args.logs.push(takeValue());
+    else if (tok === '--log-list') args.logLists.push(takeValue());
     else if (tok === '--out') args.out = takeValue();
     else if (tok === '--md') args.md = takeValue();
     else if (tok === '--repo') args.repo = takeValue();
@@ -106,7 +108,7 @@ function parseArgs(argv) {
     else if (tok === '-h' || tok === '--help') printUsageAndExit(0);
     else throw new DigestError(`unrecognized argument (argument ${i + 1})`);
   }
-  if (args.logs.length === 0) throw new DigestError('at least one --log <file> is required');
+  if (args.logs.length === 0 && args.logLists.length === 0) throw new DigestError('at least one --log <file or folder> or --log-list <file> is required');
   if (!args.out) throw new DigestError('--out <digest.json> is required');
   if (args.since && !args.repo) throw new DigestError('--since needs --repo');
   return args;
@@ -934,6 +936,8 @@ function unreadableDatePrefix(line, index) {
   return DATEISH_RE.test(p) && (p.match(/[A-Za-z]{4,}/g) ?? []).every((w) => DATE_NAMES.has(w.toLowerCase()));
 }
 
+// The failure count line of a node:test or TAP summary (`ℹ fail 0`, `# fail 0`).
+const TEST_FAIL_SUMMARY_RE = /^\s*(?:ℹ|#)\s+fail\s+(\d{1,9})\s*$/;
 const ERROR_TOKEN_RE = /(?<![A-Za-z])(?:error|errors|fatal|critical|panic|exception|fail|failed|failure)(?![A-Za-z])/i;
 const LOOSE_PREFIX_RE = /^\s*\d[\d./,:T-]*(?: \d[\d.,:]*)?(?=[ \t])/;
 
@@ -954,7 +958,7 @@ async function scanFile(state, file, year, size, archive = null, logNumber = sta
   const fileStat = {
     file, label: `L${state.logs.length + 1}`, archive, lines: 0, records: 0, no_timestamp_records: 0, truncated_lines: 0, unknown_zone_records: 0,
     parsed_lines: 0, unparsed_lines: 0, read_error: null, ids: new Map(),
-    budget_stop: null, skipped: null, year_inferred: null, invalid_dates: 0, error_token_lines: 0,
+    budget_stop: null, skipped: null, year_inferred: null, invalid_dates: 0, error_token_lines: 0, test_fail: null,
     cov: { blank: 0, secret_value: 0, continuation: 0, structured: 0, record_start: 0, timed_other: 0 },
   };
   state.logs.push(fileStat);
@@ -982,6 +986,8 @@ async function scanFile(state, file, year, size, archive = null, logNumber = sta
         if (cur) cur.blank = true;
         continue;
       }
+      const summary = TEST_FAIL_SUMMARY_RE.exec(line);
+      if (summary) fileStat.test_fail = Math.max(fileStat.test_fail ?? 0, Number(summary[1]));
       // the value of a dangling secret key: never parsed, unless the line starts a timed or structured record
       if (pendingSecret) {
         pendingSecret = false;
@@ -1268,7 +1274,59 @@ async function loadBaseline(file) {
 // templates only. Frame paths and raw message text for --repo stay in REPO_HINTS, read only by buildDigest for correlate.
 const REPO_HINTS = new WeakMap();
 
+async function walkFolder(dir) {
+  let entries;
+  try {
+    entries = (await readdir(dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  } catch (err) {
+    throw new DigestError(`cannot read a --log folder (${errorCode(err)})`);
+  }
+  const out = [];
+  for (const e of entries) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) out.push(...(await walkFolder(full)));
+    else if (e.isFile()) out.push(full);
+  }
+  return out;
+}
+
+// A folder in the list becomes the files in it (subfolders too, in name order); anything else is kept for the checks in scanLogs.
+async function expandFolders(files) {
+  const out = [];
+  for (const f of files) {
+    let st = null;
+    try {
+      st = await stat(f);
+    } catch {
+      // scanLogs reports the unreadable path by its --log number
+    }
+    if (st && st.isDirectory()) out.push(...(await walkFolder(f)));
+    else out.push(f);
+  }
+  if (files.length > 0 && out.length === 0) throw new DigestError('the --log folders hold no files');
+  return out;
+}
+
+// One log file or folder per line; blank lines and lines starting with # are skipped.
+async function readLogLists(lists) {
+  const out = [];
+  for (const [k, file] of lists.entries()) {
+    let text;
+    try {
+      text = await readFile(file, 'utf8');
+    } catch (err) {
+      throw new DigestError(`cannot read the --log-list file (--log-list number ${k + 1}, ${errorCode(err)})`);
+    }
+    for (const line of text.replace(/^﻿/, '').split(/\r?\n/)) {
+      const p = line.trim();
+      if (p !== '' && !p.startsWith('#')) out.push(p);
+    }
+  }
+  return out;
+}
+
 async function scanLogs(files, options = {}) {
+  files = await expandFolders(files);
   const opts = {
     maxSignatures: options.maxSignatures ?? DEFAULT_MAX_SIGNATURES,
     year: options.year ?? null,
@@ -1288,7 +1346,7 @@ async function scanLogs(files, options = {}) {
     } catch (err) {
       throw new DigestError(`cannot read the --log file (--log number ${k + 1}, ${errorCode(err)})`);
     }
-    if (st.isDirectory()) throw new DigestError(`--log needs a file, not a directory (--log number ${k + 1})`);
+    if (st.isDirectory()) throw new DigestError(`--log needs a file here, not a directory (--log number ${k + 1})`);
     let isZip = false;
     try {
       isZip = await hasZipMagic(file);
@@ -1386,8 +1444,8 @@ function buildViews(signatures, withBaseline) {
 // Every string in the digest must be one of these shapes; anything else is replaced and counted.
 const ISO_OUT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const GENERATED_RE = /^(?:S\d{3,7}|B\d{1,2}|L\d{1,6}|Z\d{1,6}|P\d|HOST-[0-9a-f]{6}|[0-9a-f]{12}|[0-9a-f]{40}|[0-9a-f]{64})$/;
-const RANK_REASON_RE = /^severity (?:FATAL|CRITICAL|ERROR|WARN); (?:no host data|\d+ hosts? hit); [a-z ,()-]+; count \d+; first seen (?:unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
-const CODES = new Set(("FATAL CRITICAL ERROR WARN baseline anomaly intermittent unclassified new spike escalating blast-radius severe-short burst new-in-schedule id-list-large line-truncated unknown-zone low-parsed-share file-skipped zip-entries-skipped time-budget invalid-date syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled templates-without-words rate spike-in-schedule future-time").split(' '));
+const RANK_REASON_RE = /^severity (?:FATAL|CRITICAL|ERROR|WARN); (?:no host data|\d+ hosts? hit); [a-z ,()-]+; (?:from passing test logs only \(ranked lower\); )?count \d+; first seen (?:unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
+const CODES = new Set(("FATAL CRITICAL ERROR WARN baseline anomaly intermittent unclassified new spike escalating blast-radius severe-short burst new-in-schedule id-list-large line-truncated unknown-zone low-parsed-share file-skipped zip-entries-skipped time-budget invalid-date syslog-year-inferred read-error read-failed insufficient-baseline periodic-activity range-sparse signatures-capped hosts-capped ids-capped bucket-coarsened baseline-incomplete error-token-unclassified long-error-period file-dates mtime clock option rising falling same file-in-stack file-in-stack-weak file-in-message time-only file-in-stack-after-first-seen file-in-stack-weak-after-first-seen file-in-message-after-first-seen time-only-after-first-seen no-original-text hosts scheduled templates-without-words rate spike-in-schedule future-time passing-tests-demoted").split(' '));
 const KEY_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,60}$/;
 const FIXED_TEXT = new Set([SCHEMA, 'time zone shift (whole hours)', 'clock skew or pipeline delay', 'no time range',
   'no timestamps in the logs and no since: the latest commits were used']);
@@ -1452,6 +1510,7 @@ function finalizeDigest(raw, correlation = null) {
       after_non_error: s.after_non_error_count === s.count,
       with_stack: s.with_stack_count,
       logs: s.logs,
+      ...(s.passing_only ? { passing_tests_only: true } : {}),
     };
     if (raw.baseline) out.vs_baseline = baselineStatus(s, raw);
     if (correlation) {
@@ -1466,6 +1525,8 @@ function finalizeDigest(raw, correlation = null) {
   const futureCap = Date.now() + 86400000;
   const future = raw.signatures.filter((s) => typeof s.last_seen_ms === 'number' && s.last_seen_ms > futureCap).length;
   if (future) warnings.push({ type: 'future-time', signatures: future, git_window: Boolean(correlation) });
+  const passingOnly = raw.signatures.filter((s) => s.passing_only).length;
+  if (passingOnly) warnings.push({ type: 'passing-tests-demoted', signatures: passingOnly });
   const logs = raw.logs.map((l) => {
     const log = l.label;
     if (l.truncated_lines) warnings.push({ type: 'line-truncated', log, count: l.truncated_lines, max_chars: MAX_RAW_LINE_CHARS });
@@ -1601,7 +1662,7 @@ async function main() {
     printUsageAndExit(2);
   }
   try {
-    const digest = await buildDigest(args.logs, {
+    const digest = await buildDigest([...args.logs, ...(await readLogLists(args.logLists))], {
       maxSignatures: args.maxSignatures, year: args.year,
       repo: args.repo, since: args.since, timeBudgetMs: args.timeBudgetMs, baseline: args.baseline,
     });

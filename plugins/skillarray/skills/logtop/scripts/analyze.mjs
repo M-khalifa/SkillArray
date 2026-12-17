@@ -384,6 +384,7 @@ function rarityOf(sig) {
 
 function compareRank(a, b) {
   return (
+    Number(a.passing_only) - Number(b.passing_only) ||
     SEVERITY[a.level] - SEVERITY[b.level] ||
     b.hosts_hit - a.hosts_hit ||
     rarityOf(a) - rarityOf(b) ||
@@ -408,7 +409,8 @@ function rankReason(sig, totalHosts) {
   const hosts = totalHosts === 0 ? 'no host data' : `${sig.hosts_hit} host${sig.hosts_hit === 1 ? '' : 's'} hit`;
   const at = isoOf(sig.first_seen_ms);
   const first = at === null ? 'first seen unknown' : `first seen ${at}`;
-  return [`severity ${sig.level}`, hosts, classLabel(sig), `count ${sig.count}`, first].join('; ');
+  const passing = sig.passing_only ? ['from passing test logs only (ranked lower)'] : [];
+  return [`severity ${sig.level}`, hosts, classLabel(sig), ...passing, `count ${sig.count}`, first].join('; ');
 }
 
 // How many distinct ids the signature's records carry inside the windows where it is unusual: the bursts it sits in,
@@ -451,6 +453,9 @@ function analyzeSignatures(sigs, scan) {
   const sparse = covered > 0 && totalBuckets > SPARSE_RANGE_FACTOR * covered && totalBuckets - covered >= SPARSE_MIN_EXTRA_BUCKETS
     ? { range_seconds: Math.round((end - start) / 1000), covered_seconds: Math.round((covered * scan.buckets.ms) / 1000) }
     : null;
+  // A pattern seen only in logs whose own test summary reports 0 failures is output of passing tests.
+  const passingLogs = new Set(scan.logs.filter((l) => l.test_fail === 0).map((l) => l.label));
+  for (const s of sigs) s.passing_only = s.logs.length > 0 && s.logs.every((l) => passingLogs.has(l));
   if (scan.baseline) for (const s of sigs) s.new_since_baseline = !scan.baseline.sigs.has(s.hash);
   const windows = ctx.valid ? detectBursts(scan, sigs) : [];
   for (const s of sigs) classify(s, ctx);

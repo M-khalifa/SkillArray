@@ -24,7 +24,7 @@ Full design, output schema and limits: [README.md](README.md).
 From this skill's folder:
 
 ```text
-node scripts/digest.mjs --log app.log [--log other.log] --out digest.json [--md digest.md] [--repo <git repo> [--since <ISO time or commit>]] [--baseline earlier-digest.json]
+node scripts/digest.mjs --log app.log [--log other.log | --log <folder>] [--log-list list.txt] --out digest.json [--md digest.md] [--repo <git repo> [--since <ISO time or commit>]] [--baseline earlier-digest.json]
 ```
 
 Exit 0 ok, 1 runtime error, 2 bad arguments. Read `digest.md` (headline, worst pattern, one table, "where to look" per

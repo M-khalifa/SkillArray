@@ -126,6 +126,7 @@ function describeWarning(w) {
     case 'bucket-coarsened': return `time buckets widened to ${w.bucket_seconds} s`;
     case 'templates-without-words': return `${num(w.records)} of ${num(w.of_records)} records have a template with no readable word; different errors may share one pattern`;
     case 'baseline-incomplete': return 'the baseline hit the signature cap; "new" may be wrong';
+    case 'passing-tests-demoted': return `${count(w.signatures, 'pattern')} seen only in test logs whose own summary reports 0 failures (node:test or TAP "fail 0"); ranked below all others, since such lines are usually printed by tests that expect the error`;
     case 'future-time': return `${count(w.signatures, 'pattern')} last seen more than a day after now (a wrong clock?)${w.git_window ? '; the git window ends a day after now' : ''}`;
     default: return Object.entries(w).filter(([k]) => k !== 'type').map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
   }
@@ -136,18 +137,27 @@ function logRow(l) {
   return `| ${l.id} | ${l.archive ?? '-'} | ${num(l.lines)} | ${parsed} | ${num(l.records)} |`;
 }
 
+// Lines with an error word that were not read as records: with no patterns found, "no error patterns" would be false comfort.
+function unreadableErrorLines(d) {
+  return d.logs.reduce((n, l) => n + (l.error_token_lines ?? 0), 0);
+}
+
+const unreliableText = (lines) => `${count(lines, 'line')} with an error word could not be read as records, so this result is unreliable`;
+
 function renderMarkdown(d) {
   const out = [];
   const sigs = d.signatures;
   const n = sigs.length;
-  const headPatterns = n === 0 ? 'no error patterns' : count(n, 'error pattern');
+  const unreadable = n === 0 ? unreadableErrorLines(d) : 0;
+  const headPatterns = n === 0 ? (unreadable ? 'no error patterns read, result unreliable' : 'no error patterns') : count(n, 'error pattern');
   out.push(`# Logtop: ${headPatterns}, ${count(d.totals.records, 'record')}, ${count(d.logs.length, 'log')}`, '');
+  if (unreadable) out.push(`**Warning:** ${unreliableText(unreadable)}. Check the log format.`, '');
   const worst = sigs[0];
   if (worst) {
     const timed = worst.count - (worst.no_timestamp_count ?? 0);
     const span = timed > 1 && worst.first_seen ? Date.parse(worst.last_seen) - Date.parse(worst.first_seen) : 0;
     const where = worst.first_seen && timed > 0 ? `${span > 0 ? ` in ${duration(span)}` : ''} (${stamp(worst.first_seen, false)} UTC)` : ', no time on the line';
-    out.push(`**Worst:** ${worst.level} ${code(worst.message)}: ${count(worst.count, 'time')}${where}, ${logsText(worst)}.`, '');
+    out.push(`**Worst:** ${worst.level} ${code(worst.message)}: ${count(worst.count, 'time')}${where}, ${logsText(worst)}${worst.passing_tests_only ? '; seen only in passing test logs, so probably expected' : ''}.`, '');
     if (d.views && d.views.widest_impact && d.views.widest_impact.length && d.hosts && d.hosts.known > 0 && d.views.widest_impact[0] !== worst.id) {
       out.push(`**Widest impact:** ${d.views.widest_impact.slice(0, 5).join(', ')} (most hosts hit).`, '');
     }
@@ -233,7 +243,11 @@ function renderMarkdown(d) {
 function summaryLine(d, wroteReport) {
   const worst = d.signatures[0];
   const tail = wroteReport ? ' Report: the --md file.' : ' Add --md <file> for a Markdown report.';
-  if (!worst) return `Logtop: no error patterns in ${count(d.totals.records, 'record')}.${tail}`;
+  if (!worst) {
+    const unreadable = unreadableErrorLines(d);
+    if (unreadable) return `Logtop: no error patterns read in ${count(d.totals.records, 'record')}, but ${unreliableText(unreadable)}.${tail}`;
+    return `Logtop: no error patterns in ${count(d.totals.records, 'record')}.${tail}`;
+  }
   return `Logtop: ${count(d.signatures.length, 'pattern')}, ${count(d.totals.records, 'record')}; worst ${worst.level} '${worst.message}' x${num(worst.count)} in ${worst.logs.join(', ')}.${tail}`;
 }
 
