@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { configPath, readConfig, writeConfig, resolveConfig, parseOptions, buildSeats, applyPreset } from '../review-config.mjs';
+import { configPath, readConfig, writeConfig, resolveConfig, parseOptions, buildSeats, applyPreset, configWarnings } from '../review-config.mjs';
 import { isSupportedPair } from '../provider-catalog.mjs';
 
 test('first setup requires two distinct pair models', () => {
@@ -63,6 +63,18 @@ test('a model the catalog lists under one provider sets that provider and its de
   assert.throws(() => resolveConfig(saved, 'pair-review', { a: 'opus', 'a-provider': 'openai' }), /Model opus is listed under provider anthropic in the catalog, not openai/);
   assert.equal(resolveConfig(saved, 'pair-review', { a: 'gpt-6.2-sol', b: 'gpt-6-luna', 'a-provider': 'openai' }).reviewers.A.model, 'gpt-6.2-sol', 'a provider that agrees with the catalog passes');
   assert.deepEqual([resolveConfig(saved, 'pair-review', { a: 'my-own-model' }).reviewers.A.provider, resolveConfig(saved, 'pair-review', { a: 'my-own-model' }).reviewers.A.runtime], ['openai', 'codex'], 'an uncatalogued model stays on the saved provider, as before');
+});
+
+test('a model outside the catalog is accepted with a warning; its provider comes from the flag, the prefix or the saved seat, else it is refused', () => {
+  const cross = resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-6.3-astra' });
+  assert.deepEqual([cross.reviewers.B.provider, cross.reviewers.B.runtime, cross.reviewers.B.model], ['openai', 'codex', 'gpt-6.3-astra']);
+  assert.deepEqual(configWarnings(cross), ['seat B model "gpt-6.3-astra" is not in the catalog: experimental, not qualified']);
+  assert.deepEqual(configWarnings(resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-6.2-sol' })), []);
+  const claude = resolveConfig(null, 'cross-review', { a: 'claude-opus-9', b: 'gpt-6.2-sol' });
+  assert.equal(claude.reviewers.A.provider, 'anthropic');
+  assert.equal(resolveConfig(null, 'cross-review', { a: 'opus', b: 'o9-mini' }).reviewers.B.provider, 'openai');
+  assert.equal(resolveConfig(null, 'cross-review', { a: 'opus', b: 'my-own', 'b-provider': 'openai' }).reviewers.B.provider, 'openai');
+  assert.throws(() => resolveConfig(null, 'cross-review', { a: 'opus', b: 'my-own' }), /not in the catalog and its provider cannot be told from its name: give --a-provider or --b-provider/);
 });
 
 test('storage precedence is portable and skill files are independent', () => {
@@ -155,7 +167,7 @@ test('CLI setup, resolve, reconfigure, show, reset preserve per-skill isolation 
     return JSON.parse(result.stdout);
   };
   assert.equal(invoke('show').configured, false);
-  invoke('setup', '--a', 'opus', '--b', 'test-model-b', '--b-effort', 'high');
+  invoke('setup', '--a', 'opus', '--b', 'test-model-b', '--b-provider', skill === 'pair-review' ? 'anthropic' : 'openai', '--b-effort', 'high');
   assert.equal(invoke('resolve', '--b', 'other-model').config.reviewers.B.effort, 'default');
   assert.equal(invoke('show').config.reviewers.B.model, 'test-model-b');
   invoke('setup', '--b', 'replacement');

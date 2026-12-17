@@ -89,15 +89,16 @@ async function harness(t, { help = HELP, scriptsDir = SCRIPTS, seatA = {}, seatB
   return { dir, bin, target, run, seats, seatsFile, launch, calls, env };
 }
 
-test('--host freezes recipients in run.json, and refuses a model that is no catalog id or alias before writing anything [slow]', async (t) => {
+test('--host freezes recipients in run.json, and runs a model that is no catalog id or alias with a warning [slow]', async (t) => {
   const h = await harness(t);
   const bad = path.join(h.dir, 'bad-seats.json');
   await fs.writeFile(bad, JSON.stringify({ ...h.seats, seatA: { ...h.seats.seatA, model: 'opuss' } }));
-  const refused = h.launch([], { seatsPath: bad });
-  assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /refused: seat A model "opuss" is no catalog model and no known alias.*nothing was run/);
-  await assert.rejects(fs.access(path.join(h.run, 'run.json')));
+  const warned = h.launch([], { seatsPath: bad, runDir: path.join(h.dir, 'run-experimental') });
+  assert.equal(warned.status, 0, warned.stderr);
+  assert.match(warned.stderr, /WARNING: seat A model "opuss" is not in the catalog: experimental, not qualified/);
+  await fs.access(path.join(h.dir, 'run-experimental', 'run.json'));
   const ok = h.launch([]);
+  assert.doesNotMatch(ok.stderr, /not in the catalog/);
   assert.equal(ok.status, 0, ok.stderr);
   const desc = await readRunDescriptor(h.run);
   assert.deepEqual(desc.recipients, SKILL === 'pair-review' ? ['anthropic'] : ['anthropic', 'openai']);
@@ -670,7 +671,7 @@ test('--host reads REVIEW.md only for a packet whose Profile names Code; a packe
   assert.doesNotMatch(both.stderr, /REVIEW\.md not read/);
   assert.equal(both.desc.reviewRules.files[0].ref, 'not versioned');
   const none = await launch('run-none', 'Target: x\n');
-  assert.match(none.stderr, /WARNING: the task packet has no Profile line, so REVIEW\.md was read as for a code review/);
+  assert.match(none.stderr, /WARNING: the task packet has no Profile line, so REVIEW\.md was read as for a code review and Claude CLI seats will run without Bash; add a "Profile: Code" line/);
   assert.match(await fs.readFile(path.join(none.runDir, 'review-rules.md'), 'utf8'), /Style is out of scope\./);
 });
 

@@ -34,6 +34,7 @@ import { comparablePath } from './path-utils.mjs';
 import { parseSeatFile } from './seat-file.mjs';
 import { summarizeCoverage } from './coverage-ledger.mjs';
 import { summarizeBlind } from './blind-audit.mjs';
+import { EXPERIMENTAL_NOTE, experimentalWarnings } from './model-identity.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
 
 class RelayError extends Error {}
@@ -270,6 +271,7 @@ export async function initBody(descriptor, runDir) {
   // An unfinished (pending) switch did not happen yet; review-run refuses the manifest over one, and it is never counted.
   const switches = Array.isArray(switchList) ? switchList.filter((s) => s?.pending !== true) : [];
   const restarts = (role) => switches.filter((s) => s?.role === role).length;
+  const experimental = (role) => experimentalWarnings({ [role]: descriptor[`seat${role}`] }).length > 0;
   const family = descriptor.auditor.provider === descriptor.seatA.provider ? 'same-as-reviewer-A'
     : descriptor.auditor.provider === descriptor.seatB.provider ? 'same-as-reviewer-B' : 'other';
   return {
@@ -285,8 +287,8 @@ export async function initBody(descriptor, runDir) {
     protocol: 'review-protocol-v1.3',
     reviewers: [
       // The requested model comes from run.json, so a native seat with no dispatcher result.json still records it.
-      { role: 'A', provider: descriptor.seatA.provider, model_requested: descriptor.seatA.model ?? null, selection_source: descriptor.seatA.selectionSource ?? 'explicit', ...(restarts('A') > 0 ? { restarts: restarts('A') } : {}) },
-      { role: 'B', provider: descriptor.seatB.provider, model_requested: descriptor.seatB.model ?? null, selection_source: descriptor.seatB.selectionSource ?? 'explicit', ...(restarts('B') > 0 ? { restarts: restarts('B') } : {}) },
+      { role: 'A', provider: descriptor.seatA.provider, model_requested: descriptor.seatA.model ?? null, selection_source: descriptor.seatA.selectionSource ?? 'explicit', ...(experimental('A') ? { model_status: EXPERIMENTAL_NOTE } : {}), ...(restarts('A') > 0 ? { restarts: restarts('A') } : {}) },
+      { role: 'B', provider: descriptor.seatB.provider, model_requested: descriptor.seatB.model ?? null, selection_source: descriptor.seatB.selectionSource ?? 'explicit', ...(experimental('B') ? { model_status: EXPERIMENTAL_NOTE } : {}), ...(restarts('B') > 0 ? { restarts: restarts('B') } : {}) },
     ],
     ...(switches.length > 0 ? { seat_switches: switches } : {}),
     exchange: {

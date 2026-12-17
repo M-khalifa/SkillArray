@@ -12,7 +12,7 @@ import {
   RunDescriptorError, readRunDescriptor, rewriteRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
   assertGrantsIsolated, DEFAULT_TIMEOUT_S, allowedRecipients, REAUTHORIZE,
 } from './run-descriptor.mjs';
-import { unresolvedModels } from './model-identity.mjs';
+import { experimentalWarnings, inferProviderByPrefix } from './model-identity.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { actorWithDefaults, runFolderInRepo, computeSnapshotHash, snapshotMatches, driftedFiles, fingerprintFiles, isCodeProfile, isGitRepo, outsideReadWarning, packetProfile, packetReach, readReviewRules } from './ready.mjs';
 import { approvedRulesFile, defaultRuntimeOf, inferProvider, readApprovedRules, validateConfig } from './review-config.mjs';
@@ -966,9 +966,10 @@ async function startSeat(desc, role, phase, brief, { resume = phase !== 'phase1'
   let argv;
   if (actor.runtime === 'claude') {
     const evidenceOnly = preflightContext(desc) !== null;
-    // A packet whose Profile has no Code (an Architecture or Document review) needs no shell; one with no Profile line reads as Code.
+    // A packet whose Profile has no Code (an Architecture or Document review) needs no shell; one with no Profile line gets none either.
     const packet = await fs.readFile(path.join(desc.runDir, 'task-packet.md'), 'utf8').catch(() => '');
-    const noShell = !evidenceOnly && !isCodeProfile(packetProfile(packet));
+    const profile = packetProfile(packet);
+    const noShell = !evidenceOnly && (profile === null || !isCodeProfile(profile));
     argv = ['--brief', brief, '--cd', seatCwd(desc, role), '--model', actor.model, ...effortFlags(actor), ...envFlags(actor), '--out-dir', seatOutputDir(desc, phase, role),
       ...sourceFlags(desc), ...repoSourceFlags(desc, actor), ...(session ? ['--session', session] : []), ...(worktree ? ['--worktree', worktree] : []), ...(web && !evidenceOnly ? ['--web'] : []), ...(evidenceOnly ? ['--evidence-only'] : []), ...(noShell ? ['--no-shell'] : []), ...timeoutFlags(desc),
       ...(channelFor(actor, desc.host) === 'final-message' ? ['--final-message-out', raw] : []), '--detach'];
@@ -3517,12 +3518,12 @@ async function switchSeat(args, report, io) {
   await assertFingerprint(desc, { step: 'switch' });
   let provider;
   try {
-    provider = inferProvider(args.model, args.provider ?? undefined);
+    provider = inferProvider(args.model, args.provider ?? undefined) ?? inferProviderByPrefix(args.model) ?? undefined;
   } catch (err) {
     throw refusal(err.message, 'leave --provider out to take the catalog provider, or pick a model of the provider you named');
   }
-  if (inferProvider(args.model) === undefined && (args.provider === null || args.runtime === null)) {
-    throw refusal(`model ${args.model} is not listed under exactly one provider in the catalog`, 'give both --provider and --runtime (review-config.mjs catalog lists them)');
+  if (provider === undefined) {
+    throw refusal(`model ${args.model} is not in the catalog and its provider cannot be told from its name`, 'give --provider (anthropic or openai; review-config.mjs catalog lists them)');
   }
   const runtime = args.runtime ?? defaultRuntimeOf(provider);
   const actor = actorWithDefaults({
@@ -3535,9 +3536,8 @@ async function switchSeat(args, report, io) {
     throw refusal(`${who} on ${routeText(actor)} would send the target to ${actor.provider}, which this run was not authorized to (recipients: ${recipients.join(', ')}); nothing was changed or dispatched`,
       `${REAUTHORIZE}, naming ${actor.provider}; or pick a model of ${recipients.join(' or ')}`);
   }
-  // An effort-only switch keeps the model that already ran; only a new model name has to resolve.
-  const unresolved = actor.model === old.model ? [] : unresolvedModels({ [role]: actor });
-  if (unresolved.length > 0) throw refusal(`${who} model "${actor.model}" is no catalog model and no known alias, so it cannot be shown distinct from the other seat`, 'pick a model from review-config catalog or its family alias (opus, sonnet, haiku, fable, claude-opus-5-5)');
+  // A model outside the catalog still runs; the report line says it is experimental.
+  const experimental = experimentalWarnings({ [role]: actor }).map((w) => `warning: ${w}`);
   if (sameRoute(actor, old)) throw refusal(`${who} already runs ${old.model}; nothing to switch`, 'pick another --model, or the same model with another --effort');
   const skillDir = io.skillDir ?? path.dirname(SCRIPTS);
   const next = { ...desc, skill: skillName, skillDir, flags: { ...desc.flags, mode }, [key]: actor };
@@ -3584,7 +3584,7 @@ async function switchSeat(args, report, io) {
   }
   const checked = new Map();
   for (const kept of SEATS.filter((r) => r !== role)) checked.set(kept, await assertKeptBrief(desc, kept));
-  const warnings = [];
+  const warnings = [...experimental];
   if (runtime === 'codex' && !(await exists(path.join(desc.runDir, 'seat-tools.json')))) {
     warnings.push(`warning: this run's ready check never probed the Codex CLI (no seat-tools.json), so the Codex sandbox tools and codex doctor checks were skipped; run them with ready.mjs --host ${desc.host} --cd ${cmdPath(desc.targetDir)} --run-dir <a new folder> --seats <seats file>`);
   }

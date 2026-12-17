@@ -1089,6 +1089,9 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
       ? `The target changed while the seats were reviewing it and the review went on with --accept-drift (${named}); a seat or the auditor may have read the changed version of those files.`
       : `The target changed after Phase 1 and the audit went on with --accept-drift (${named}); the auditor reads the current target, so its checks of those files may describe the changed version.`);
   }
+  for (const r of Array.isArray(m.reviewers) ? m.reviewers : []) {
+    if (typeof r?.model_status === 'string' && r.model_status !== '') caveats.push(`Seat ${r.role} model ${r.model_requested} is ${r.model_status}.`);
+  }
   for (const s of Array.isArray(m.seat_switches) ? m.seat_switches : []) {
     const name = `seat ${s?.role}`;
     const route = (r) => (r?.model ? `${r.model} (effort ${r.effort ?? 'default'})` : 'unknown model');

@@ -4728,16 +4728,21 @@ test('pair-then-switch-to-codex: a pair run switched to a Codex seat stops befor
   assert.equal((await switchB(both, '--model', 'gpt-6.2-sol')).code, 0);
 });
 
-test('switch-seat: a model that resolves to no catalog model or alias is refused before any change', async (t) => {
+test('switch-seat: a model outside the catalog switches with an experimental warning, its provider told from the flag or the prefix', async (t) => {
   const s = await limitedB(t);
   const r = await switchB(s, '--model', 'my-own-model', '--provider', 'openai', '--runtime', 'codex');
-  assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /FAILED switch-seat: seat B model "my-own-model" is no catalog model and no known alias/);
-  assert.equal((await runJson(s)).seatB.model, 'gpt-5.5');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /warning: seat B model "my-own-model" is not in the catalog: experimental, not qualified/);
+  assert.equal((await runJson(s)).seatB.model, 'my-own-model');
+  const p = await limitedB(t);
+  const byPrefix = await switchB(p, '--model', 'gpt-6.3-astra');
+  assert.equal(byPrefix.code, 0, byPrefix.out + byPrefix.err);
+  assert.match(byPrefix.out, /warning: seat B model "gpt-6\.3-astra" is not in the catalog: experimental, not qualified/);
+  assert.deepEqual([(await runJson(p)).seatB.provider, (await runJson(p)).seatB.model], ['openai', 'gpt-6.3-astra']);
 });
 
-test('phase1 --start: a Claude CLI seat of a review whose packet Profile has no Code runs with --no-shell; a Code or profile-less packet keeps the shell', async (t) => {
-  const profiles = [['Profile: Architecture', true], ['Profile: Document + Architecture', true], ['Profile: Code', false], ['Profile: Architecture + Code', false], ['# packet (no Profile line)', false]];
+test('phase1 --start: a Claude CLI seat of a review whose packet Profile has no Code runs with --no-shell; a Code packet keeps the shell and a profile-less one loses it', async (t) => {
+  const profiles = [['Profile: Architecture', true], ['Profile: Document + Architecture', true], ['Profile: Code', false], ['Profile: Architecture + Code', false], ['# packet (no Profile line)', true]];
   for (const [line, expected] of profiles) {
     const s = await setup(t);
     await fs.writeFile(path.join(s.run, 'task-packet.md'), `# packet\n${line}\n\n## Scope\nx\n`);
@@ -4749,15 +4754,12 @@ test('phase1 --start: a Claude CLI seat of a review whose packet Profile has no 
   }
 });
 
-test('switch-seat: a model outside the catalog needs --provider and --runtime, and a provider that contradicts the catalog is refused', async (t) => {
+test('switch-seat: a model outside the catalog with no told provider is refused, and a provider that contradicts the catalog is refused', async (t) => {
   const s = await limitedB(t);
   const unknown = await switchB(s, '--model', 'my-own-model');
-  assert.match(unknown.out, /FAILED switch-seat: model my-own-model is not listed under exactly one provider in the catalog/);
+  assert.match(unknown.out, /FAILED switch-seat: model my-own-model is not in the catalog and its provider cannot be told from its name/);
   const conflict = await switchB(s, '--model', 'gpt-6.2-sol', '--provider', 'anthropic');
   assert.match(conflict.out, /FAILED switch-seat: Model gpt-6\.2-sol is listed under provider openai in the catalog, not anthropic/);
-  // A name that is no catalog model and no family alias cannot be shown distinct, so it is refused even with a provider and runtime.
-  const given = await switchB(s, '--model', 'my-own-model', '--provider', 'openai', '--runtime', 'codex', '--effort', 'high');
-  assert.match(given.out, /FAILED switch-seat: seat B model "my-own-model" is no catalog model and no known alias/);
   const ok = await switchB(s, '--model', 'gpt-6.2-astra', '--provider', 'openai', '--runtime', 'codex', '--effort', 'high');
   assert.equal(ok.code, 0, ok.out + ok.err);
   assert.deepEqual([(await runJson(s)).seatB.model, (await runJson(s)).seatB.effort], ['gpt-6.2-astra', 'high']);

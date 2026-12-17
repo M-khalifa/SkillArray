@@ -178,7 +178,7 @@ target. The auditor never reads a seat's worktree, and no actor reads another ac
 is the one actor `review-run` does not start: a native verifier is a fresh agent you spawn with its
 brief; dispatch each CLI Claude verifier with
 `node "<skill-dir>/scripts/claude-dispatch.mjs" --run-dir "<run-dir>" --brief "<run-dir>/phase3/verifier-<n>/brief.txt" --cd "<target-dir>" --model <model> --timeout <t>`
-(add `--no-shell` when the packet's Profile has no Code: an Architecture or Document review runs without Bash)
+(add `--no-shell` unless the packet's Profile line names Code: an Architecture or Document review, or a packet with no Profile line, runs without Bash)
 (`<t>` is run.json `flags.timeoutS`, or 3600 when it is unset (0 = no limit); use the same `<t>` as the brief's `--time-limit-s`; a native verifier gets neither),
 which refuses a changed target before it builds the worktree and, with no environment option of its own, takes
 the auditor's environment settings from `run.json` (the host file names the verifier's model and transport). Give each CLI verifier its own dispatch folder, `<run-dir>/phase3/verifier-<n>/`

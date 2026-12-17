@@ -69,7 +69,7 @@ A reviewer's `provider` is one of the keys in `provider-catalog.mjs`'s `PROVIDER
 that entry's runtime (`claude`, `codex`). Anything else is refused, and a JavaScript object-prototype key
 (`constructor`, `toString`, ...) never crashes the helper: `isSupportedPair` uses `Object.hasOwn`.
 
-A saved cross-review file with mode `none` is refused on read (lite is chosen per run, never saved). `review-config.mjs` also takes `cross-array` as the name of cross-review. Two models are compared by identity: `opus` and `claude-opus-5-5` are one model, and `ready.mjs --host` and `switch-seat` refuse a model that is no catalog id and no family alias (`fable`, `opus`, `sonnet`, `haiku` and their dated or `claude-` forms).
+A saved cross-review file with mode `none` is refused on read (lite is chosen per run, never saved). `review-config.mjs` also takes `cross-array` as the name of cross-review. Two models are compared by identity: `opus` and `claude-opus-5-5` are one model, and a model that is no catalog id and no family alias (`fable`, `opus`, `sonnet`, `haiku` and their dated or `claude-` forms) is not refused: `review-config` (`warnings`), `ready.mjs --host`, `switch-seat` and the report say "not in the catalog: experimental, not qualified", and the Preflight identity check lists it as a READY blocker. Its provider is the one given with `--a-provider`/`--b-provider`, else the prefix names it (`gpt-`, `o<digit>`, `codex` for openai; `claude-`, `fable` for anthropic), else the saved seat's; with none of these it is refused.
 
 ## Recipients and duplicate copies
 

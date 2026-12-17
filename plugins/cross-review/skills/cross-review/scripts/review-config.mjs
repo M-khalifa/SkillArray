@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { catalog, isSupportedPair, PROVIDERS } from './provider-catalog.mjs';
 import { isMainModule } from './path-utils.mjs';
-import { modelIdentity } from './model-identity.mjs';
+import { experimentalWarnings, inferProviderByPrefix, modelIdentity } from './model-identity.mjs';
 import { findCopies, duplicateCopyProblem } from './copy-detect.mjs';
 
 const SKILLS = ['pair-review', 'cross-review'];
@@ -98,6 +98,19 @@ export function inferProvider(model, provider = undefined) {
   if (hits.length !== 1) return provider;
   if (provider !== undefined && provider !== hits[0]) throw new Error(`Model ${model} is listed under provider ${hits[0]} in the catalog, not ${provider}`);
   return hits[0];
+}
+
+// A seat's provider for a model: the catalog's, else the one given, else the one the id's prefix names, else the saved seat's own;
+// a model outside the catalog with none of these (nothing saved either) is refused.
+function seatProvider(model, provider, saved) {
+  const found = inferProvider(model, provider) ?? inferProviderByPrefix(model) ?? saved;
+  if (found === undefined || found === null) throw new Error(`Model ${model} is not in the catalog and its provider cannot be told from its name: give --a-provider or --b-provider (anthropic or openai)`);
+  return found;
+}
+
+// Warnings for models outside the catalog: they run, but are experimental and never qualified.
+export function configWarnings(config) {
+  return experimentalWarnings({ A: config?.reviewers?.A, B: config?.reviewers?.B });
 }
 
 export function defaultRuntimeOf(provider) {
@@ -194,7 +207,7 @@ export function resolveConfig(saved, skill, options = {}) {
     const seat = config.reviewers[role];
     const providerKey = `${key}-provider`;
     const runtimeKey = `${key}-runtime`;
-    const provider = options[key] === undefined ? options[providerKey] : inferProvider(options[key], options[providerKey]);
+    const provider = options[key] === undefined ? options[providerKey] : seatProvider(options[key], options[providerKey], saved ? seat.provider : undefined);
     if (provider !== undefined && provider !== seat.provider) {
       seat.provider = provider;
       seat.runtime = defaultRuntime(seat.provider);
@@ -384,6 +397,11 @@ async function noticeFields(skill, env = process.env) {
   return out;
 }
 
+function warningFields(config) {
+  const warnings = configWarnings(config);
+  return warnings.length > 0 ? { warnings } : {};
+}
+
 async function main() {
   const folder = path.basename(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
   const { command, options } = parseOptions(process.argv.slice(2));
@@ -417,7 +435,7 @@ async function main() {
   }
   const saved = await readConfig(file, skill);
   if (command === 'show') {
-    process.stdout.write(JSON.stringify({ path: file, configured: saved !== null, config: saved, ...(await noticeFields(skill)) }, null, 2) + '\n');
+    process.stdout.write(JSON.stringify({ path: file, configured: saved !== null, config: saved, ...warningFields(saved), ...(await noticeFields(skill)) }, null, 2) + '\n');
     return;
   }
   let config = resolveConfig(saved, skill, options);
@@ -439,6 +457,7 @@ async function main() {
       seats[`seat${role}`].selectionSource = saved !== null && !overridden ? 'saved' : 'explicit';
     }
     const text = JSON.stringify(seats, null, 2) + '\n';
+    for (const warning of experimentalWarnings({ A: seats.seatA, B: seats.seatB, auditor: seats.auditor })) process.stderr.write(`review-config: WARNING: ${warning}\n`);
     // No effort is chosen for the user; the note says where Codex takes its default from, which the rollout may not report.
     for (const role of ['A', 'B']) {
       const seat = seats[`seat${role}`];
@@ -468,7 +487,7 @@ async function main() {
     throw new Error('cross-review cannot save mode none as its default: lite is chosen per run with the lite word or seats --mode none; run reset first if a saved file holds it');
   }
   if (command === 'setup') await writeConfig(file, config);
-  process.stdout.write(JSON.stringify({ path: file, saved: command === 'setup', config, ...(command === 'setup' ? await noticeFields(skill) : {}) }, null, 2) + '\n');
+  process.stdout.write(JSON.stringify({ path: file, saved: command === 'setup', config, ...warningFields(config), ...(command === 'setup' ? await noticeFields(skill) : {}) }, null, 2) + '\n');
 }
 
 if (isMainModule(import.meta.url)) {
