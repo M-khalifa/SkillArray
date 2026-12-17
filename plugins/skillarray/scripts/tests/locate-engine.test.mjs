@@ -203,6 +203,22 @@ test('command line: exit 2 and a message on stderr when no engine is installed',
   assert.match(r.stderr, /No review engine found/);
 });
 
+test('command line: --help prints usage on stdout and exits 0', () => {
+  for (const flag of ['--help', '-h']) {
+    const r = spawnSync(process.execPath, [tool, flag], { encoding: 'utf8' });
+    assert.equal(r.status, 0);
+    assert.match(r.stdout, /usage:\s+node locate-engine\.mjs/);
+    assert.match(r.stdout, /--phase-skill/);
+  }
+});
+
+test('command line: a script outside the bundle is "not in the bundle", not "too old"', () => {
+  const r = spawnSync(process.execPath, [tool, '--need', 'digest.mjs'], { encoding: 'utf8', env: { ...process.env, SKILLARRAY_ENGINE_DIR: '' } });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /not part of the bundled engine/);
+  assert.doesNotMatch(r.stderr, /too old|Update the plugin/);
+});
+
 test('command line: runs and prints JSON when started through a junction or symlink', (t) => {
   const dir = scratch(t);
   const real = path.join(dir, 'real');

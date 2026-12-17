@@ -32,7 +32,7 @@ export const USAGE = `usage:
   node preflight.mjs answer --run-dir <run dir> --question <question id> --reason <text> --evidence <text> [--applies true|false]
   node preflight.mjs expiry --run-dir <run dir> --at <ISO time>
   node preflight.mjs qualify --route cross|pair --runtime claude|codex [--dry-run | --yes-paid --model <model> [--effort <level>]] [--ttl-days <n>] [--os <platform>]
-The setup check is ready.mjs (it was preflight.mjs before this release).`;
+For the setup check (reviewer seats ready), run ready.mjs instead.`;
 
 const OWN_VALUE_FLAGS = new Set(['--run-dir', '--candidate', '--status', '--kind', '--by', '--evidence', '--effect', '--obligation', '--state', '--verifier-model', '--inputs', '--header-out', '--writer', '--writer-model', '--attest-by', '--attest-at', '--external-ref', '--plan-id', '--route', '--from-run', '--out', '--question', '--reason', '--applies', '--at', '--runtime', '--os', '--model', '--effort', '--ttl-days']);
 const OWN_BOOL_FLAGS = new Set(['--sync-data', '--allow-same-author', '--dry-run', '--yes-paid']);

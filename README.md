@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 1.2.4" src="https://img.shields.io/badge/version-1.2.4-0d7c86">
+  <img alt="version 1.3.0" src="https://img.shields.io/badge/version-1.3.0-0d7c86">
   <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-0d7c86">
   <img alt="Node.js 22+" src="https://img.shields.io/badge/node-22%2B-0d7c86">
   <img alt="hosts: Claude Code and Codex" src="https://img.shields.io/badge/hosts-Claude%20Code%20%7C%20Codex-0d7c86">
@@ -13,8 +13,9 @@
 of my own work (counted on 31 October 2026), the final check confirmed 2,135 findings: a Claude reviewer alone would have
 missed 28% of them, an OpenAI reviewer alone 43%. One Claude model ran every final check, so it may favour Claude's findings.
 
-SkillArray is two Claude Code and Codex skills that review your code, design documents or other documents with two AI
-models instead of one. Each model reviews on its own. Then each one sees the other's findings, with names removed, and has
+SkillArray is three Claude Code and Codex plugins. Two of them (`cross-review` and `pair-review`) review your code, design
+documents or other documents with two AI models instead of one; the third (`skillarray`) adds `/blueprint`, `/preflight`,
+`/snaptrail`, `/verify` and `/logtop` around those reviews. Each model reviews on its own. Then each one sees the other's findings, with names removed, and has
 to accept them or prove them wrong with evidence. A fresh session that never saw who wrote what makes the final call.
 
 <p align="center">
@@ -30,27 +31,29 @@ confidence as something it actually checked.
 So I set up two reviewers and made them check each other. The figures at the top come from 160 of those cross-reviews,
 each with a Claude reviewer and an OpenAI reviewer.
 
-## Two skills
+## Three plugins
 
-| Skill | Reviewers | Modes |
-|---|---|---|
-| `cross-review` | Two vendors: a Claude reviewer and a Codex reviewer | Adversarial (default), or lite per run (no exchange) |
-| `pair-review` | Two models of one vendor: two Claude models, or two OpenAI models through Codex | Collaborate (default), adversarial, or none (no exchange) |
+| Plugin | What it is | Reviewers | Modes |
+|---|---|---|---|
+| `cross-review` | `/cross-review` | Two vendors: a Claude reviewer and a Codex reviewer | Adversarial (default), or lite per run (no exchange) |
+| `pair-review` | `/pair-review` (deprecated, still works) | Two models of one vendor: two Claude models, or two OpenAI models through Codex | Collaborate (default), adversarial, or none (no exchange) |
+| `skillarray` | `/blueprint`, `/preflight`, `/snaptrail`, `/verify`, `/logtop` | None of its own; `/preflight` uses the reviewers of `cross-review` or `pair-review` | n/a |
 
-Both end with the same fresh audit and the same report. For high-stakes work, prefer `cross-review`: two models of one
-vendor can share a blind spot.
+Both review plugins end with the same fresh audit and the same report. For high-stakes work, prefer `cross-review`: two
+models of one vendor can share a blind spot.
 
 ## Quick start (Claude Code)
 
-You need Node.js 22 or newer. The fastest way to try it is `pair-review`: it needs nothing but Claude Code. `cross-review`
-also needs the [Codex CLI](https://github.com/openai/codex), installed and signed in.
+You need Node.js 22 or newer. Start with `cross-review`: it pairs a Claude reviewer with an OpenAI reviewer, so it needs the
+[Codex CLI](https://github.com/openai/codex), installed and signed in. `pair-review` is deprecated but still works and needs
+nothing but Claude Code; install it only if you have no Codex CLI.
 
-1. Add the marketplace and install `pair-review`, and `cross-review` if you have Codex:
+1. Add the marketplace and install `cross-review` (and `pair-review` if you have no Codex CLI):
 
    ```text
    /plugin marketplace add M-khalifa/SkillArray
-   /plugin install pair-review@skillarray
    /plugin install cross-review@skillarray
+   /plugin install pair-review@skillarray
    ```
 
    Add `/plugin install skillarray@skillarray` for `/blueprint` (design to plan), `/preflight` (plan review),
@@ -66,11 +69,11 @@ also needs the [Codex CLI](https://github.com/openai/codex), installed and signe
 2. Pick the models each reviewer uses:
 
    ```text
-   /pair-review setup
    /cross-review setup
+   /pair-review setup
    ```
 
-   `/pair-review config` and `/cross-review config` show the current choice. Run setup again anytime to change it.
+   `/cross-review config` and `/pair-review config` show the current choice. Run setup again anytime to change it.
 
 3. Run a review:
 
@@ -80,6 +83,19 @@ also needs the [Codex CLI](https://github.com/openai/codex), installed and signe
    ```
 
    Both skills start only when you name them (`/cross-review` here, `$cross-review` on Codex). A plain request such as "please review x.js" does not start them. This is not a spending boundary: a named start can still spend what the review costs. With this setting Claude Code does not preload the skills into subagents, and a session-scoped scheduled task whose prompt is the skill will not start it: automation must type the explicit command (`/cross-review ...`). On Codex, `allow_implicit_invocation: false` in each skill's `agents/openai.yaml` is not yet tested on a live Codex host; if `$cross-review` stops working, remove that file (it holds only this setting) and type the skill name in lower case.
+
+#### First run of `/preflight`
+
+`/preflight` prepares the plan packet alone, but its review (Phase 1 onward) runs on reviewer seats, so do this once:
+
+1. Install `cross-review` (or `pair-review`) next to `skillarray`: `/plugin install cross-review@skillarray`.
+2. Run `/cross-review setup` (or `/pair-review setup`) and pick the models.
+3. Qualify each seat: `node preflight.mjs qualify --route cross --runtime claude --yes-paid --model <model>` (`/preflight`
+   finds the script; use `--dry-run` first: it uses fake seats and costs nothing). This step is separate and paid: it makes
+   real seat calls, 25 for a Claude seat and 7 for a Codex seat, and `--yes-paid` is required. `--ttl-days` sets how long
+   the result is kept.
+4. Choose how each seat runs: a native agent of the host (the default for the host's own vendor) or the vendor CLI
+   (`review-config seats --transport native|cli`). A Claude seat on Codex always uses the Claude CLI.
 
 ### Updates
 
@@ -122,7 +138,7 @@ If it catches something for you, a star on this repository helps others find it.
 | `pair-review` | `/pair-review`: two models from one vendor | No | `/plugin install pair-review@skillarray` | `codex plugin add pair-review@skillarray` |
 
 - `skillarray` works from its own install. `/preflight` also needs reviewer seats set up and qualified (`/cross-review setup`
-  or `/pair-review setup`) before it can run the two-reviewer review; the other three skills need no reviewer.
+  or `/pair-review setup`) before it can run the two-reviewer review; the other four skills need no reviewer.
 - Plugin install versus copying skill folders: a plugin install brings the whole plugin folder, including the bundled engine
   and the locator script that the skillarray skills call. Copying a skill folder by hand (the Codex section below) works for
   `cross-review` and `pair-review`, which are self-contained skills. Do not copy a skillarray skill folder alone: it would
@@ -217,9 +233,12 @@ codex plugin add pair-review@skillarray
 codex plugin add skillarray@skillarray
 ```
 
-`skillarray` holds `/blueprint`, `/preflight`, `/snaptrail` and `/logtop` and works alone: its engine scripts are bundled
-inside the plugin. Install `cross-review` and `pair-review` only when you want `/cross-review` and `/pair-review` themselves.
-See [what each plugin gives](#what-each-plugin-gives).
+`skillarray` holds `/blueprint`, `/preflight`, `/snaptrail`, `/verify` and `/logtop`. Its engine scripts are bundled inside
+the plugin, so `/blueprint`, `/snaptrail`, `/verify` and `/logtop` need no other plugin. `/preflight` prepares and checks the
+plan packet from that install too, but its two-reviewer review (Phase 1 onward) needs `cross-review` or `pair-review`
+installed as well, with seats set up and qualified (see the first run of `/preflight`, above). Install `cross-review` and
+`pair-review` also when you want `/cross-review` and `/pair-review` themselves. See
+[what each plugin gives](#what-each-plugin-gives).
 
 `codex plugin list` then shows each installed plugin as installed and enabled. Codex has no auto-update setting for this
 marketplace. To update, run `codex plugin marketplace upgrade skillarray` (every plugin loads from that marketplace copy),
@@ -335,7 +354,7 @@ each skill's `references/hosts/codex.md`.
 
 ```text
 SkillArray/
-|-- plugins/skillarray/skills/                  the /blueprint, /preflight, /snaptrail and /logtop skills
+|-- plugins/skillarray/skills/                  the /blueprint, /preflight, /snaptrail, /verify and /logtop skills
 |-- plugins/skillarray/engine/                  generated copy of the shared engine (node scripts/build-packages.mjs)
 |-- plugins/cross-review/skills/cross-review/   the cross-review skill
 |-- plugins/pair-review/skills/pair-review/    the pair-review skill
