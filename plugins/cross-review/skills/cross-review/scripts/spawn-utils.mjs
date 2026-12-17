@@ -241,6 +241,10 @@ export async function atomicWriteJson(filePath, data, { rename } = {}) {
   const current = await fs.readFile(filePath, 'utf8').then((t) => JSON.parse(t), () => null);
   if (Date.parse(current?.startedAt ?? '') > started) return false;
   await write(filePath);
+  // The detaching launcher's own "running" record (same worker log, earlier start) is superseded by the worker's: its sidecar is removed.
+  if (current?.status === 'running' && !current.workerPid && current.workerLog && current.workerLog === data.workerLog && Date.parse(current.startedAt) < started) {
+    await fs.rm(path.join(dir, `result.run-${current.startedAt.replace(/[^0-9A-Za-z]/g, '')}.json`), { force: true });
+  }
   await fs.writeFile(path.join(dir, 'result.current.json'), `${JSON.stringify({ file: ownName, startedAt: data.startedAt })}\n`, 'utf8');
   return true;
 }

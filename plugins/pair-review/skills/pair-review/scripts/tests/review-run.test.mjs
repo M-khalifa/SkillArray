@@ -187,7 +187,7 @@ async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = 
     await authorizeNow();
     let out = '';
     let err = '';
-    const io = { stdout: { write: (chunk) => { out += chunk; } }, stderr: { write: (chunk) => { err += chunk; } }, steps: inProcessRunner(hook), skill: state.runAs, ...(state.engineDir ? { engineDir: state.engineDir } : {}) };
+    const io = { stdout: { write: (chunk) => { out += chunk; } }, stderr: { write: (chunk) => { err += chunk; } }, steps: inProcessRunner(hook), skill: state.runAs, activeRunsDir: path.join(base, 'active'), ...(state.engineDir ? { engineDir: state.engineDir } : {}) };
     return runInProcess(args, io).then((code) => ({ code, out, err }));
   };
   const rr = async (...args) => {
@@ -199,7 +199,7 @@ async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = 
   };
   const calls = async () => (await fs.readFile(path.join(hook, 'calls.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   const flag = (call, name) => call.argv[call.argv.indexOf(name) + 1];
-  return { base, run, target, hook, desc, ctl, rr, calls, flag, state, authorize: authorizeNow, reauth };
+  return { base, run, target, hook, desc, ctl, rr, calls, flag, state, authorize: authorizeNow, reauth, activeDir: path.join(base, 'active') };
 }
 
 const names = (calls) => calls.map((c) => `${c.script.replace('.mjs', '')}:${c.script.endsWith('dispatch.mjs') && c.argv.includes('--detach') ? 'start' : c.argv[0]}`);
@@ -6212,7 +6212,7 @@ test('D7 F3: before the reset time, the wait message for a started limit says it
   const started = await seatWithRecord(t, receiptLimit({ retryAfter: clock }));
   const waiting = await waitForSeat(started);
   assert.equal(waiting.r.code, 3, waiting.r.out);
-  assert.match(waiting.r.out, /its limited call had started, so after that time it needs --redispatch/);
+  assert.match(waiting.r.out, /its limited call had started \(it wrote no file; it recorded no token count\), so after that time it needs --redispatch/);
   assert.match(waiting.r.out, /with --limit-passed A --redispatch, if the user says the limit is over/);
   assert.doesNotMatch(waiting.r.out, /dispatches a new session then/);
   const plain = await seatWithRecord(t, { status: 'rate-limited', retryAfter: clock, finishedAt: dispatchedAt() });
@@ -6496,4 +6496,115 @@ test('M2 a late result after a redispatch is kept as late, not merged, and the s
   const next = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
   assert.equal(next.code, 1, 'the lost record of the newest attempt is an unknown outcome: only --redispatch starts it again');
   assert.equal((await launches(s)).length, before);
+});
+
+async function lateFixture(t, { roles = ['A'], auditor = false } = {}) {
+  const s = await prepared(t);
+  const id = JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8')).id;
+  const at = (secondsAgo) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+  const lines = [];
+  const actors = [...roles.map((role) => ({ phase: 'phase1', role, dir: path.join(s.run, 'phase1', role) })), ...(auditor ? [{ phase: 'audit', role: 'auditor', dir: `${s.run}-audit-dispatch` }] : [])];
+  for (const a of actors) {
+    await fs.mkdir(a.dir, { recursive: true });
+    for (const [generation, secondsAgo] of [[1, 600], [2, 300]]) lines.push(JSON.stringify({ event: 'begin', key: `${id}:${a.phase}:${a.role}:${generation}`, phase: a.phase, role: a.role, kind: 'start', generation, payload: 'p', dir: path.basename(a.dir), at: at(secondsAgo) }));
+  }
+  await fs.writeFile(path.join(s.run, 'attempts.jsonl'), `${lines.join('\n')}\n`);
+  const events = async () => (await fs.readFile(path.join(s.run, 'attempts.jsonl'), 'utf8')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  return { s, id, at, actors, events };
+}
+
+test('a late result that lands after the last wait is kept and listed when the manifest is built', async (t) => {
+  const { s, at, events } = await lateFixture(t, { auditor: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.run-late.json'), JSON.stringify({ status: 'completed', startedAt: at(590) }));
+  await fs.writeFile(path.join(`${s.run}-audit-dispatch`, 'result.run-late.json'), JSON.stringify({ status: 'completed', startedAt: at(590) }));
+  let err = '';
+  const code = await runInProcess(['manifest', '--run-dir', s.run], { stdout: { write: () => {} }, stderr: { write: (c) => { err += c; } } });
+  assert.equal(code, 0, err);
+  assert.deepEqual((await events()).filter((e) => e.event === 'late').map((e) => e.role).sort(), ['A', 'auditor']);
+  const manifest = JSON.parse(await fs.readFile(path.join(s.run, 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.late_results.map((l) => l.actor).sort(), ['A', 'auditor']);
+  assert.match(manifest.late_results.find((l) => l.actor === 'auditor').file, /-audit-dispatch\/result\.late-1\.json$/);
+});
+
+test('two actors with a late result of the same start time are both kept, not collapsed on the bare file name', async (t) => {
+  const { s, at, events } = await lateFixture(t, { roles: ['A', 'B'] });
+  const same = JSON.stringify({ status: 'completed', startedAt: at(590) });
+  for (const role of ['A', 'B']) await fs.writeFile(path.join(s.run, 'phase1', role, 'result.run-same.json'), same);
+  await runInProcess(['manifest', '--run-dir', s.run], { stdout: { write: () => {} }, stderr: { write: () => {} } });
+  assert.deepEqual((await events()).filter((e) => e.event === 'late').map((e) => e.role).sort(), ['A', 'B']);
+});
+
+test('one late result found in its sidecar and in result.json is kept and logged once', async (t) => {
+  const { s, at, events } = await lateFixture(t);
+  const started = at(590);
+  const record = JSON.stringify({ status: 'completed', startedAt: started, touchedFiles: [] });
+  const dir = path.join(s.run, 'phase1', 'A');
+  await fs.writeFile(path.join(dir, `result.run-${started.replace(/[^0-9A-Za-z]/g, '')}.json`), record);
+  await fs.writeFile(path.join(dir, 'result.json'), record);
+  await s.ctl({ claudeWait: 1 });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.equal(r.code, 1, r.out);
+  assert.equal((await events()).filter((e) => e.event === 'late').length, 1, 'logged once');
+  assert.deepEqual((await fs.readdir(dir)).filter((n) => /^result\.late-/.test(n)), ['result.late-1.json']);
+});
+
+test('switch-seat before the first phase1 --start names phase1 --start, not a new run', async (t) => {
+  const s = await setup(t, { authorize: false, phase1Done: false });
+  const file = path.join(s.run, 'run.json');
+  await fs.writeFile(file, JSON.stringify({ ...JSON.parse(await fs.readFile(file, 'utf8')), dispatchProtocol: 2 }, null, 2));
+  const sw = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.notEqual(sw.code, 0);
+  assert.match(sw.out, /phase1 --run-dir .* --start/);
+  assert.doesNotMatch(sw.out, /start a new run/);
+  assert.equal(await fs.stat(path.join(s.run, 'auth.json')).then(() => true, () => false), false, 'the refusal itself is unchanged: no record written');
+});
+
+test('a Claude seat in a git target gets its worktree beside the run folder, not in the OS temp folder; a non-git target gets none', async (t) => {
+  const git = await setup(t, { git: true, phase1Done: false });
+  assert.equal((await git.rr('phase1', '--run-dir', git.run, '--start')).code, 0);
+  const call = (await git.calls()).find((c) => c.argv.includes('--detach') && c.argv.includes('--worktree'));
+  assert.ok(call, 'a seat dispatch was recorded');
+  assert.equal(git.flag(call, '--worktree'), path.join(`${git.run}-worktrees`, 'A'));
+  const plain = await setup(t, { phase1Done: false });
+  assert.equal((await plain.rr('phase1', '--run-dir', plain.run, '--start')).code, 0);
+  assert.equal((await plain.calls()).some((c) => c.argv.includes('--worktree')), false);
+});
+
+test('a started usage limit names the written files and recorded tokens, and still requires --redispatch', async (t) => {
+  const later = new Date(Date.now() + 2 * 3600 * 1000);
+  const clock = `${((later.getHours() + 11) % 12) + 1}:${String(later.getMinutes()).padStart(2, '0')} ${later.getHours() >= 12 ? 'PM' : 'AM'}`;
+  const usage = { input_tokens: 10, cached_input_tokens: 100229, cache_write_input_tokens: 24835, output_tokens: 2205, source: 'provider' };
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const file = path.join(s.run, 'phase1', 'A', 'result.json');
+  const record = { status: 'rate-limited', finishedAt: new Date().toISOString(), touchedFiles: [], sessionId: 'sess-1', usage, dispatch: { state: 'receipt', at: new Date().toISOString() } };
+  await fs.writeFile(file, JSON.stringify({ ...record, retryAfter: clock }));
+  const waiting = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.match(waiting.lines.at(-1), /it wrote no file; it recorded 127279 tokens \(2205 output\).*needs --redispatch/);
+  await fs.writeFile(file, JSON.stringify({ ...record, retryAfter: null, touchedFiles: ['x.md'], usage: undefined }));
+  const held = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.match(held.out, /it wrote 1 file\(s\); it recorded no token count\), so --redispatch is required/);
+  assert.match(held.lines.at(-1), /--limit-passed A --redispatch/);
+});
+
+test('phase1 --start warns, without refusing, when another review run has a live paid worker; an idle or gone run is not named', async (t) => {
+  const s = await setup(t, { phase1Done: false });
+  const other = path.join(s.base, 'other-run');
+  await fs.mkdir(path.join(other, 'phase1', 'A'), { recursive: true });
+  await fs.mkdir(s.activeDir, { recursive: true });
+  await fs.writeFile(path.join(s.activeDir, 'other.json'), JSON.stringify({ runDir: other }));
+  await fs.writeFile(path.join(s.activeDir, 'gone.json'), JSON.stringify({ runDir: path.join(s.base, 'deleted-run') }));
+  await fs.writeFile(path.join(other, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'completed', workerPid: process.pid }));
+  const idle = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(idle.code, 0, idle.out);
+  assert.doesNotMatch(idle.out, /another review run/);
+  assert.equal(await fs.stat(path.join(s.activeDir, 'gone.json')).then(() => true, () => false), false, 'a marker of a deleted run is pruned');
+  await fs.writeFile(path.join(other, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: process.pid }));
+  const second = await setup(t, { phase1Done: false });
+  await fs.mkdir(second.activeDir, { recursive: true });
+  await fs.writeFile(path.join(second.activeDir, 'other.json'), JSON.stringify({ runDir: other }));
+  const busy = await second.rr('phase1', '--run-dir', second.run, '--start');
+  assert.equal(busy.code, 0, busy.out);
+  assert.match(busy.out, /warning: another review run on this machine is dispatching paid seats \(seat A of .*other-run\)/);
+  assert.ok((await second.calls()).some((c) => c.argv.includes('--detach')), 'the start itself went ahead');
 });

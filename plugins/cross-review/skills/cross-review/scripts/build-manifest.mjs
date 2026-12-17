@@ -382,7 +382,8 @@ async function collectFromRun(args) {
       event = null;
     }
     if (event?.event !== 'late' || typeof event.file !== 'string') continue;
-    const dir = event.phase === 'phase1' || event.phase === 'phase2' ? path.join(event.phase, event.role) : path.join(`phase3`, String(event.role));
+    const dir = event.phase === 'phase1' || event.phase === 'phase2' ? path.join(event.phase, event.role)
+      : event.phase === 'audit' ? path.relative(runDir, `${runDir}-audit-dispatch`) : path.join(`phase3`, String(event.role));
     (args.lateResults ??= []).push({ actor: event.role, file: path.join(dir, event.file).split(path.sep).join('/'), key: event.key });
   }
   await collectDir('auditor', path.join(path.dirname(runDir), `${path.basename(runDir)}-audit-dispatch`));

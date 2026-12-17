@@ -312,3 +312,102 @@ test('run ownership is the skill name: another engine path is a warning, another
   assert.match((await checkOwner(owned, mine)).warning, /another cross-review installation/);
   assert.equal(JSON.parse(await fs.readFile(path.join(f.runDir, 'run.json'), 'utf8').catch(() => '{}')).owner, undefined, 'run.json is never rewritten');
 });
+
+async function deadHolderLock(f) {
+  const { spawnSync } = await import('node:child_process');
+  const deadPid = Number(spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))']).stdout.toString());
+  return staleLock(f, `${JSON.stringify({ owner: 'dead', pid: deadPid, startedAt: new Date(Date.now() - 3600000).toISOString(), startToken: '', at: new Date(Date.now() - 60000).toISOString() })}\n`);
+}
+
+test('a fresh take-over guard held by another waiter keeps the dead holder lock in place', async (t) => {
+  const { withRunLock } = await import('../dispatch-gate.mjs');
+  const f = await folder(t);
+  const lock = await deadHolderLock(f);
+  await fs.writeFile(`${lock}.takeover`, 'other-waiter\n');
+  await assert.rejects(withRunLock(f.runDir, async () => 'ran', { waitMs: 600 }), /run lock .* is held/);
+  assert.match(await fs.readFile(lock, 'utf8'), /"owner":"dead"/, 'the lock was not removed while another waiter held the guard');
+});
+
+test('a stale take-over guard (older than 5 s) is cleared and the dead holder lock is taken over', async (t) => {
+  const { withRunLock } = await import('../dispatch-gate.mjs');
+  const f = await folder(t);
+  const lock = await deadHolderLock(f);
+  const guard = `${lock}.takeover`;
+  await fs.writeFile(guard, 'gone-waiter\n');
+  const old = new Date(Date.now() - 60000);
+  await fs.utimes(guard, old, old);
+  assert.equal(await withRunLock(f.runDir, async () => 'ran', { waitMs: 5000 }), 'ran');
+  assert.equal(await fs.stat(guard).then(() => true, () => false), false);
+});
+
+test('a waiter removes only its own take-over guard, never a replacement written by another waiter', async (t) => {
+  const { withRunLock } = await import('../dispatch-gate.mjs');
+  const f = await folder(t);
+  const lock = await deadHolderLock(f);
+  const guard = `${lock}.takeover`;
+  const replaced = { done: false };
+  await withRunLock(f.runDir, async () => 'ran', {
+    waitMs: 5000,
+    onGuard: async () => {
+      if (replaced.done) return;
+      replaced.done = true;
+      await fs.writeFile(guard, 'replacement-waiter\n');
+    },
+  });
+  assert.equal(await fs.readFile(guard, 'utf8'), 'replacement-waiter\n');
+});
+
+test('the take-over re-reads the lock and leaves one that changed since it was judged dead', async (t) => {
+  const { takeOver } = await import('../dispatch-gate.mjs');
+  const f = await folder(t);
+  const lock = path.join(f.runDir, 'run.lock');
+  await fs.writeFile(lock, '{"owner":"new-live-holder"}\n');
+  await takeOver(lock, '{"owner":"old-dead-holder"}\n');
+  assert.match(await fs.readFile(lock, 'utf8'), /new-live-holder/);
+  await takeOver(lock, '{"owner":"new-live-holder"}\n');
+  assert.equal(await fs.stat(lock).then(() => true, () => false), false, 'a lock that still matches is removed');
+});
+
+async function denyWrites(file, code, body) {
+  const original = fs.writeFile;
+  fs.writeFile = async (target, ...rest) => {
+    if (String(target).startsWith(file)) throw Object.assign(new Error(`${code}: simulated`), { code });
+    return original(target, ...rest);
+  };
+  try {
+    return await body();
+  } finally {
+    fs.writeFile = original;
+  }
+}
+
+test('a real permission error creating the run lock is raised with its code, not reported as a held lock after the full wait', async (t) => {
+  const { withRunLock } = await import('../dispatch-gate.mjs');
+  for (const code of ['EPERM', 'EBUSY']) {
+    const f = await folder(t);
+    const began = Date.now();
+    await denyWrites(path.join(f.runDir, 'run.lock'), code, () => assert.rejects(withRunLock(f.runDir, async () => 'ran', { waitMs: 20000 }), new RegExp(code)));
+    assert.ok(Date.now() - began < 8000, `${code}: took ${Date.now() - began} ms`);
+  }
+});
+
+test('a dead holder lock whose take-over guard cannot be created still stops at the deadline and names the error', async (t) => {
+  const { withRunLock } = await import('../dispatch-gate.mjs');
+  const f = await folder(t);
+  const lock = await deadHolderLock(f);
+  const began = Date.now();
+  const outcome = await denyWrites(`${lock}.takeover`, 'EPERM', () => Promise.race([
+    withRunLock(f.runDir, async () => 'ran', { waitMs: 500 }).then(() => 'ran', (err) => err),
+    new Promise((resolve) => setTimeout(() => resolve('hung'), 6000)),
+  ]));
+  assert.notEqual(outcome, 'hung', 'the lock loop never reached its deadline');
+  assert.match(outcome.message, /EPERM/);
+  assert.ok(Date.now() - began < 6000);
+});
+
+test('a run made by this release with no launch yet names phase1 --start; one with launches keeps the new-run advice', async (t) => {
+  const f = await folder(t);
+  const desc = { ...f.desc, dispatchProtocol: 2 };
+  await assert.rejects(beginLaunch(desc, seat(f)), (e) => e instanceof GateError && /phase1 --run-dir .* --start/.test(e.next) && !/new run/.test(e.next));
+  assert.equal(await readAuthorization(f.runDir), null);
+});
