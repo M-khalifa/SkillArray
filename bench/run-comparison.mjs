@@ -21,18 +21,20 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { scoreRun } from './score.mjs';
+import { newTokens } from './tokens.mjs';
 
 // A relative case.json "target" is repository-relative (the parent of bench/), never cwd-relative.
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const KNOWN_ARMS = ['claude-alone', 'codex-alone', 'union', 'skillarray'];
-const KNOWN_STATUSES = ['completed', 'failed', 'timed_out', 'malformed'];
+const KNOWN_ARMS = ['claude-alone', 'codex-alone', 'union', 'union-verify', 'skillarray'];
+const DEFAULT_ARMS = ['claude-alone', 'codex-alone', 'union', 'skillarray'];
+const KNOWN_STATUSES = ['completed', 'failed', 'timed_out', 'malformed', 'rate_limited'];
 
 class RunComparisonError extends Error {}
 
 function printUsageAndExit(code) {
   process.stderr.write(
     `Usage: node bench/run-comparison.mjs (--case <dir> [--case <dir> ...] | --cases <dir>) --out <dir> --adapter <fake|live>\n` +
-      `  [--arms claude-alone,codex-alone,union,skillarray] [--trials N]\n\n` +
+      `  [--arms claude-alone,codex-alone,union,skillarray] [--trials N] [--plugin-dir <path>]\n\n` +
       `--case <dir>: a case directory (see bench/cases/fixture-trivial-defect/ for the shape) --\n` +
       `  must contain case.json and ground-truth.json.\n` +
       `--case may be repeated. --cases <dir> runs every case directory under <dir> that has a\n` +
@@ -45,7 +47,10 @@ function printUsageAndExit(code) {
       `  this CLI with --adapter fake refuses with a pointer to that. "live"\n` +
       `  (bench/adapters/live.mjs) makes real, costed provider calls and is gated the same way\n` +
       `  bench/live-smoke.mjs is (SKILLARRAY_LIVE_SMOKE=1 must be set, or this refuses to run).\n` +
-      `--arms <list>: comma-separated subset of ${KNOWN_ARMS.join(', ')}. Default: all four.\n` +
+      `--arms <list>: comma-separated subset of ${KNOWN_ARMS.join(', ')}. Default: ${DEFAULT_ARMS.join(', ')}\n` +
+      `  (union-verify adds one paid verification call per case and needs union earlier in the same trial).\n` +
+      `--plugin-dir <path>: the skillarray arm loads this plugin folder (claude --plugin-dir) instead of only the\n` +
+      `  installed plugin; the folder's name, version and content hash are recorded in result.json.\n` +
       `--trials <N>: repeat each arm N times (trial-major order: all arms on trial 1, then all\n` +
       `  arms on trial 2, ...) so provider-side drift affects every arm evenly. Default: 1.\n\n` +
       `Non-goals: resume/retry of a partial run, parallel execution, automatic corpus assembly.\n`
@@ -54,7 +59,7 @@ function printUsageAndExit(code) {
 }
 
 function parseArgs(argv) {
-  const args = { case: null, caseList: [], casesDir: null, out: null, adapter: null, arms: [...KNOWN_ARMS], trials: 1 };
+  const args = { case: null, caseList: [], casesDir: null, out: null, adapter: null, arms: [...DEFAULT_ARMS], trials: 1, pluginDir: null };
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
     const takeValue = () => {
@@ -66,6 +71,7 @@ function parseArgs(argv) {
     else if (tok === '--cases') args.casesDir = takeValue();
     else if (tok === '--out') args.out = takeValue();
     else if (tok === '--adapter') args.adapter = takeValue();
+    else if (tok === '--plugin-dir') args.pluginDir = takeValue();
     else if (tok === '--arms') args.arms = takeValue().split(',').map((s) => s.trim()).filter(Boolean);
     else if (tok === '--trials') {
       const v = takeValue();
@@ -180,6 +186,7 @@ async function runOneArmTrial({ runArm, arm, caseDir, packet, runDir, config, tr
     duration_ms: durationMs,
     usage: result.usage ?? { source: 'unavailable' },
     deviations: result.deviations ?? [],
+    plugin: result.plugin ?? null,
   };
 }
 
@@ -188,15 +195,8 @@ const stddev = (xs) => { const m = mean(xs); return xs.length > 1 ? Math.sqrt(xs
 // Nearest-rank percentile of a non-empty list, null for an empty one.
 const percentile = (xs, p) => { const s = [...xs].sort((a, b) => a - b); return s.length > 0 ? s[Math.max(0, Math.ceil((p / 100) * s.length) - 1)] : null; };
 const spread = (xs) => ({ mean: mean(xs), stddev: stddev(xs), n: xs.length });
-// New tokens of one provider-metered arm run, null when the adapter could not meter it. As the report's seatCostRow: input
-// that holds the cache (Codex cached_input_tokens) counts minus the cached part, a separate cache adds the cache write.
-const newTokens = (u) => {
-  if (u?.source !== 'provider' || ![u.input_tokens, u.output_tokens].every(Number.isFinite)) return null;
-  if (Number.isFinite(u.cached_input_tokens)) return u.cached_input_tokens > u.input_tokens ? null : u.input_tokens - u.cached_input_tokens + u.output_tokens;
-  return u.input_tokens + (u.cache_creation_input_tokens ?? u.cache_write_input_tokens ?? 0) + u.output_tokens;
-};
-
-// Per arm across trials: completed runs, the score spread over completed runs, p50/p95 wall time over every run, and tokens.
+// Per arm across trials: completed runs, rate-limited runs, the score spread over completed runs, p50/p95 wall time over
+// every run, and new tokens (bench/tokens.mjs); partial_runs counts runs with some token part unmetered, left out of the mean.
 export function aggregateArms(trials) {
   const byArm = new Map();
   for (const t of trials) for (const a of t.arms) byArm.set(a.arm, [...(byArm.get(a.arm) ?? []), a]);
@@ -206,10 +206,10 @@ export function aggregateArms(trials) {
     const durations = runs.map((r) => r.duration_ms).filter(Number.isFinite);
     const tokens = runs.map((r) => newTokens(r.usage)).filter(Number.isFinite);
     return [arm, {
-      runs: runs.length, completed: scored.length,
+      runs: runs.length, completed: scored.length, rate_limited: runs.filter((r) => r.status === 'rate_limited').length,
       recall: spread(pick('recall')), precision: spread(pick('precision')), f1: spread(pick('f1')),
       duration_ms: { p50: percentile(durations, 50), p95: percentile(durations, 95) },
-      new_tokens: { ...spread(tokens), metered_runs: tokens.length },
+      new_tokens: { ...spread(tokens), metered_runs: tokens.length, partial_runs: runs.filter((r) => r.usage?.source === 'partial').length },
     }];
   }));
 }
@@ -236,7 +236,7 @@ async function run(args, { runArm }) {
     for (const arm of args.arms) {
       const outcome = await runOneArmTrial({
         runArm, arm, caseDir: args.case, packet, runDir: trialDir,
-        config: {}, trialIndex, groundTruth, caseMeta,
+        config: { pluginDir: args.pluginDir ?? null }, trialIndex, groundTruth, caseMeta,
       });
       trialResults.push(outcome);
     }
@@ -341,4 +341,4 @@ if (isDirectRun) {
   });
 }
 
-export { parseArgs, loadCase, validateArmResult, run, runCases, RunComparisonError, KNOWN_ARMS, KNOWN_STATUSES };
+export { parseArgs, loadCase, validateArmResult, run, runCases, RunComparisonError, KNOWN_ARMS, DEFAULT_ARMS, KNOWN_STATUSES };

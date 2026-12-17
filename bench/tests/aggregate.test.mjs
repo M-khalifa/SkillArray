@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { aggregate, bootstrapInterval, mulberry32, parseArgs, renderText, verdictFor, AggregateError } from '../aggregate.mjs';
+import { aggregate, bootstrapInterval, mulberry32, parseArgs, renderText, signTest, verdictFor, AggregateError } from '../aggregate.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../aggregate.mjs', import.meta.url));
 
@@ -47,17 +47,76 @@ async function pairedRun(t, flags, baseline = 'union') {
   return { casesDir, runDir };
 }
 
-test('verdictFor: every branch and the contract thresholds (+15 better, +-10 equivalence)', () => {
+test('verdictFor: better / worse / not shown, with the minimum meaningful difference (5 points)', () => {
   assert.equal(verdictFor(0.5, { lower: 0.2, upper: 0.8 }), 'better');
-  assert.equal(verdictFor(0.15, { lower: 0.01, upper: 0.3 }), 'better', 'mean exactly +15 points counts');
-  assert.equal(verdictFor(0.14, { lower: 0.01, upper: 0.3 }), 'inconclusive', 'lower above 0 but mean below +15');
-  assert.equal(verdictFor(0.5, { lower: 0, upper: 0.8 }), 'inconclusive', 'lower bound must be strictly above 0');
-  assert.equal(verdictFor(0, { lower: -0.1, upper: 0.1 }), 'no difference', 'interval exactly at the margins');
-  assert.equal(verdictFor(0, { lower: -0.11, upper: 0.05 }), 'inconclusive');
+  assert.equal(verdictFor(0.075, { lower: 0.01, upper: 0.14 }), 'better', 'a +7.5 gain is detectable once the interval clears 0');
+  assert.equal(verdictFor(0.05, { lower: 0.01, upper: 0.09 }), 'better', 'mean exactly at the minimum counts');
+  assert.equal(verdictFor(0.04, { lower: 0.01, upper: 0.07 }), 'not shown', 'interval above 0 but mean below the minimum');
+  assert.equal(verdictFor(0.5, { lower: 0, upper: 0.8 }), 'not shown', 'lower bound must be strictly above 0');
+  assert.equal(verdictFor(0.075, { lower: -0.05, upper: 0.2 }), 'not shown', 'interval includes 0');
   assert.equal(verdictFor(-0.5, { lower: -0.8, upper: -0.2 }), 'worse');
-  assert.equal(verdictFor(-0.05, { lower: -0.08, upper: -0.01 }), 'worse', 'an interval wholly below 0 is worse even inside the margin');
-  assert.equal(verdictFor(-0.02, { lower: -0.08, upper: 0.03 }), 'no difference');
-  assert.equal(verdictFor(null, { lower: null, upper: null }), 'inconclusive');
+  assert.equal(verdictFor(-0.05, { lower: -0.08, upper: -0.01 }), 'worse', 'mirror of better');
+  assert.equal(verdictFor(-0.03, { lower: -0.05, upper: -0.01 }), 'not shown', 'below 0 but smaller than the minimum meaningful difference');
+  assert.equal(verdictFor(0.03, { lower: 0.01, upper: 0.05 }, { minDiff: 0.02 }), 'better', 'the minimum is a parameter');
+  assert.equal(verdictFor(null, { lower: null, upper: null }), 'not shown');
+});
+
+test('signTest: exact two-sided p on wins and losses, ties left out', () => {
+  assert.equal(signTest(0, 0), null);
+  assert.equal(signTest(5, 0), 0.0625);
+  assert.equal(signTest(0, 5), 0.0625);
+  assert.equal(signTest(3, 3), 1);
+  assert.ok(Math.abs(signTest(9, 1) - 0.021484375) < 1e-12);
+});
+
+test('bootstrapInterval: confidence widens or narrows the interval; 90% is the default', () => {
+  const values = [0.1, 0.9, 0.35, -0.2, 0.7, 0.05, -0.6, 0.4, 0.25, 0.3, 0.0, 0.5].map((x) => ({ found_diff: x, defects: 1 }));
+  const ninety = bootstrapInterval(values, { seed: 2 });
+  assert.deepEqual(ninety, bootstrapInterval(values, { seed: 2, confidence: 0.9 }));
+  const ninetyFive = bootstrapInterval(values, { seed: 2, confidence: 0.95 });
+  assert.ok(ninetyFive.lower <= ninety.lower && ninetyFive.upper >= ninety.upper);
+  assert.ok(ninetyFive.upper - ninetyFive.lower > ninety.upper - ninety.lower);
+});
+
+test('the pass bar can see a +7.5 point gain when it is consistent: 40 three-defect cases, skillarray one defect ahead in 9, no losses', async (t) => {
+  const { casesDir, runDir } = await tmpRoot(t);
+  const d = [defect('D1'), defect('D2'), defect('D3')];
+  // 120 defects in all; 9 gains and 0 losses: mean = 9 / 120 = +7.5 points
+  for (let i = 0; i < 40; i += 1) {
+    const id = `c${String(i).padStart(2, '0')}`;
+    await writeCase(casesDir, id, d);
+    const base = i < 9 ? d.slice(0, 2) : d;
+    await writeArm(runDir, id, { arm: 'skillarray', findings: foundFindings(d) });
+    await writeArm(runDir, id, { arm: 'union', findings: foundFindings(base) });
+  }
+  const r = await aggregate({ run: runDir, casesDir });
+  assert.ok(Math.abs(r.paired.mean_diff - 0.075) < 1e-9);
+  assert.equal(r.paired.verdict, 'better', JSON.stringify([r.paired.ci_lower, r.paired.ci_upper]));
+  assert.equal(r.paired.sign_test.wins, 9);
+  assert.equal(r.paired.sign_test.losses, 0);
+  assert.equal(r.paired.confidence, 0.9);
+  assert.equal(r.paired.min_diff, 0.05);
+});
+
+test('a +7.5 gain spread over many cases with offsetting losses reads "not shown", with the half-width and cases needed reported', async (t) => {
+  const { casesDir, runDir } = await tmpRoot(t);
+  const flags = [...Array(6).fill([true, false]), ...Array(3).fill([false, true]), ...Array(31).fill([true, true])];
+  for (const [i, [s, b]] of flags.entries()) {
+    const id = `c${String(i).padStart(2, '0')}`;
+    const d = [defect('D1')];
+    await writeCase(casesDir, id, d);
+    await writeArm(runDir, id, { arm: 'skillarray', findings: s ? foundFindings(d) : [] });
+    await writeArm(runDir, id, { arm: 'union', findings: b ? foundFindings(d) : [] });
+  }
+  const r = await aggregate({ run: runDir, casesDir });
+  assert.ok(Math.abs(r.paired.mean_diff - 0.075) < 1e-9);
+  assert.equal(r.paired.verdict, 'not shown');
+  assert.match(r.paired.reason, /includes 0/);
+  assert.ok(r.paired.ci_half_width > 0.05);
+  assert.ok(r.paired.cases_for_min_diff > 40, `needs more cases than ${r.paired.n_cases}: ${r.paired.cases_for_min_diff}`);
+  assert.equal(r.paired.ceiling_trials, 31);
+  assert.match(renderText(r), /minimum meaningful difference: \+-5\.0 points; interval half-width/);
+  assert.match(renderText(r), /sign test over cases: 6 wins, 3 losses, 31 ties/);
 });
 
 test('mulberry32 and bootstrapInterval: same seed same numbers, another seed another interval', () => {
@@ -101,26 +160,61 @@ test('paired difference is defect-weighted: nine 1-defect wins lose to one 100-d
   const r = await aggregate({ run: runDir, casesDir });
   assert.ok(Math.abs(r.paired.mean_diff - (9 - 100) / 109) < 1e-9, `got ${r.paired.mean_diff}`);
   assert.ok(r.paired.mean_diff < -0.83, 'the equal-weight mean would be +0.8');
-  assert.equal(r.paired.verdict, 'inconclusive', 'resamples that drop the big case swing positive, so the interval spans 0');
+  assert.equal(r.paired.verdict, 'not shown', 'resamples that drop the big case swing positive, so the interval spans 0');
 });
 
-test('verdict no difference: identical recall in every case', async (t) => {
+test('verdict not shown: identical recall in every case', async (t) => {
   const { casesDir, runDir } = await pairedRun(t, [...Array(5).fill([true, true]), ...Array(5).fill([false, false])]);
   const r = await aggregate({ run: runDir, casesDir });
-  assert.equal(r.paired.verdict, 'no difference');
+  assert.equal(r.paired.verdict, 'not shown');
   assert.equal(r.paired.mean_diff, 0);
 });
 
-test('verdict inconclusive: wins and losses cancel, interval is wide', async (t) => {
+test('verdict not shown: wins and losses cancel, interval is wide', async (t) => {
   const { casesDir, runDir } = await pairedRun(t, [...Array(5).fill([true, false]), ...Array(5).fill([false, true])]);
   const r = await aggregate({ run: runDir, casesDir });
-  assert.equal(r.paired.verdict, 'inconclusive');
-  assert.ok(r.paired.ci95_lower < 0 && r.paired.ci95_upper > 0);
+  assert.equal(r.paired.verdict, 'not shown');
+  assert.ok(r.paired.ci_lower < 0 && r.paired.ci_upper > 0);
+});
+
+test('a missing arm is reported, not thrown: nothing to pair, the other arms still listed', async (t) => {
+  const { casesDir, runDir } = await pairedRun(t, Array(10).fill([true, false]), 'claude-alone');
+  const r = await aggregate({ run: runDir, casesDir });
+  assert.equal(r.paired.verdict, 'not shown');
+  assert.deepEqual(r.paired.missing_arms, ['union']);
+  assert.match(r.paired.reason, /arm "union" has no runs in split "eval"/);
+  assert.ok(r.arms.skillarray && r.arms['claude-alone']);
+  assert.match(renderText(r), /missing arm: union has no runs in split eval/);
+  const both = await aggregate({ run: runDir, casesDir, baseline: 'union-verify' });
+  assert.deepEqual(both.paired.missing_arms, ['union-verify']);
+});
+
+test('union-verify is a valid baseline', async (t) => {
+  const { casesDir, runDir } = await pairedRun(t, Array(10).fill([true, false]), 'union-verify');
+  const r = await aggregate({ run: runDir, casesDir, baseline: 'union-verify' });
+  assert.equal(r.paired.verdict, 'better');
+  assert.equal(parseArgs(['--run', 'x', '--baseline', 'union-verify']).baseline, 'union-verify');
+});
+
+test('--baseline-run: a skillarray-only round is paired with a baseline arm stored in another run folder', async (t) => {
+  const stored = await pairedRun(t, Array(10).fill([true, false]));
+  const round = await tmpRoot(t);
+  for (let i = 0; i < 10; i += 1) {
+    const id = `c${String(i).padStart(2, '0')}`;
+    await writeCase(round.casesDir, id, [defect('D1')]);
+    await writeArm(round.runDir, id, { arm: 'skillarray', findings: foundFindings([defect('D1')]) });
+  }
+  const r = await aggregate({ run: round.runDir, casesDir: round.casesDir, baselineRun: stored.runDir });
+  assert.equal(r.paired.n_cases, 10);
+  assert.equal(r.paired.mean_diff, 1);
+  assert.equal(r.paired.verdict, 'better');
+  assert.equal(r.baseline_run, stored.runDir);
+  await assert.rejects(() => aggregate({ run: stored.runDir, casesDir: stored.casesDir, baselineRun: stored.runDir }), /already has runs of arm "union"/);
+  assert.equal(parseArgs(['--run', 'x', '--baseline-run', 'y']).baselineRun, 'y');
 });
 
 test('baseline option picks the arm to pair against', async (t) => {
   const { casesDir, runDir } = await pairedRun(t, Array(10).fill([true, false]), 'claude-alone');
-  await assert.rejects(() => aggregate({ run: runDir, casesDir }), /arm "union" has no runs/);
   const r = await aggregate({ run: runDir, casesDir, baseline: 'claude-alone' });
   assert.equal(r.paired.baseline, 'claude-alone');
   assert.equal(r.paired.verdict, 'better');
@@ -147,6 +241,43 @@ test('a case where either arm did not complete is listed and excluded, and the f
   assert.deepEqual([u.completed, u.failed, u.timed_out, u.malformed], [2, 0, 1, 1]);
   assert.equal(s.recall, 2 / 3, 'recall is over completed runs');
   assert.equal(s.recall_failures_as_misses, 2 / 4, 'the failed run counts as a miss here');
+});
+
+test('rate_limited runs are counted apart, left out of the paired comparison with a count, and not scored as misses', async (t) => {
+  const { casesDir, runDir } = await tmpRoot(t);
+  const d = [defect('D1')];
+  for (const id of ['a', 'b', 'c']) await writeCase(casesDir, id, d);
+  await writeArm(runDir, 'a', { arm: 'skillarray', findings: foundFindings(d) });
+  await writeArm(runDir, 'a', { arm: 'union', findings: [] });
+  await writeArm(runDir, 'b', { arm: 'skillarray', status: 'rate_limited' });
+  await writeArm(runDir, 'b', { arm: 'union', findings: [] });
+  await writeArm(runDir, 'c', { arm: 'skillarray', findings: foundFindings(d) });
+  await writeArm(runDir, 'c', { arm: 'union', status: 'rate_limited' });
+  const r = await aggregate({ run: runDir, casesDir });
+  assert.equal(r.paired.n_cases, 1);
+  assert.equal(r.paired.rate_limited_excluded, 2);
+  assert.deepEqual(r.paired.excluded.map((e) => [e.case_id, e.skillarray, e.union]), [['b', 'rate_limited', 'completed'], ['c', 'completed', 'rate_limited']]);
+  assert.deepEqual([r.arms.skillarray.rate_limited, r.arms.skillarray.failed, r.arms.union.rate_limited], [1, 0, 1]);
+  assert.equal(r.arms.skillarray.recall_failures_as_misses, 1, 'a rate-limited run is not a miss');
+  assert.match(renderText(r), /rate-limited pairs excluded: 2/);
+});
+
+test('old runs: a "failed" run whose saved CLI output shows a usage limit is read as rate_limited, and a union built on it too', async (t) => {
+  const { casesDir, runDir } = await tmpRoot(t);
+  await writeCase(casesDir, 'a', [defect('D1')]);
+  await writeArm(runDir, 'a', { arm: 'skillarray', status: 'failed' });
+  await writeArm(runDir, 'a', { arm: 'claude-alone', status: 'failed' });
+  await writeArm(runDir, 'a', { arm: 'union', status: 'failed' });
+  await writeArm(runDir, 'a', { arm: 'codex-alone', status: 'failed' });
+  const limit = JSON.stringify({ is_error: true, api_error_status: 429, result: 'You\'ve hit your 5-hour limit' });
+  await mkdir(path.join(runDir, 'a', 'trial-1', 'claude-alone', 'dispatch'), { recursive: true });
+  await writeFile(path.join(runDir, 'a', 'trial-1', 'claude-alone', 'dispatch', 'stdout.json'), limit);
+  await writeFile(path.join(runDir, 'a', 'trial-1', 'skillarray', 'orchestrator-stdout.json'), limit);
+  const r = await aggregate({ run: runDir, casesDir, baseline: 'union' });
+  assert.equal(r.arms.skillarray.rate_limited, 1);
+  assert.equal(r.arms['claude-alone'].rate_limited, 1);
+  assert.equal(r.arms.union.rate_limited, 1, 'union failed only because claude-alone hit the limit');
+  assert.equal(r.arms['codex-alone'].failed, 1, 'no limit signal: stays failed');
 });
 
 test('a case with a missing baseline run is excluded as "missing"', async (t) => {
@@ -320,20 +451,40 @@ test('CLI: --json prints the aggregate, text mode prints the verdict, a bad run 
   assert.equal(bad.status, 2, 'a missing run folder is an unexpected error, not an AggregateError');
 });
 
-test('fewer than 5 paired cases is inconclusive whatever the interval; 5 identical cases read no difference', async (t) => {
-  const two = await pairedRun(t, Array(2).fill([true, true]));
+test('fewer than 5 paired cases is "not shown" whatever the interval; 5 identical cases read not shown without the too-few note', async (t) => {
+  const two = await pairedRun(t, Array(2).fill([true, false]));
   const r2 = await aggregate({ run: two.runDir, casesDir: two.casesDir });
-  assert.equal(r2.paired.ci95_lower, 0);
-  assert.equal(r2.paired.ci95_upper, 0);
-  assert.equal(r2.paired.verdict, 'inconclusive');
+  assert.equal(r2.paired.ci_lower, 1);
+  assert.equal(r2.paired.ci_upper, 1);
+  assert.equal(r2.paired.verdict, 'not shown');
   assert.equal(r2.paired.min_cases, 5);
   assert.match(renderText(r2), /too few paired cases \(n < 5\)/);
   const five = await pairedRun(t, Array(5).fill([true, true]));
   const r5 = await aggregate({ run: five.runDir, casesDir: five.casesDir });
-  assert.equal(r5.paired.verdict, 'no difference');
+  assert.equal(r5.paired.verdict, 'not shown');
   assert.doesNotMatch(renderText(r5), /too few/);
-  assert.equal((await aggregate({ run: two.runDir, casesDir: two.casesDir, minCases: 2 })).paired.verdict, 'no difference');
+  assert.equal((await aggregate({ run: two.runDir, casesDir: two.casesDir, minCases: 2 })).paired.verdict, 'better');
   assert.equal(parseArgs(['--run', 'x']).minCases, 5);
   assert.equal(parseArgs(['--run', 'x', '--min-cases', '3']).minCases, 3);
   assert.throws(() => parseArgs(['--run', 'x', '--min-cases', 'a']), AggregateError);
+});
+
+test('--min-diff and --confidence: parsed in points and percent, validated, and used by the verdict', async (t) => {
+  const a = parseArgs(['--run', 'x']);
+  assert.deepEqual([a.minDiff, a.confidence], [0.05, 0.9]);
+  const b = parseArgs(['--run', 'x', '--min-diff', '10', '--confidence', '95']);
+  assert.deepEqual([b.minDiff, b.confidence], [0.1, 0.95]);
+  assert.throws(() => parseArgs(['--run', 'x', '--min-diff', '-1']), /--min-diff/);
+  assert.throws(() => parseArgs(['--run', 'x', '--confidence', '100']), /--confidence/);
+  assert.throws(() => parseArgs(['--run', 'x', '--confidence', 'abc']), /--confidence/);
+  const { casesDir, runDir } = await tmpRoot(t);
+  const d = [defect('D1'), defect('D2'), defect('D3'), defect('D4'), defect('D5'), defect('D6'), defect('D7'), defect('D8'), defect('D9'), defect('D10')];
+  for (let i = 0; i < 10; i += 1) {
+    const id = `c${i}`;
+    await writeCase(casesDir, id, d);
+    await writeArm(runDir, id, { arm: 'skillarray', findings: foundFindings(d.slice(0, 7)) });
+    await writeArm(runDir, id, { arm: 'union', findings: foundFindings(d.slice(0, 6)) });
+  }
+  assert.equal((await aggregate({ run: runDir, casesDir })).paired.verdict, 'better', '+10 points clears the 5 point minimum');
+  assert.equal((await aggregate({ run: runDir, casesDir, minDiff: 0.2 })).paired.verdict, 'not shown');
 });
