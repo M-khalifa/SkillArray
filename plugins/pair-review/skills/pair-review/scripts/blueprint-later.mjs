@@ -62,7 +62,7 @@ function designNames(text) {
   for (const m of text.matchAll(/`([^`\n]+)`/g)) {
     let s = m[1].trim();
     if (s === '' || /\s/.test(s) || s.startsWith('-')) continue;
-    const isNew = /^NEW:/i.test(s);
+    const isNew = /^NEW:/i.test(s) || /^\s*\(new\)/i.test(text.slice(m.index + m[0].length));
     s = s.replace(/^NEW:/i, '').replace(/:\d+(?:-\d+)?$/, '').replace(/\(\)$/, '').replace(/\\/g, '/').replace(/^\.\//, '');
     if (s === '') continue;
     if (s.includes('/') || PATH_EXT.test(s)) (isNew ? fresh : paths).set(s, true);
@@ -80,37 +80,44 @@ export async function discover(opts) {
   const set = new Set(files);
   const names = designNames(designText);
   const pathRows = names.paths.map((p) => {
+    if (/<[^<>]+>/.test(p)) return { name: p, kind: 'path', status: 'placeholder (not checked)' };
     const dir = p.replace(/\/$/, '');
-    const found = set.has(dir) || files.some((f) => f.startsWith(`${dir}/`));
-    return { name: p, kind: 'path', status: found ? 'found' : 'MISSING' };
+    if (set.has(dir) || files.some((f) => f.startsWith(`${dir}/`))) return { name: p, kind: 'path', status: 'found' };
+    const matches = files.filter((f) => f.endsWith(`/${dir}`));
+    if (matches.length === 1) return { name: p, kind: 'path', status: 'found', file: matches[0] };
+    if (matches.length > 1) return { name: p, kind: 'path', status: 'ambiguous', file: matches.join(', '), matches };
+    return { name: p, kind: 'path', status: 'MISSING' };
   });
-  const open = new Set(names.symbols);
-  const where = new Map();
+  const hits = new Map(names.symbols.map((s) => [s, []]));
+  const symRe = new Map(names.symbols.map((s) => [s, new RegExp(`(?<![\\w$])${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`)]));
   for (const f of files) {
-    if (open.size === 0) break;
+    if (symRe.size === 0) break;
     const buf = await fs.readFile(path.join(repo, f)).catch(() => null);
     if (buf === null || buf.length > MAX_FILE_BYTES || buf.includes(0)) continue;
     const text = buf.toString('utf8');
-    for (const sym of [...open]) {
-      const re = new RegExp(`(?<![\\w$])${sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`);
-      if (re.test(text)) { where.set(sym, f); open.delete(sym); }
-    }
+    for (const [sym, re] of symRe) if (re.test(text)) hits.get(sym).push(f);
   }
-  const symRows = names.symbols.map((s) => ({ name: s, kind: 'symbol', status: where.has(s) ? 'found' : 'MISSING', file: where.get(s) ?? null }));
+  const isDoc = (f) => /\.(?:md|txt|rst)$/i.test(f);
+  const symRows = names.symbols.map((s) => {
+    const all = hits.get(s);
+    const ordered = [...all.filter((f) => !isDoc(f)), ...all.filter(isDoc)];
+    return { name: s, kind: 'symbol', status: ordered.length ? 'found' : 'MISSING', file: ordered.length ? ordered.slice(0, 4).join(', ') + (ordered.length > 4 ? ` and ${ordered.length - 4} more` : '') : null, first: ordered[0] ?? null };
+  });
   const newRows = names.fresh.map((p) => ({ name: p, kind: 'path', status: set.has(p) ? 'new path already exists' : 'new', }));
   const rows = [...pathRows, ...symRows, ...newRows];
   const missing = rows.filter((r) => r.status === 'MISSING');
-  const doc = { tool: 'blueprint-discover', version: 1, modelCall: false, repo, design: path.resolve(opts.design), designSha256: sha(designText), source, fileCount: files.length, found: rows.filter((r) => r.status === 'found').map((r) => ({ name: r.name, kind: r.kind, file: r.file ?? null })), missing: missing.map((r) => ({ name: r.name, kind: r.kind })), new: newRows.map((r) => r.name) };
+  const ambiguous = rows.filter((r) => r.status === 'ambiguous');
+  const doc = { tool: 'blueprint-discover', version: 1, modelCall: false, repo, design: path.resolve(opts.design), designSha256: sha(designText), source, fileCount: files.length, found: rows.filter((r) => r.status === 'found').map((r) => ({ name: r.name, kind: r.kind, file: r.first ?? r.file ?? null })), missing: missing.map((r) => ({ name: r.name, kind: r.kind })), ambiguous: ambiguous.map((r) => ({ name: r.name, matches: r.matches })), placeholders: rows.filter((r) => r.status.startsWith('placeholder')).map((r) => r.name), new: newRows.map((r) => r.name) };
   const md = [
     '# Grounding report', '',
     `Design: ${doc.design} (sha256 ${doc.designSha256})`, `Repository: ${repo} (${files.length} files, listed with ${source})`,
-    'Exact string and path match only, no model. A name in the design that is not in backticks is not checked. "found" means the text exists, not that it means what the design says.', '',
-    `Found ${doc.found.length}, missing ${missing.length}, new ${newRows.length}.`, '',
+    'Exact string and path match only, no model. A name in the design that is not in backticks is not checked. "found" means the text exists, not that it means what the design says. A file name that exists in several folders is "ambiguous" with every match listed; a symbol lists code files before docs. Mark a file the design will create as `NEW:path` or `path` followed by (new); a name with <...> is a placeholder and is not checked.', '',
+    `Found ${doc.found.length}, ambiguous ${ambiguous.length}, missing ${missing.length}, new ${newRows.length}.`, '',
     '| Name | Kind | Status | Where |', '|---|---|---|---|',
     ...rows.map((r) => `| \`${r.name}\` | ${r.kind} | ${r.status} | ${r.file ?? ''} |`), '',
   ].join('\n');
   await writeOnce([[out, md], [jsonSibling(out), `${JSON.stringify(doc, null, 2)}\n`]]);
-  return { summary: `blueprint discover: found ${doc.found.length}, missing ${missing.length}, new ${newRows.length}; report ${out}\n` };
+  return { summary: `blueprint discover: found ${doc.found.length}, ambiguous ${ambiguous.length}, missing ${missing.length}, new ${newRows.length}; report ${out}\n` };
 }
 
 // ---- plan tables ----
@@ -138,7 +145,8 @@ function readSteps(text) {
     const id = (r.cells[idC] ?? '').trim();
     const deps = depC < 0 ? [] : String(r.cells[depC] ?? '').split(/[,;]|\band\b/i).map((d) => d.trim()).filter((d) => d !== '' && !/^(?:none|n\/a|-|<.*>)$/i.test(d));
     const serves = servesC < 0 ? [] : String(r.cells[servesC] ?? '').split(/[,;\s]+/).map((t) => t.trim().toUpperCase()).filter((t) => /^R\d+$/.test(t));
-    return { id, title: nameC < 0 ? '' : (r.cells[nameC] ?? '').trim(), deps, serves, rowSha256: sha(r.cells.map((c) => c.replace(/\s+/g, ' ').trim()).join('\u0000')) };
+    const fields = steps.header.map((h, i) => [h.replace(/[*_`]/g, '').trim(), String(r.cells[i] ?? '').replace(/\s+/g, ' ').trim()]);
+    return { id, title: nameC < 0 ? '' : (r.cells[nameC] ?? '').trim(), deps, serves, fields, rowSha256: sha(r.cells.map((c) => c.replace(/\s+/g, ' ').trim()).join('\u0000')) };
   }).filter((s) => s.id !== '' && !/^(?:<.*>|-|\.\.\.)$/.test(s.id));
 }
 
@@ -170,9 +178,14 @@ export async function diagram(opts) {
 }
 
 // ---- compare ----
-export function comparePlanTexts(textA, textB) {
+const changedFields = (x, y) => x.fields.flatMap(([name, from], i) => (from !== (y.fields[i]?.[1] ?? '') ? [{ name, from, to: y.fields[i]?.[1] ?? '' }] : []));
+
+export function comparePlanTexts(textA, textB, labels = ['plan A', 'plan B']) {
   const a = traceBlueprint(textA);
   const b = traceBlueprint(textB);
+  for (const [t, p, label] of [[textA, a, labels[0]], [textB, b, labels[1]]]) {
+    if (p.requirements.length === 0 && readSteps(t).length === 0) throw new LaterUsageError(`${label} has no Requirements or Steps table; compare needs two plans, not a design or another file`);
+  }
   const squash = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
   const reqA = new Map(a.requirements.map((q) => [q.id, q]));
   const reqB = new Map(b.requirements.map((q) => [q.id, q]));
@@ -186,7 +199,7 @@ export function comparePlanTexts(textA, textB) {
   const steps = {
     added: [...stB.keys()].filter((k) => !stA.has(k)),
     removed: [...stA.keys()].filter((k) => !stB.has(k)),
-    changed: [...stB.keys()].filter((k) => stA.has(k) && stA.get(k).rowSha256 !== stB.get(k).rowSha256).map((id) => ({ id, servesFrom: stA.get(id).serves, servesTo: stB.get(id).serves, dependsFrom: stA.get(id).deps, dependsTo: stB.get(id).deps })),
+    changed: [...stB.keys()].filter((k) => stA.has(k) && stA.get(k).rowSha256 !== stB.get(k).rowSha256).map((id) => ({ id, servesFrom: stA.get(id).serves, servesTo: stB.get(id).serves, dependsFrom: stA.get(id).deps, dependsTo: stB.get(id).deps, fields: changedFields(stA.get(id), stB.get(id)) })),
   };
   const same = [requirements.added, requirements.removed, requirements.changed, steps.added, steps.removed, steps.changed].every((l) => l.length === 0);
   return { tool: 'blueprint-compare', version: 1, planA: a.planDigest, planB: b.planDigest, requirements, steps, identical: same };
@@ -199,14 +212,14 @@ function compareMarkdown(doc, fileA, fileB) {
   else {
     out.push(`Requirements added: ${list(doc.requirements.added)}`, `Requirements removed: ${list(doc.requirements.removed)}`, `Requirements changed: ${list(doc.requirements.changed)}`);
     out.push(`Steps added: ${list(doc.steps.added)}`, `Steps removed: ${list(doc.steps.removed)}`, `Steps changed: ${list(doc.steps.changed)}`);
-    for (const c of doc.steps.changed) out.push(`- step ${c.id}: serves ${list(c.servesFrom)} -> ${list(c.servesTo)}; depends on ${list(c.dependsFrom)} -> ${list(c.dependsTo)}`);
+    for (const c of doc.steps.changed) out.push(...(c.fields.length ? c.fields.map((f) => `- step ${c.id}: ${f.name}: "${f.from}" -> "${f.to}"`) : [`- step ${c.id}: row changed (columns differ)`]));
   }
   return `${out.join('\n')}\n`;
 }
 
 export async function comparePlans(opts) {
   const [fa, fb] = opts.plans;
-  const doc = comparePlanTexts(await readText(fa, '--plan'), await readText(fb, '--plan'));
+  const doc = comparePlanTexts(await readText(fa, '--plan'), await readText(fb, '--plan'), [fa, fb]);
   const md = compareMarkdown(doc, path.resolve(fa), path.resolve(fb));
   if (opts.out) await writeOnce([[path.resolve(opts.out), md], [jsonSibling(path.resolve(opts.out)), `${JSON.stringify(doc, null, 2)}\n`]]);
   return { summary: opts.json ? `${JSON.stringify(doc, null, 2)}\n` : md };

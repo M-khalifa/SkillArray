@@ -67,16 +67,16 @@ The coverage claim and `requirements.json` stay in `blueprint-run/`. Never put t
 
 ## Other commands
 
-Run the script with the engine located as in Setup. None calls a model.
+Run the script with the engine located as in Setup. None calls a model. Input: `discover` reads a design; `diagram`, `compare` and `freeze` read a plan, so run `plan` first (they refuse a design file).
 
-- `discover --repo <dir> --design <file> --out <report.md>`: which backticked paths and symbols of the design exist in the repository (exact match, `git ls-files`) and which are missing; also writes `<report>.json`. Use it before `plan` and put each MISSING name in `questions.md`.
+- `discover --repo <dir> --design <file> --out <report.md>`: which backticked paths and symbols of the design exist in the repository (`git ls-files`) and which are missing; also writes `<report>.json`. A file name found in several folders is `ambiguous` with every match listed; a symbol lists code files before docs. Write a file the design will create as `NEW:path` or `path` followed by (new); a name with `<...>` is a placeholder, not checked. Use it before `plan` and put each MISSING name in `questions.md`.
 - `diagram --plan <plan> --out <file.md>`: Mermaid flowchart of steps, dependencies and the requirements each serves, from the plan tables.
-- `compare --plan <older> --plan <newer> [--out <report.md>] [--json]`: requirements and steps added, removed or changed.
+- `compare --plan <older> --plan <newer> [--out <report.md>] [--json]`: requirements and steps added, removed or changed; a changed step prints each changed column with old and new value. Refuses a file with no Requirements or Steps table.
 - `freeze --plan <plan> --approver "<name>" --approval-note <file> [--writer-model <id>]`: appends a local approval note for this exact plan digest to `<plan>.approvals.jsonl`. The note is self-declared: the tool cannot prove who ran it, so it is a record, not an approval. Only the owner runs it, in their own terminal. It refuses a missing approver, the writer model as approver, and a non-terminal run unless the owner passes `--i-am-the-approver`. `freeze --plan <plan> --check` says fresh or stale (exit 1): any plan change makes the note stale. Never run it for the owner.
 
 ## /blueprint design and /blueprint challenge
 
-These need a model, so they are your procedures, not scripts. Read `references/design-template.md` or `references/challenge-template.md` first.
+These need a model, so they are your procedures, not scripts. First read `design-template.md` or `challenge-template.md` in this skill's own `references/` folder (next to this SKILL.md), not the engine's.
 
 - `design -- <brief>`: write `design.md` from the owner's brief with the template's sections, numbered lines so requirements can cite `design.md:12-14`. Every unknown stays an open question; invent no fact. The owner approves the design; you cannot.
 - `challenge -- <design or plan>`: write `challenge.md` listing assumptions, gaps and risks, each with a quote and a question for the owner. It is advisory, never a verdict, never "ready" or "approved"; a real review is `/cross-review` or `/preflight`.
