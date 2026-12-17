@@ -303,7 +303,7 @@ test('output cut at the keep limit is inconclusive, never a failure', async (t) 
   const big = { 'check.js': "process.stdout.write('x'.repeat(5 * 1024 * 1024)); process.exit(1);" };
   const before = await target(path.join(root, 'b'), { extra: big });
   const after = await target(path.join(root, 'a'));
-  const { doc } = await run(root, [caseOf()], { before, after });
+  const { doc } = await run(root, [caseOf({ expect: { exit: 0, stdoutExcludes: ['BAD'] } })], { before, after });
   assert.equal(doc.cases[0].outcome, 'inconclusive');
   assert.match(doc.cases[0].reason, /truncated/);
 });
@@ -322,6 +322,90 @@ test('a run ended by a signal is inconclusive, never still-failing', async (t) =
 test('classify: a signal or a truncated side is inconclusive', async () => {
   const { classify } = await import(`${SCRIPT_URL}`);
   const ok = { passed: true, timedOut: false, startError: null, signal: null, truncated: false };
-  assert.equal(classify('reproducer', { ...ok, passed: false, signal: 'SIGSEGV' }, ok).outcome, 'inconclusive');
+  assert.equal(classify('reproducer', { ...ok, passed: false, signal: 'SIGSEGV' }, { ...ok, passed: false, signal: 'SIGSEGV' }).outcome, 'inconclusive');
   assert.equal(classify('regression', ok, { ...ok, passed: false, truncated: true }).outcome, 'inconclusive');
 });
+
+test('output over the keep limit does not matter when the case only checks the exit code', async (t) => {
+  const root = await tmp(t);
+  const big = (code) => ({ 'check.js': `process.stdout.write('x'.repeat(5 * 1024 * 1024)); process.exit(${code});` });
+  const before = await target(path.join(root, 'b'), { extra: big(1) });
+  const after = await target(path.join(root, 'a'), { extra: big(0) });
+  const { r, doc } = await run(root, [caseOf()], { before, after });
+  assert.equal(doc.cases[0].outcome, 'fixed', JSON.stringify(doc.cases[0]));
+  assert.equal(r.status, 0);
+});
+
+test('output over the keep limit stays inconclusive when the case reads stdout', async (t) => {
+  const root = await tmp(t);
+  const big = { 'check.js': "process.stdout.write('x'.repeat(5 * 1024 * 1024)); process.exit(0);" };
+  const before = await target(path.join(root, 'b'), { extra: big });
+  const after = await target(path.join(root, 'a'), { extra: big });
+  const { doc } = await run(root, [caseOf({ expect: { exit: 0, stdoutExcludes: ['BAD'] } })], { before, after });
+  assert.equal(doc.cases[0].outcome, 'inconclusive');
+  assert.match(doc.cases[0].reason, /truncated/);
+});
+
+test('classify: a crash before and a clean pass after is fixed; other signal cases stay inconclusive', async () => {
+  const { classify } = await import(`${SCRIPT_URL}`);
+  const ok = { passed: true, timedOut: false, startError: null, signal: null, truncated: false };
+  const crash = { ...ok, passed: false, signal: 'SIGSEGV' };
+  assert.equal(classify('reproducer', crash, ok).outcome, 'fixed');
+  assert.equal(classify('reproducer', crash, crash).outcome, 'inconclusive');
+  assert.equal(classify('reproducer', ok, crash).outcome, 'inconclusive');
+  assert.equal(classify('regression', crash, ok).outcome, 'inconclusive');
+  assert.equal(classify('reproducer', { ...crash, timedOut: true }, ok).outcome, 'inconclusive');
+});
+
+test('a signal exit before and a clean exit after is fixed end to end', async (t) => {
+  if (process.platform === 'win32') return t.skip('Windows reports a killed process as exit 1, not a signal');
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { extra: { 'check.js': "process.kill(process.pid, 'SIGKILL');" } });
+  const after = await target(path.join(root, 'a'));
+  const { doc } = await run(root, [caseOf()], { before, after });
+  assert.equal(doc.cases[0].outcome, 'fixed');
+});
+
+// Links in the target must stay links: a case that writes through one must not reach the snapshot or the real target.
+async function linkTarget(root, kind) {
+  const outside = path.join(root, 'outside');
+  await fs.mkdir(outside, { recursive: true });
+  await fs.writeFile(path.join(outside, 'secret.txt'), 'original');
+  const dir = await target(path.join(root, 'b'), { extra: { 'real.txt': 'original' } });
+  await fs.writeFile(path.join(dir, 'check.js'), "require('fs').writeFileSync(process.argv[2], 'CHANGED'); process.exit(0);\n");
+  try {
+    if (kind === 'relative') await fs.symlink('real.txt', path.join(dir, 'link.txt'));
+    else if (kind === 'absolute') await fs.symlink(path.join(outside, 'secret.txt'), path.join(dir, 'link.txt'));
+    else await fs.symlink(outside, path.join(dir, 'link.txt'), 'junction');
+  } catch (err) {
+    return { dir, outside, skip: `cannot create a ${kind} link here (${err.code})` };
+  }
+  return { dir, outside, skip: null };
+}
+const linkCase = (arg) => caseOf({ command: ['node', 'check.js', arg], expect: { exit: 0 } });
+
+test('a relative symbolic link stays a link inside the copy: writing through it leaves the snapshot and the target alone', async (t) => {
+  const root = await tmp(t);
+  const { dir, skip } = await linkTarget(root, 'relative');
+  if (skip) return t.skip(skip);
+  const after = await target(path.join(root, 'a'));
+  const { doc, out } = await run(root, [linkCase('link.txt')], { before: dir, after });
+  assert.notEqual(doc, null);
+  assert.equal(await fs.readFile(path.join(dir, 'real.txt'), 'utf8'), 'original');
+  assert.equal(await fs.readFile(path.join(out, 'snapshots', 'before', 'real.txt'), 'utf8'), 'original');
+});
+
+for (const kind of ['absolute', 'junction']) {
+  test(`a ${kind} link that points outside the target is refused and nothing is written through it`, async (t) => {
+    const root = await tmp(t);
+    const { dir, outside, skip } = await linkTarget(root, kind);
+    if (skip) return t.skip(skip);
+    const after = await target(path.join(root, 'a'));
+    const arg = kind === 'junction' ? path.join('link.txt', 'secret.txt') : 'link.txt';
+    const { r, doc } = await run(root, [linkCase(arg)], { before: dir, after });
+    assert.equal(r.status, 2, r.stdout);
+    assert.equal(doc, null);
+    assert.match(r.stderr, /link that points outside/);
+    assert.equal(await fs.readFile(path.join(outside, 'secret.txt'), 'utf8'), 'original');
+  });
+}
