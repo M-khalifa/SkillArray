@@ -107,6 +107,8 @@ async function main() {
   // Logtop ships in the skillarray plugin but needs no review engine, and a model may start it.
   const logtopVersion = await readSkillVersion("plugins/skillarray/skills/logtop/SKILL.md", "logtop");
   assert(logtopVersion === reviews.version, "logtop version differs from plugin version");
+  const readerFitVersion = await readSkillVersion("plugins/skillarray/skills/reader-fit/SKILL.md", "reader-fit");
+  assert(readerFitVersion === reviews.version, "reader-fit version differs from plugin version");
 
   // The /preflight, /snaptrail, /blueprint and /verify entry skills ship in the skillarray plugin, start only when named, and carry the plugin's version.
   for (const entry of ["preflight", "snaptrail", "blueprint", "verify"]) {
