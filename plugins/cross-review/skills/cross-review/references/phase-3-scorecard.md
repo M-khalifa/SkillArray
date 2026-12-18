@@ -398,7 +398,13 @@ the fix. It is not a loop that runs until clean.
 
 1. The user picks the findings to fix, by ID. Never fix a finding the user did not pick.
 2. Write `review-run report --run-dir "<run-dir>" --json "<run-dir>/phase3/report.json"`. Each finding there carries
-   `title`, `severity`, `fix`, `trigger` and `sameShape` (the other places with the same defect).
+   `title`, `severity`, `fix`, `trigger` and `sameShape` (the other places with the same defect). To hand the findings to a
+   coding agent as files instead, `review-run fix-tasks --run-dir "<run-dir>" --out "<new folder outside the run and the target>" [--all]`
+   writes one `F<n>.md` per Fix now finding (`--all` adds Fix next): what is wrong, where (file:line), the seats' evidence and the
+   auditor's check, the suggested fix, the same-shape places and how to confirm. A finding whose evidence has a line
+   ``Reproducer: `<command>` `` (optionally followed by `expect exit <n>`; the command must run without a shell) also becomes a case
+   of `verify-spec.json` (schema `verify-spec/1`), so `/verify run` can check before and after; no other command is ever guessed. It
+   makes no model call and never writes inside the run folder or the target.
 3. Keep the state before the fix: the run's kept target copy (`ready.mjs --keep-target-copy`), or copy the target to a
    folder outside it now. The re-review diffs against it.
 4. Give one fresh agent the picked findings' entries from `report.json`. Its brief: fix only these findings, including
@@ -408,6 +414,13 @@ the fix. It is not a loop that runs until clean.
 6. Draft the re-review with `review-run recheck --from-run <old-run-dir> --out <new-run-dir>/task-packet.md --since-dirs "<before copy>" "<target>"` (below). Round 2 reviews the fix diff only.
    Stop there unless round 2 raised a finding on the changed code that only one seat raised (see SKILL.md, Reviewing the
    same code again); never start round 3 without the user.
+
+**What the reviews are worth.** `review-run stats --runs-root <runs folder> [--repo <repository>] [--json]` reads the finished runs
+(read-only; counts and ids only, never finding text) and reports per skill and per seat model: findings raised, auditor confirmed and
+refuted, the author's outcomes from `review-run outcome`, precision (fixed plus decided, over findings with an outcome), fix rate
+(fixed over raised), runs with no outcome yet, tokens per confirmed and per fixed finding (from `manifest.json`; a `+` marks a lower
+bound), and per run whether the exchange ran and what it changed (`not recorded` when the manifest has no record). It states when the
+sample is too small to read (fewer than 5 runs or 20 recorded outcomes): record outcomes after every review, or the rates stay empty.
 
 ## Re-review
 

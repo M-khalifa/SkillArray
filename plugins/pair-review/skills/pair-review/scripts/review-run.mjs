@@ -43,6 +43,8 @@ import { anonymize, buildAuditResult, candidatePlan, checkStage1, checkTwoCalls,
 import { GateError, adoptRun, beginLaunch, ensureAuthorization, checkOwner, currentOwner, endLaunch, readAttempts, readAuthorization, recordLate, writeAuthorization } from './dispatch-gate.mjs';
 import { writeCoverage } from './coverage-ledger.mjs';
 import { blindAudit, summarizeBlind } from './blind-audit.mjs';
+import { buildStats, collectRecords, renderStatsText } from './run-stats.mjs';
+import { FixTasksError, writeFixTasks } from './fix-tasks.mjs';
 
 const SCRIPTS = path.dirname(fileURLToPath(import.meta.url));
 // The skill a bundled engine folder (named anything else) serves comes from run.json or --skill.
@@ -85,6 +87,8 @@ Usage:
   node review-run.mjs scan     --in <file> [--target-dir <dir>] [--phase1-dir <dir> --forbid-seats A|B|A,B] [--phase2-dir <dir>] [--tokens <a>,<b>] [--target-urls <file>] [--source-dir <dir>]... [--checklist <NAME>]...
   node review-run.mjs outcome  --run-dir <dir> <ID>=<fixed|wrong|intentional|not-worth-it|pre-existing|decided>[:<reason>]...
   node review-run.mjs rules-suggest --runs-root <dir> --repo <target dir> [--min-severity CRITICAL|HIGH|MEDIUM|LOW] [--json]
+  node review-run.mjs stats    --runs-root <dir> [--repo <target dir>] [--json]
+  node review-run.mjs fix-tasks --run-dir <dir> --out <folder> [--all]
   node review-run.mjs rules-write --repo <dir> (--line "<text>" [--line "<text>"]... [--section "<heading>"] | --approve-existing) [--dry-run]
   node review-run.mjs verifier-brief --claim <claim block file> --rebuttal <rebuttal file> --target-dir <dir> --out <brief.txt> [--source-dir <dir>]... [--time-limit-s <seconds>]
   node review-run.mjs audit  --run-dir <dir> --prepare | --finish [--max-wait <seconds>] [--native-done auditor] [--native-agent auditor=<agent id, Codex thread id or rollout path>] [--accept-missing-verifiers] [--accept-drift] [--limit-passed] [--redispatch] [--local]
@@ -118,7 +122,12 @@ phase-2 file's "Redaction scope"). verifier-brief builds one falsification verif
 status prints one line per run folder (its step, and each seat's progress during a phase) and runs nothing; use it for
 several runs at once. outcome records the author's outcome per finding in phase3/report-notes.md (reason required for wrong,
 intentional, not-worth-it and decided). rules-suggest reads past runs of one repository and lists their confirmed findings
-(it writes nothing). rules-write adds the lines the user approved to the repository's REVIEW.md (at the git top level; default
+(it writes nothing). stats reads the finished runs under --runs-root (those of --repo only, when given) and prints, per skill and per
+seat model, the findings, the auditor's confirmed and refuted counts, the author's outcomes, precision, fix rate, tokens per confirmed and per
+fixed finding, and whether the exchange ran and what it changed; counts and ids only, no finding text; it writes nothing and says when the
+sample is too small to read. fix-tasks turns each Fix now finding of a finished run (with --all, Fix next too) into one Markdown task file
+for a coding agent in --out, plus verify-spec.json for /verify when a finding's evidence has a "Reproducer: \`<command>\`" line; it writes
+only into --out (never inside the run folder or the target), never edits the target and makes no model call. rules-write adds the lines the user approved to the repository's REVIEW.md (at the git top level; default
 section "Always check"; a line already there is skipped; 8192 bytes at most, counting every REVIEW.md the review reads) and
 records the file's hash as approved, so the next review reads it without a commit; --approve-existing only records the hash of
 a REVIEW.md that is already there; --dry-run writes nothing. cleanup lists the seats' scratch folders of a finished run with their sizes; --yes deletes them.
@@ -198,6 +207,28 @@ function parseArgs(argv) {
     if (!args.runsRoot || !args.repo) throw new UsageError('rules-suggest takes --runs-root <dir> --repo <target dir> [--min-severity MEDIUM] [--json]');
     return args;
   }
+  if (command === 'stats') {
+    const usage = 'stats takes --runs-root <dir> [--repo <target dir>] [--json]';
+    const args = { command, runsRoot: null, repo: null, json: false };
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--json') args.json = true;
+      else if (['--runs-root', '--repo'].includes(rest[i]) && rest[i + 1] !== undefined && !rest[i + 1].startsWith('--') && args[rest[i] === '--repo' ? 'repo' : 'runsRoot'] === null) args[rest[i] === '--repo' ? 'repo' : 'runsRoot'] = rest[++i];
+      else throw new UsageError(usage);
+    }
+    if (!args.runsRoot) throw new UsageError(usage);
+    return args;
+  }
+  if (command === 'fix-tasks') {
+    const usage = 'fix-tasks takes --run-dir <dir> --out <folder> [--all]';
+    const args = { command, runDir: null, out: null, all: false };
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--all') args.all = true;
+      else if (['--run-dir', '--out'].includes(rest[i]) && rest[i + 1] !== undefined && !rest[i + 1].startsWith('--') && args[rest[i] === '--out' ? 'out' : 'runDir'] === null) args[rest[i] === '--out' ? 'out' : 'runDir'] = rest[++i];
+      else throw new UsageError(usage);
+    }
+    if (!args.runDir || !args.out) throw new UsageError(usage);
+    return args;
+  }
   if (command === 'rules-write') {
     const usage = 'rules-write takes --repo <dir> and --line "<text>" (repeatable) [--section "<heading>"] or --approve-existing, and [--dry-run]';
     const args = { command, repo: null, lines: [], section: null, approveExisting: false, dryRun: false };
@@ -242,7 +273,7 @@ function parseArgs(argv) {
     return args;
   }
   if (Object.hasOwn(FORWARD, command)) return { command, forward: rest };
-  if (!Object.hasOwn(HALVES, command)) throw new UsageError(`first argument must be phase1, phase2, audit, switch-seat, manifest, report, recheck, splice, scan, verifier-brief, outcome, rules-suggest, rules-write, status or cleanup, got "${command}"`);
+  if (!Object.hasOwn(HALVES, command)) throw new UsageError(`first argument must be phase1, phase2, audit, switch-seat, manifest, report, recheck, splice, scan, verifier-brief, outcome, rules-suggest, rules-write, stats, fix-tasks, status or cleanup, got "${command}"`);
   const args = { command, runDir: null, half: null, maxWait: DEFAULT_MAX_WAIT_S, nativeDone: [], nativeAgents: {}, acceptMissingVerifiers: false, acceptDrift: false, local: false, incompleteSeat: null };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
@@ -3769,6 +3800,25 @@ async function run(argv, io = {}) {
   if (args.command === 'rules-suggest') {
     out.write(await suggestRules(args, errOut));
     return 0;
+  }
+  if (args.command === 'stats') {
+    const root = path.resolve(args.runsRoot);
+    const { records, skipped } = await collectRecords({ root, repo: args.repo, dirs: await findRunFolders(root, errOut), errOut });
+    const stats = buildStats(records);
+    if (args.json) out.write(`${JSON.stringify({ runsRoot: root, repo: args.repo ? path.resolve(args.repo) : null, skipped, ...stats }, null, 2)}\n`);
+    else out.write(`${[...renderStatsText(stats, { root, repo: args.repo, skipped }).map(stripCtl), 'next: record the author outcome of every Fix now and Fix next finding with review-run outcome; rates need many runs'].join('\n')}\n`);
+    return 0;
+  }
+  if (args.command === 'fix-tasks') {
+    try {
+      const lines = await writeFixTasks({ runDir: args.runDir, out: args.out, all: args.all });
+      out.write(`${[...lines.map(stripCtl), 'next: give each task file to a coding agent; after the fixes run /verify with verify-spec.json, then review-run outcome'].join('\n')}\n`);
+      return 0;
+    } catch (err) {
+      if (!(err instanceof FixTasksError)) throw err;
+      out.write(`FAILED fix-tasks: ${stripCtl(err.message)}\nnext: fix what is reported, then rerun review-run fix-tasks\n`);
+      return 1;
+    }
   }
   if (args.command === 'rules-write') {
     const r = await writeRules(args);
