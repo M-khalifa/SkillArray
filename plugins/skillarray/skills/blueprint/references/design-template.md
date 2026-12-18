@@ -15,7 +15,7 @@ What this does not do.
 Facts about the system today, each with where you read it (file, command, owner statement).
 
 ## Proposed change
-Numbered obligations, one per line starting `1.`, one sentence each. Each becomes a requirement `R1`, `R2`, ... in the plan.
+Numbered obligations, one per line (`1.`, `2.`, `3.`, never restarting), one sentence each. Each becomes a requirement `R1`, `R2`, ... in the plan.
 
 ## Consumers
 Who else reads, links or runs each changed thing (other plugins, generated copies, scripts that quote it), and what happens to them.

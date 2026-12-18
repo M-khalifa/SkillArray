@@ -51,11 +51,15 @@ const namedObligations = (text) => [...String(text).matchAll(/\bobligations?\s+(
 // Every numbered design obligation needs a requirement citing it alone, or naming it; a broad span alone covers nothing.
 function traceObligations(result, designText, problems) {
   const obligations = designObligations(designText);
-  result.obligations = obligations;
   if (obligations === null) {
     note(problems, 'design-obligations-unchecked', 'the design has no numbered list under a "Proposed change" heading: requirement completeness was not checked');
     return;
   }
+  if (new Set(obligations.map((o) => o.n)).size !== obligations.length) {
+    note(problems, 'design-obligations-unchecked', 'the numbers of the design\'s "Proposed change" list repeat (number them 1, 2, 3, ... once): requirement completeness was not checked');
+    return;
+  }
+  result.obligations = obligations;
   for (const q of result.requirements) {
     const m = SPAN_RE.exec(q.source);
     if (!m) continue;

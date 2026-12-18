@@ -72,10 +72,10 @@ async function runFolderAbove(dir) {
   }
 }
 
-// An open "- [ ] BLOCKING: ..." line in questions.md: no handoff until the owner answers it and it is ticked.
+// An open "- [ ] BLOCKING: ..." line in questions.md or the design: no handoff until the owner answers it and it is ticked.
 const BLOCKING_RE = /^\s*[-*]\s*\[ \]\s*(?:\*\*)?blocking\b/i;
 
-// Runs first, before anything can fail: an earlier handoff is kept as handoff.previous.txt and never looks current.
+// Runs once the output folder passed its safety checks, before the plan or design is read: the old handoff becomes handoff.previous.txt.
 async function retireHandoff(outDir) {
   const current = path.join(outDir, 'handoff.txt');
   if (await fs.stat(current).then((s) => s.isFile(), () => false)) await fs.rename(current, path.join(outDir, 'handoff.previous.txt'));
@@ -112,7 +112,10 @@ function coverageClaim(trace) {
     '| Requirement | Steps | Design source |', '|---|---|---|', ...rows, ''].join('\n');
 }
 
-function handoffText({ planPath, planDigest, design, inputs, word, kind, writerKind, models, recheckFrom, openQuestions, outDir }) {
+function handoffText({ planPath, planDigest, design, inputs, word, kind, writerKind, models, recheckFrom, openQuestions, outDir, obligations }) {
+  const obligationsLine = obligations === null
+    ? 'Design obligations: the design has no checkable numbered "Proposed change" list, so requirement completeness was not checked.'
+    : `Design obligations: ${obligations.length} numbered design obligations, each cited by a requirement (structure only, not meaning).`;
   const flags = `--writer ${writerKind} ${models.map((m) => `--writer-model ${m}`).join(' ')}`;
   const model = models.join(', ');
   const command = recheckFrom
@@ -132,7 +135,7 @@ function handoffText({ planPath, planDigest, design, inputs, word, kind, writerK
   lines.push('',
     `Keep ${outDir} outside the inputs folder: the coverage claim in it must not reach the reviewers.`,
     'If you edit the plan after this, the plan digest changes: run prepare again with --plan-id and the earlier plan id, and say who edited it (--writer mixed).',
-    `questions.md has ${openQuestions}.`);
+    `questions.md has ${openQuestions}.`, obligationsLine);
   return `${lines.filter((l, i) => l !== '' || lines[i - 1] !== '').join('\n')}\n`;
 }
 
@@ -197,10 +200,10 @@ async function handoff(args, io) {
     io.stderr.write(`blueprint: ${trace.problems.filter((p) => p.severity === 'error').length} trace error(s) and ${planErrors.length} plan-check error(s): fix the plan and run handoff again. No handoff was written; the checks are in ${outDir}\n`);
     return 1;
   }
-  const blocking = questionsText.split(/\r?\n/).filter((l) => BLOCKING_RE.test(l)).map((l) => l.trim());
+  const blocking = [...questionsText.split(/\r?\n/), ...designText.split(/\r?\n/)].filter((l) => BLOCKING_RE.test(l)).map((l) => l.trim());
   if (blocking.length > 0) {
     io.stdout.write(formatTrace(trace));
-    io.stderr.write(`blueprint: questions.md has ${blocking.length} open BLOCKING question(s); get the owner's answer, record it and tick the item ([x]), then run handoff again. No handoff was written and no command is given; the checks are in ${outDir}\n${blocking.map((l) => `  ${l}\n`).join('')}`);
+    io.stderr.write(`blueprint: questions.md or the design has ${blocking.length} open BLOCKING question(s); get the owner's answer, record it and tick the item ([x]), then run handoff again. No handoff was written and no command is given; the checks are in ${outDir}\n${blocking.map((l) => `  ${l}\n`).join('')}`);
     return 1;
   }
   await fs.writeFile(path.join(outDir, 'coverage-claim.md'), coverageClaim(trace), 'utf8');
@@ -208,6 +211,7 @@ async function handoff(args, io) {
   const text2 = handoffText({
     planPath: planFile, planDigest: trace.planDigest, design: { file: designFile, sha256: trace.design.sha256 }, inputs, word, kind: planCheck.kind,
     writerKind, models, recheckFrom: recheckFrom === undefined ? null : path.resolve(recheckFrom), openQuestions: `${openQuestions} open question${openQuestions === 1 ? '' : 's'}`, outDir,
+    obligations: trace.obligations,
   });
   await fs.writeFile(path.join(outDir, 'handoff.txt'), text2, 'utf8');
   io.stdout.write(text2);

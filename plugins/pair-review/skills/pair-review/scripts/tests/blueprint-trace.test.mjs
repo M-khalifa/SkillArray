@@ -260,6 +260,14 @@ test('obligations: one requirement may cover several when it names each one', ()
   assert.equal(errs(partial, 'req-span-several-obligations').length, 1);
 });
 
+test('obligations: numbers that repeat (lists that restart at 1) are not checked and never count as covered', () => {
+  const restart = ['# Design', '## Proposed change', '### Part A', '1. one', '2. two', '### Part B', '1. three'].join(nl);
+  const r = traceWith([reqRow('R1', 'all of it (obligations 1, 2)', 'design.md:4-7')], restart);
+  assert.deepEqual(errs(r), []);
+  assert.equal(r.obligations, null);
+  assert.match(r.problems.find((p) => p.code === 'design-obligations-unchecked').message, /repeat/);
+});
+
 test('obligations: a design with no numbered Proposed change list is not checked, and says so', () => {
   const r = traceWith([reqRow('R1', 'fix wording', 'design.md:2')], ['# Design', 'line 2', 'line 3'].join(nl));
   assert.deepEqual(errs(r), []);

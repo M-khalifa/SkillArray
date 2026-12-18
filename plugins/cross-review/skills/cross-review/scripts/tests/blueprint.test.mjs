@@ -486,6 +486,41 @@ test('handoff: a questions.md that exists but cannot be read stops the handoff',
   assert.equal(await exists(path.join(w.out, 'handoff.txt')), false);
 });
 
+const NUMBERED = ['# Design', '## Proposed change', '1. does a', '', '2. does b', '', '## Open questions', 'none'].join(nl) + nl;
+
+test('handoff: a clean plan over a numbered design hands off and says each obligation is cited', async (t) => {
+  const w = await world(t);
+  await fs.writeFile(w.design, NUMBERED);
+  const r = await call(handoffArgs(w));
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.match(r.out, /2 numbered design obligations, each cited/);
+});
+
+test('handoff: a broad span over two numbered obligations stops with no handoff', async (t) => {
+  const w = await world(t, { plan: planText().replace('design.md:2-3', 'design.md:2-5') });
+  await fs.writeFile(w.design, NUMBERED);
+  const r = await call(handoffArgs(w));
+  assert.equal(r.code, 1, r.err + r.out);
+  assert.match(r.out, /req-span-several-obligations/);
+  assert.equal(await exists(path.join(w.out, 'handoff.txt')), false);
+});
+
+test('handoff: a design without a numbered list says completeness was not checked', async (t) => {
+  const w = await world(t);
+  const r = await call(handoffArgs(w));
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.match(await fs.readFile(path.join(w.out, 'handoff.txt'), 'utf8'), /completeness was not checked/);
+});
+
+test('handoff: an open BLOCKING question in the design itself also stops the handoff', async (t) => {
+  const w = await world(t);
+  await fs.writeFile(w.design, `${DESIGN}## Open questions${nl}- [ ] BLOCKING: who owns step 2?${nl}`);
+  const r = await call(handoffArgs(w));
+  assert.equal(r.code, 1, r.err + r.out);
+  assert.match(r.err, /BLOCKING/);
+  assert.equal(await exists(path.join(w.out, 'handoff.txt')), false);
+});
+
 test('handoff: a later failed run never leaves the earlier handoff looking current', async (t) => {
   const w = await world(t);
   assert.equal((await call(handoffArgs(w))).code, 0);
