@@ -471,7 +471,7 @@ test('run(): tier1.snapshotHash and tier2.snapshotHash agree in the same invocat
   assert.equal(result.snapshotHash, result.tier2.snapshotHash);
 });
 
-test('run(): --base lists committed work since that commit in Tier 1 and leaves snapshotHash alone; a bad commit or --host is refused [slow]', async (t) => {
+test('run(): --base lists committed work since that commit in Tier 1 and leaves snapshotHash alone; a bad commit is refused and --host accepts it [slow]', async (t) => {
   const dir = await makeGitRepo(t);
   const base = git(['rev-parse', 'HEAD'], dir).trim();
   await writeFile(path.join(dir, 'b.txt'), 'committed', 'utf8');
@@ -487,7 +487,7 @@ test('run(): --base lists committed work since that commit in Tier 1 and leaves 
   assert.equal(since.snapshotHash, plain.snapshotHash);
   assert.ok(summaryLine(since, 'x.json').includes(`2 changed file(s) since ${base.slice(0, 12)}`), summaryLine(since, 'x.json'));
   await assert.rejects(run({ cd: dir, exec: [], timeout: 10, envMode: 'filtered', envPassthrough: [], base: 'no-such-ref' }), /--base no-such-ref is not a commit/);
-  assert.throws(() => parseArgs(['--cd', dir, '--host', 'claude-code', '--run-dir', dir, '--seats', 's.json', '--base', base]), /--base is not used with --host/);
+  assert.equal(parseArgs(['--cd', dir, '--host', 'claude-code', '--run-dir', dir, '--seats', 's.json', '--base', base]).base, base);
 });
 
 test('runTier1 and fingerprintFiles: a renamed file lists its old path too, staged or committed since --base [slow]', async (t) => {

@@ -137,7 +137,9 @@ Usage:
                      full, unfiltered parent environment instead.
 --base <commit>      Tier 1 lists the diff and changed files against <commit> (a sha,
                      tag or branch) instead of HEAD, for a review of work already
-                     committed. snapshotHash and --check-stale are not affected.
+                     committed. snapshotHash and --check-stale are not affected. With --host
+                     the changed files since <commit> (an ancestor of HEAD) are written to
+                     <run-dir>/changed-files.json, so the coverage numbers can use them.
 --exec-file <file>   The same as one --exec per line of <file> (UTF-8; blank lines and
                      lines starting with # are skipped). Each line reaches the shell
                      exactly as written, so a command with quotes or a path with spaces
@@ -411,7 +413,6 @@ function parseArgs(argv) {
     if (stray.length > 0) throw new RelayError('--run-dir, --seats, --matched-tools, --review-rules, --review-rules-only, --probe-dispatch, --probe-claude-session, --probe-reach, --keep-target-copy, --use-copy, --yes-paid, --allow-trial and --skip-codex-doctor are only accepted with --host');
   } else {
     if (args.execIn.length > 0 || args.exec.length > 0) throw new RelayError('--exec, --exec-file, --exec-in and --exec-in-file are not used with --host; run them in a separate ready check call without --host');
-    if (args.base) throw new RelayError('--base is not used with --host; give it to the evidence ready check (without --host)');
     if (!HOSTS.includes(args.host)) throw new RelayError(`--host must be one of ${HOSTS.join(', ')}, got "${args.host}"`);
     if (!args.runDir || (!args.seats && !args.probeReach)) throw new RelayError('--host requires --run-dir and --seats');
   }
@@ -520,6 +521,21 @@ async function runTier1(cd, inventory = null, base = null) {
     changedFiles,
     fileStats,
   };
+}
+
+// The files a review run changed since --base: tracked changes against that commit (a rename is its old and new path) plus untracked files, --cd relative.
+async function changedFilesSince(cd, base) {
+  if (!(await isGitRepo(cd))) throw new RelayError(`--base ${base} needs a git repository; "${cd}" is not one`);
+  const resolved = await runCapture('git', ['rev-parse', '--verify', '--quiet', `${base}^{commit}`], cd);
+  if (resolved.code !== 0) throw new RelayError(`--base ${base} is not a commit in ${cd}`);
+  const from = resolved.stdout.toString('utf8').trim();
+  const ancestor = await runCapture('git', ['merge-base', '--is-ancestor', from, 'HEAD'], cd);
+  if (ancestor.code !== 0) throw new RelayError(`--base ${base} is not an ancestor of HEAD in ${cd}; give a commit this branch was built on`);
+  const [nameOnly, untracked] = await gitOutAll([
+    [...GIT_PLAIN, 'diff', ...DIFF_PLAIN, '--no-renames', '--relative', from, '--name-only', '-z'],
+    ['ls-files', '--others', '--exclude-standard', '-z'],
+  ], cd);
+  return [...new Set([...gitNames(nameOnly.stdout), ...gitNames(untracked.stdout)].map((e) => entryKey(e)))];
 }
 
 function sha256(buf) {
@@ -2274,6 +2290,7 @@ async function hostReady(args) {
     if (!args.yesPaid) throw new RelayError('--probe-reach makes one small paid "codex exec" call; nothing was run. Add --yes-paid to run it.');
   }
   const fingerprint = await computeFingerprint(cdAbs);
+  const changedSince = args.base ? await changedFilesSince(cdAbs, args.base) : null;
   const fingerprintList = await fingerprintFiles(cdAbs);
   // A plain folder has no change to measure: its whole tree is the target.
   if (fingerprintList.head) {
@@ -2379,6 +2396,8 @@ async function hostReady(args) {
     throw err;
   }
   await writeFile(path.join(runDir, 'fingerprint-files.json'), `${JSON.stringify(fingerprintList)}\n`, 'utf8');
+  if (changedSince?.length > 0) await writeFile(path.join(runDir, 'changed-files.json'), `${JSON.stringify(changedSince)}\n`, 'utf8');
+  else if (changedSince) process.stderr.write(`ready: WARNING: nothing changed since --base ${args.base}; no changed-file list was written and coverage counts the whole target${String.fromCharCode(10)}`);
   if (args.keepTargetCopy) {
     const copy = await copyTarget(cdAbs, `${runDir}-target-copy`);
     await writeFile(path.join(runDir, 'target-copy.json'), `${JSON.stringify(copy, null, 2)}${String.fromCharCode(10)}`, 'utf8');
