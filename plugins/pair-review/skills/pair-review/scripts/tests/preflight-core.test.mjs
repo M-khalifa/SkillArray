@@ -600,7 +600,7 @@ test('switch-seat may not move a seat onto the writer\'s model or the auditor\'s
 });
 
 test('switch-seat on a code-review run is not touched by the identity check', async (t) => {
-  const s = await preflightRun(t, { packet: '# packet\n', seatB: {} });
+  const s = await preflightRun(t, { packet: '# packet\n\nReview the target for defects.\n', seatB: {} });
   assert.equal((await s.start()).code, 0);
   await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'rate-limited', retryAfter: '11:00 AM', finishedAt: new Date().toISOString(), touchedFiles: [] }));
   assert.equal((await switchB(s, 'gpt-6.2-astra')).code, 0);

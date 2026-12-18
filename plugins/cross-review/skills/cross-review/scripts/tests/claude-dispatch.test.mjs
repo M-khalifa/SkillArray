@@ -482,6 +482,32 @@ test('--run-dir refuses a target that no longer matches the Phase 1 fingerprint 
   assert.equal(h.launch([...drift.args, '--run-dir', path.join(h.dir, 'no-such-run')]).status, 1);
 });
 
+test('--run-dir lets a Preflight seat resume in its staged folder although the inputs fingerprint differs [slow]', async t => {
+  const h = await harness(t);
+  const runDir = path.join(h.dir, 'descriptor');
+  const inputs = path.join(h.dir, 'inputs');
+  await fs.mkdir(inputs);
+  await fs.writeFile(path.join(inputs, 'plan.md'), 'step 1\n');
+  const actor = (role, extra = {}) => ({
+    role, provider: 'anthropic', runtime: 'claude', model: 'claude-fixture', effort: null, transport: 'cli', sessionId: null,
+    outputDir: path.join(runDir, role), resultPath: null, worktreePath: null, ...extra,
+  });
+  const descriptor = {
+    skill: 'cross-review', skillDir: path.join(h.dir, 'skill'), targetDir: inputs, host: 'claude-code',
+    flags: { falsification: false, mode: 'adversarial' },
+    fingerprint: { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(inputs) },
+    seatA: actor('A'), seatB: actor('B', { model: 'claude-fixture-b' }), auditor: actor('auditor'), verifiers: [],
+  };
+  await writeRunDescriptor(runDir, descriptor);
+  await writeAuthorization({ ...descriptor, runDir }, {});
+  const refused = await h.seat('plain');
+  assert.equal(h.launch([...refused.args, '--run-dir', runDir]).status, 1, 'a folder that is not the fingerprinted target is refused');
+  assert.match((await h.record(refused)).error, /fingerprint/);
+  await fs.writeFile(path.join(runDir, 'preflight-stage.json'), JSON.stringify({ seatDirs: { A: h.target } }));
+  const staged = await h.seat('staged');
+  assert.equal(h.launch([...staged.args, '--run-dir', runDir]).status, 0);
+});
+
 test('an isolated seat writing the real target by absolute path is reported [slow]', async t => {
   const h = await harness(t, { repository: true });
   const s = await h.seat('absolute', { writeTarget: path.join(h.target, 'tracked.txt') });

@@ -25,12 +25,15 @@ const RULES = [
 
 const isPlaceholder = (value) => PLACEHOLDER.test(String(value).trim());
 
+// Field names that count tokens of a model call (input_tokens, cache_read_input_tokens, maxTokens) are not credentials.
+const COUNT_NAME = /(?:input|output|prompt|completion|total|max|cache[_-]?read|cache[_-]?creation|cached|reasoning|fresh)[_.-]?tokens/gi;
+
 // Hits in one text: { rule, line }. The matched text is never part of a hit.
 export function screenText(text) {
   const hits = [];
   String(text).split(/\r?\n/).forEach((line, i) => {
     for (const rule of RULES) {
-      const m = rule.re.exec(line);
+      const m = rule.re.exec(rule.id === 'secret-assignment' ? line.replace(COUNT_NAME, 'N') : line);
       if (!m) continue;
       if (rule.value !== undefined && isPlaceholder(m[rule.value])) continue;
       hits.push({ rule: rule.id, line: i + 1 });

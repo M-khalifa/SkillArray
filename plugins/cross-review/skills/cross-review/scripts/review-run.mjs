@@ -63,6 +63,7 @@ const POLL_MS = 500;
 // A path in a printed command: bare when it holds only safe characters, else quoted.
 const cmdPath = (p) => (/^[A-Za-z0-9_./:\\-]+$/.test(p) ? p : /["$`]/.test(p) ? `'${p.replace(/'/g, "'\\''")}'` : `"${p}"`);
 const SEATS = ['A', 'B'];
+const MIN_PACKET_CHARS = 20;
 const HALVES = { phase1: ['--start', '--wait'], phase2: ['--start', '--wait'], audit: ['--prepare', '--finish'] };
 // Commands that hand their arguments to one step: the manifest, the report and the re-review packet.
 // splice and scan are the redaction round's tools: put a seat's corrected block back, and scan a file again.
@@ -1413,6 +1414,8 @@ async function phase1Start(desc, args, report) {
   await warnParallelPaidRuns(desc, report).catch((err) => report.lines.push(`warning: the check for other running reviews failed (${err.code ?? err.message})`));
   const task = path.join(desc.runDir, 'task-packet.md');
   await requireFile('phase1 briefs', task, 'the task packet');
+  const packetChars = (await fs.readFile(task, 'utf8')).trim().length;
+  if (packetChars < MIN_PACKET_CHARS) throw Object.assign(new StepError('phase1 briefs', `the task packet ${task} is empty or nearly empty (${packetChars} characters); no seat was started`), { next: `write the review request into ${task} (what to review, the scope, the evidence), then rerun phase1 --start` });
   try {
     const { created, auth } = await writeAuthorization(desc, { tokenLimit: args.maxTokens ?? null, callLimit: args.maxCalls ?? null });
     if (created) report.lines.push(`request record ${auth.id} written (${auth.recipients.join(', ')}; call limit ${auth.callLimit ?? 'none'}, forecast ceiling ${auth.tokenLimit ?? 'none'}); the record is written by this command, not confirmed by a person; the call limit counts one attempt per CLI launch and one per native prompt file`);
@@ -1457,7 +1460,7 @@ async function phase1Start(desc, args, report) {
       await fs.mkdir(path.dirname(brief), { recursive: true });
       if (cli && channel === 'file') await fs.mkdir(seatOutputDir(desc, 'phase1', role), { recursive: true });
       await runScript(`build seat ${role} brief`, 'build-brief.mjs', phase1BriefArgs(desc, role, brief));
-      if (preflightContext(desc) !== null) await fs.appendFile(brief, `\n${SEAT_FORMAT_RULES}\n`, 'utf8');
+      if (preflightContext(desc) !== null) await fs.appendFile(brief, `\n${await seatBriefRules(desc)}\n`, 'utf8');
       if (cli) {
         await startSeat(desc, role, 'phase1', brief);
         report.lines.push(`seat ${role}: started (cli ${actor.runtime}, ${channel} channel); status record ${resultFile(desc, 'phase1', role)}`);
@@ -1895,6 +1898,7 @@ async function phase2Start(desc, args, report) {
     throw new StepError('exchange prepare', 'exchange.mjs did not print its JSON result');
   }
   report.lines.push('exchange prepare: peer views and delta briefs built');
+  if (preflightContext(desc) !== null) await resealRedacted(desc, report);
   for (const role of SEATS) {
     const skipped = out.skipped?.[role];
     const brief = out.briefs?.[role];
@@ -2465,6 +2469,13 @@ async function policyObligationIds(desc) {
   return obligationsFor({ planType: ctx.planType, effects: await runEffects(desc.runDir, { policy }) }, policy).map((o) => o.id);
 }
 
+// The rules appended to a Preflight seat's brief, with the policy obligation ids its "## Obligation states" section must cover.
+async function seatBriefRules(desc) {
+  if (preflightContext(desc) === null) return SEAT_FORMAT_RULES;
+  const ids = await policyObligationIds(desc);
+  return `${SEAT_FORMAT_RULES}\nPolicy obligation ids for this run (one "## Obligation states" line for each, with exactly these ids, not your own O-ids): ${ids.join(', ')}.`;
+}
+
 // What the auditor's stage 2 file must cover: the policy obligations, every sealed pass-1 claim (as its blind id), every gap, every stage 1 item.
 async function pfExpected(desc, mapping, stage1Text) {
   const claims = [];
@@ -2520,6 +2531,24 @@ async function sealPass1(desc, report) {
     throw Object.assign(new StepError('sealed obligations', `INCOMPLETE: ${failures.join('; ').slice(0, 400)}`), { next: `the seat's pass must be written again in the Preflight format (review-run switch-seat, or a new run); the sealed lists in ${pfDir(desc)} are not changed` });
   }
   report.lines.push(`sealed obligations: ${done.join(', ')}; unexplained reconciliation gaps: A ${gaps[0]}, B ${gaps[1]}`);
+}
+
+// A redaction round before the exchange (the blinding scan hit a vendor name in a sealed source quote) rewrites the pass-1 file; the seal is
+// taken again over the redacted text, only when the obligation ids and claim ids are unchanged and the text holds a redaction placeholder.
+async function resealRedacted(desc, report) {
+  const planSteps = await planStepIds(desc);
+  for (const role of SEATS) {
+    const file = path.join(pfDir(desc), `seal-${role}.json`);
+    const seal = await readResultAt(file);
+    const text = await passOneText(desc, role);
+    if (!seal || verifySeal(text, seal).ok || !/\[redacted\b/i.test(text)) continue;
+    const now = sealObligations(text);
+    if (!now.ok || JSON.stringify(now.obligations.map((o) => o.id)) !== JSON.stringify(seal.ids) || JSON.stringify(now.claimIds) !== JSON.stringify(seal.claimIds)) continue;
+    await pfWrite(file, { ...seal, sha256: now.sha256, bytes: now.bytes, claimsSha256: now.claimsSha256, resealedFrom: seal.sha256, resealedAt: new Date().toISOString() });
+    const rec = reconcile(text, now.obligations, { planSteps });
+    await pfWrite(path.join(pfDir(desc), `reconciliation-${role}.json`), { role, ok: rec.ok, problems: rec.problems, gaps: rec.gaps, explained: rec.explained });
+    report.lines.push(`sealed obligations: seat ${role} sealed again over its redacted text (${now.sha256.slice(0, 8)}); ids and claims unchanged`);
+  }
 }
 
 async function pfFail(desc, report, failures, calls = []) {
@@ -2644,7 +2673,36 @@ async function pfPublish(desc, args, report) {
 }
 
 // The audit finish ends with a headline: a finished audit and an INCOMPLETE stop both publish the verified record.
+// An INCOMPLETE stop is published as a verified INCOMPLETE record, so manifest and report work without a second step.
+async function pfPublishIncomplete(desc, args, report) {
+  try {
+    await pfPublish(desc, args, report);
+    return true;
+  } catch (e) {
+    report.lines.push(`result not published: ${e.message}`);
+    return false;
+  }
+}
+
+async function pfAuditPrepareThenPublish(desc, args, report) {
+  try {
+    await pfAuditPrepare(desc, args, report);
+  } catch (err) {
+    if (err instanceof StepError && err.step === 'INCOMPLETE' && (await exists(pfAuditResult(desc))) && (await pfPublishIncomplete(desc, args, report))) {
+      err.next = `the review is INCOMPLETE (${pfAuditResult(desc)}); run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)} for the INCOMPLETE report; start a new Preflight run once the cause is fixed`;
+    }
+    throw err;
+  }
+}
+
 async function pfAuditFinish(desc, args, report) {
+  const stopped = await readResultAt(pfAuditResult(desc));
+  if (stopped && stopped.complete !== true && Array.isArray(stopped.protocolFailures) && stopped.protocolFailures.length > 0 && !(await exists(path.join(pfStage(desc, 1), 'inputs')))) {
+    report.lines.push(`the audit stopped INCOMPLETE before any auditor call: ${stopped.protocolFailures.join('; ').slice(0, 300)}`);
+    await pfPublish(desc, args, report);
+    report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}; start a new Preflight run once the cause is fixed`;
+    return;
+  }
   try {
     await pfAuditFinishRun(desc, args, report);
   } catch (err) {
@@ -2760,7 +2818,7 @@ async function pfAuditFinishRun(desc, args, report) {
   report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}`;
 }
 
-const PREFLIGHT_AUDIT = { prepare: pfAuditPrepare, finish: pfAuditFinish };
+const PREFLIGHT_AUDIT = { prepare: pfAuditPrepareThenPublish, finish: pfAuditFinish };
 
 const HANDLERS = {
   phase1: { start: phase1Start, wait: phase1Wait },
@@ -3423,14 +3481,15 @@ async function assertKeptBrief(desc, role) {
   try {
     await runScript(`rebuild seat ${role} brief`, 'build-brief.mjs', phase1BriefArgs(desc, role, probe, ['--no-record']));
     const packet = await fs.readFile(path.join(desc.runDir, 'task-packet.md'), 'utf8').catch(() => '');
-    if (packetPreflight(packet) !== null) await fs.appendFile(probe,`\n${SEAT_FORMAT_RULES}\n`, 'utf8');
+    if (packetPreflight(packet) !== null) await fs.appendFile(probe, `\n${await seatBriefRules(desc)}\n`, 'utf8');
     const now = await fs.readFile(probe, 'utf8');
     // The run folder spelled in another case changes the embedded paths and the hashed scratch name, not the rules.
     const runRe = new RegExp([desc.runDir, desc.runDir.replace(/\\/g, '/')].map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi');
     const norm = (x) => x.replace(runRe, '<RUN>').replace(/scratch-[0-9a-f]{8}/g, 'scratch-x');
     const sameFolded = (a, b) => norm(a) === norm(b);
     // The format-check line names the running skill's own seat-file.mjs, so a switch through the other skill differs there only.
-    const plain = (x) => x.replace(/node "[^"\r\n]*[\\/]seat-file\.mjs"/g, 'node "<SEAT-FILE>"');
+    // switch-seat runs without the Preflight context, so the policy id line (fixed when the seat started) is left out of the comparison.
+    const plain = (x) => x.replace(/node "[^"\r\n]*[\\/]seat-file\.mjs"/g, 'node "<SEAT-FILE>"').replace(/^Policy obligation ids for this run.*\r?\n?/m, '');
     if (plain(now) !== plain(stored) && !(desc.flags.foldsCase && sameFolded(plain(now), plain(stored)))) {
       throw refusal(`seat ${role}'s stored Phase 1 brief differs from the one this version builds (${firstDifference(stored, now)}): the kept pass was made under other rules`, 'start a new run (review-config seats, then ready check) with the models you want; a run started under an older release always fails this check');
     }

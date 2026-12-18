@@ -19,6 +19,19 @@ test('phase 1 seals each seat\'s obligation list and records the reconciliation 
   assert.match(brief, /# Preflight file format/);
 });
 
+test('the seat brief lists every policy obligation id the result checker requires', async (t) => {
+  const s = await preflightRun(t);
+  const a = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(a.code, 0, a.out + a.err);
+  const seatCalls = s.calls.filter((c) => /dispatch\.mjs$/.test(c.script) && c.argv[0] !== '--wait');
+  assert.equal(seatCalls.length, 2);
+  for (const call of seatCalls) {
+    const brief = await fs.readFile(s.flag(call, '--brief'), 'utf8');
+    const line = /Policy obligation ids[^\n]*: ([^\n]+)\./.exec(brief)?.[1] ?? '';
+    assert.deepEqual(line.split(', '), CHANGE_OBLIGATIONS);
+  }
+});
+
 test('a seat file without the sealed list stops the run as INCOMPLETE before the review is read', async (t) => {
   const s = await preflightRun(t);
   s.ctl.seatText = { A: '# findings\n\n## No findings\n\nBlocked: none\n' };
@@ -50,6 +63,26 @@ test('a sealed list edited after phase 1 is caught again at audit prepare', asyn
   const prep = await s.rr('audit', '--run-dir', s.run, '--prepare');
   assert.notEqual(prep.code, 0);
   assert.match(prep.out + prep.err, /INCOMPLETE: seat A: the sealed obligation list was changed after it was sealed/);
+});
+
+test('an INCOMPLETE stop at audit prepare still yields a report: prepare, finish, manifest and report do not point at each other', async (t) => {
+  const s = await preflightRun(t);
+  await toAudit(s);
+  const canon = path.join(s.run, 'phase1', 'A-findings.md');
+  await fs.writeFile(canon, (await fs.readFile(canon, 'utf8')).replace('the basis is approved', 'the basis is not needed'));
+  const prep = await s.rr('audit', '--run-dir', s.run, '--prepare');
+  assert.notEqual(prep.code, 0);
+  assert.match(prep.out, /next: .*review-run manifest .*then review-run report/);
+  const fin = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.equal(fin.code, 0, fin.out + fin.err);
+  assert.match(fin.out, /headline: INCOMPLETE/);
+  assert.match(fin.out, /next: run: review-run manifest/);
+  const man = await s.rr('manifest', '--run-dir', s.run);
+  assert.equal(man.code, 0, man.out + man.err);
+  const rep = await s.rr('report', '--run-dir', s.run, '--format', 'chat');
+  assert.equal(rep.code, 0, rep.out + rep.err);
+  assert.match(rep.out, /INCOMPLETE/);
+  assert.match(rep.out, /sealed obligation list was changed/);
 });
 
 async function toAudit(s) {

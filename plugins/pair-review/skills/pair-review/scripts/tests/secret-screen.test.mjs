@@ -49,6 +49,13 @@ test('placeholders, numbers and ordinary prose are not hits', () => {
   assert.deepEqual(screenText(clean), []);
 });
 
+test('token-count field names are not secrets, a real token assignment still is', () => {
+  const counts = ['{ input_tokens: u.input_tokens ?? null }', 'cache_read_input_tokens: usage.cache_read_input_tokens', 'const total = { outputTokens: result.outputTokens }', 'max_tokens = limitsPerRequest'].join('\n');
+  assert.deepEqual(screenText(counts), []);
+  assert.deepEqual(screenText('auth_tokens: abcdef0123456789abcdef').map((h) => h.rule), ['secret-assignment']);
+  assert.deepEqual(screenText('token: abcdef0123456789abcdef').map((h) => h.rule), ['secret-assignment']);
+});
+
 test('screenFolder scans every file, reports file:line, and the format never repeats the secret', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'secret-screen-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
