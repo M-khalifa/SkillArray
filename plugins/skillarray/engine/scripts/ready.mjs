@@ -137,7 +137,9 @@ Usage:
                      full, unfiltered parent environment instead.
 --base <commit>      Tier 1 lists the diff and changed files against <commit> (a sha,
                      tag or branch) instead of HEAD, for a review of work already
-                     committed. snapshotHash and --check-stale are not affected.
+                     committed. snapshotHash and --check-stale are not affected. With --host
+                     the changed files since <commit> (an ancestor of HEAD) are written to
+                     <run-dir>/changed-files.json, so the coverage numbers can use them.
 --exec-file <file>   The same as one --exec per line of <file> (UTF-8; blank lines and
                      lines starting with # are skipped). Each line reaches the shell
                      exactly as written, so a command with quotes or a path with spaces
@@ -411,7 +413,6 @@ function parseArgs(argv) {
     if (stray.length > 0) throw new RelayError('--run-dir, --seats, --matched-tools, --review-rules, --review-rules-only, --probe-dispatch, --probe-claude-session, --probe-reach, --keep-target-copy, --use-copy, --yes-paid, --allow-trial and --skip-codex-doctor are only accepted with --host');
   } else {
     if (args.execIn.length > 0 || args.exec.length > 0) throw new RelayError('--exec, --exec-file, --exec-in and --exec-in-file are not used with --host; run them in a separate ready check call without --host');
-    if (args.base) throw new RelayError('--base is not used with --host; give it to the evidence ready check (without --host)');
     if (!HOSTS.includes(args.host)) throw new RelayError(`--host must be one of ${HOSTS.join(', ')}, got "${args.host}"`);
     if (!args.runDir || (!args.seats && !args.probeReach)) throw new RelayError('--host requires --run-dir and --seats');
   }
@@ -520,6 +521,21 @@ async function runTier1(cd, inventory = null, base = null) {
     changedFiles,
     fileStats,
   };
+}
+
+// The files a review run changed since --base: tracked changes against that commit (a rename is its old and new path) plus untracked files, --cd relative.
+async function changedFilesSince(cd, base) {
+  if (!(await isGitRepo(cd))) throw new RelayError(`--base ${base} needs a git repository; "${cd}" is not one`);
+  const resolved = await runCapture('git', ['rev-parse', '--verify', '--quiet', `${base}^{commit}`], cd);
+  if (resolved.code !== 0) throw new RelayError(`--base ${base} is not a commit in ${cd}`);
+  const from = resolved.stdout.toString('utf8').trim();
+  const ancestor = await runCapture('git', ['merge-base', '--is-ancestor', from, 'HEAD'], cd);
+  if (ancestor.code !== 0) throw new RelayError(`--base ${base} is not an ancestor of HEAD in ${cd}; give a commit this branch was built on`);
+  const [nameOnly, untracked] = await gitOutAll([
+    [...GIT_PLAIN, 'diff', ...DIFF_PLAIN, '--no-renames', '--relative', from, '--name-only', '-z'],
+    ['ls-files', '--others', '--exclude-standard', '-z'],
+  ], cd);
+  return [...new Set([...gitNames(nameOnly.stdout), ...gitNames(untracked.stdout)].map((e) => entryKey(e)))];
 }
 
 function sha256(buf) {
@@ -2075,6 +2091,23 @@ export function isCodeProfile(profile) {
   return profile.split(/[+,/&]|\band\b/i).some((p) => p.trim().toLowerCase() === 'code');
 }
 
+// The packet header line preflight-gate.mjs reads as "Review type: preflight" (kept here so ready.mjs does not load the Preflight modules).
+const PREFLIGHT_TYPE_LINE_RE = /^ {0,3}(?:[-+][ \t]+)?[*_`]*Review type[*_`]*[ \t]*:[ \t*_`]*preflight[ \t*_`]*$/im;
+
+// Whether Phase 2 (the seats cross-examining each other) runs, frozen into run.json: Preflight always; else the seats file's
+// explicit exchange flag; else on for a review whose Profile includes Code and off for the rest; mode none (lite) is off.
+export function resolveExchange({ flags = {}, profile, preflight = false, skill = 'cross-review' }) {
+  const explicit = typeof flags.exchange === 'boolean' ? flags.exchange : null;
+  if (preflight) {
+    if (explicit === false) throw new RelayError('a Preflight review needs the exchange: --exchange off is refused for it. Nothing was written');
+    return { exchange: flags.mode !== 'none', source: 'preflight', mode: flags.mode ?? 'adversarial' };
+  }
+  const restored = skill === 'pair-review' ? 'collaborate' : 'adversarial';
+  if (flags.mode === 'none') return { exchange: false, source: 'lite', mode: 'none' };
+  const exchange = explicit ?? isCodeProfile(profile);
+  return { exchange, source: explicit === null ? 'profile' : 'flag', mode: exchange ? (flags.mode ?? restored) : 'none' };
+}
+
 const TARGET_TEXT_RE = /\.(md|markdown|txt|rst|adoc|html?|tex|ya?ml|csv|org)$/i;
 
 // A warning when a non-Code target's text holds a word the blinding scan flags (its own matchers, file list and target-derived
@@ -2274,6 +2307,7 @@ async function hostReady(args) {
     if (!args.yesPaid) throw new RelayError('--probe-reach makes one small paid "codex exec" call; nothing was run. Add --yes-paid to run it.');
   }
   const fingerprint = await computeFingerprint(cdAbs);
+  const changedSince = args.base ? await changedFilesSince(cdAbs, args.base) : null;
   const fingerprintList = await fingerprintFiles(cdAbs);
   // A plain folder has no change to measure: its whole tree is the target.
   if (fingerprintList.head) {
@@ -2310,6 +2344,9 @@ async function hostReady(args) {
   for (const w of rulesWarnings) process.stderr.write(`ready: WARNING: ${w}${nl}`);
   // Every audit re-checks every claim: a seats file from an older review-config may still name a depth.
   if (seats.flags && Object.hasOwn(seats.flags, 'auditDepth')) throw new RelayError(`${args.seats}: flags.auditDepth is not a setting; every audit re-checks every claim. Write the seats file again with review-config seats, or delete the key; nothing was written`);
+  const seatFlags = { falsification: false, mode: 'adversarial', ...(seats.flags ?? {}) };
+  const exchange = resolveExchange({ flags: seatFlags, profile, preflight: PREFLIGHT_TYPE_LINE_RE.test(packetText), skill });
+  process.stderr.write(`ready: exchange ${exchange.exchange ? 'on' : 'off'} (${{ profile: `the packet's profile is ${profile ?? 'not stated, read as Code'}`, flag: 'the seats file says so', lite: 'mode none (lite)', preflight: 'Preflight' }[exchange.source]})${nl}`);
   const descriptor = {
     skill,
     owner: currentOwner(skill, SCRIPTS_DIR),
@@ -2317,7 +2354,7 @@ async function hostReady(args) {
     skillDir: path.dirname(SCRIPTS_DIR),
     targetDir: cdAbs,
     host,
-    flags: { falsification: false, mode: 'adversarial', ...(seats.flags ?? {}), ...(typeof runFoldsCase === 'boolean' ? { foldsCase: runFoldsCase } : {}) },
+    flags: { ...seatFlags, mode: exchange.mode, exchange: exchange.exchange, exchangeSource: exchange.source, ...(typeof runFoldsCase === 'boolean' ? { foldsCase: runFoldsCase } : {}) },
     fingerprint,
     ...(seats.sourceDirs ? { sourceDirs: seats.sourceDirs } : {}),
     ...(extraRepos.length > 0 ? { extraRepos } : {}),
@@ -2379,6 +2416,8 @@ async function hostReady(args) {
     throw err;
   }
   await writeFile(path.join(runDir, 'fingerprint-files.json'), `${JSON.stringify(fingerprintList)}\n`, 'utf8');
+  if (changedSince?.length > 0) await writeFile(path.join(runDir, 'changed-files.json'), `${JSON.stringify(changedSince)}\n`, 'utf8');
+  else if (changedSince) process.stderr.write(`ready: WARNING: nothing changed since --base ${args.base}; no changed-file list was written and coverage counts the whole target${String.fromCharCode(10)}`);
   if (args.keepTargetCopy) {
     const copy = await copyTarget(cdAbs, `${runDir}-target-copy`);
     await writeFile(path.join(runDir, 'target-copy.json'), `${JSON.stringify(copy, null, 2)}${String.fromCharCode(10)}`, 'utf8');

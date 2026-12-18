@@ -16,16 +16,16 @@ This file is longer than one Read returns. Read it in two parts: up to the
 - line 75: Three label layers
 - line 93: Model identity
 - line 116: Evidence and findings: reviewer-authored fields
-- line 213: Standard seat instructions
-- line 323: Web verification
-- line 393: Blind exchange
-- line 402: Interaction modes
-- line 432: Synthesis: adjudication-added fields
-- line 478: Falsification pass
-- line 595: Canonical findings
-- line 667: findings.json
-- line 859: Fresh-context auditor
-- line 1052: Manifest and final output
+- line 216: Standard seat instructions
+- line 326: Web verification
+- line 396: Blind exchange
+- line 405: Interaction modes
+- line 435: Synthesis: adjudication-added fields
+- line 481: Falsification pass
+- line 598: Canonical findings
+- line 670: findings.json
+- line 862: Fresh-context auditor
+- line 1057: Manifest and final output
 <!-- /section-index -->
 
 ## Scope and independence
@@ -135,7 +135,8 @@ your own seat's IDs only):
 Severity: CRITICAL | HIGH | MEDIUM | LOW
 Basis: EXECUTED | STATIC_TRACE | SOURCE_CITATION | INFERENCE
 Evidence strength: REPRODUCED | DETERMINISTIC | SUPPORTED | PLAUSIBLE | SPECULATIVE
-Trigger: <the input or state that makes it happen, and how often a real deployment meets it, or "unknown"; for HIGH or CRITICAL also the strongest existing guard on the path and why it does not stop the defect>
+Trigger: <the input or state that makes it happen, and how often a real deployment meets it, or "unknown" (not allowed for HIGH or CRITICAL); for HIGH or CRITICAL also the strongest existing guard on the path and why it does not stop the defect>
+Harm: <HIGH or CRITICAL only: what breaks and for whom, in one concrete sentence>
 Pre-existing: yes | no | unknown
 Evidence:
 ```
@@ -153,9 +154,11 @@ evidence is not on lines the change added, and it is not a blocker: a HIGH or CR
 
 `Suggested fix:` is optional and sits on the first line after the Evidence
 fence. `translate` copies it into the finding's `suggested_fix` array, never
-into `evidence`. `Trigger:` is required for HIGH and CRITICAL and optional
-otherwise; it goes before `Evidence:`, and `validate` warns when a HIGH or
-CRITICAL claim has none. For HIGH and CRITICAL the line also names the strongest
+into `evidence`. A HIGH or CRITICAL claim is a blocker, so it must name a
+concrete harm (`Harm:`) and a likely trigger (`Trigger:`, not "unknown"):
+`validate` and the format check refuse one without both, and the seat gets
+one rewrite; a claim that cannot name both is MEDIUM or lower. `Trigger:` is
+optional otherwise; it goes before `Evidence:`. For HIGH and CRITICAL the line also names the strongest
 existing guard on the path (a caller's check, a type, a framework default, a
 setting) and why it does not stop the defect. A defect that a working guard
 already stops is not a finding; a missing second guard behind it can go under
@@ -1023,7 +1026,7 @@ the auditor ("you"). You:
 4. Leave nothing running when you reply: stop every background command you
    started and wait for it to end. A leftover process keeps using the machine's
    memory after the review.
-5. When your own check CONFIRMS a claim but supports a different severity (a
+5. When your own check CONFIRMS a claim but supports a LOWER severity (a
    peer's conceded severity correction, or what you found), put that severity
    in `auditor_check.severity`, with `auditor_check.severity_reason`: one
    sentence a ticket writer can read on its own, such as "the claimed alert
@@ -1034,7 +1037,9 @@ the auditor ("you"). You:
    `translate` refuses it there. For an unconfirmed claim, say in the evidence
    what severity it would have if true. Never change `severity` itself: it
    stays the claims' own value, and `translate` records yours as
-   `severity_audited`, which the scorecard shows as the finding's severity.
+   `severity_audited`, which the scorecard shows as the finding's severity
+   next to the original. You may lower a severity, never raise it:
+   `translate` refuses a higher one.
 6. Read efficiently: grep or read targeted line ranges in large files, and run
    reads or searches that do not depend on each other in one turn, not one per
    turn: every turn sends everything read so far again.

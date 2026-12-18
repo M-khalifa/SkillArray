@@ -43,6 +43,8 @@ import { anonymize, buildAuditResult, candidatePlan, checkStage1, checkTwoCalls,
 import { GateError, adoptRun, beginLaunch, ensureAuthorization, checkOwner, currentOwner, endLaunch, readAttempts, readAuthorization, recordLate, writeAuthorization } from './dispatch-gate.mjs';
 import { writeCoverage } from './coverage-ledger.mjs';
 import { blindAudit, summarizeBlind } from './blind-audit.mjs';
+import { buildStats, collectRecords, renderStatsText } from './run-stats.mjs';
+import { FixTasksError, writeFixTasks } from './fix-tasks.mjs';
 
 const SCRIPTS = path.dirname(fileURLToPath(import.meta.url));
 // The skill a bundled engine folder (named anything else) serves comes from run.json or --skill.
@@ -51,6 +53,7 @@ const FOLDER_SKILL = REVIEW_SKILL_NAMES.includes(path.basename(path.dirname(SCRI
 let skillName = FOLDER_SKILL;
 let engineDir = SCRIPTS;
 let redispatchConsent = false;
+let activeRunsDir = path.join(os.tmpdir(), 'skillarray-active-runs');
 let activeReport = null;
 let stepsOverride = null;
 const MAX_LINES = 10;
@@ -60,6 +63,7 @@ const POLL_MS = 500;
 // A path in a printed command: bare when it holds only safe characters, else quoted.
 const cmdPath = (p) => (/^[A-Za-z0-9_./:\\-]+$/.test(p) ? p : /["$`]/.test(p) ? `'${p.replace(/'/g, "'\\''")}'` : `"${p}"`);
 const SEATS = ['A', 'B'];
+const MIN_PACKET_CHARS = 20;
 const HALVES = { phase1: ['--start', '--wait'], phase2: ['--start', '--wait'], audit: ['--prepare', '--finish'] };
 // Commands that hand their arguments to one step: the manifest, the report and the re-review packet.
 // splice and scan are the redaction round's tools: put a seat's corrected block back, and scan a file again.
@@ -84,6 +88,8 @@ Usage:
   node review-run.mjs scan     --in <file> [--target-dir <dir>] [--phase1-dir <dir> --forbid-seats A|B|A,B] [--phase2-dir <dir>] [--tokens <a>,<b>] [--target-urls <file>] [--source-dir <dir>]... [--checklist <NAME>]...
   node review-run.mjs outcome  --run-dir <dir> <ID>=<fixed|wrong|intentional|not-worth-it|pre-existing|decided>[:<reason>]...
   node review-run.mjs rules-suggest --runs-root <dir> --repo <target dir> [--min-severity CRITICAL|HIGH|MEDIUM|LOW] [--json]
+  node review-run.mjs stats    --runs-root <dir> [--repo <target dir>] [--json]
+  node review-run.mjs fix-tasks --run-dir <dir> --out <folder> [--all]
   node review-run.mjs rules-write --repo <dir> (--line "<text>" [--line "<text>"]... [--section "<heading>"] | --approve-existing) [--dry-run]
   node review-run.mjs verifier-brief --claim <claim block file> --rebuttal <rebuttal file> --target-dir <dir> --out <brief.txt> [--source-dir <dir>]... [--time-limit-s <seconds>]
   node review-run.mjs audit  --run-dir <dir> --prepare | --finish [--max-wait <seconds>] [--native-done auditor] [--native-agent auditor=<agent id, Codex thread id or rollout path>] [--accept-missing-verifiers] [--accept-drift] [--limit-passed] [--redispatch] [--local]
@@ -117,7 +123,12 @@ phase-2 file's "Redaction scope"). verifier-brief builds one falsification verif
 status prints one line per run folder (its step, and each seat's progress during a phase) and runs nothing; use it for
 several runs at once. outcome records the author's outcome per finding in phase3/report-notes.md (reason required for wrong,
 intentional, not-worth-it and decided). rules-suggest reads past runs of one repository and lists their confirmed findings
-(it writes nothing). rules-write adds the lines the user approved to the repository's REVIEW.md (at the git top level; default
+(it writes nothing). stats reads the finished runs under --runs-root (those of --repo only, when given) and prints, per skill and per
+seat model, the findings, the auditor's confirmed and refuted counts, the author's outcomes, precision, fix rate, tokens per confirmed and per
+fixed finding, and whether the exchange ran and what it changed; counts and ids only, no finding text; it writes nothing and says when the
+sample is too small to read. fix-tasks turns each Fix now finding of a finished run (with --all, Fix next too) into one Markdown task file
+for a coding agent in --out, plus verify-spec.json for /verify when a finding's evidence has a "Reproducer: \`<command>\`" line; it writes
+only into --out (never inside the run folder or the target), never edits the target and makes no model call. rules-write adds the lines the user approved to the repository's REVIEW.md (at the git top level; default
 section "Always check"; a line already there is skipped; 8192 bytes at most, counting every REVIEW.md the review reads) and
 records the file's hash as approved, so the next review reads it without a commit; --approve-existing only records the hash of
 a REVIEW.md that is already there; --dry-run writes nothing. cleanup lists the seats' scratch folders of a finished run with their sizes; --yes deletes them.
@@ -197,6 +208,28 @@ function parseArgs(argv) {
     if (!args.runsRoot || !args.repo) throw new UsageError('rules-suggest takes --runs-root <dir> --repo <target dir> [--min-severity MEDIUM] [--json]');
     return args;
   }
+  if (command === 'stats') {
+    const usage = 'stats takes --runs-root <dir> [--repo <target dir>] [--json]';
+    const args = { command, runsRoot: null, repo: null, json: false };
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--json') args.json = true;
+      else if (['--runs-root', '--repo'].includes(rest[i]) && rest[i + 1] !== undefined && !rest[i + 1].startsWith('--') && args[rest[i] === '--repo' ? 'repo' : 'runsRoot'] === null) args[rest[i] === '--repo' ? 'repo' : 'runsRoot'] = rest[++i];
+      else throw new UsageError(usage);
+    }
+    if (!args.runsRoot) throw new UsageError(usage);
+    return args;
+  }
+  if (command === 'fix-tasks') {
+    const usage = 'fix-tasks takes --run-dir <dir> --out <folder> [--all]';
+    const args = { command, runDir: null, out: null, all: false };
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--all') args.all = true;
+      else if (['--run-dir', '--out'].includes(rest[i]) && rest[i + 1] !== undefined && !rest[i + 1].startsWith('--') && args[rest[i] === '--out' ? 'out' : 'runDir'] === null) args[rest[i] === '--out' ? 'out' : 'runDir'] = rest[++i];
+      else throw new UsageError(usage);
+    }
+    if (!args.runDir || !args.out) throw new UsageError(usage);
+    return args;
+  }
   if (command === 'rules-write') {
     const usage = 'rules-write takes --repo <dir> and --line "<text>" (repeatable) [--section "<heading>"] or --approve-existing, and [--dry-run]';
     const args = { command, repo: null, lines: [], section: null, approveExisting: false, dryRun: false };
@@ -241,7 +274,7 @@ function parseArgs(argv) {
     return args;
   }
   if (Object.hasOwn(FORWARD, command)) return { command, forward: rest };
-  if (!Object.hasOwn(HALVES, command)) throw new UsageError(`first argument must be phase1, phase2, audit, switch-seat, manifest, report, recheck, splice, scan, verifier-brief, outcome, rules-suggest, rules-write, status or cleanup, got "${command}"`);
+  if (!Object.hasOwn(HALVES, command)) throw new UsageError(`first argument must be phase1, phase2, audit, switch-seat, manifest, report, recheck, splice, scan, verifier-brief, outcome, rules-suggest, rules-write, stats, fix-tasks, status or cleanup, got "${command}"`);
   const args = { command, runDir: null, half: null, maxWait: DEFAULT_MAX_WAIT_S, nativeDone: [], nativeAgents: {}, acceptMissingVerifiers: false, acceptDrift: false, local: false, incompleteSeat: null };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
@@ -415,6 +448,16 @@ export async function endedBadlyNow(file, record) {
   return endedBadly(fresh) ? fresh : null;
 }
 
+// What the limited call left behind, so the user can weigh the duplicate charge: files it wrote and the tokens it recorded.
+function limitFacts(record) {
+  const u = record?.usage ?? {};
+  const n = (v) => (Number.isFinite(v) ? v : 0);
+  const total = n(u.input_tokens) + n(u.cached_input_tokens) + n(u.cache_write_input_tokens) + n(u.output_tokens);
+  const files = Array.isArray(record?.touchedFiles) ? record.touchedFiles.length : null;
+  const wrote = files === null ? 'it left no list of written files' : files === 0 ? 'it wrote no file' : `it wrote ${files} file(s)`;
+  return `${wrote}; it recorded ${total > 0 ? `${total} tokens (${n(u.output_tokens)} output)` : 'no token count'}`;
+}
+
 // A usage limit ends a call cleanly; running the next --wait at once only burns a new session against the same limit.
 // With no reset time this script can read, only the user knows when the limit is over: --limit-passed says so.
 function rateLimitGate(label, role, record, args, next, alt = '') {
@@ -425,12 +468,12 @@ function rateLimitGate(label, role, record, args, next, alt = '') {
   const started = rateLimitedStarted(record);
   if (deadline && Date.now() < deadline.getTime() && !passed) {
     throw new StillRunning(started
-      ? `${label} hit a usage limit until ${record.retryAfter} (this machine's clock); its limited call had started, so after that time it needs --redispatch (a new session may be charged again: possible duplicate charge); rerun this command with --redispatch after that time (or now with ${flag} --redispatch, if the user says the limit is over)`
+      ? `${label} hit a usage limit until ${record.retryAfter} (this machine's clock); its limited call had started (${limitFacts(record)}), so after that time it needs --redispatch (a new session may be charged again: possible duplicate charge); rerun this command with --redispatch after that time (or now with ${flag} --redispatch, if the user says the limit is over)`
       : `${label} hit a usage limit until ${record.retryAfter} (this machine's clock); rerun this command after that time, it dispatches a new session then (or now with ${flag}, if the user says the limit is over)`);
   }
   if (!deadline && !passed) {
     const printed = record.retryAfter ? ` (the CLI said it resets ${JSON.stringify(record.retryAfter)})` : '';
-    throw Object.assign(new StepError(label, `${label} hit a usage limit with no reset time this script can read${printed}, so it is not dispatched again`),
+    throw Object.assign(new StepError(label, `${label} hit a usage limit with no reset time this script can read${printed}, so it is not dispatched again${started ? `; its limited call had started (${limitFacts(record)}), so --redispatch is required: a new session may be charged again` : ''}`),
       { next: `once the limit is over, rerun ${next} ${flag}${started ? ' --redispatch' : ''}${alt}; or report the review incomplete (rule 4: review-run manifest, then report)` });
   }
 }
@@ -940,9 +983,15 @@ function assertSessionShape(session, file) {
   if (typeof session !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(session)) throw new StepError('resume', `${file} holds a session id that is not an id (${JSON.stringify(String(session).slice(0, 80))}); it is not resumed`);
 }
 
+// A Claude seat's snapshot worktree goes beside the run folder, not into the OS temp folder; a path too long for Windows keeps the dispatcher's short temp default.
+async function runWorktree(desc, role) {
+  const wanted = path.join(`${desc.runDir}-worktrees`, role);
+  return wanted.length <= 100 && await isGitRepo(desc.targetDir).catch(() => false) ? wanted : null;
+}
+
 async function previousSession(desc, role, phase, resume = phase !== 'phase1', previousResult = null) {
   const actor = desc[`seat${role}`];
-  if (!resume) return { session: null, previous: null, worktree: (await readResultAt(resultFile(desc, 'phase1', role)))?.worktreePath ?? actor.worktreePath };
+  if (!resume) return { session: null, previous: null, worktree: (await readResultAt(resultFile(desc, 'phase1', role)))?.worktreePath ?? actor.worktreePath ?? (actor.runtime === 'claude' ? await runWorktree(desc, role) : null) };
   const current = resultFile(desc, 'phase1', role);
   for (const file of previousResult ? [previousResult, current] : [current]) {
     const record = (await readResultAt(file)) ?? {};
@@ -1025,8 +1074,7 @@ async function neverSpawned(dir, beganAt, err) {
 
 // After a redispatch, a result.json that began before the newest attempt is an older attempt's late write: it is kept as
 // result.late-<n>.json (listed, never credited or merged) and the step stops; the newest attempt writes its own record.
-async function absorbLate(desc, phase, role) {
-  const file = resultFile(desc, phase, role);
+async function absorbLate(desc, phase, role, { file = resultFile(desc, phase, role), sidecarsOnly = false } = {}) {
   let events;
   try {
     events = await readAttempts(desc.runDir);
@@ -1039,25 +1087,37 @@ async function absorbLate(desc, phase, role) {
   if (!newest || newest.generation < 2) return;
   // An older attempt that finishes after the newest began keeps its record in result.run-<startedAt>.json; result.json stays the newest's.
   const dir = path.dirname(file);
-  const logged = new Set(events.filter((e) => e.event === 'late' && typeof e.source === 'string').map((e) => e.source));
+  const lateKey = (name) => `${phase}|${role}|${name}`;
+  const logged = new Map(events.filter((e) => e.event === 'late' && e.phase === phase && e.role === role && typeof e.source === 'string').map((e) => [lateKey(e.source), path.join(dir, e.file)]));
   for (const name of (await fs.readdir(dir).catch(() => [])).filter((n) => /^result\.run-.+\.json$/.test(n)).sort()) {
-    if (logged.has(name)) continue;
+    if (logged.has(lateKey(name))) continue;
     const own = await readRecordAt(path.join(dir, name)).catch(() => null);
     const ownStarted = Date.parse(own?.startedAt ?? '');
     const written = (await fs.stat(path.join(dir, name)).catch(() => null))?.mtimeMs;
     if (!own || own.status === 'running' || Number.isNaN(ownStarted) || ownStarted >= Date.parse(newest.at) - 1000 || !(written >= Date.parse(newest.at))) continue;
     const older = [...mine].reverse().find((e) => Date.parse(e.at) - 1000 <= ownStarted) ?? mine[0];
-    await recordLate(desc, { phase, role, dir, record: own, key: older.key, source: name });
+    logged.set(lateKey(name), await recordLate(desc, { phase, role, dir, record: own, key: older.key, source: name }));
   }
+  if (sidecarsOnly) return;
   const record = await readRecordAt(file);
   const started = Date.parse(record?.startedAt ?? '');
   if (!record || Number.isNaN(started) || started >= Date.parse(newest.at) - 1000) return;
   const older = [...mine].reverse().find((e) => Date.parse(e.at) - 1000 <= started) ?? mine[0];
-  const kept = await recordLate(desc, { phase, role, dir: path.dirname(file), record, key: older.key });
+  // The same attempt may already be kept from its result.run sidecar: it is not kept or logged a second time.
+  const ownName = `result.run-${record.startedAt.replace(/[^0-9A-Za-z]/g, '')}.json`;
+  const kept = logged.get(lateKey(ownName)) ?? await recordLate(desc, { phase, role, dir: path.dirname(file), record, key: older.key, source: ownName });
   const now = new Date().toISOString();
   await writeJsonFile(file, { status: 'error', error: `the record of attempt ${newest.key} was replaced by a late result of an earlier attempt (kept as ${path.basename(kept)})`, startedAt: newest.at, finishedAt: now, touchedFiles: [], dispatch: { state: 'receipt', at: now } });
   throw Object.assign(new StepError(`seat ${role}`, `a late result of an earlier attempt of seat ${role} replaced the record of its newest attempt (${newest.key}); it is kept as ${path.basename(kept)} and is not merged or credited again`),
     { next: `rerun review-run ${phase} --run-dir ${cmdPath(desc.runDir)} --wait once the newest attempt has written its own result.json, or add --redispatch to start it again (possible duplicate charge)` });
+}
+
+// One scan of every CLI actor's folder for late results, so a result that landed after the last wait is still kept and listed.
+async function sweepLate(desc, { phases = ['phase1', 'phase2'], auditor = true, sidecarsOnly = true } = {}) {
+  for (const phase of phases) {
+    for (const role of SEATS) if (isCli(desc[`seat${role}`])) await absorbLate(desc, phase, role, { sidecarsOnly });
+  }
+  if (auditor && desc.auditor && isCli(desc.auditor)) await absorbLate(desc, 'audit', 'auditor', { file: path.join(auditDispatchDir(desc), 'result.json'), sidecarsOnly });
 }
 
 async function waitCli(desc, role, phase, maxWait) {
@@ -1323,12 +1383,39 @@ async function forecastGate(desc, args, report) {
   }
 }
 
+// Other review runs on this machine with a paid CLI worker still alive: each run leaves a marker in a shared folder, and a run
+// counts only while one of its result.json files says "running" with a live worker. A warning, never a refusal.
+async function warnParallelPaidRuns(desc, report) {
+  const mine = path.resolve(desc.runDir);
+  const busy = [];
+  for (const name of await fs.readdir(activeRunsDir).catch(() => [])) {
+    const marker = path.join(activeRunsDir, name);
+    const other = (await readResultAt(marker))?.runDir;
+    if (typeof other !== 'string' || path.resolve(other) === mine) continue;
+    if (!(await exists(other))) {
+      await fs.rm(marker, { force: true });
+      continue;
+    }
+    const files = [...['phase1', 'phase2'].flatMap((p) => SEATS.map((r) => ({ who: `seat ${r}`, file: path.join(other, p, r, 'result.json') }))), { who: 'auditor', file: path.join(`${other}-audit-dispatch`, 'result.json') }];
+    for (const { who, file } of files) {
+      const rec = await readResultAt(file);
+      if (rec?.status === 'running' && Number.isInteger(rec.workerPid) && workerIsLive(rec.workerPid, rec.workerStartedAt, { recordedToken: rec.workerStartToken })) busy.push(`${who} of ${other}`);
+    }
+  }
+  if (busy.length > 0) report.lines.push(`warning: another review run on this machine is dispatching paid seats (${busy.slice(0, 3).join(', ')}${busy.length > 3 ? ', ...' : ''}); parallel paid reviews draw on the same usage window and can use up a 5-hour limit; wait for it unless the seats use different accounts`);
+  await fs.mkdir(activeRunsDir, { recursive: true });
+  await fs.writeFile(path.join(activeRunsDir, `${createHash('sha256').update(comparablePath(mine)).digest('hex').slice(0, 16)}.json`), `${JSON.stringify({ runDir: mine, at: new Date().toISOString() })}\n`, 'utf8');
+}
+
 async function phase1Start(desc, args, report) {
   await assertGrantsIsolated(desc);
   await assertFingerprint(desc);
   await forecastGate(desc, args, report);
+  await warnParallelPaidRuns(desc, report).catch((err) => report.lines.push(`warning: the check for other running reviews failed (${err.code ?? err.message})`));
   const task = path.join(desc.runDir, 'task-packet.md');
   await requireFile('phase1 briefs', task, 'the task packet');
+  const packetChars = (await fs.readFile(task, 'utf8')).trim().length;
+  if (packetChars < MIN_PACKET_CHARS) throw Object.assign(new StepError('phase1 briefs', `the task packet ${task} is empty or nearly empty (${packetChars} characters); no seat was started`), { next: `write the review request into ${task} (what to review, the scope, the evidence), then rerun phase1 --start` });
   try {
     const { created, auth } = await writeAuthorization(desc, { tokenLimit: args.maxTokens ?? null, callLimit: args.maxCalls ?? null });
     if (created) report.lines.push(`request record ${auth.id} written (${auth.recipients.join(', ')}; call limit ${auth.callLimit ?? 'none'}, forecast ceiling ${auth.tokenLimit ?? 'none'}); the record is written by this command, not confirmed by a person; the call limit counts one attempt per CLI launch and one per native prompt file`);
@@ -1373,7 +1460,7 @@ async function phase1Start(desc, args, report) {
       await fs.mkdir(path.dirname(brief), { recursive: true });
       if (cli && channel === 'file') await fs.mkdir(seatOutputDir(desc, 'phase1', role), { recursive: true });
       await runScript(`build seat ${role} brief`, 'build-brief.mjs', phase1BriefArgs(desc, role, brief));
-      if (preflightContext(desc) !== null) await fs.appendFile(brief, `\n${SEAT_FORMAT_RULES}\n`, 'utf8');
+      if (preflightContext(desc) !== null) await fs.appendFile(brief, `\n${await seatBriefRules(desc)}\n`, 'utf8');
       if (cli) {
         await startSeat(desc, role, 'phase1', brief);
         report.lines.push(`seat ${role}: started (cli ${actor.runtime}, ${channel} channel); status record ${resultFile(desc, 'phase1', role)}`);
@@ -1619,6 +1706,7 @@ async function laterStepDone(desc, phase, report) {
 async function phase1Wait(desc, args, report) {
   if (await laterStepDone(desc, 'phase1', report)) return;
   await waitSeats(desc, 'phase1', SEATS, args.maxWait, report, (role) => canonicalPath(desc, 'phase1', role), args.nativeDone, args.nativeAgents, args);
+  await sweepLate(desc, { phases: ['phase1'], auditor: false, sidecarsOnly: false });
   await assertDescriptorUnchanged(desc);
   await assertFingerprint(desc, { report, step: 'phase1' });
   for (const role of SEATS) {
@@ -1810,6 +1898,7 @@ async function phase2Start(desc, args, report) {
     throw new StepError('exchange prepare', 'exchange.mjs did not print its JSON result');
   }
   report.lines.push('exchange prepare: peer views and delta briefs built');
+  if (preflightContext(desc) !== null) await resealRedacted(desc, report);
   for (const role of SEATS) {
     const skipped = out.skipped?.[role];
     const brief = out.briefs?.[role];
@@ -1878,6 +1967,7 @@ async function phase2Wait(desc, args, report) {
     else report.lines.push(`seat ${role}: no delta brief, nothing to wait for`);
   }
   await waitSeats(desc, 'phase2', roles, args.maxWait, report, (role) => canonicalPath(desc, 'phase2', role), args.nativeDone, args.nativeAgents, args);
+  await sweepLate(desc, { phases: ['phase2'], auditor: false, sidecarsOnly: false });
   await assertFingerprint(desc, { report, step: 'phase2' });
   const finished = await runScript('exchange finish', 'exchange.mjs', ['finish', '--run-dir', desc.runDir, '--target-dir', desc.targetDir, ...sourceFlags(desc), ...checklistFlags(desc), ...(args.incompleteSeat ? ['--incomplete-seats', args.incompleteSeat] : [])]);
   let summary = '';
@@ -2253,6 +2343,7 @@ async function auditFinish(desc, args, report) {
   }
   if (cliAuditor) {
     await dispatchAuditor(desc, args, report, briefPath, await exists(audited));
+    await sweepLate(desc, { phases: [], sidecarsOnly: true });
     if (!(await exists(audited))) {
       const result = path.join(path.dirname(briefPath), 'result.json');
       throw new StepError('auditor output', `the CLI auditor completed but did not write ${audited}; either save the finalMessage from ${result} as that file with a script, or remove ${result} so the next run dispatches the auditor again`);
@@ -2378,6 +2469,13 @@ async function policyObligationIds(desc) {
   return obligationsFor({ planType: ctx.planType, effects: await runEffects(desc.runDir, { policy }) }, policy).map((o) => o.id);
 }
 
+// The rules appended to a Preflight seat's brief, with the policy obligation ids its "## Obligation states" section must cover.
+async function seatBriefRules(desc) {
+  if (preflightContext(desc) === null) return SEAT_FORMAT_RULES;
+  const ids = await policyObligationIds(desc);
+  return `${SEAT_FORMAT_RULES}\nPolicy obligation ids for this run (one "## Obligation states" line for each, with exactly these ids, not your own O-ids): ${ids.join(', ')}.`;
+}
+
 // What the auditor's stage 2 file must cover: the policy obligations, every sealed pass-1 claim (as its blind id), every gap, every stage 1 item.
 async function pfExpected(desc, mapping, stage1Text) {
   const claims = [];
@@ -2433,6 +2531,24 @@ async function sealPass1(desc, report) {
     throw Object.assign(new StepError('sealed obligations', `INCOMPLETE: ${failures.join('; ').slice(0, 400)}`), { next: `the seat's pass must be written again in the Preflight format (review-run switch-seat, or a new run); the sealed lists in ${pfDir(desc)} are not changed` });
   }
   report.lines.push(`sealed obligations: ${done.join(', ')}; unexplained reconciliation gaps: A ${gaps[0]}, B ${gaps[1]}`);
+}
+
+// A redaction round before the exchange (the blinding scan hit a vendor name in a sealed source quote) rewrites the pass-1 file; the seal is
+// taken again over the redacted text, only when the obligation ids and claim ids are unchanged and the text holds a redaction placeholder.
+async function resealRedacted(desc, report) {
+  const planSteps = await planStepIds(desc);
+  for (const role of SEATS) {
+    const file = path.join(pfDir(desc), `seal-${role}.json`);
+    const seal = await readResultAt(file);
+    const text = await passOneText(desc, role);
+    if (!seal || verifySeal(text, seal).ok || !/\[redacted\b/i.test(text)) continue;
+    const now = sealObligations(text);
+    if (!now.ok || JSON.stringify(now.obligations.map((o) => o.id)) !== JSON.stringify(seal.ids) || JSON.stringify(now.claimIds) !== JSON.stringify(seal.claimIds)) continue;
+    await pfWrite(file, { ...seal, sha256: now.sha256, bytes: now.bytes, claimsSha256: now.claimsSha256, resealedFrom: seal.sha256, resealedAt: new Date().toISOString() });
+    const rec = reconcile(text, now.obligations, { planSteps });
+    await pfWrite(path.join(pfDir(desc), `reconciliation-${role}.json`), { role, ok: rec.ok, problems: rec.problems, gaps: rec.gaps, explained: rec.explained });
+    report.lines.push(`sealed obligations: seat ${role} sealed again over its redacted text (${now.sha256.slice(0, 8)}); ids and claims unchanged`);
+  }
 }
 
 async function pfFail(desc, report, failures, calls = []) {
@@ -2557,7 +2673,36 @@ async function pfPublish(desc, args, report) {
 }
 
 // The audit finish ends with a headline: a finished audit and an INCOMPLETE stop both publish the verified record.
+// An INCOMPLETE stop is published as a verified INCOMPLETE record, so manifest and report work without a second step.
+async function pfPublishIncomplete(desc, args, report) {
+  try {
+    await pfPublish(desc, args, report);
+    return true;
+  } catch (e) {
+    report.lines.push(`result not published: ${e.message}`);
+    return false;
+  }
+}
+
+async function pfAuditPrepareThenPublish(desc, args, report) {
+  try {
+    await pfAuditPrepare(desc, args, report);
+  } catch (err) {
+    if (err instanceof StepError && err.step === 'INCOMPLETE' && (await exists(pfAuditResult(desc))) && (await pfPublishIncomplete(desc, args, report))) {
+      err.next = `the review is INCOMPLETE (${pfAuditResult(desc)}); run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)} for the INCOMPLETE report; start a new Preflight run once the cause is fixed`;
+    }
+    throw err;
+  }
+}
+
 async function pfAuditFinish(desc, args, report) {
+  const stopped = await readResultAt(pfAuditResult(desc));
+  if (stopped && stopped.complete !== true && Array.isArray(stopped.protocolFailures) && stopped.protocolFailures.length > 0 && !(await exists(path.join(pfStage(desc, 1), 'inputs')))) {
+    report.lines.push(`the audit stopped INCOMPLETE before any auditor call: ${stopped.protocolFailures.join('; ').slice(0, 300)}`);
+    await pfPublish(desc, args, report);
+    report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}; start a new Preflight run once the cause is fixed`;
+    return;
+  }
   try {
     await pfAuditFinishRun(desc, args, report);
   } catch (err) {
@@ -2673,7 +2818,7 @@ async function pfAuditFinishRun(desc, args, report) {
   report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}`;
 }
 
-const PREFLIGHT_AUDIT = { prepare: pfAuditPrepare, finish: pfAuditFinish };
+const PREFLIGHT_AUDIT = { prepare: pfAuditPrepareThenPublish, finish: pfAuditFinish };
 
 const HANDLERS = {
   phase1: { start: phase1Start, wait: phase1Wait },
@@ -3336,14 +3481,15 @@ async function assertKeptBrief(desc, role) {
   try {
     await runScript(`rebuild seat ${role} brief`, 'build-brief.mjs', phase1BriefArgs(desc, role, probe, ['--no-record']));
     const packet = await fs.readFile(path.join(desc.runDir, 'task-packet.md'), 'utf8').catch(() => '');
-    if (packetPreflight(packet) !== null) await fs.appendFile(probe,`\n${SEAT_FORMAT_RULES}\n`, 'utf8');
+    if (packetPreflight(packet) !== null) await fs.appendFile(probe, `\n${await seatBriefRules(desc)}\n`, 'utf8');
     const now = await fs.readFile(probe, 'utf8');
     // The run folder spelled in another case changes the embedded paths and the hashed scratch name, not the rules.
     const runRe = new RegExp([desc.runDir, desc.runDir.replace(/\\/g, '/')].map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi');
     const norm = (x) => x.replace(runRe, '<RUN>').replace(/scratch-[0-9a-f]{8}/g, 'scratch-x');
     const sameFolded = (a, b) => norm(a) === norm(b);
     // The format-check line names the running skill's own seat-file.mjs, so a switch through the other skill differs there only.
-    const plain = (x) => x.replace(/node "[^"\r\n]*[\\/]seat-file\.mjs"/g, 'node "<SEAT-FILE>"');
+    // switch-seat runs without the Preflight context, so the policy id line (fixed when the seat started) is left out of the comparison.
+    const plain = (x) => x.replace(/node "[^"\r\n]*[\\/]seat-file\.mjs"/g, 'node "<SEAT-FILE>"').replace(/^Policy obligation ids for this run.*\r?\n?/m, '');
     if (plain(now) !== plain(stored) && !(desc.flags.foldsCase && sameFolded(plain(now), plain(stored)))) {
       throw refusal(`seat ${role}'s stored Phase 1 brief differs from the one this version builds (${firstDifference(stored, now)}): the kept pass was made under other rules`, 'start a new run (review-config seats, then ready check) with the models you want; a run started under an older release always fails this check');
     }
@@ -3645,6 +3791,7 @@ async function run(argv, io = {}) {
   }
   skillName = io.skill ?? args.skill ?? FOLDER_SKILL;
   redispatchConsent = args.redispatch === true;
+  activeRunsDir = io.activeRunsDir ?? path.join(os.tmpdir(), 'skillarray-active-runs');
   if (args.help) {
     out.write(USAGE);
     return 0;
@@ -3664,6 +3811,14 @@ async function run(argv, io = {}) {
         errOut.write(`review-run: ${args.command}: the switch of seat ${p.role} to ${p.to?.model} did not finish; finish it before the ${args.command}\n`);
         out.write(`next: rerun: ${switchCommand({ runDir }, p)}\n`);
         return 1;
+      }
+    }
+    // A result that landed after the last wait is kept and listed before the manifest reads attempts.jsonl.
+    if (args.command === 'manifest' && at >= 0 && args.forward[at + 1] && await exists(path.join(path.resolve(args.forward[at + 1]), 'run.json'))) {
+      try {
+        await sweepLate(await readRunDescriptor(path.resolve(args.forward[at + 1])));
+      } catch (err) {
+        errOut.write(`review-run: manifest: late results were not scanned (${err.message})\n`);
       }
     }
     // A Preflight run has no phase3/findings.json: its manifest and report come from the verified preflight/result.json.
@@ -3704,6 +3859,25 @@ async function run(argv, io = {}) {
   if (args.command === 'rules-suggest') {
     out.write(await suggestRules(args, errOut));
     return 0;
+  }
+  if (args.command === 'stats') {
+    const root = path.resolve(args.runsRoot);
+    const { records, skipped } = await collectRecords({ root, repo: args.repo, dirs: await findRunFolders(root, errOut), errOut });
+    const stats = buildStats(records);
+    if (args.json) out.write(`${JSON.stringify({ runsRoot: root, repo: args.repo ? path.resolve(args.repo) : null, skipped, ...stats }, null, 2)}\n`);
+    else out.write(`${[...renderStatsText(stats, { root, repo: args.repo, skipped }).map(stripCtl), 'next: record the author outcome of every Fix now and Fix next finding with review-run outcome; rates need many runs'].join('\n')}\n`);
+    return 0;
+  }
+  if (args.command === 'fix-tasks') {
+    try {
+      const lines = await writeFixTasks({ runDir: args.runDir, out: args.out, all: args.all });
+      out.write(`${[...lines.map(stripCtl), 'next: give each task file to a coding agent; after the fixes run /verify with verify-spec.json, then review-run outcome'].join('\n')}\n`);
+      return 0;
+    } catch (err) {
+      if (!(err instanceof FixTasksError)) throw err;
+      out.write(`FAILED fix-tasks: ${stripCtl(err.message)}\nnext: fix what is reported, then rerun review-run fix-tasks\n`);
+      return 1;
+    }
   }
   if (args.command === 'rules-write') {
     const r = await writeRules(args);
