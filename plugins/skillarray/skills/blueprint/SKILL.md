@@ -37,6 +37,7 @@ Plan writer. Approved design in, traceable plan out, structure checks clean, inp
 - Edit a check, a template column or a policy row to make a check pass.
 - Let `challenge` output stand as a review verdict: it is advisory. Never run `freeze` as the approver or pass `--i-am-the-approver` yourself.
 - Call the writer human. The writer is you: say which model you are.
+- Say a design is approved (only the owner can; nothing checks it), or propose a reviewer roster (Preflight's job).
 
 ## Setup
 
@@ -45,12 +46,12 @@ Plan writer. Approved design in, traceable plan out, structure checks clean, inp
 
 ## /blueprint plan
 
-1. Read the design. List its obligations as `R1`, `R2`, ... with the source span (`design.md:12-14`) and one line of text each. Put every ambiguous sentence in `blueprint-run/questions.md` as `- [ ] <question>`; never assume.
-2. If a question blocks the plan, stop and ask the owner. Record the answer in `questions.md` and tick the item.
+1. Read the design and the original request. List the design's obligations as `R1`, `R2`, ... with the source span (`design.md:12-14`) and one line each; cite one numbered "Proposed change" item per span, or name each (`obligations 2, 3`). Put every ambiguous sentence, and any obligation of the request the design dropped, in `blueprint-run/questions.md` as `- [ ] <question>`; never assume.
+2. A question that blocks the plan is `- [ ] BLOCKING: <question>`: stop, ask the owner, record the answer, tick it. `handoff` gives no command while one is open.
 3. For an implementation plan, read the repository. Every file or function a step names must exist, or be written `NEW:path`.
 4. Draft the plan from the template. `## Requirements` is the table of step 1. Every step has: reason, a check (a command or measurable test), an expected result that is not taken from the code being written, a recovery strategy, depends-on, paths, and `Serves` (its requirement ids). Change and recovery plans fill the timing tables from facts the owner stated.
 5. Each open finding of the design review becomes a step or an `Open risks` line with an owner and a reason. None is dropped.
-6. Run, and fix until clean:
+6. Self-check, then run and fix until clean:
    `node scripts/blueprint-trace.mjs <plan> --design <design>` and `node scripts/plan-check.mjs <plan> [--repo <repo>]`.
    A failing timing rule is a plan defect to fix, not to explain. After 3 fix rounds with errors left, stop and show them.
 7. Run `node scripts/blueprint.mjs handoff --plan <plan> --design <design> --out <blueprint-run> --inputs <inputs folder> --writer-model <your model id> [--repo <repo>] [--human-edited]`. It writes the run files and prints the `preflight.mjs prepare` command with `--writer ai --writer-model <id>`. Show that output and the list of what the owner still supplies (`plan/`, `basis/` with the design, evidence, ticket). Stop there.
@@ -78,5 +79,9 @@ Run the script with the engine located as in Setup. None calls a model. Input: `
 
 These need a model, so they are your procedures, not scripts. First read `design-template.md` or `challenge-template.md` in this skill's own `references/` folder (next to this SKILL.md), not the engine's.
 
-- `design -- <brief>`: write `design.md` from the owner's brief with the template's sections, numbered lines so requirements can cite `design.md:12-14`. Every unknown stays an open question; invent no fact. The owner approves the design; you cannot.
+- `design -- <brief>`: write `design.md` from the owner's brief with the template's sections, numbered lines so requirements can cite `design.md:12-14`. Every unknown stays an open question; invent no fact. Self-check it first. The owner approves the design; you cannot.
 - `challenge -- <design or plan>`: write `challenge.md` listing assumptions, gaps and risks, each with a quote and a question for the owner. It is advisory, never a verdict, never "ready" or "approved"; a real review is `/cross-review` or `/preflight`.
+
+## Self-check (design and plan)
+
+Ask your draft the `challenge-template.md` questions plus, scaled to the task: does it solve the original request, not your summary; which assumption is unchecked (check it, or mark it unverified); who else uses or links each changed thing; the simplest alternative, no change included; how every check could pass while the owner still loses what it protects; can every copy be undone; is every obligation still there. Fix what evidence settles; show only real changes, what stays unverified, and the owner's decisions as `BLOCKING` questions.
