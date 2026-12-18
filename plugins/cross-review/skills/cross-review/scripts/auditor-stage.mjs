@@ -7,7 +7,10 @@ import { modelIdentity } from './model-identity.mjs';
 
 export const LEAK_RE = /CONCEDE|DISPUTE|Peer response|(?:[Ss]eat|[Rr]eviewer)[\s:()[\]_*'"-]*[AB]\b/;
 // The scan reads normalized text: case, markdown marks and line breaks do not hide a word.
-const LEAK_NORMALIZED = /\bconcede\b|\bdispute\b|\bpeer\s+response\b|\b(?:seat|reviewer)[\s:()[\]'"-]*[ab]\b/i;
+// A seat label is an uppercase A or B (or a lowercase b); a lowercase "a" is the article ("the seat a copy").
+const LEAK_WORDS = /\bconcede\b|\bdispute\b|\bpeer\s+response\b/i;
+const LEAK_LABEL = /\b(?:[Ss][Ee][Aa][Tt]|[Rr][Ee][Vv][Ii][Ee][Ww][Ee][Rr])[\s:()[\]'"-]*(?:[AB]|b)\b/;
+const LEAK_NORMALIZED = { exec: (s) => LEAK_WORDS.exec(s) ?? LEAK_LABEL.exec(s) };
 const RAW_CLAIM_ID = /\b[AB]\d+\b/;
 const FORBIDDEN_NAME = /(?:^|[\\/])(?:phase2|phase1|phase3-private)(?:[\\/]|$)|\.refused\.md$|(?:^|[\\/])run\.json$|\.log$|(?:^|[\\/])result(?:\.[^\\/]*)?\.json$|seat-to-audit|(?:^|[\\/])[AB]-(?:findings|rebuttals)/i;
 export const STAGE1_SECTIONS = ['Missing obligations', 'Narrowed requirements', 'Unmapped requirements', 'Unjustified exclusions', 'Missing recovery steps', 'Material evidence gaps', 'Unexamined areas'];

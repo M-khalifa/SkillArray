@@ -202,6 +202,15 @@ test('F3 seat and reviewer identity forms with punctuation or prose are rewritte
   assert.match('seat-A', LEAK_RE);
 });
 
+test('F3b the article "a" after seat or reviewer is not a seat label; uppercase A/B and lowercase b are', async (t) => {
+  const dir = await tmp(t);
+  const clean = ['gives the profile seat a throwaway copy', 'the Codex seat a writable copy', 'the reviewer a human'];
+  const leaks = ['seat A wrote', 'Reviewer B:', 'seat (A)', 'seat-B', 'seat b said', 'REVIEWER B said'];
+  await writeTree(dir, Object.fromEntries([...clean.map((x, i) => [`ok${i}.md`, `${x}\n`]), ...leaks.map((x, i) => [`bad${i}.md`, `${x}\n`])]));
+  const hits = await leakScan(dir);
+  assert.deepEqual([...new Set(hits.map((h) => h.file))].sort(), leaks.map((_, i) => `bad${i}.md`).sort());
+});
+
 test('F2 a raw seat claim id in the stage 2 claim files is a leak hit; sources are not scanned for it', async (t) => {
   const dir = await tmp(t);
   await writeTree(dir, { 'new-evidence.md': 'Output: A1 and X2\n', 'claims/Y-pass1.md': 'ok X1\n', 'plan/plan.md': 'table cell A1\n' });

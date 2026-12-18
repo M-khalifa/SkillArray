@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "digest": "25d5ecd37b1acd5d580039155ef161c348fb44b3728129665ad25243036fb928",
+  "digest": "2bcb77b4f9f8f5cbb437219c55e4bb8b5d0bae0d9c32b98213c86024389157d2",
   "files": {
     "references/blueprint.md": "4fc7652d4a5f493c279e9dcb1d5f6544f05b1b9402ec1b01e0c07678ec4ce91d",
     "references/change-plan-template.md": "9779288109534c3ba98459495ce5ed7da2ec31efc67f836fb6861d158ce6019e",
@@ -16,7 +16,7 @@
     "references/review-protocol.md": "eeafc758b562abaeeff57f16a005bf123e9c316fc42f6bddc93aa3a87f16e002",
     "references/task-packet-template.md": "010bf97cb6aeb067aee6c47063bfece94d38497d0f942d6aed29592e9ff41396",
     "references/worked-example-packet.md": "8fd1ad569f998ab60dbd41a25de318dded8245396ffcd943eb706ad6ff2e536b",
-    "scripts/auditor-stage.mjs": "1c7e1ba132ad69a394b93c653a6003546babec8842c2c806b3788bd3a45aab20",
+    "scripts/auditor-stage.mjs": "24dd05a6dca74429b760c1a66a186d78d8e309f01148962bd42d9ac2bf07b9a9",
     "scripts/blind-audit.mjs": "346e7e11ba783bf40a78b162d8f89ce973016cedcd66693f354e8b6bac6674da",
     "scripts/blind-relabel.mjs": "ddbc1d5212d796934aa5a947eb93810c2f8ce8fd5b270c52a73ce0e339fc12ee",
     "scripts/blueprint-later.mjs": "bf571bf2b3acd40661aec3f47a85d03191773ff1f1bc324d3ef9ab54cb8f9222",
