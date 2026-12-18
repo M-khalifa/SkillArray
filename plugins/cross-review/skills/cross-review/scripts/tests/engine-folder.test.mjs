@@ -57,7 +57,7 @@ test('review-run in a folder named engine takes the skill from run.json, and swi
   await fs.mkdir(runDir);
   await fs.mkdir(target);
   await fs.writeFile(path.join(target, 'file.txt'), 'x\n');
-  await fs.writeFile(path.join(runDir, 'task-packet.md'), '# packet\n');
+  await fs.writeFile(path.join(runDir, 'task-packet.md'), '# packet\n\nReview the target for defects.\n');
   const actor = (role, extra = {}) => ({ role, provider: 'anthropic', runtime: 'claude', model: `model-${role}`, effort: null, transport: 'cli', sessionId: null, outputDir: path.join(runDir, 'phase1', `seat-${role}`), resultPath: null, worktreePath: null, ...extra });
   const desc = {
     skill: 'cross-review', skillDir: path.dirname(scripts), targetDir: target, host: 'claude-code', flags: { falsification: false, mode: 'adversarial' }, fingerprint: null,

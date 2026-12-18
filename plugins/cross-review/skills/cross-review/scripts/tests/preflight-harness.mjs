@@ -6,6 +6,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { writeRunDescriptor } from '../run-descriptor.mjs';
 import { run as runInProcess } from '../review-run.mjs';
+import { runStep as exchangeStep } from '../exchange.mjs';
+import { runStep as relabelStep } from '../blind-relabel.mjs';
 import { evaluateSupport } from '../host-support.mjs';
 import { createPlanRecord, setWriter } from '../plan-record.mjs';
 import { digestInputs } from '../preflight-stage.mjs';
@@ -66,8 +68,16 @@ export async function qualRecord(dir, runtime, over = {}) {
 
 export const OBLIGATIONS = '## Obligations\n- O1: the basis is approved | source: basis/basis.md:2 | "approved"\n- O2: step 1 exists | source: plan/plan.md:2 | "step 1"\n';
 
-export function passOne(role, { obligations = OBLIGATIONS, extra = '' } = {}) {
-  return `${obligations}\n## Reconciliation\n| Direction | From | To | Explanation |\n|---|---|---|---|\n| source->plan | O1 | S1 | |\n| source->plan | O2 | S1 | |\n| plan->source | S1 | O2 | |\n\n## Obligation states\n- scope: SATISFIED - basis/basis.md:2\n\n# findings from ${role}\n${extra}\n## No findings\n\nBlocked: none\n`;
+const DEFAULT_STATES = '- scope: SATISFIED - basis/basis.md:2';
+
+export function passOne(role, { obligations = OBLIGATIONS, extra = '', states = DEFAULT_STATES } = {}) {
+  return `${obligations}\n## Reconciliation\n| Direction | From | To | Explanation |\n|---|---|---|---|\n| source->plan | O1 | S1 | |\n| source->plan | O2 | S1 | |\n| plan->source | S1 | O2 | |\n\n## Obligation states\n${states}\n\n# findings from ${role}\n${extra}\n## No findings\n\nBlocked: none\n`;
+}
+
+// What a seat can do: one state line per policy id the brief lists; with no list it can only name its own obligations (as a real seat did).
+export function statesFromBrief(briefText) {
+  const ids = /Policy obligation ids[^:\n]*:\s*([^\n]+?)\.?\s*$/m.exec(briefText)?.[1]?.split(/,\s*/).filter(Boolean) ?? ['O1', 'O2'];
+  return ids.map((id) => `- ${id}: SATISFIED - basis/basis.md:2`).join('\n');
 }
 
 export const GOOD_STAGE1 = '# Stage 1\n\n## Missing obligations\nNone.\n\n## Narrowed requirements\nNone.\n\n## Unmapped requirements\nNone.\n\n## Unjustified exclusions\nNone.\n\n## Missing recovery steps\n- S1-1: no rollback step | source: plan/plan.md:2\n\n## Material evidence gaps\nNone.\n\n## Unexamined areas\nNone.\n';
@@ -120,8 +130,8 @@ function fakeSteps(calls, ctl) {
         const role = /seat-B|[\\/]B$/.test(dir) || name.startsWith('codex') ? 'B' : 'A';
         ctl.seatCalls = { ...ctl.seatCalls, [role]: (ctl.seatCalls?.[role] ?? 0) + 1 };
         const given = ctl.seatText?.[role];
-        const text = typeof given === 'function' ? given(ctl.seatCalls[role]) : given ?? passOne(role);
-        const out = get('--final-message-out') ?? path.join(get('--out-dir'), `${role}-findings.md`);
+        const text = typeof given === 'function' ? given(ctl.seatCalls[role], briefText) : given ?? passOne(role, { states: statesFromBrief(briefText) });
+        const out = get('--final-message-out') ?? path.join(get('--out-dir'), /delta-brief/.test(brief) ? `${role}-rebuttals-raw.md` : `${role}-findings.md`);
         fsSync.mkdirSync(path.dirname(out), { recursive: true });
         fsSync.writeFileSync(out, text);
         result.sessionId = `sess-${role}`;
@@ -134,9 +144,19 @@ function fakeSteps(calls, ctl) {
   };
 }
 
+// The exchange and the blinding scan run for real; the seat dispatchers, the brief builder and the auditor stay fake.
+function mixedSteps(fake) {
+  return async (name, argv) => {
+    const real = name === 'exchange.mjs' ? exchangeStep : name === 'blind-relabel.mjs' ? relabelStep : null;
+    if (real === null) return fake(name, argv);
+    const r = await real(argv);
+    return { status: r.code, stdout: r.stdout, stderr: r.stderr };
+  };
+}
+
 const PACKET = (planId, inputs) => `# Preflight packet\n\nReview type: preflight\nPlan type: change\nPlan id: ${planId}\nInputs: ${inputs}\n\n## Plan\nbody\n`;
 
-export async function preflightRun(t, { skill = 'cross-review', writer = { kind: 'ai', models: [{ model: 'haiku', provider: 'anthropic' }] }, auditor = {}, auditorTransport = 'cli', files = {} } = {}) {
+export async function preflightRun(t, { skill = 'cross-review', writer = { kind: 'ai', models: [{ model: 'haiku', provider: 'anthropic' }] }, auditor = {}, auditorTransport = 'cli', files = {}, realSteps = false } = {}) {
   const base = await tmp(t);
   const run = path.join(base, 'run');
   const inputs = path.join(base, 'inputs');
@@ -163,7 +183,7 @@ export async function preflightRun(t, { skill = 'cross-review', writer = { kind:
   const rr = async (...args) => {
     let out = '';
     let err = '';
-    const io = { stdout: { write: (c) => { out += c; } }, stderr: { write: (c) => { err += c; } }, steps: fakeSteps(calls, ctl), skill, plansDir: plans };
+    const io = { stdout: { write: (c) => { out += c; } }, stderr: { write: (c) => { err += c; } }, steps: realSteps ? mixedSteps(fakeSteps(calls, ctl)) : fakeSteps(calls, ctl), skill, plansDir: plans };
     const code = await runInProcess(args, io);
     return { code, out, err, lines: out.trim().split('\n') };
   };

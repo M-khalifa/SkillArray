@@ -151,7 +151,7 @@ async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = 
   await fs.mkdir(run);
   await fs.mkdir(target);
   await fs.writeFile(path.join(target, 'file.txt'), 'content\n');
-  await fs.writeFile(path.join(run, 'task-packet.md'), '# packet\n');
+  await fs.writeFile(path.join(run, 'task-packet.md'), '# packet\n\nReview the target for defects.\n');
   // A hand-built run starts after Phase 1 was validated; phase1Done: false leaves its marker out.
   if (phase1Done) await fs.writeFile(path.join(run, 'phase1-done.json'), '{}\n');
   if (git) {
@@ -244,6 +244,18 @@ test('phase1 --start builds both briefs from run.json, starts the CLI seats deta
   assert.equal(s.flag(startB, '--final-message-out'), path.join(s.run, 'phase1', 'B-findings.md'));
   assert.equal(s.flag(startB, '--sandbox'), 'read-only');
   assert.match(r.lines.at(-1), /^next: .*review-run phase1 --run-dir .* --wait$/);
+});
+
+test('phase1 --start refuses an empty or near-empty task packet before any seat is started', async (t) => {
+  for (const text of ['', '\n  \n', '# packet\n']) {
+    const s = await setup(t);
+    await fs.writeFile(path.join(s.run, 'task-packet.md'), text);
+    const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+    assert.equal(r.code, 1, r.out + r.err);
+    assert.match(r.out, /FAILED phase1 briefs: the task packet .*task-packet\.md is empty or nearly empty/);
+    assert.match(r.out, /next: write the review request into .*task-packet\.md/);
+    assert.deepEqual(names(await s.calls()), [], 'no brief was built and no seat was started');
+  }
 });
 
 test('phase1 --start for a native seat prints its brief path and starts nothing for it', async (t) => {

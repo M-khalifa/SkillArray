@@ -376,7 +376,10 @@ async function dispatch(argv, { worker = null } = {}) {
         throw error;
       }
       const recorded = desc.fingerprint?.snapshotHash;
-      if (recorded && !(await snapshotMatches(target, recorded))) {
+      // A Preflight seat works in its staged copy of the inputs; the staged folders are verified against their own digests, not the inputs' fingerprint.
+      const stage = await fs.readFile(path.join(path.resolve(args.runDir), 'preflight-stage.json'), 'utf8').then(JSON.parse).catch(() => null);
+      const staged = Object.values(stage?.seatDirs ?? {}).some((dir) => typeof dir === 'string' && path.resolve(dir) === target);
+      if (recorded && !staged && !(await snapshotMatches(target, recorded))) {
         throw new RelayError('the target no longer matches the fingerprint recorded for Phase 1 (HEAD, diff or untracked files changed); refusing to build a worktree for a changed target');
       }
       // A verifier started by hand with --run-dir and no environment option gets the auditor's run.json settings.
