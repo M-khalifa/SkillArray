@@ -34,7 +34,7 @@
 // never silently coerced into an empty findings array.
 
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -56,7 +56,17 @@ function stripAnthropicKey(env) {
   return rest;
 }
 
-const FINDINGS_BLOCK_RE = /```json\s*\n([\s\S]*?)\n```/g;
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// A reviewer started inside the repository could read bench/cases/<id>/ground-truth.json; refuse such a target.
+async function assertOutsideRepo(target) {
+  const real = (p) => realpath(p).catch(() => path.resolve(p));
+  if (isInside(await real(REPO_ROOT), await real(target))) {
+    throw new Error(`live adapter: target "${target}" is inside the repository; run it through run-comparison.mjs, which reviews an outside copy`);
+  }
+}
+
+const FINDINGS_BLOCK_RE =/```json\s*\n([\s\S]*?)\n```/g;
 
 // Deterministic, non-LLM extraction of a solo reviewer's requested fenced
 // JSON block. Returns { findings: [...] } on success, or { error: "..." }
@@ -235,6 +245,7 @@ async function runClaudeAlone({ packet, runDir }) {
   const dispatchDir = path.join(runDir, 'dispatch');
   await mkdir(dispatchDir, { recursive: true });
   const brief = renderBrief(packet);
+  await assertOutsideRepo(packet.case.target);
   await writeFile(path.join(dispatchDir, 'brief.md'), brief, 'utf8');
 
   const env = stripAnthropicKey(process.env);
@@ -293,6 +304,7 @@ async function runCodexAlone({ packet, runDir }) {
   const dispatchDir = path.join(runDir, 'dispatch');
   await mkdir(dispatchDir, { recursive: true });
   const brief = renderBrief(packet);
+  await assertOutsideRepo(packet.case.target);
   const briefPath = path.join(dispatchDir, 'brief.md');
   await writeFile(briefPath, brief, 'utf8');
 
@@ -438,6 +450,7 @@ async function runUnionVerify({ packet, runDir }) {
     return { ...base, status: 'completed', findings: [], usage: union.usage ?? { source: 'unavailable' } };
   }
 
+  await assertOutsideRepo(packet.case.target);
   const dispatchDir = path.join(runDir, 'dispatch');
   await mkdir(dispatchDir, { recursive: true });
   const brief = renderVerifyBrief(packet, union.findings);
@@ -547,6 +560,7 @@ async function runSkillarray({ packet, runDir, config = {} }) {
   if (!caseJson.target) {
     throw new Error(`runSkillarray: case "${caseJson.id ?? '(unknown)'}" has no target -- refusing to run with nothing to review`);
   }
+  await assertOutsideRepo(caseJson.target);
   const requestedPlugin = config.pluginDir ? await describePlugin(config.pluginDir) : null;
   const task = `/cross-review -- Review ${caseJson.target} for real defects.${caseJson.scope ? ` Scope: ${caseJson.scope}` : ''}`;
 

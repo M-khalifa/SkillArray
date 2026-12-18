@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseFindingsBlock, renderBrief, mapClaudeCliResult, runArm, skillarrayUsage, skillarrayArgs, buildSkillarraySystemPrompt, skillarrayFindingsPath, renderVerifyBrief, applyVerdicts, deps, CLAUDE_ALONE_ARGS, SKILLARRAY_USAGE_DEVIATION } from '../adapters/live.mjs';
 import { aggregateArms } from '../run-comparison.mjs';
 import { newTokens } from '../tokens.mjs';
@@ -313,6 +314,20 @@ test('runArm("claude-alone"): Bash is allowed, Edit and Write are not, and token
   assert.ok(CLAUDE_ALONE_ARGS.includes('Edit,Write,NotebookEdit'));
   assert.equal(newTokens(r.usage), 60);
   assert.equal(calls[0].opts.cwd, target);
+});
+
+test('live arms refuse a target inside the repository, before any spawn', async (t) => {
+  const target = fileURLToPath(new URL('../targets/pager', import.meta.url));
+  const calls = fakeSpawn(t, spawned(okStdout()));
+  const packet = { case: { id: 'x', target } };
+  for (const arm of ['claude-alone', 'codex-alone', 'skillarray']) {
+    const runDir = await withTmpDir(t);
+    await assert.rejects(() => runArm({ arm, packet, runDir }), /inside the repository/, arm);
+  }
+  const trialDir = await withTmpDir(t);
+  await writeTrial(trialDir, { union: { status: 'completed', findings: [{ id: 'F1', location: 'a.py:1' }], usage: { source: 'unavailable' } } });
+  await assert.rejects(() => runArm({ arm: 'union-verify', packet, runDir: path.join(trialDir, 'union-verify') }), /inside the repository/);
+  assert.equal(calls.length, 0);
 });
 
 test('runArm("claude-alone"): a run that changed a file in the target folder fails, even with a good answer', async (t) => {

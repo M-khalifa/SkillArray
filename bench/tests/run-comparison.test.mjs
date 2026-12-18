@@ -3,7 +3,8 @@
 // credentials. Run: node --test bench/tests/run-comparison.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -195,7 +196,7 @@ test('run(): a completed arm with a real (non-empty) finding scores a true posit
   assert.equal(score.recall, 1);
 });
 
-test('run(): every arm in every trial receives the SAME packet object (fairness invariance -- one task packet per case, no arm-specific field)', async (t) => {
+test('run(): every arm in every trial receives the same packet content (fairness invariance -- one task packet per case, no arm-specific field)', async (t) => {
   const out = await withTmpOut(t);
   const seenPackets = [];
   const runArm = makeFakeAdapter({
@@ -205,8 +206,72 @@ test('run(): every arm in every trial receives the SAME packet object (fairness 
   const args = { case: CASE_DIR, out, adapter: 'fake', arms: ['claude-alone', 'codex-alone'], trials: 2 };
   await run(args, { runArm });
   assert.equal(seenPackets.length, 4);
-  assert.ok(seenPackets.every((p) => p === seenPackets[0]), 'the exact same packet object must reach every arm/trial');
+  assert.ok(seenPackets.every((p) => JSON.stringify(p) === JSON.stringify(seenPackets[0])), 'the same packet content must reach every arm/trial');
   assert.equal(seenPackets[0].arm, undefined, 'packet must not carry an arm-specific field');
+});
+
+// A case whose target is a real folder with a .git entry; returns the case dir and the target.
+async function isolationCase(t) {
+  const root = await withTmpOut(t);
+  const target = path.join(root, 'target-src');
+  await mkdir(path.join(target, '.git'), { recursive: true });
+  await mkdir(path.join(target, 'sub'), { recursive: true });
+  await writeFile(path.join(target, '.git', 'config'), 'x');
+  await writeFile(path.join(target, 'a.mjs'), 'export const a = 1;\n');
+  await writeFile(path.join(target, 'sub', 'b.mjs'), 'export const b = 2;\n');
+  const caseDir = await writeTestCase(path.join(root, 'cases'), 'iso', { target });
+  return { root, target, caseDir };
+}
+
+test('run(): each arm run reviews a fresh outside copy without .git, no ancestor holds bench/cases, and the copy is removed afterwards', async (t) => {
+  const { root, target, caseDir } = await isolationCase(t);
+  const repoRoot = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
+  const seen = [];
+  const runArm = makeFakeAdapter({
+    'claude-alone': async (packet) => {
+      const copy = packet.case.target;
+      let ancestorHasCases = false;
+      for (let dir = copy; path.dirname(dir) !== dir; dir = path.dirname(dir)) {
+        if (existsSync(path.join(dir, 'bench', 'cases'))) ancestorHasCases = true;
+      }
+      seen.push({ copy, files: (await readdir(copy, { recursive: true })).sort(), ancestorHasCases });
+      return COMPLETED_EMPTY;
+    },
+  });
+  await run({ case: caseDir, out: path.join(root, 'out'), adapter: 'fake', arms: ['claude-alone'], trials: 2 }, { runArm });
+  assert.equal(seen.length, 2);
+  assert.notEqual(seen[0].copy, seen[1].copy, 'a fresh copy per trial');
+  for (const s of seen) {
+    assert.notEqual(s.copy, target);
+    assert.ok(path.relative(repoRoot, s.copy).startsWith('..'), 'copy is outside the repository');
+    assert.deepEqual(s.files, ['a.mjs', 'sub', path.join('sub', 'b.mjs')]);
+    assert.equal(s.ancestorHasCases, false, 'ground truth is not reachable from the copy');
+    assert.equal(existsSync(s.copy), false, 'copy removed after the run');
+  }
+  assert.ok(existsSync(path.join(target, '.git', 'config')), 'the original target is untouched');
+});
+
+test('run(): the copy goes under --work-root when given, and is removed even if the adapter throws', async (t) => {
+  const { root, caseDir } = await isolationCase(t);
+  const workRoot = path.join(root, 'work');
+  let copy = null;
+  const runArm = makeFakeAdapter({ 'claude-alone': (packet) => { copy = packet.case.target; throw new Error('boom'); } });
+  const summary = await run({ case: caseDir, out: path.join(root, 'out'), adapter: 'fake', arms: ['claude-alone'], trials: 1, workRoot }, { runArm });
+  assert.equal(summary.trials[0].arms[0].status, 'malformed');
+  assert.equal(path.dirname(copy), workRoot);
+  assert.equal(existsSync(copy), false);
+});
+
+test('--work-root inside the repository is refused, by parseArgs and by run()', async (t) => {
+  const { root, caseDir } = await isolationCase(t);
+  const inside = path.join(fileURLToPath(new URL('../..', import.meta.url)), 'bench', 'work-root-test');
+  assert.throws(() => parseArgs(['--case', 'x', '--out', 'y', '--adapter', 'fake', '--work-root', inside]), /inside the repository/);
+  assert.equal(parseArgs(['--case', 'x', '--out', 'y', '--adapter', 'fake', '--work-root', root]).workRoot, root);
+  let called = false;
+  const runArm = makeFakeAdapter({ 'claude-alone': () => { called = true; return COMPLETED_EMPTY; } });
+  await assert.rejects(() => run({ case: caseDir, out: path.join(root, 'out'), adapter: 'fake', arms: ['claude-alone'], trials: 1, workRoot: inside }, { runArm }), /inside the repository/);
+  assert.equal(called, false);
+  assert.equal(existsSync(inside), false, 'a refused work root is not created');
 });
 
 test('run(): a completed arm\'s usage and deviations reach summary.json, not just result.json', async (t) => {

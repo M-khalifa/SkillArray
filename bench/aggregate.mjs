@@ -20,6 +20,7 @@ const CONFIDENCE = 0.90;
 const MIN_DIFF = 0.05;
 const EPS = 1e-9;
 const MIN_CASES = 5;
+const HEADROOM_RECALL = 0.95;
 const USAGE = 'Usage: node bench/aggregate.mjs --run <out dir> [--split eval|dev|all] [--baseline union|union-verify|claude-alone|codex-alone]\n' +
   '  [--baseline-run <dir>] [--seed N] [--min-cases N] [--min-diff POINTS] [--confidence PERCENT] [--cases <dir>] [--json]\n' +
   '--min-cases N: fewer paired cases than this gives verdict "not shown" whatever the interval (default: 5).\n' +
@@ -195,7 +196,7 @@ export async function loadRuns(runDir, casesDir = REPO_CASES) {
     const run = {
       case_id: caseId, kind, split: result.split ?? null, trial: Number(path.basename(trialDir).slice(6)),
       arm: path.basename(armDir), status: await statusOf(result, armDir),
-      defects, score: null, score_error: null, cost_usd: costOf(result.usage),
+      defects, findings: Array.isArray(result.findings) ? result.findings : [], score: null, score_error: null, cost_usd: costOf(result.usage),
     };
     if (run.status === 'completed') {
       try {
@@ -257,6 +258,7 @@ export function pairedDifference(runs, baseline, { seed = 1, resamples = RESAMPL
   const perCase = [];
   const excluded = [];
   let ceilingTrials = 0;
+  let comparedTrials = 0, baselineFound = 0, comparedDefects = 0;
   for (const caseId of caseIds) {
     const trials = [...new Set(runs.filter((r) => r.case_id === caseId && (r.arm === 'skillarray' || r.arm === baseline)).map((r) => r.trial))].sort((a, b) => a - b);
     const diffs = [];
@@ -268,6 +270,7 @@ export function pairedDifference(runs, baseline, { seed = 1, resamples = RESAMPL
       if (ok(s) && ok(b)) {
         diffs.push(s.score.counts.true_positives - b.score.counts.true_positives);
         caseDefects = s.defects.length;
+        comparedTrials += 1; comparedDefects += caseDefects; baselineFound += b.score.counts.true_positives;
         if (s.score.counts.true_positives === caseDefects && b.score.counts.true_positives === caseDefects) ceilingTrials += 1;
       } else {
         const why = (r) => (r ? (r.score_error ? 'score_error' : r.status) : 'missing');
@@ -283,12 +286,16 @@ export function pairedDifference(runs, baseline, { seed = 1, resamples = RESAMPL
   const wins = perCase.filter((c) => c.found_diff > EPS).length;
   const losses = perCase.filter((c) => c.found_diff < -EPS).length;
   const halfWidth = interval.lower === null ? null : (interval.upper - interval.lower) / 2;
+  const baselineRecall = comparedDefects > 0 ? baselineFound / comparedDefects : null;
   return {
     baseline, cases: perCase, excluded, n_cases: perCase.length, min_cases: minCases, seed, resamples,
     confidence, min_diff: minDiff,
     mean_diff: meanDiff, ci_lower: interval.lower, ci_upper: interval.upper, ci_half_width: halfWidth,
     sign_test: { wins, losses, ties: perCase.length - wins - losses, p_two_sided: signTest(wins, losses) },
-    ceiling_trials: ceilingTrials,
+    ceiling_trials: ceilingTrials, compared_trials: comparedTrials,
+    baseline_recall: baselineRecall,
+    headroom_warning: baselineRecall !== null && baselineRecall >= HEADROOM_RECALL - EPS,
+    ceiling_warning: comparedTrials > 0 && ceilingTrials === comparedTrials,
     rate_limited_excluded: excluded.filter((e) => e.skillarray === 'rate_limited' || e[baseline] === 'rate_limited').length,
     cases_for_min_diff: halfWidth !== null && halfWidth > 0 && minDiff > 0 ? Math.ceil(perCase.length * (halfWidth / minDiff) ** 2) : null,
     verdict,
@@ -302,7 +309,7 @@ function missingArmsPaired(baseline, missing, split, { seed, minCases, minDiff, 
   return {
     baseline, cases: [], excluded: [], n_cases: 0, min_cases: minCases, seed, resamples: RESAMPLES, confidence, min_diff: minDiff,
     mean_diff: null, ci_lower: null, ci_upper: null, ci_half_width: null,
-    sign_test: { wins: 0, losses: 0, ties: 0, p_two_sided: null }, ceiling_trials: 0, rate_limited_excluded: 0, cases_for_min_diff: null,
+    sign_test: { wins: 0, losses: 0, ties: 0, p_two_sided: null }, ceiling_trials: 0, compared_trials: 0, baseline_recall: null, headroom_warning: false, ceiling_warning: false, rate_limited_excluded: 0, cases_for_min_diff: null,
     verdict: 'not shown', reason: `${missing.map((a) => `arm "${a}"`).join(' and ')} has no runs in split "${split}"`, missing_arms: missing,
   };
 }
@@ -345,6 +352,8 @@ export function renderText(r) {
     lines.push(`paired recall difference (skillarray - ${p.baseline}) over ${p.n_cases} cases: mean ${pts(p.mean_diff)} points, ${(p.confidence * 100).toFixed(0)}% interval [${pts(p.ci_lower)}, ${pts(p.ci_upper)}] (seed ${p.seed}, ${p.resamples} resamples)`);
     lines.push(`minimum meaningful difference: +-${(p.min_diff * 100).toFixed(1)} points; interval half-width ${p.ci_half_width === null ? 'n/a' : (p.ci_half_width * 100).toFixed(1)} points${p.cases_for_min_diff === null ? '' : `; about ${p.cases_for_min_diff} cases would make the half-width equal to it`}`);
     lines.push(`sign test over cases: ${p.sign_test.wins} wins, ${p.sign_test.losses} losses, ${p.sign_test.ties} ties${p.sign_test.p_two_sided === null ? '' : `, p = ${p.sign_test.p_two_sided.toFixed(3)}`}; trials where both arms found every defect: ${p.ceiling_trials}`);
+    if (p.headroom_warning) lines.push(`WARNING: the ${p.baseline} baseline found ${pct(p.baseline_recall)} of the defects in the compared trials; the test set is too easy to show a gain`);
+    if (p.ceiling_warning) lines.push(`WARNING: both arms found every defect in all ${p.compared_trials} compared trials; the test set is too easy to show a gain`);
   }
   lines.push(`verdict: ${p.verdict}${p.reason ? ` (${p.reason})` : ''}`);
   lines.push(`rate-limited pairs excluded: ${p.rate_limited_excluded}`);
