@@ -4,6 +4,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { OUTCOMES, compactTokens, costRowsOf } from './build-report.mjs';
 import { notesOutcomes } from './build-recheck-packet.mjs';
+import { modelIdentity } from './model-identity.mjs';
 import { isInsidePath } from './path-utils.mjs';
 import { stripCtl } from './seat-file.mjs';
 
@@ -49,6 +50,24 @@ function seatKey(manifest, desc, role) {
   return `${provider}/${model}`;
 }
 
+const modelOf = (actor) => (typeof actor?.model === 'string' && actor.model.trim() !== '' ? actor.model : null);
+
+// Which seat's model the auditor ran on (run.json auditor against the manifest's resolved seat models): 'A', 'B', 'none' or 'unknown'.
+export function auditorSameAs(manifest, desc) {
+  const auditor = modelOf(desc?.auditor);
+  if (auditor === null) return 'unknown';
+  const seats = ['A', 'B'].map((role) => {
+    const r = (manifest?.reviewers ?? []).find((x) => x?.role === role);
+    const model = r?.model_resolved ?? r?.model_requested ?? modelOf(desc?.[`seat${role}`]);
+    return typeof model === 'string' && model.trim() !== '' ? model : null;
+  });
+  const id = (m, p) => modelIdentity(m, p).id;
+  const own = id(auditor, desc.auditor.provider);
+  if (seats[0] !== null && id(seats[0], desc.seatA?.provider) === own) return 'A';
+  if (seats[1] !== null && id(seats[1], desc.seatB?.provider) === own) return 'B';
+  return seats[0] === null || seats[1] === null ? 'unknown' : 'none';
+}
+
 // One run folder as plain data; null when run.json or findings.json cannot be used (the caller names it).
 export async function readRunRecord(dir, rel) {
   const desc = await readJsonFile(path.join(dir, 'run.json'));
@@ -87,6 +106,7 @@ export async function readRunRecord(dir, rel) {
     targetDirs: [desc?.targetDir, ...(Array.isArray(desc?.extraRepos) ? desc.extraRepos.map((r) => r?.dir) : [])].filter((d) => typeof d === 'string' && d !== ''),
     seatModels: { A: seatKey(manifest, desc, 'A'), B: seatKey(manifest, desc, 'B') },
     findings,
+    auditorSameAs: auditorSameAs(manifest, desc),
     tokens: { total, seats: seatTokens, seatLower, lowerBound },
     exchange: exchangeOf(manifest),
     hasManifest: manifest !== null,
@@ -129,10 +149,21 @@ function finish(group) {
   };
 }
 
+const AUDITOR_CLASSES = ['A', 'B', 'none', 'unknown'];
+
 export function buildStats(records) {
   const skills = {};
   const models = {};
+  const auditorModel = Object.fromEntries(AUDITOR_CLASSES.map((c) => [c, { runs: 0, onlyA: { findings: 0, confirmed: 0 }, onlyB: { findings: 0, confirmed: 0 } }]));
   for (const r of records) {
+    const cls = auditorModel[r.auditorSameAs] ?? auditorModel.unknown;
+    cls.runs++;
+    for (const f of r.findings) {
+      if (f.seats.length !== 1) continue;
+      const bucket = f.seats[0] === 'A' ? cls.onlyA : cls.onlyB;
+      bucket.findings++;
+      if (f.audit === 'confirmed') bucket.confirmed++;
+    }
     const g = (skills[r.skill] ??= blankGroup());
     g.runs++;
     if (!r.findings.some((f) => f.outcome)) g.runsWithoutOutcome++;
@@ -158,6 +189,7 @@ export function buildStats(records) {
     sample: { tooSmall: reasons.length > 0, reasons, minRuns: MIN_RUNS, minOutcomes: MIN_OUTCOMES, outcomesRecorded: totalOutcomes },
     skills: done(skills),
     seatModels: done(models),
+    auditorSameAs: Object.fromEntries(Object.entries(auditorModel).map(([c, v]) => [c, { runs: v.runs, onlyA: { ...v.onlyA, confirmRate: ratio(v.onlyA.confirmed, v.onlyA.findings) }, onlyB: { ...v.onlyB, confirmRate: ratio(v.onlyB.confirmed, v.onlyB.findings) } }])),
     perRun: records.map((r) => ({
       run: r.run,
       skill: r.skill,
@@ -217,6 +249,11 @@ export function renderStatsText(stats, { root, repo, skipped }) {
   for (const [name, g] of Object.entries(stats.skills)) lines.push(...groupLines(name, g));
   lines.push('by seat model:');
   for (const [name, g] of Object.entries(stats.seatModels)) lines.push(...groupLines(name, g));
+  lines.push('auditor model against the seats (confirm rate of findings raised only by seat A / only by seat B):');
+  const only = (b) => `${b.confirmed} of ${b.findings} (${pct(b.confirmRate)})`;
+  for (const [cls, v] of Object.entries(stats.auditorSameAs)) {
+    lines.push(`  auditor same as ${cls === 'none' || cls === 'unknown' ? cls : `seat ${cls}`}: ${v.runs} run(s); only seat A ${only(v.onlyA)}, only seat B ${only(v.onlyB)}`);
+  }
   lines.push('per run (exchange = Phase 2):');
   for (const r of stats.perRun) {
     lines.push(`  ${r.run}: ${r.skill}, ${r.findings} finding(s), confirmed ${r.confirmed}, refuted ${r.refuted}, outcomes ${r.outcomesRecorded}; exchange ${r.exchange.text}`);
