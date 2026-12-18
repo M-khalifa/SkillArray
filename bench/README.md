@@ -54,3 +54,27 @@ tells you after the first run, so look at one result before spending a full roun
 minimum meaningful difference (5 points), the interval half-width, and a sign test. "Not shown" means the data
 neither show a gain worth acting on nor rule one out. For a round that ran only `skillarray`, give the stored
 baseline with `--baseline-run <folder>`; if the arm is still missing, the report names it instead of failing.
+When the baseline found 95% or more of the defects in the compared trials, or both arms found every defect in
+every compared trial, the report adds a WARNING line (JSON: `headroom_warning`, `ceiling_warning`,
+`baseline_recall`): the test set is too easy to show a gain.
+
+## Isolation
+
+Each arm run reviews a fresh copy of the case target (no `.git`, symlinks skipped) made under the OS temp
+folder, or under `--work-root <dir>`, and removed afterwards. The copy has no `bench/cases/` above it, so the
+reviewer cannot read `ground-truth.json`. `--work-root` inside the repository is refused, and the live adapter
+refuses any target inside the repository.
+
+## Checking the scorer against hand labels
+
+`node bench/scorer-agreement.mjs --results <out> --labels <labels.json> [--cases <dir>] [--json]` compares the
+scorer's finding-to-defect matches with yours. It prints the cells compared, the agreement count and percent,
+and each disagreement. Bad input exits 1 with a message. The label file lists each finding you judged; `defect`
+is the ground-truth defect id it reports, or `null` if it reports none:
+
+```json
+{ "labels": [
+  { "case": "eval-pager", "arm": "skillarray", "trial": 1, "finding": "F1", "defect": "D1" },
+  { "case": "eval-pager", "arm": "skillarray", "trial": 1, "finding": "F2", "defect": null }
+] }
+```

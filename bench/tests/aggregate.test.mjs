@@ -140,6 +140,39 @@ test('verdict better: skillarray finds what the baseline misses in every case', 
   assert.equal(r.arms.union.recall, 0);
 });
 
+test('headroom warning: baseline recall of 95% or more warns in text and JSON; 90% does not', async (t) => {
+  const flags = (baselineFound) => Array.from({ length: 20 }, (_, i) => [true, i < baselineFound]);
+  const a = await pairedRun(t, flags(19));
+  const ra = await aggregate({ run: a.runDir, casesDir: a.casesDir });
+  assert.equal(ra.paired.baseline_recall, 0.95);
+  assert.equal(ra.paired.headroom_warning, true);
+  assert.equal(ra.paired.ceiling_warning, false, 'one trial was not at the ceiling');
+  assert.match(renderText(ra), /WARNING: the union baseline found 95\.0% of the defects.*too easy to show a gain/);
+  const b = await pairedRun(t, flags(18));
+  const rb = await aggregate({ run: b.runDir, casesDir: b.casesDir });
+  assert.equal(rb.paired.baseline_recall, 0.9);
+  assert.equal(rb.paired.headroom_warning, false);
+  assert.doesNotMatch(renderText(rb), /WARNING/);
+});
+
+test('ceiling warning: every compared trial found by both arms warns, even with a different baseline', async (t) => {
+  const { casesDir, runDir } = await pairedRun(t, Array(6).fill([true, true]), 'claude-alone');
+  const r = await aggregate({ run: runDir, casesDir, baseline: 'claude-alone' });
+  assert.equal(r.paired.compared_trials, 6);
+  assert.equal(r.paired.ceiling_trials, 6);
+  assert.equal(r.paired.ceiling_warning, true);
+  assert.match(renderText(r), /WARNING: both arms found every defect in all 6 compared trials/);
+});
+
+test('no warning when there is nothing to compare', async (t) => {
+  const { casesDir, runDir } = await tmpRoot(t);
+  await writeCase(casesDir, 'c00', [defect('D1')]);
+  await writeArm(runDir, 'c00', { arm: 'skillarray', findings: [] });
+  const r = await aggregate({ run: runDir, casesDir });
+  assert.deepEqual([r.paired.headroom_warning, r.paired.ceiling_warning, r.paired.baseline_recall], [false, false, null]);
+  assert.doesNotMatch(renderText(r), /WARNING/);
+});
+
 test('verdict worse: the baseline finds what skillarray misses', async (t) => {
   const { casesDir, runDir } = await pairedRun(t, Array(10).fill([false, true]));
   assert.equal((await aggregate({ run: runDir, casesDir })).paired.verdict, 'worse');

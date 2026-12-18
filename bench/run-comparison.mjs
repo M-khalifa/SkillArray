@@ -16,10 +16,12 @@
 // dispatcher, an injected run-directory instruction) is recorded in
 // run metadata's "deviations" array, never silently absorbed.
 
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isInside } from './plugin-info.mjs';
 import { scoreRun } from './score.mjs';
 import { newTokens } from './tokens.mjs';
 
@@ -51,6 +53,8 @@ function printUsageAndExit(code) {
       `  (union-verify adds one paid verification call per case and needs union earlier in the same trial).\n` +
       `--plugin-dir <path>: the skillarray arm loads this plugin folder (claude --plugin-dir) instead of only the\n` +
       `  installed plugin; the folder's name, version and content hash are recorded in result.json.\n` +
+      `--work-root <dir>: where each arm run gets its own fresh copy of the case target (default: the OS temp folder);\n` +
+      `  must be outside the repository, so a reviewer cannot read bench/cases/<id>/ground-truth.json.\n` +
       `--trials <N>: repeat each arm N times (trial-major order: all arms on trial 1, then all\n` +
       `  arms on trial 2, ...) so provider-side drift affects every arm evenly. Default: 1.\n\n` +
       `Non-goals: resume/retry of a partial run, parallel execution, automatic corpus assembly.\n`
@@ -59,7 +63,7 @@ function printUsageAndExit(code) {
 }
 
 function parseArgs(argv) {
-  const args = { case: null, caseList: [], casesDir: null, out: null, adapter: null, arms: [...DEFAULT_ARMS], trials: 1, pluginDir: null };
+  const args = { case: null, caseList: [], casesDir: null, out: null, adapter: null, arms: [...DEFAULT_ARMS], trials: 1, pluginDir: null, workRoot: null };
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
     const takeValue = () => {
@@ -72,6 +76,10 @@ function parseArgs(argv) {
     else if (tok === '--out') args.out = takeValue();
     else if (tok === '--adapter') args.adapter = takeValue();
     else if (tok === '--plugin-dir') args.pluginDir = takeValue();
+    else if (tok === '--work-root') {
+      args.workRoot = takeValue();
+      if (isInside(REPO_ROOT, args.workRoot)) throw new RunComparisonError(`--work-root "${args.workRoot}" is inside the repository; the reviewer could read the ground truth there`);
+    }
     else if (tok === '--arms') args.arms = takeValue().split(',').map((s) => s.trim()).filter(Boolean);
     else if (tok === '--trials') {
       const v = takeValue();
@@ -113,6 +121,37 @@ async function loadCase(caseDir) {
     caseJson.target = path.resolve(REPO_ROOT, caseJson.target);
   }
   return { caseJson, groundTruth };
+}
+
+// Copies files only: no .git entry, and symlinks are skipped (never followed, so a link cannot lead back into the repository).
+async function copyTree(src, dest) {
+  for (const e of await readdir(src, { withFileTypes: true })) {
+    if (e.name === '.git' || e.isSymbolicLink()) continue;
+    const from = path.join(src, e.name);
+    const to = path.join(dest, e.name);
+    if (e.isDirectory()) {
+      await mkdir(to);
+      await copyTree(from, to);
+    } else if (e.isFile()) await copyFile(from, to);
+  }
+}
+
+// Runs fn(packet) with the target replaced by a fresh copy outside the repository; the copy is removed afterwards.
+async function withTargetCopy(packet, workRootArg, fn) {
+  const src = packet.case.target;
+  if (typeof src !== 'string' || src.length === 0) return fn(packet);
+  const root = workRootArg ?? tmpdir();
+  const refuse = () => new RunComparisonError(`work root "${root}" is inside the repository; the reviewer could read the ground truth there`);
+  if (isInside(REPO_ROOT, root)) throw refuse();
+  await mkdir(root, { recursive: true });
+  if (isInside(await realpath(REPO_ROOT), await realpath(root))) throw refuse();
+  const copy = await mkdtemp(path.join(root, 'bench-target-'));
+  try {
+    await copyTree(src, copy);
+    return await fn({ ...packet, case: { ...packet.case, target: copy } });
+  } finally {
+    await rm(copy, { recursive: true, force: true });
+  }
 }
 
 // Validates and normalizes whatever an adapter returned, so a malformed
@@ -220,9 +259,9 @@ async function run(args, { runArm }) {
 
   const summary = { case: caseJson.id ?? path.basename(args.case), adapter: args.adapter, trials: [] };
 
-  // One packet per case, shared verbatim across every arm in every trial --
-  // the fairness invariance rule requires the SAME task packet reach every
-  // arm; "arm" is already passed to runArm as its own parameter and must not
+  // One packet per case, the same content for every arm in every trial -- the fairness
+  // invariance rule; only case.target differs (a fresh copy per arm run, see withTargetCopy).
+  // "arm" is already passed to runArm as its own parameter and must not
   // also be folded into the packet an adapter forwards to a provider.
   const packet = { case: caseJson };
   const caseMeta = { case_id: summary.case, kind: caseJson.kind ?? null, split: caseJson.split ?? null };
@@ -234,10 +273,10 @@ async function run(args, { runArm }) {
     const trialDir = path.join(args.out, `trial-${trialIndex + 1}`);
     const trialResults = [];
     for (const arm of args.arms) {
-      const outcome = await runOneArmTrial({
-        runArm, arm, caseDir: args.case, packet, runDir: trialDir,
+      const outcome = await withTargetCopy(packet, args.workRoot, (armPacket) => runOneArmTrial({
+        runArm, arm, caseDir: args.case, packet: armPacket, runDir: trialDir,
         config: { pluginDir: args.pluginDir ?? null }, trialIndex, groundTruth, caseMeta,
-      });
+      }));
       trialResults.push(outcome);
     }
     summary.trials.push({ trial: trialIndex + 1, arms: trialResults });
