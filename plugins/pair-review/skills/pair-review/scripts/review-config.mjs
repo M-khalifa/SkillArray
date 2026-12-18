@@ -300,7 +300,7 @@ export function seatEnv(options = {}) {
   return out;
 }
 
-export function buildSeats(config, host, { transport = null, repoOnly = false, falsification = false, auditorModel = null, auditorEffort = null, env = {} } = {}) {
+export function buildSeats(config, host, { transport = null, repoOnly = false, falsification = false, auditorModel = null, auditorEffort = null, env = {}, exchange = null } = {}) {
   const nativeRuntime = NATIVE_RUNTIME_OF_HOST[host];
   if (!nativeRuntime) throw new Error('--host must be claude-code or codex');
   if (transport !== null && !['native', 'cli'].includes(transport)) throw new Error('--transport must be native or cli');
@@ -317,7 +317,7 @@ export function buildSeats(config, host, { transport = null, repoOnly = false, f
   const seats = {
     seatA: actor(A), seatB: actor(B),
     auditor: auditorModel === null ? actor(A) : { ...actor(A), model: auditorModel, effort: auditorEffort },
-    flags: { falsification, mode: config.mode, repoOnly: repoOnly === true },
+    flags: { falsification, mode: config.mode, repoOnly: repoOnly === true, ...(typeof exchange === 'boolean' ? { exchange } : {}) },
   };
   // The auditor runs on seat A's provider, so it takes seat A's setting unless it has its own.
   for (const [role, key] of [['A', 'seatA'], ['B', 'seatB'], ['auditor', 'auditor']]) {
@@ -351,7 +351,7 @@ export function parseOptions(argv) {
   const options = {};
   const allowed = ['a', 'b', 'a-effort', 'b-effort', 'a-provider', 'b-provider', 'a-runtime', 'b-runtime', 'mode', 'skill'];
   if (command === 'checklists') allowed.push('name');
-  if (command === 'seats') allowed.push('host', 'transport', 'out', 'auditor', 'auditor-effort', 'env', 'env-mode', 'use-api-key', 'preset');
+  if (command === 'seats') allowed.push('host', 'transport', 'out', 'auditor', 'auditor-effort', 'env', 'env-mode', 'use-api-key', 'preset', 'exchange');
   const repeatable = command === 'seats' ? ['env', 'env-mode', 'use-api-key'] : [];
   if (rest.includes('--help') || rest.includes('-h')) return { command: '--help', options: {} };
   for (let i = 0; i < rest.length; i += 2) {
@@ -374,6 +374,7 @@ export function parseOptions(argv) {
     options[key] = rest[i + 1];
   }
   if (options.preset !== undefined && !Object.hasOwn(PRESETS, options.preset)) throw new Error(`Unknown preset: ${options.preset}; use quick, standard or deep`);
+  if (options.exchange !== undefined && !['on', 'off'].includes(options.exchange)) throw new Error('--exchange takes on or off');
   if (!['setup', 'resolve', 'seats', 'checklists'].includes(command) && Object.keys(options).some((key) => key !== 'skill')) throw new Error(`${command} takes no options`);
   return { command, options };
 }
@@ -411,7 +412,7 @@ async function main() {
   if (command === '--help') {
     process.stdout.write('review-config.mjs show|catalog|setup|resolve|seats|checklists|reset\n' +
       'checklists [--name NAME]: lists your own bug checklists (<config dir>/checklists/NAME.md, one "- item" per line, never in the repository), or prints one so its items can go into the task packet as hypotheses.\n' +
-      'seats: --host claude-code|codex [--transport native|cli] [--repo-only] [--falsification] [--preset quick|standard|deep (this run only: effort low or high on seats left on default; deep also turns on deep verify)] [--auditor MODEL [--auditor-effort LEVEL]] [--env ROLE=NAME,NAME] [--env-mode ROLE=filtered|inherit] [--use-api-key ROLE] [--out FILE [--replace]] [--a MODEL --b MODEL --a-effort LEVEL --b-effort LEVEL --mode MODE, and the other resolve overrides, for this run only]: prints (or writes) the seats file ready.mjs --host reads, built from the saved choices.\n' +
+      'seats: --host claude-code|codex [--transport native|cli] [--repo-only] [--falsification] [--preset quick|standard|deep (this run only: effort low or high on seats left on default; deep also turns on deep verify)] [--auditor MODEL [--auditor-effort LEVEL]] [--env ROLE=NAME,NAME] [--env-mode ROLE=filtered|inherit] [--use-api-key ROLE] [--exchange on|off (this run only; the default is on for a review whose packet Profile includes Code, off otherwise; Preflight always runs it)] [--out FILE [--replace]] [--a MODEL --b MODEL --a-effort LEVEL --b-effort LEVEL --mode MODE, and the other resolve overrides, for this run only]: prints (or writes) the seats file ready.mjs --host reads, built from the saved choices.\n' +
       'setup/resolve: --a-provider PROVIDER --a-runtime RUNTIME --a MODEL [--a-effort LEVEL] (same for B) [--mode MODE]\n' +
       'setup saves; resolve overrides for one run without saving; reset removes only this skill config.\n');
     return;
@@ -441,6 +442,7 @@ async function main() {
   let config = resolveConfig(saved, skill, options);
   if (command === 'seats') {
     if (!options.host) throw new Error('seats needs --host claude-code or --host codex');
+    if (options.exchange === 'on' && config.mode === 'none') throw new Error('--exchange on conflicts with mode none (lite skips the exchange); drop one');
     let falsification = options.falsification === true;
     let auditorEffort = options['auditor-effort'] ?? null;
     if (options.preset !== undefined) {
@@ -449,7 +451,7 @@ async function main() {
       const kept = preset.kept.length ? `; kept as set: ${preset.kept.join(', ')}` : '';
       process.stderr.write(`review-config: note: preset ${options.preset}: ${preset.applied.join(', ') || 'nothing to change'}${kept}.\n`);
     }
-    const seats = buildSeats(config, options.host, { transport: options.transport ?? null, repoOnly: options['repo-only'] === true, falsification, auditorModel: options.auditor ?? null, auditorEffort, env: seatEnv(options) });
+    const seats = buildSeats(config, options.host, { transport: options.transport ?? null, repoOnly: options['repo-only'] === true, falsification, auditorModel: options.auditor ?? null, auditorEffort, env: seatEnv(options), exchange: options.exchange === undefined ? null : options.exchange === 'on' });
     // The manifest's selection_source: "saved" when the seat's model came from the saved choices, "explicit" when this run
     // chose another model, provider or runtime (an effort override alone keeps the saved model).
     for (const role of ['A', 'B']) {

@@ -201,6 +201,11 @@ changes and re-checks. Build the seats file with `review-config seats --mode non
 manifest and report state that no exchange ran. Use the full run (the default, adversarial exchange) for designs and
 high-risk changes. `lite` is not `--preset quick`, which only lowers effort.
 
+The Phase 2 exchange is on by default when the Profile includes Code and off for Architecture or Document alone (the seats
+go straight to the auditor). `review-config seats --exchange on|off` overrides it for one run; Preflight always keeps it.
+The manifest and report record the setting and what the exchange changed. A HIGH or CRITICAL claim needs a `Harm:` line
+and a real `Trigger:`, or the seat file is refused; the auditor may lower a severity with a reason, never raise it.
+
 A first word `code`, `architecture` or `document` sets the packet's Profile line (Code, Architecture, Document); join two
 with `+` (`architecture+code`). Without it, pick the profile from the target as before (review-profiles.md).
 

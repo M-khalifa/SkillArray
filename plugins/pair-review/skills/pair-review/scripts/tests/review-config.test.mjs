@@ -350,6 +350,16 @@ test('seats CLI: --host is required, an output file is never overwritten, and th
   assert.equal(effortOnly.seatB.selectionSource, 'saved');
 });
 
+test('seats: --exchange on|off sets flags.exchange, is absent by default, and a bad value is refused', () => {
+  const cross = resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-5.6-terra', 'b-provider': 'openai', 'b-runtime': 'codex', 'b-effort': 'high' });
+  assert.ok(!('exchange' in buildSeats(cross, 'claude-code').flags));
+  assert.equal(buildSeats(cross, 'claude-code', { exchange: true }).flags.exchange, true);
+  assert.equal(buildSeats(cross, 'claude-code', { exchange: false }).flags.exchange, false);
+  assert.deepEqual(parseOptions(['seats', '--host', 'codex', '--exchange', 'off']).options, { host: 'codex', exchange: 'off' });
+  assert.throws(() => parseOptions(['seats', '--host', 'codex', '--exchange', 'maybe']), /--exchange takes on or off/);
+  assert.throws(() => parseOptions(['resolve', '--exchange', 'on']), /Unknown option: --exchange/);
+});
+
 test('seats: --repo-only sets flags.repoOnly, and is false by default (field: the web choice must be readable from the file)', async () => {
   const cross = resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-5.6-terra', 'b-provider': 'openai', 'b-runtime': 'codex', 'b-effort': 'high' });
   assert.equal(buildSeats(cross, 'claude-code').flags.repoOnly, false);

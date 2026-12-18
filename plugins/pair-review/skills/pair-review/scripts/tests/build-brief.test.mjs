@@ -133,7 +133,7 @@ test('build auditor: a clean staged folder yields the scorecard instructions, th
   assert.doesNotMatch(text, /State this limitation explicitly/, 'orchestrator-only report text must not reach the auditor');
   assert.match(text, /### Audit: every claim\n\nCheck every finding yourself, including ones the peer conceded/, 'the one audit depth: every claim');
   assert.match(text, /4\. Leave nothing running when you reply: stop every background command you\s+started/, 'the auditor is told to stop what it started');
-  assert.match(text, /5\. When your own check CONFIRMS a claim but supports a different severity[\s\S]*?`auditor_check\.severity`/, 'the auditor is told where a corrected severity goes');
+  assert.match(text, /5\. When your own check CONFIRMS a claim but supports a LOWER severity[\s\S]*?`auditor_check\.severity`[\s\S]*?lower a severity, never raise it/, 'the auditor is told where a corrected severity goes, and that it only goes down');
   assert.match(text, /6\. Read efficiently: [\s\S]*?in one turn, not one per\s+turn/, 'the auditor batches independent reads like a seat');
   assert.match(text, /7\. You are the only auditor\. Do not start sub-agents/, 'the auditor starts no sub-agents');
   const vDir = await tmp(t);
@@ -266,7 +266,7 @@ test('build auditor: --source-dir repos are listed as read-only inputs, one insi
   const text = await build(args);
   assert.ok(text.includes(`- other reviewed repository: ${path.resolve(other)} (read-only, same rule)`));
   assert.match(text, /must carry auditor_check\.reason/);
-  assert.match(text, /auditor_check\.severity and must carry auditor_check\.severity_reason, one sentence a ticket writer can read on its own; the translate step refuses auditor_check\.severity without it\./);
+  assert.match(text, /auditor_check\.severity and must carry auditor_check\.severity_reason, one sentence a ticket writer can read on its own; the translate step refuses auditor_check\.severity without it, and refuses one higher than the claims' own: you may lower a severity, never raise it\./);
   assert.match(text, /auditor_check\.reason and auditor_check\.severity_reason never write a claim ID/);
   await assert.rejects(build({ ...args, sourceDirs: [path.join(run, 'phase1')] }), /--source-dir .* is inside --run-dir/);
   assert.throws(() => parseArgs(['--mode', 'delta', '--peer-view', 'p', '--out', 'o', '--source-dir', 'r']), /only accepted by --mode auditor/);

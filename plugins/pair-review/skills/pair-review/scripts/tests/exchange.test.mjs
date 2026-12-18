@@ -12,7 +12,7 @@ import { parseArgs, RelayError, runStep } from '../exchange.mjs';
 const TOKENS = 'model-alpha,model-beta';
 
 function claim(id, extra = '') {
-  return `## ${id} — claim ${id}\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n\`\`\`text\nran it${extra}\n\`\`\`\n\n`;
+  return `## ${id} — claim ${id}\nSeverity: HIGH\nHarm: a customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n\`\`\`text\nran it${extra}\n\`\`\`\n\n`;
 }
 
 const A_TEXT = `# Seat A findings\n\n${claim('A1')}${claim('A2')}`;

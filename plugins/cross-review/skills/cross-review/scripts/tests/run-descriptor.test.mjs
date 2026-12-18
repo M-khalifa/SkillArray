@@ -313,6 +313,8 @@ test('flags are validated: mode is an enum, the audit depth of an older run is l
     [{ falsification: 'false' }, /flags\.falsification must be the boolean/],
     [{ falsification: 0 }, /flags\.falsification must be the boolean/],
     [{ repoOnly: 'yes' }, /flags\.repoOnly must be a boolean/],
+    [{ exchange: 'on' }, /flags\.exchange must be a boolean/],
+    [{ exchangeSource: 'guess' }, /flags\.exchangeSource must be one of/],
     [{ timeoutS: -1 }, /flags\.timeoutS must be a whole number/],
     [{ timeoutS: '30' }, /flags\.timeoutS must be a whole number/],
     [{ checklists: 'TARGET' }, /flags\.checklists must be a list/],
@@ -322,8 +324,9 @@ test('flags are validated: mode is an enum, the audit depth of an older run is l
     const s = await setup(t, { flags: flags(patch) });
     await assert.rejects(readRunDescriptor(s.root), (e) => e instanceof RunDescriptorError && message.test(e.message), JSON.stringify(patch));
   }
-  const ok = await setup(t, { flags: flags({ falsification: true, repoOnly: true, timeoutS: 0, checklists: ['TARGET'] }) });
+  const ok = await setup(t, { flags: flags({ falsification: true, repoOnly: true, timeoutS: 0, checklists: ['TARGET'], exchange: false, exchangeSource: 'profile' }) });
   assert.equal((await readRunDescriptor(ok.root)).flags.falsification, true);
+  assert.deepEqual([(await readRunDescriptor(ok.root)).flags.exchange, (await readRunDescriptor(ok.root)).flags.exchangeSource], [false, 'profile']);
   // Every audit is full: a run.json without a depth reads as full, an older one keeps its own "light" or "full".
   const none = await setup(t, { flags: { falsification: false, mode: 'adversarial' } });
   assert.equal((await readRunDescriptor(none.root)).flags.auditDepth, 'full');

@@ -1209,7 +1209,7 @@ test('--init writes the minimal body from run.json and refuses to overwrite it',
   assert.equal(body.mode, 'adversarial');
   assert.equal(body.status, 'incomplete', 'no findings.json yet');
   // Restructure round 2 F7: nothing was exchanged or audited yet, so the body says so (the report reads these fields).
-  assert.deepEqual(body.exchange, { blinded: false, seat_to_audit_label: { A: 'Y', B: 'X' }, auditor_model_family: 'same-as-reviewer-A', auditor: 'none', audit_depth: 'full' });
+  assert.deepEqual(body.exchange, { enabled: true, ran: false, blinded: false, seat_to_audit_label: { A: 'Y', B: 'X' }, auditor_model_family: 'same-as-reviewer-A', auditor: 'none', audit_depth: 'full' });
   // Restructure round 3 F7: peer views alone (a run stopped mid-exchange) are no exchange; a rebuttal section in an
   // older run's Phase 1 file is, and so is an exchange result that appended a seat.
   await fs.mkdir(path.join(runDir, 'phase2'), { recursive: true });
@@ -1732,6 +1732,27 @@ test('initBody: each reviewer records the model run.json requested, so a native 
   const marked = await initBody(descriptor, dir);
   assert.deepEqual(marked.seat_blind_lines, { B: ['Blocked: rg missing'] });
   assert.deepEqual(marked.stop_incomplete, ['seat B (phase1)', 'auditor (audit)']);
+});
+
+test('initBody: the exchange record says whether it was on, why, whether it ran and what it changed', async (t) => {
+  const base = { skill: 'cross-review', seatA: { provider: 'anthropic', model: 'opus', transport: 'native' }, seatB: { provider: 'openai', model: 'gpt-6.1-sol' }, auditor: { provider: 'anthropic' } };
+  const off = await initBody({ ...base, flags: { falsification: false, mode: 'none', exchange: false, exchangeSource: 'profile' } }, await tmpDir(t));
+  assert.deepEqual([off.exchange.enabled, off.exchange.setting_source, off.exchange.ran], [false, 'profile', false]);
+  assert.equal(off.exchange.effect, undefined);
+  const dir = await tmpDir(t);
+  await fs.mkdir(path.join(dir, 'phase2'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'phase2', 'exchange-result.json'), JSON.stringify({ concede: 2, dispute: 1, incomplete: [] }));
+  await fs.mkdir(path.join(dir, 'phase3'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'phase3', 'findings.json'), JSON.stringify({ findings: [
+    { id: 'F1', severity: 'HIGH', severity_audited: 'MEDIUM', final_state: 'settled-agree' },
+    { id: 'F2', severity: 'LOW', final_state: 'settled-refuted', peer_responses: [{ response: 'conceded' }] },
+  ] }));
+  const on = await initBody({ ...base, flags: { falsification: false, mode: 'adversarial', exchange: true, exchangeSource: 'flag' } }, dir);
+  assert.deepEqual([on.exchange.enabled, on.exchange.setting_source, on.exchange.ran], [true, 'flag', true]);
+  assert.deepEqual(on.exchange.effect, { conceded: 2, disputed: 1, withdrawn: 1, severity_lowered: 1 });
+  const older = await initBody({ ...base, flags: { falsification: false, mode: 'adversarial' } }, await tmpDir(t));
+  assert.equal(older.exchange.enabled, true, 'a run.json from before the setting reads as on unless mode none');
+  assert.equal(older.exchange.setting_source, undefined);
 });
 
 test('initBody: a replaced seat\'s stop-incomplete record under replaced/ stays in stop_incomplete, prefixed', async (t) => {

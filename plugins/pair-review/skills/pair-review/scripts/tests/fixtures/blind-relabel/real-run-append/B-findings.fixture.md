@@ -2,6 +2,8 @@
 
 ## B1 — [BUG] Phase 2 claim labels can leak into the auditor’s findings
 Severity: HIGH  
+Harm: the auditor sees a peer-view label and can tell which seat wrote a claim
+Trigger: any rebuttal that quotes a peer-view label such as P12
 Basis: EXECUTED  
 Evidence strength: REPRODUCED  
 Same shape elsewhere: none found (fixture; nothing else was searched)
