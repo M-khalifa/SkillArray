@@ -17,10 +17,10 @@ async function cli(...argv) {
 const usage = (output, calls = 1) => ({ source: 'summed-per-call', input_tokens: 100, cached_input_tokens: 5000, cache_write_input_tokens: 400, output_tokens: output, calls });
 
 // One synthetic run folder: findings by seat, author outcomes in report-notes.md, a manifest with seat usage and an exchange record.
-async function makeRun(root, rel, { skill = 'cross-review', target, findings, notes, exchange, models = ['claude-a', 'gpt-b'], outputs = [1000, 2000], manifest = true }) {
+async function makeRun(root, rel, { skill = 'cross-review', target, findings, notes, exchange, models = ['claude-a', 'gpt-b'], outputs = [1000, 2000], manifest = true, auditor }) {
   const dir = path.join(root, rel);
   await fs.mkdir(path.join(dir, 'phase3'), { recursive: true });
-  await fs.writeFile(path.join(dir, 'run.json'), JSON.stringify({ skill, targetDir: target, seatA: { provider: 'anthropic', model: models[0] }, seatB: { provider: 'openai', model: models[1] } }));
+  await fs.writeFile(path.join(dir, 'run.json'), JSON.stringify({ skill, targetDir: target, seatA: { provider: 'anthropic', model: models[0] }, seatB: { provider: 'openai', model: models[1] }, ...(auditor ? { auditor: { provider: auditor.provider ?? 'anthropic', model: auditor.model } } : {}) }));
   await fs.writeFile(path.join(dir, 'phase3', 'findings.json'), JSON.stringify({ findings }));
   if (notes !== undefined) await fs.writeFile(path.join(dir, 'phase3', 'report-notes.md'), notes);
   if (manifest) {
@@ -143,4 +143,38 @@ test('stats takes --runs-root and refuses anything else', async () => {
   assert.equal(r.code, 0);
   assert.match(r.out, /0 finished run\(s\)/);
   assert.match(r.out, /SAMPLE TOO SMALL/);
+});
+
+test('stats classifies the auditor model against the seats and splits confirm rates by single-seat findings', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rstats-aud-'));
+  const repo = path.join(root, 'repo');
+  const fs3 = [finding('F1', ['A1'], 'CONFIRMED'), finding('F2', ['A2'], 'REFUTED'), finding('F3', ['B1'], 'CONFIRMED'), finding('F4', ['A3', 'B2'], 'CONFIRMED')];
+  await makeRun(root, 'same-a', { target: repo, findings: fs3, auditor: { model: 'claude-a' } });
+  await makeRun(root, 'same-b', { target: repo, findings: [finding('F1', ['B1'], 'CONFIRMED')], auditor: { provider: 'openai', model: 'gpt-b' } });
+  await makeRun(root, 'other', { target: repo, findings: [finding('F1', ['A1'], 'CONFIRMED')], auditor: { model: 'claude-z' } });
+  await makeRun(root, 'missing', { target: repo, findings: [finding('F1', ['B1'], 'REFUTED')] });
+  const j = JSON.parse((await cli('stats', '--runs-root', root, '--json')).out);
+  const c = j.auditorSameAs;
+  assert.deepEqual(['A', 'B', 'none', 'unknown'].map((k) => c[k].runs), [1, 1, 1, 1]);
+  assert.deepEqual(c.A.onlyA, { findings: 2, confirmed: 1, confirmRate: 0.5 });
+  assert.deepEqual(c.A.onlyB, { findings: 1, confirmed: 1, confirmRate: 1 });
+  assert.deepEqual(c.B.onlyB, { findings: 1, confirmed: 1, confirmRate: 1 });
+  assert.equal(c.B.onlyA.confirmRate, null);
+  assert.deepEqual(c.none.onlyA, { findings: 1, confirmed: 1, confirmRate: 1 });
+  assert.deepEqual(c.unknown.onlyB, { findings: 1, confirmed: 0, confirmRate: 0 });
+  const text = (await cli('stats', '--runs-root', root)).out;
+  assert.match(text, /auditor same as seat A: 1 run\(s\); only seat A 1 of 2 \(50%\), only seat B 1 of 1 \(100%\)/);
+  assert.match(text, /auditor same as unknown: 1 run\(s\)/);
+});
+
+test('stats reports unknown, not a crash, when the auditor or a seat model is missing', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rstats-aud2-'));
+  const dir = await makeRun(root, 'nomodel', { target: path.join(root, 'repo'), findings: [finding('F1', ['A1'], 'CONFIRMED')], auditor: { model: 'claude-a' }, manifest: false });
+  const desc = JSON.parse(await fs.readFile(path.join(dir, 'run.json'), 'utf8'));
+  desc.seatB = { provider: 'openai' };
+  desc.auditor = { provider: 'openai', model: 'gpt-q' };
+  await fs.writeFile(path.join(dir, 'run.json'), JSON.stringify(desc));
+  const j = JSON.parse((await cli('stats', '--runs-root', root, '--json')).out);
+  assert.equal(j.auditorSameAs.unknown.runs, 1);
+  assert.equal(j.runs, 1);
 });
