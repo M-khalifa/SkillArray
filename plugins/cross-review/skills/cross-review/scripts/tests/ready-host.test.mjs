@@ -8,6 +8,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { runFolderInRepo, resolveHost,missingDispatchers, leanFlagGaps, codexSandboxFailure, codexSandboxProbe, pluginCopyDrift, packetReach, packetPorts, readReviewRules, reviewRulesEarlyWarnings, peerLabelLines, packetProfile, isCodeProfile, targetVendorWarning } from '../ready.mjs';
+import { computeSnapshotHash } from '../ready.mjs';
+import { changedFilesOf } from '../coverage-ledger.mjs';
 import { readRunDescriptor } from '../run-descriptor.mjs';
 import { approvedRulesFile } from '../review-config.mjs';
 import { createHash } from 'node:crypto';
@@ -1783,4 +1785,79 @@ test('readReviewRules: a --cd deep in a repository also reads the REVIEW.md of e
   assert.match(rules.text, /c rules\n[\s\S]*a rules\n[\s\S]*root rules\n$/);
   const both = await readReviewRules([deep, path.join(dir, 'a')]);
   assert.deepEqual(both.record.files.map((f) => f.path), ['a/b/c/REVIEW.md', 'a/REVIEW.md', 'REVIEW.md'], 'a shared parent is read once');
+});
+
+async function gitTarget(h) {
+  const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: h.target, encoding: 'utf8' });
+  git('init', '-q', '-b', 'main');
+  await fs.writeFile(path.join(h.target, 'gone.txt'), 'x\n');
+  await fs.writeFile(path.join(h.target, 'old.txt'), 'rename me with enough content to be a rename\n');
+  git('add', '.');
+  git('commit', '-q', '-m', 'one');
+  return { git, base: git('rev-parse', 'HEAD').stdout.trim() };
+}
+
+test('--host --base writes changed-files.json with the committed, edited, untracked, renamed and deleted paths, and coverage reads it [slow]', async (t) => {
+  const h = await harness(t);
+  const { git, base } = await gitTarget(h);
+  await fs.writeFile(path.join(h.target, 'committed.txt'), 'c\n');
+  git('add', '.');
+  git('commit', '-q', '-m', 'two');
+  git('mv', 'old.txt', 'renamed.txt');
+  await fs.rm(path.join(h.target, 'gone.txt'));
+  await fs.writeFile(path.join(h.target, 'file.txt'), 'edited\n');
+  await fs.writeFile(path.join(h.target, 'new.txt'), 'untracked\n');
+  const r = h.launch(['--base', base.slice(0, 8)]);
+  assert.equal(r.status, 0, r.stderr);
+  const listed = JSON.parse(await fs.readFile(path.join(h.run, 'changed-files.json'), 'utf8'));
+  assert.deepEqual([...listed].sort(), ['committed.txt', 'file.txt', 'gone.txt', 'new.txt', 'old.txt', 'renamed.txt']);
+  assert.deepEqual([...await changedFilesOf(await readRunDescriptor(h.run))].sort(), [...listed].sort());
+});
+
+test('--host --base: the file does not change the snapshot hash, and a run without --base writes none and keeps the whole-target scope [slow]', async (t) => {
+  const h = await harness(t);
+  const { base } = await gitTarget(h);
+  await fs.writeFile(path.join(h.target, 'file.txt'), 'edited\n');
+  const before = await computeSnapshotHash(h.target);
+  const r = h.launch(['--base', base]);
+  assert.equal(r.status, 0, r.stderr);
+  await fs.access(path.join(h.run, 'changed-files.json'));
+  assert.equal(await computeSnapshotHash(h.target), before, 'the target hash ignores the run folder');
+  assert.equal((await readRunDescriptor(h.run)).fingerprint.snapshotHash, before);
+  const plain = await harness(t);
+  await gitTarget(plain);
+  assert.equal(plain.launch().status, 0);
+  await assert.rejects(fs.access(path.join(plain.run, 'changed-files.json')));
+  assert.equal(await changedFilesOf(await readRunDescriptor(plain.run)), null);
+});
+
+test('--host --base: a base with nothing changed writes no list; a non-commit, a non-ancestor and a non-git target are refused before run.json [slow]', async (t) => {
+  const h = await harness(t);
+  const { git } = await gitTarget(h);
+  const head = git('rev-parse', 'HEAD').stdout.trim();
+  const quiet = h.launch(['--base', head]);
+  assert.equal(quiet.status, 0, quiet.stderr);
+  assert.match(quiet.stderr, /nothing changed since --base/);
+  await assert.rejects(fs.access(path.join(h.run, 'changed-files.json')));
+  const bad = await harness(t);
+  const { git: git2, base } = await gitTarget(bad);
+  const notCommit = bad.launch(['--base', 'no-such-ref']);
+  assert.equal(notCommit.status, 1);
+  assert.match(notCommit.stderr, /--base no-such-ref is not a commit/);
+  git2('checkout', '-q', '-b', 'other');
+  await fs.writeFile(path.join(bad.target, 'o.txt'), 'o\n');
+  git2('add', '.');
+  git2('commit', '-q', '-m', 'other');
+  const otherTip = git2('rev-parse', 'HEAD').stdout.trim();
+  git2('checkout', '-q', base);
+  git2('checkout', '-q', '-B', 'main');
+  const notAncestor = bad.launch(['--base', otherTip]);
+  assert.equal(notAncestor.status, 1);
+  assert.match(notAncestor.stderr, /is not an ancestor of HEAD/);
+  await assert.rejects(fs.access(path.join(bad.run, 'run.json')));
+  const plain = await harness(t);
+  const noGit = plain.launch(['--base', 'HEAD']);
+  assert.equal(noGit.status, 1);
+  assert.match(noGit.stderr, /needs a git repository/);
+  await assert.rejects(fs.access(path.join(plain.run, 'run.json')));
 });
