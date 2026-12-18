@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "digest": "29eb4e61a476b1264a4725349d5f3a250bee20843f0becc113a9eeb0ab6daccf",
+  "digest": "cccc56984a2bd31ecb972367b7e7d4411abf1dc99bc46a0cb348243d148ac5e7",
   "files": {
-    "references/blueprint.md": "7c888b34c99205badb2e6948bb02fdd6f3d26e3190943c5beecbb0a35a202625",
+    "references/blueprint.md": "2218bb34d318f2116d12ff6640c43de6b1dbd2ff62fc33111bd037732490f214",
     "references/change-plan-template.md": "9779288109534c3ba98459495ce5ed7da2ec31efc67f836fb6861d158ce6019e",
     "references/configuration.md": "2fabc02b3d586a3f729d274a13e7999805590ea259f96645084f418478331001",
     "references/model-capabilities.md": "bb241ecb6455aad957cf64aa9e749e39bd3024d847a14e8ae656f839de122f37",
@@ -20,8 +20,8 @@
     "scripts/blind-audit.mjs": "346e7e11ba783bf40a78b162d8f89ce973016cedcd66693f354e8b6bac6674da",
     "scripts/blind-relabel.mjs": "ddbc1d5212d796934aa5a947eb93810c2f8ce8fd5b270c52a73ce0e339fc12ee",
     "scripts/blueprint-later.mjs": "bf571bf2b3acd40661aec3f47a85d03191773ff1f1bc324d3ef9ab54cb8f9222",
-    "scripts/blueprint-trace.mjs": "9086669fab25d4de1cc445bc6af287324a3bd776d1d8bd28b7bbdae24f229e68",
-    "scripts/blueprint.mjs": "a723ccfc215c23cf04fe519a497423d55cb25636a15071c23b68ce0047a24808",
+    "scripts/blueprint-trace.mjs": "c045b1266d97218568fb6626de44730be5ae35387ff588418cb7bd45709f0621",
+    "scripts/blueprint.mjs": "6a9621644e03052c3f9e902cccd1f41be3ff407d52e65069cb292637badc921d",
     "scripts/build-brief.mjs": "13c47cd4c529b9d1b3ead323501eb854f8e5232a0d7a0a0e122489b2d96eb065",
     "scripts/build-manifest.mjs": "28cb418490ab7d0d0f312b712efea25208d9dc9ec361a6dedde57b77e860a82a",
     "scripts/build-recheck-packet.mjs": "fafbbb4abafd6813f543aa1d86b7e309fbac93fe0308113cf57fafe2cc9ea486",

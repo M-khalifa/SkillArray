@@ -12,7 +12,7 @@
 | `scripts/blueprint.mjs check-dispositions --file <f> --plan <plan.md> [--from-run <run>]` | Checks the list against the earlier run's findings (none missing, none invented): fixed, disputed or needs-owner, each with a reason; "fixed" names a real step | none |
 | `scripts/plan-check.mjs`, `references/plan-templates/` | Unchanged apart from the `Serves` column and the Requirements table in the templates | none |
 
-All exit 0 clean, 1 with errors, 2 on usage errors. The trace proves structure only: it cannot see a requirement the list left out.
+All exit 0 clean, 1 with errors, 2 on usage errors. The trace proves structure only. With `--design` it also checks that each numbered item under the design's "Proposed change" heading is cited by a requirement whose span holds only that item, or that names it (`obligations 2, 3`); a broad span alone covers nothing. A design with no such list gets a note: completeness was not checked. It never checks that a requirement keeps the item's meaning.
 
 ## Plan format
 
@@ -23,7 +23,7 @@ All exit 0 clean, 1 with errors, 2 on usage errors. The trace proves structure o
 
 ## Run folder (`blueprint-run/`, outside the inputs folder)
 
-`requirements.json`, `coverage-claim.md`, `trace.json`, `plan-check.json`, `plan-check.txt`, `handoff.txt`, and the model's own `questions.md` (open items as `- [ ]`; reasons for a removed or changed requirement as `R3: <reason>`). `handoff` refuses an output folder inside the inputs folder, and one that is, or sits inside, a folder holding a Preflight run (`task-packet.md`, `run.json` or `preflight/`). Staging also refuses the claim files and any file carrying the `blueprint-coverage-claim` marker. Staging copies only `plan/ basis/ ticket/ requirements/ evidence/`, so a coverage claim kept outside never reaches a seat or the auditor.
+`requirements.json`, `coverage-claim.md`, `trace.json`, `plan-check.json`, `plan-check.txt`, `handoff.txt`, and the model's own `questions.md` (open items as `- [ ]`, items the plan cannot start without as `- [ ] BLOCKING: ...`; reasons for a removed or changed requirement as `R3: <reason>`). `handoff` first renames an earlier `handoff.txt` to `handoff.previous.txt`, so a failed run never leaves a command that looks current. An open BLOCKING item, or a `questions.md` that exists but cannot be read, stops it with no handoff and no command (exit 1 and 2). It never checks that the design was approved. `handoff` refuses an output folder inside the inputs folder, and one that is, or sits inside, a folder holding a Preflight run (`task-packet.md`, `run.json` or `preflight/`). Staging also refuses the claim files and any file carrying the `blueprint-coverage-claim` marker. Staging copies only `plan/ basis/ ticket/ requirements/ evidence/`, so a coverage claim kept outside never reaches a seat or the auditor.
 
 ## Writer record
 

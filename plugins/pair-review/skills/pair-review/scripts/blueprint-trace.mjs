@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Blueprint requirement-to-step trace (no model). Checks structure only: every requirement has a step, every step serves a requirement.
-// It cannot see a requirement the list left out; that is the reviewers' job.
+// With a design it also checks each numbered "Proposed change" item is cited; whether a requirement keeps its meaning is the reviewers' job.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { readLines, readTables, readSections } from './plan-check.mjs';
@@ -26,6 +26,51 @@ const baseName = (p) => String(p).split(/[\\/]/).pop();
 // Source spans look like "file.md:12" or "file.md:12-14".
 const SPAN_RE = /:(\d+)(?:\s*-\s*(\d+))?\s*$/;
 
+// The numbered list under the design's "Proposed change" heading (null when there is none): one obligation per item.
+export function designObligations(designText) {
+  const lines = String(designText).replace(/^\uFEFF/, '').split(/\r?\n/);
+  const start = lines.findIndex((l) => /^#{1,6}\s+proposed changes?\s*$/i.test(l.trim()));
+  if (start < 0) return null;
+  const level = /^#+/.exec(lines[start].trim())[0].length;
+  const out = [];
+  let fence = false;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^\s*(```|~~~)/.test(lines[i])) { fence = !fence; continue; }
+    if (fence) continue;
+    const head = /^(#{1,6})\s/.exec(lines[i]);
+    if (head && head[1].length <= level) break;
+    const m = /^(\d+)\.\s+\S/.exec(lines[i]);
+    if (m) out.push({ n: Number(m[1]), line: i + 1, requirements: [] });
+  }
+  return out.length > 0 ? out : null;
+}
+
+// "obligations 1, 2 and 3" in a requirement's text names the obligations one broad source span may cover.
+const namedObligations = (text) => [...String(text).matchAll(/\bobligations?\s+(\d+(?:\s*(?:,|&|\band\b)\s*\d+)*)/gi)].flatMap((m) => m[1].match(/\d+/g).map(Number));
+
+// Every numbered design obligation needs a requirement citing it alone, or naming it; a broad span alone covers nothing.
+function traceObligations(result, designText, problems) {
+  const obligations = designObligations(designText);
+  result.obligations = obligations;
+  if (obligations === null) {
+    note(problems, 'design-obligations-unchecked', 'the design has no numbered list under a "Proposed change" heading: requirement completeness was not checked');
+    return;
+  }
+  for (const q of result.requirements) {
+    const m = SPAN_RE.exec(q.source);
+    if (!m) continue;
+    const inside = obligations.filter((o) => o.line >= Number(m[1]) && o.line <= Number(m[2] ?? m[1]));
+    if (inside.length === 1) { inside[0].requirements.push(q.id); continue; }
+    if (inside.length === 0) continue;
+    const named = new Set(namedObligations(q.text));
+    if (inside.every((o) => named.has(o.n))) for (const o of inside) o.requirements.push(q.id);
+    else err(problems, 'req-span-several-obligations', `requirement ${q.id}: source "${q.source}" spans obligations ${inside.map((o) => o.n).join(', ')}; cite one obligation, or name each one it covers in the requirement ("obligations ${inside.map((o) => o.n).join(', ')}")`, { requirement: q.id, line: q.line });
+  }
+  for (const o of obligations) {
+    if (o.requirements.length === 0) err(problems, 'design-obligation-uncovered', `design obligation ${o.n} (design line ${o.line}) is cited by no requirement`, { obligation: o.n, line: o.line });
+  }
+}
+
 export function traceBlueprint(text, opts = {}) {
   const problems = [];
   const lines = readLines(text);
@@ -34,7 +79,7 @@ export function traceBlueprint(text, opts = {}) {
   const design = typeof opts.designText === 'string'
     ? { file: opts.designFile ?? null, sha256: sha(opts.designText), lines: opts.designText.replace(/\r?\n$/, '').split(/\r?\n/).length }
     : null;
-  const result = { tool: 'blueprint-trace', version: TRACE_VERSION, file: opts.file ?? null, planDigest: sha(String(text)), structureOnly: true, design, requirements: [], steps: [], problems, ok: false };
+  const result = { tool: 'blueprint-trace', version: TRACE_VERSION, file: opts.file ?? null, planDigest: sha(String(text)), structureOnly: true, design, obligations: null, requirements: [], steps: [], problems, ok: false };
 
   const req = sectionTable(sections, tables, 'requirements');
   if (!req.sec) err(problems, 'requirements-section-missing', 'the plan has no "Requirements" section');
@@ -101,6 +146,7 @@ export function traceBlueprint(text, opts = {}) {
     q.steps = result.steps.filter((s) => s.serves.includes(q.id)).map((s) => s.id);
     if (stepsTable && q.steps.length === 0) err(problems, 'req-uncovered', `requirement ${q.id} has no step`, { requirement: q.id, line: q.line });
   }
+  if (design) traceObligations(result, opts.designText, problems);
   result.ok = !problems.some((p) => p.severity === 'error');
   return result;
 }
@@ -126,7 +172,7 @@ export function compareToPrevious(before, after, reasonsText = '') {
 export function formatText(r) {
   const errors = r.problems.filter((p) => p.severity === 'error');
   const out = [`blueprint-trace: ${r.file ?? '(stdin)'} requirements=${r.requirements.length} steps=${r.steps.length} errors=${errors.length}`];
-  out.push('blueprint-trace checks structure only; it cannot see a requirement the list left out, and it gives no headline.');
+  out.push('blueprint-trace checks structure only; it cannot see a requirement the design does not number, never checks that a requirement keeps its meaning, and it gives no headline.');
   if (r.design) out.push(`design: ${r.design.file ?? '(text)'} sha256 ${r.design.sha256} (${r.design.lines} lines)`);
   for (const p of r.problems) out.push(`${p.severity.toUpperCase()} [${p.code}]${p.line ? ` line ${p.line}` : ''}: ${p.message}`);
   for (const q of r.requirements) out.push(`  ${q.id} -> ${q.steps.length ? q.steps.join(', ') : '(no step)'}`);

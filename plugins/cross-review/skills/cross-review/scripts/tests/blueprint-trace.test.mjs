@@ -230,3 +230,40 @@ test('an empty Requirements table is an error', () => {
   assert.equal(r.ok, false);
   assert.equal(errs(r, 'requirements-empty').length, 1);
 });
+
+// A design whose "Proposed change" lists numbered obligations: line 4 is obligation 1, line 5 is 2, line 6 is 3.
+const OBLIGATIONS = ['# Design', '', '## Proposed change', '1. Correct the vendor wording.', '2. Keep the unknown-outcome warning.', '3. Keep the rollback.', '', '## Risks', 'none'].join(nl);
+const traceWith = (reqs, designText = OBLIGATIONS) => traceBlueprint(plan({ reqs, steps: reqs.map((_, i) => stepRow(String(i + 1), `R${i + 1}`)) }), { designText, designFile: 'design.md' });
+
+test('obligations: each numbered obligation with its own requirement passes', () => {
+  const r = traceWith([reqRow('R1', 'fix wording', 'design.md:4'), reqRow('R2', 'keep warning', 'design.md:5'), reqRow('R3', 'keep rollback', 'design.md:6')]);
+  assert.deepEqual(errs(r), []);
+  assert.deepEqual(r.obligations.map((o) => [o.n, o.requirements]), [[1, ['R1']], [2, ['R2']], [3, ['R3']]]);
+});
+
+test('obligations: a numbered obligation no requirement cites is an error', () => {
+  const r = traceWith([reqRow('R1', 'fix wording', 'design.md:4'), reqRow('R2', 'keep warning', 'design.md:5')]);
+  assert.deepEqual(errs(r, 'design-obligation-uncovered').map((p) => p.obligation), [3]);
+  assert.equal(r.ok, false);
+});
+
+test('obligations: one broad span over several obligations does not cover them', () => {
+  const r = traceWith([reqRow('R1', 'fix wording', 'design.md:4-6')]);
+  assert.equal(errs(r, 'req-span-several-obligations').length, 1);
+  assert.deepEqual(errs(r, 'design-obligation-uncovered').map((p) => p.obligation), [1, 2, 3]);
+});
+
+test('obligations: one requirement may cover several when it names each one', () => {
+  const r = traceWith([reqRow('R1', 'fix wording, keep warning and rollback (obligations 1, 2, 3)', 'design.md:4-6')]);
+  assert.deepEqual(errs(r), []);
+  const partial = traceWith([reqRow('R1', 'fix wording (obligations 1, 2)', 'design.md:4-6')]);
+  assert.equal(errs(partial, 'req-span-several-obligations').length, 1);
+});
+
+test('obligations: a design with no numbered Proposed change list is not checked, and says so', () => {
+  const r = traceWith([reqRow('R1', 'fix wording', 'design.md:2')], ['# Design', 'line 2', 'line 3'].join(nl));
+  assert.deepEqual(errs(r), []);
+  assert.equal(r.problems.filter((p) => p.code === 'design-obligations-unchecked').length, 1);
+  assert.equal(r.obligations, null);
+  assert.match(formatText(r), /completeness .*not checked/i);
+});

@@ -453,3 +453,46 @@ test('usage: unknown subcommand and missing options exit 2', async () => {
   assert.equal((await call(['handoff'])).code, 2);
   assert.equal((await call([])).code, 2);
 });
+
+const writeQuestions = async (w, text) => { await fs.mkdir(w.out, { recursive: true }); await fs.writeFile(path.join(w.out, 'questions.md'), text); };
+
+test('handoff: an open BLOCKING question withholds the command and writes no handoff.txt', async (t) => {
+  const w = await world(t);
+  await writeQuestions(w, '- [ ] BLOCKING: who owns step 2?\n- [ ] nice to have: rename step 1?\n');
+  const r = await call(handoffArgs(w));
+  assert.equal(r.code, 1, r.err + r.out);
+  assert.match(r.err + r.out, /BLOCKING/);
+  assert.doesNotMatch(r.err + r.out, /preflight\.mjs prepare/);
+  assert.equal(await exists(path.join(w.out, 'handoff.txt')), false);
+  assert.equal(await exists(path.join(w.out, 'trace.json')), true);
+});
+
+test('handoff: a resolved BLOCKING question and an open ordinary question still hand off', async (t) => {
+  const w = await world(t);
+  await writeQuestions(w, '- [x] BLOCKING: who owns step 2? Team A.\n- [ ] nice to have: rename step 1?\n');
+  const r = await call(handoffArgs(w));
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.match(await fs.readFile(path.join(w.out, 'handoff.txt'), 'utf8'), /preflight\.mjs prepare implementation/);
+  assert.match(r.out, /1 open question/);
+});
+
+test('handoff: a questions.md that exists but cannot be read stops the handoff', async (t) => {
+  const w = await world(t);
+  await fs.mkdir(path.join(w.out, 'questions.md'), { recursive: true });
+  const r = await call(handoffArgs(w));
+  assert.notEqual(r.code, 0);
+  assert.match(r.err + r.out, /questions\.md/);
+  assert.doesNotMatch(r.err + r.out, /preflight\.mjs prepare/);
+  assert.equal(await exists(path.join(w.out, 'handoff.txt')), false);
+});
+
+test('handoff: a later failed run never leaves the earlier handoff looking current', async (t) => {
+  const w = await world(t);
+  assert.equal((await call(handoffArgs(w))).code, 0);
+  const earlier = await fs.readFile(path.join(w.out, 'handoff.txt'), 'utf8');
+  await fs.rm(w.design);
+  const r = await call(handoffArgs(w));
+  assert.notEqual(r.code, 0);
+  assert.equal(await exists(path.join(w.out, 'handoff.txt')), false);
+  assert.equal(await fs.readFile(path.join(w.out, 'handoff.previous.txt'), 'utf8'), earlier);
+});

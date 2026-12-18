@@ -72,6 +72,26 @@ async function runFolderAbove(dir) {
   }
 }
 
+// An open "- [ ] BLOCKING: ..." line in questions.md: no handoff until the owner answers it and it is ticked.
+const BLOCKING_RE = /^\s*[-*]\s*\[ \]\s*(?:\*\*)?blocking\b/i;
+
+// Runs first, before anything can fail: an earlier handoff is kept as handoff.previous.txt and never looks current.
+async function retireHandoff(outDir) {
+  const current = path.join(outDir, 'handoff.txt');
+  if (await fs.stat(current).then((s) => s.isFile(), () => false)) await fs.rename(current, path.join(outDir, 'handoff.previous.txt'));
+  await fs.rm(path.join(outDir, 'coverage-claim.md'), { force: true });
+}
+
+// questions.md may be absent (no questions); one that exists but cannot be read stops the handoff.
+async function readQuestions(file) {
+  try {
+    return await fs.readFile(file, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return '';
+    throw new UsageError(`${file} exists but cannot be read (${e.code ?? e.message}): fix it and run handoff again. No handoff was written`);
+  }
+}
+
 // The writer of the earlier plan, read from its plan record through the earlier run's packet.
 async function earlierWriter(runDir, env) {
   const packet = await fs.readFile(path.join(runDir, 'task-packet.md'), 'utf8').catch(() => null);
@@ -139,6 +159,7 @@ async function handoff(args, io) {
   }
   const holder = await runFolderAbove(outDir);
   if (holder !== null) throw new UsageError(`--out ${outDir} is, or is inside, the run folder ${holder} (it holds a task-packet.md, run.json or preflight/ folder): a run folder is never written to. Name a separate folder`);
+  await retireHandoff(outDir);
   if (recheckFrom !== undefined) {
     // A revision carries the earlier writer forward: Preflight replaces the record when writer flags are given.
     const earlier = await earlierWriter(path.resolve(recheckFrom), env);
@@ -154,8 +175,7 @@ async function handoff(args, io) {
   if (repo !== undefined && !(await fs.stat(repo).then((s) => s.isDirectory(), () => false))) throw new UsageError(`--repo ${repo} is not a folder`);
 
   await fs.mkdir(outDir, { recursive: true });
-  for (const stale of ['handoff.txt', 'coverage-claim.md']) await fs.rm(path.join(outDir, stale), { force: true });
-  const questionsText = await fs.readFile(path.join(outDir, 'questions.md'), 'utf8').catch(() => '');
+  const questionsText = await readQuestions(path.join(outDir, 'questions.md'));
 
   const trace = traceBlueprint(text, { file: planFile, designText, designFile });
   if (previous !== undefined) {
@@ -175,6 +195,12 @@ async function handoff(args, io) {
     io.stdout.write(formatTrace(trace));
     io.stdout.write(formatPlanCheck(planCheck));
     io.stderr.write(`blueprint: ${trace.problems.filter((p) => p.severity === 'error').length} trace error(s) and ${planErrors.length} plan-check error(s): fix the plan and run handoff again. No handoff was written; the checks are in ${outDir}\n`);
+    return 1;
+  }
+  const blocking = questionsText.split(/\r?\n/).filter((l) => BLOCKING_RE.test(l)).map((l) => l.trim());
+  if (blocking.length > 0) {
+    io.stdout.write(formatTrace(trace));
+    io.stderr.write(`blueprint: questions.md has ${blocking.length} open BLOCKING question(s); get the owner's answer, record it and tick the item ([x]), then run handoff again. No handoff was written and no command is given; the checks are in ${outDir}\n${blocking.map((l) => `  ${l}\n`).join('')}`);
     return 1;
   }
   await fs.writeFile(path.join(outDir, 'coverage-claim.md'), coverageClaim(trace), 'utf8');
