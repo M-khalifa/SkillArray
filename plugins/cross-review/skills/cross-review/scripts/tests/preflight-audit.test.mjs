@@ -220,7 +220,7 @@ test('#14 a seat that proposes no obligation state is INCOMPLETE at phase 1; pla
   assert.deepEqual((await steps.json('preflight/reconciliation-A.json')).gaps.map((g) => [g.item, g.kind]), [['S2', 'plan step not reconciled']]);
 });
 
-const withClaim = () => passOne('A').replace('## No findings\n\nBlocked: none\n', '## A1 — rollback missing\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nthe plan has no rollback step\n```\n\n## Checks performed\nBlocked: none\n');
+const withClaim = () => passOne('A').replace('## No findings\n\nBlocked: none\n', '## A1 — rollback missing\nSeverity: HIGH\nHarm: a failed change cannot be undone\nTrigger: any step that fails half way\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nthe plan has no rollback step\n```\n\n## Checks performed\nBlocked: none\n');
 
 test('#14 the pass-1 claims are sealed at phase 1: a claim softened before audit prepare is INCOMPLETE', async (t) => {
   const s = await preflightRun(t);

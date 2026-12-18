@@ -4,6 +4,8 @@ Disposable fixtures were built under `%TEMP%\rv-fixtures-lqymZB` (outside the re
 
 ## A1 — [BUG] scan's target-derived exemption walks `.git/` and ignored dirs, so a branch name silently whitelists a third-person vendor identity leak
 Severity: HIGH
+Harm: a seat can learn the peer's vendor from the target and the blind review is no longer blind
+Trigger: a git target on a branch named after a vendor
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Same shape elsewhere: none found (fixture; nothing else was searched)
@@ -46,6 +48,8 @@ Suggested fix: blind-relabel.mjs `scanText` (and `targetDerivedTokens.check` for
 
 ## A3 — [BUG][FEEDBACK-O12] translate's mechanical evidence capture swallows the trailing `Suggested fix:` line (any post-fence prose) into findings.json `evidence`
 Severity: HIGH
+Harm: the report shows a fix suggestion as mechanical evidence
+Trigger: a claim whose Evidence fence is followed by a Suggested fix line
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Same shape elsewhere: none found (fixture; nothing else was searched)
@@ -183,6 +187,8 @@ Suggested fix: add `blind-relabel.mjs append-rebuttals --in <rebuttal.md> --onto
 
 ## A9 — [DOC][FEEDBACK-G11] the auditor is told to "read" phase3/, which also holds the coin-flip mapping and the real-letter-named half-relabeled tmp files
 Severity: HIGH
+Harm: the auditor can read the coin-flip mapping and learn which seat is which
+Trigger: an auditor that opens every file under phase3/
 Basis: SOURCE_CITATION
 Evidence strength: DETERMINISTIC
 Same shape elsewhere: none found (fixture; nothing else was searched)

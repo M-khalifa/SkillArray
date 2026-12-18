@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { runFolderInRepo, resolveHost,missingDispatchers, leanFlagGaps, codexSandboxFailure, codexSandboxProbe, pluginCopyDrift, packetReach, packetPorts, readReviewRules, reviewRulesEarlyWarnings, peerLabelLines, packetProfile, isCodeProfile, targetVendorWarning } from '../ready.mjs';
+import { runFolderInRepo, resolveHost,missingDispatchers, leanFlagGaps, codexSandboxFailure, codexSandboxProbe, pluginCopyDrift, packetReach, packetPorts, readReviewRules, reviewRulesEarlyWarnings, peerLabelLines, packetProfile, isCodeProfile, resolveExchange, targetVendorWarning } from '../ready.mjs';
 import { computeSnapshotHash } from '../ready.mjs';
 import { changedFilesOf } from '../coverage-ledger.mjs';
 import { readRunDescriptor } from '../run-descriptor.mjs';
@@ -179,7 +179,7 @@ test('--host writes run.json with the descriptor fields, the fingerprint and the
   assert.equal(desc.skill, SKILL);
   assert.equal(desc.targetDir, path.resolve(h.target));
   // Linux round linux-r1 F3: the run folder's file system was probed for letter case.
-  assert.deepEqual(desc.flags, { auditDepth: 'full', falsification: false, mode: 'adversarial', foldsCase: process.platform === 'win32' || process.platform === 'darwin', timeoutS: 3600 }, 'every audit is full; a new run states the default seat time limit');
+  assert.deepEqual(desc.flags, { auditDepth: 'full', falsification: false, mode: 'adversarial', exchange: true, exchangeSource: 'profile', foldsCase: process.platform === 'win32' || process.platform === 'darwin', timeoutS: 3600 }, 'every audit is full; a new run states the default seat time limit');
   assert.equal(JSON.parse(await fs.readFile(path.join(h.run, 'run.json'), 'utf8')).flags.auditDepth, 'full', 'run.json names the one depth');
   assert.equal(desc.matchedTools, 'Agent, SendMessage');
   assert.equal(desc.seatA.outputDir, path.join(path.resolve(h.run), 'phase1', 'seat-A'));
@@ -677,6 +677,52 @@ test('--host reads REVIEW.md only for a packet whose Profile names Code; a packe
   assert.match(await fs.readFile(path.join(none.runDir, 'review-rules.md'), 'utf8'), /Style is out of scope\./);
 });
 
+test('resolveExchange: on for Code (or no Profile), off for the rest, an explicit flag wins, lite stays off, Preflight is always on', () => {
+  const adv = { mode: 'adversarial' };
+  assert.deepEqual(resolveExchange({ flags: adv, profile: 'Code' }), { exchange: true, source: 'profile', mode: 'adversarial' });
+  assert.deepEqual(resolveExchange({ flags: adv, profile: null }), { exchange: true, source: 'profile', mode: 'adversarial' });
+  assert.deepEqual(resolveExchange({ flags: adv, profile: 'Architecture + Code' }), { exchange: true, source: 'profile', mode: 'adversarial' });
+  assert.deepEqual(resolveExchange({ flags: adv, profile: 'Document' }), { exchange: false, source: 'profile', mode: 'none' });
+  assert.deepEqual(resolveExchange({ flags: adv, profile: 'Architecture' }), { exchange: false, source: 'profile', mode: 'none' });
+  assert.deepEqual(resolveExchange({ flags: { ...adv, exchange: true }, profile: 'Document' }), { exchange: true, source: 'flag', mode: 'adversarial' });
+  assert.deepEqual(resolveExchange({ flags: { ...adv, exchange: false }, profile: 'Code' }), { exchange: false, source: 'flag', mode: 'none' });
+  assert.deepEqual(resolveExchange({ flags: { mode: 'collaborate' }, profile: 'Code', skill: 'pair-review' }), { exchange: true, source: 'profile', mode: 'collaborate' });
+  assert.deepEqual(resolveExchange({ flags: { mode: 'none' }, profile: 'Code' }), { exchange: false, source: 'lite', mode: 'none' });
+  assert.deepEqual(resolveExchange({ flags: adv, profile: 'Document', preflight: true }), { exchange: true, source: 'preflight', mode: 'adversarial' });
+  assert.throws(() => resolveExchange({ flags: { ...adv, exchange: false }, profile: 'Code', preflight: true }), /Preflight review needs the exchange/);
+});
+
+test('--host freezes the exchange setting in run.json from the packet Profile, the seats file flag and Preflight [slow]', async (t) => {
+  const h = await harness(t);
+  const launch = async (name, packet, flags = {}) => {
+    const runDir = path.join(h.dir, name);
+    await fs.mkdir(runDir, { recursive: true });
+    await fs.writeFile(path.join(runDir, 'task-packet.md'), packet);
+    const seatsPath = path.join(h.dir, `${name}-seats.json`);
+    await fs.writeFile(seatsPath, JSON.stringify({ ...h.seats, flags: { falsification: false, mode: 'adversarial', ...flags } }));
+    const r = h.launch([], { runDir, seatsPath });
+    return { r, flags: r.status === 0 ? (await readRunDescriptor(runDir)).flags : null };
+  };
+  const doc = await launch('run-doc', 'Profile: Document. Target: x\n');
+  assert.equal(doc.r.status, 0, doc.r.stderr);
+  assert.match(doc.r.stderr, /ready: exchange off \(the packet's profile is Document\)/);
+  assert.deepEqual([doc.flags.exchange, doc.flags.exchangeSource, doc.flags.mode], [false, 'profile', 'none']);
+  const code = await launch('run-code', 'Profile: Code. Target: x\n');
+  assert.deepEqual([code.flags.exchange, code.flags.exchangeSource, code.flags.mode], [true, 'profile', 'adversarial']);
+  const forcedOn = await launch('run-on', 'Profile: Document. Target: x\n', { exchange: true });
+  assert.deepEqual([forcedOn.flags.exchange, forcedOn.flags.exchangeSource, forcedOn.flags.mode], [true, 'flag', 'adversarial']);
+  const forcedOff = await launch('run-off', 'Profile: Code. Target: x\n', { exchange: false });
+  assert.deepEqual([forcedOff.flags.exchange, forcedOff.flags.exchangeSource, forcedOff.flags.mode], [false, 'flag', 'none']);
+  const lite = await launch('run-lite', 'Profile: Code. Target: x\n', { mode: 'none' });
+  assert.deepEqual([lite.flags.exchange, lite.flags.exchangeSource], [false, 'lite']);
+  const preflight = await launch('run-pf', 'Review type: preflight\nPlan type: implementation\nProfile: Document. Target: x\n');
+  assert.deepEqual([preflight.flags.exchange, preflight.flags.exchangeSource, preflight.flags.mode], [true, 'preflight', 'adversarial']);
+  const refused = await launch('run-pf-off', 'Review type: preflight\nPlan type: implementation\nProfile: Document. Target: x\n', { exchange: false });
+  assert.notEqual(refused.r.status, 0);
+  assert.match(refused.r.stderr, /Preflight review needs the exchange/);
+  await assert.rejects(fs.access(path.join(h.dir, 'run-pf-off', 'run.json')));
+});
+
 test('--host: an approved untracked REVIEW.md reaches the seats and the warning names the approval [slow]', async (t) => {
   const h = await harness(t);
   for (const args of [['init', '-q'], ['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'one']]) assert.equal(spawnSync('git', args, { cwd: h.target }).status, 0);
@@ -807,7 +853,7 @@ async function acceptSample(t, sample, label) {
   assert.equal(r.status, 0, `${label}: ${r.stderr}`);
   const desc = await readRunDescriptor(h.run);
   assert.equal(desc.seatA.role, 'A');
-  assert.deepEqual(Object.keys(desc.flags).sort(), ['auditDepth', 'falsification', 'foldsCase', 'mode', 'timeoutS']);
+  assert.deepEqual(Object.keys(desc.flags).sort(), ['auditDepth', 'exchange', 'exchangeSource', 'falsification', 'foldsCase', 'mode', 'timeoutS']);
 }
 
 test('every json sample in references/hosts/claude-code.md parses and passes the validation ready.mjs --host uses [slow]', async (t) => {

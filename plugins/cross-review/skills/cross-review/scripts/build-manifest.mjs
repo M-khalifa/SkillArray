@@ -185,7 +185,7 @@ async function readJsonOrAbsent(file) {
 // The minimal valid body for a run, from run.json and the files the run left; the orchestrator adds only what it knows.
 // A fresh initBody value wins; the edited body fills what initBody leaves null or does not compute, one level deep.
 // initBody writes these exchange keys only while they apply, so an edited body's copy of one that no longer applies is dropped.
-const RUN_EXCHANGE_KEYS = ['seat_to_audit_label', 'incomplete_seats', 'reason', 'no_peer_claims'];
+const RUN_EXCHANGE_KEYS = ['seat_to_audit_label', 'incomplete_seats', 'reason', 'no_peer_claims', 'effect', 'setting_source'];
 function mergeEditedBody(edited, fresh) {
   const out = { ...edited };
   // Written only while it applies: a seat file restored since --init is no longer missing.
@@ -211,6 +211,19 @@ function mergeEditedBody(edited, fresh) {
   return out;
 }
 
+// What the exchange changed: the seats' concede/dispute counts, the findings a concession ended as refuted, and (after the audit) the severities the auditor lowered.
+export function exchangeEffect(result, flipLog, findings) {
+  const list = Array.isArray(findings) ? findings.filter((f) => f && typeof f === 'object') : [];
+  const conceded = (f) => Array.isArray(f.peer_responses) && f.peer_responses.some((p) => p?.response === 'conceded');
+  return {
+    conceded: Number.isInteger(result.concede) ? result.concede : 0,
+    disputed: Number.isInteger(result.dispute) ? result.dispute : 0,
+    ...(Array.isArray(flipLog?.without_new_evidence) ? { conceded_without_new_evidence: flipLog.without_new_evidence.length } : {}),
+    withdrawn: list.filter((f) => f.final_state === 'settled-refuted' && conceded(f)).length,
+    severity_lowered: list.filter((f) => typeof f.severity_audited === 'string' && f.severity_audited !== f.severity).length,
+  };
+}
+
 export async function initBody(descriptor, runDir) {
   const phase3 = path.join(runDir, 'phase3');
   const verifications = (await readdir(phase3).catch(() => [])).filter((f) => /^verification-.+[.]md$/.test(f));
@@ -221,6 +234,7 @@ export async function initBody(descriptor, runDir) {
   const finished = findingsDoc !== null && typeof findingsDoc === 'object' && !Array.isArray(findingsDoc) && Array.isArray(findingsDoc.findings);
   // exchange.mjs finish records which seats could not complete the exchange; a run that lost one is not a completed review.
   const exchangeResult = await readJsonOrAbsent(path.join(runDir, 'phase2', 'exchange-result.json'));
+  const exchangeRan = descriptor.flags.mode !== 'none' && exchangeResult !== null && typeof exchangeResult === 'object' && !Array.isArray(exchangeResult);
   const incompleteSeats = Array.isArray(exchangeResult?.incomplete) ? exchangeResult.incomplete : [];
   // A run missing a seat's Phase 1 file, or holding one with no claim and no "## No findings" or no section heading
   // (empty, cut off, a heading only inside a fence), is not a two-seat review. Any other format problem comes from a file
@@ -292,6 +306,11 @@ export async function initBody(descriptor, runDir) {
     ],
     ...(switches.length > 0 ? { seat_switches: switches } : {}),
     exchange: {
+      // Whether Phase 2 was set to run (and why), whether it finished, and what it changed.
+      enabled: typeof descriptor.flags.exchange === 'boolean' ? descriptor.flags.exchange : descriptor.flags.mode !== 'none',
+      ...(descriptor.flags.exchangeSource ? { setting_source: descriptor.flags.exchangeSource } : {}),
+      ran: exchangeRan,
+      ...(exchangeRan ? { effect: exchangeEffect(exchangeResult, flipLog, finished ? findingsDoc.findings : []) } : {}),
       // What ran: a blind exchange when exchange finish appended a seat's rebuttals (or, in a run older than that record,
       // a rebuttal section is in a Phase 1 file); an auditor when it wrote its file or non-zero-claim findings exist.
       // An older record has its counts but no appended list: its rebuttal sections decide, as with no record.

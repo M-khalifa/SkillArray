@@ -2091,6 +2091,23 @@ export function isCodeProfile(profile) {
   return profile.split(/[+,/&]|\band\b/i).some((p) => p.trim().toLowerCase() === 'code');
 }
 
+// The packet header line preflight-gate.mjs reads as "Review type: preflight" (kept here so ready.mjs does not load the Preflight modules).
+const PREFLIGHT_TYPE_LINE_RE = /^ {0,3}(?:[-+][ \t]+)?[*_`]*Review type[*_`]*[ \t]*:[ \t*_`]*preflight[ \t*_`]*$/im;
+
+// Whether Phase 2 (the seats cross-examining each other) runs, frozen into run.json: Preflight always; else the seats file's
+// explicit exchange flag; else on for a review whose Profile includes Code and off for the rest; mode none (lite) is off.
+export function resolveExchange({ flags = {}, profile, preflight = false, skill = 'cross-review' }) {
+  const explicit = typeof flags.exchange === 'boolean' ? flags.exchange : null;
+  if (preflight) {
+    if (explicit === false) throw new RelayError('a Preflight review needs the exchange: --exchange off is refused for it. Nothing was written');
+    return { exchange: flags.mode !== 'none', source: 'preflight', mode: flags.mode ?? 'adversarial' };
+  }
+  const restored = skill === 'pair-review' ? 'collaborate' : 'adversarial';
+  if (flags.mode === 'none') return { exchange: false, source: 'lite', mode: 'none' };
+  const exchange = explicit ?? isCodeProfile(profile);
+  return { exchange, source: explicit === null ? 'profile' : 'flag', mode: exchange ? (flags.mode ?? restored) : 'none' };
+}
+
 const TARGET_TEXT_RE = /\.(md|markdown|txt|rst|adoc|html?|tex|ya?ml|csv|org)$/i;
 
 // A warning when a non-Code target's text holds a word the blinding scan flags (its own matchers, file list and target-derived
@@ -2327,6 +2344,9 @@ async function hostReady(args) {
   for (const w of rulesWarnings) process.stderr.write(`ready: WARNING: ${w}${nl}`);
   // Every audit re-checks every claim: a seats file from an older review-config may still name a depth.
   if (seats.flags && Object.hasOwn(seats.flags, 'auditDepth')) throw new RelayError(`${args.seats}: flags.auditDepth is not a setting; every audit re-checks every claim. Write the seats file again with review-config seats, or delete the key; nothing was written`);
+  const seatFlags = { falsification: false, mode: 'adversarial', ...(seats.flags ?? {}) };
+  const exchange = resolveExchange({ flags: seatFlags, profile, preflight: PREFLIGHT_TYPE_LINE_RE.test(packetText), skill });
+  process.stderr.write(`ready: exchange ${exchange.exchange ? 'on' : 'off'} (${{ profile: `the packet's profile is ${profile ?? 'not stated, read as Code'}`, flag: 'the seats file says so', lite: 'mode none (lite)', preflight: 'Preflight' }[exchange.source]})${nl}`);
   const descriptor = {
     skill,
     owner: currentOwner(skill, SCRIPTS_DIR),
@@ -2334,7 +2354,7 @@ async function hostReady(args) {
     skillDir: path.dirname(SCRIPTS_DIR),
     targetDir: cdAbs,
     host,
-    flags: { falsification: false, mode: 'adversarial', ...(seats.flags ?? {}), ...(typeof runFoldsCase === 'boolean' ? { foldsCase: runFoldsCase } : {}) },
+    flags: { ...seatFlags, mode: exchange.mode, exchange: exchange.exchange, exchangeSource: exchange.source, ...(typeof runFoldsCase === 'boolean' ? { foldsCase: runFoldsCase } : {}) },
     fingerprint,
     ...(seats.sourceDirs ? { sourceDirs: seats.sourceDirs } : {}),
     ...(extraRepos.length > 0 ? { extraRepos } : {}),

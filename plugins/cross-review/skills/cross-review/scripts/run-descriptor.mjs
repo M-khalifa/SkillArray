@@ -20,6 +20,7 @@ const TRANSPORTS = ['native', 'cli'];
 const SEAT_KEYS = { A: 'seatA', B: 'seatB' };
 const TOP_STRINGS = ['skill', 'skillDir', 'targetDir', 'host'];
 const FLAG_KEYS = ['falsification', 'mode'];
+const EXCHANGE_SOURCES = ['profile', 'flag', 'lite', 'preflight'];
 const AUDIT_DEPTHS = ['light', 'full'];
 const REVIEW_SKILLS = HISTORICAL_SKILLS;
 const ACTOR_STRINGS = ['role', 'provider', 'runtime', 'transport', 'outputDir'];
@@ -157,6 +158,8 @@ function validate(data, file) {
     throw new RunDescriptorError(`run descriptor ${file}: flags.checklists must be a list of 2-16 upper-case letter or digit names starting with a letter`);
   }
   if (present(data.flags.repoOnly) && typeof data.flags.repoOnly !== 'boolean') throw new RunDescriptorError(`run descriptor ${file}: flags.repoOnly must be a boolean`);
+  if (present(data.flags.exchange) && typeof data.flags.exchange !== 'boolean') throw new RunDescriptorError(`run descriptor ${file}: flags.exchange must be a boolean`);
+  if (present(data.flags.exchangeSource) && !EXCHANGE_SOURCES.includes(data.flags.exchangeSource)) throw new RunDescriptorError(`run descriptor ${file}: flags.exchangeSource must be one of ${EXCHANGE_SOURCES.join(', ')}`);
   if (present(data.flags.foldsCase) && typeof data.flags.foldsCase !== 'boolean') throw new RunDescriptorError(`run descriptor ${file}: flags.foldsCase must be a boolean`);
   if (!present(data.fingerprint)) throw new RunDescriptorError(`run descriptor ${file}: "fingerprint" is missing (null is allowed)`);
   if (present(data.sourceDirs) && (!Array.isArray(data.sourceDirs) || data.sourceDirs.some((d) => typeof d !== 'string' || !path.isAbsolute(d)))) {

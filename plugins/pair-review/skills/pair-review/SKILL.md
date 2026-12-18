@@ -187,6 +187,11 @@ also updates setup. These commands configure only; they do not launch a review.
 A first word `code`, `architecture` or `document` sets the packet's Profile line (Code, Architecture, Document); join two
 with `+` (`architecture+code`). Without it, pick the profile from the target as before (review-profiles.md).
 
+The peer exchange is on by default when the Profile includes Code and off for Architecture or Document alone (the seats go
+straight to the auditor). `review-config seats --exchange on|off` overrides it for one run. The manifest and report record the
+setting and what the exchange changed. A HIGH or CRITICAL claim needs a `Harm:` line and a real `Trigger:`, or the seat file is
+refused; the auditor may lower a severity with a reason, never raise it.
+
 `/pair-review preflight <word> -- <plan>` reviews a plan before anyone runs it, with two models of one vendor (`/preflight`
 picks the skill; `/cross-review preflight` forces two vendors). Words: `implementation`, `change`, `migration`,
 `recovery`, `recheck`. Run `scripts/preflight.mjs` first (secret screen, plan record, writer record, route check, packet

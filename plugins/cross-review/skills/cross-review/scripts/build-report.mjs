@@ -44,6 +44,16 @@ const io = makeIo();
 
 const SEV_ORDER = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
 const SEV_DOT = { CRITICAL: '\u{1F6D1}', HIGH: '\u{1F534}', MEDIUM: '\u{1F7E0}', LOW: '\u{1F7E1}' };
+const EXCHANGE_WHY = { profile: 'default off for a review without Code', flag: 'set for this run', lite: 'lite', preflight: 'Preflight' };
+// The manifest's exchange record as one phrase: off (and why), or what the exchange changed; null for a manifest from before the record.
+export function exchangeText(ex) {
+  if (!ex || typeof ex.enabled !== 'boolean') return null;
+  if (!ex.enabled) return `off (${EXCHANGE_WHY[ex.setting_source] ?? 'not run'})`;
+  if (!ex.ran) return 'on, not finished';
+  const e = ex.effect ?? {};
+  return `ran: ${e.conceded ?? 0} conceded, ${e.disputed ?? 0} disputed, ${e.withdrawn ?? 0} withdrawn, ${e.severity_lowered ?? 0} severity lowered by the audit`;
+}
+
 const overlapText = (o) => `seat A only ${o.aOnly}, seat B only ${o.bOnly}, both ${o.both} (observed counts)`;
 const SEV_KEY = { CRITICAL: 'critical', HIGH: 'high', MEDIUM: 'medium', LOW: 'low' };
 
@@ -1029,6 +1039,7 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
     lightNote: !zeroClaims && depth === 'light' ? 'agreed claims were not re-checked by the auditor' : null,
     reviewerPasses: Array.isArray(m.reviewers) ? m.reviewers.length : null,
     blindExchange: m.exchange?.blinded ?? null,
+    exchange: exchangeText(m.exchange),
     freshAuditor: m.exchange?.auditor ? String(m.exchange.auditor) : null,
     falsificationRequested: m.falsification?.requested ?? null,
     verifiersRun: verifiers ?? null,
@@ -1347,6 +1358,7 @@ export function renderText(report, { color = false } = {}) {
   const passes = [
     cv.reviewerPasses !== null && `${cv.reviewerPasses} reviewer pass${cv.reviewerPasses === 1 ? '' : 'es'}`,
     cv.blindExchange !== null && `blind rebuttal exchange: ${cv.blindExchange ? 'yes' : 'no'}`,
+    cv.exchange && `exchange ${cv.exchange}`,
     cv.freshAuditor && `fresh auditor: ${cv.freshAuditor}`,
     cv.verifiersRun !== null && `falsification verifiers run: ${cv.verifiersRun}${cv.falsificationRequested === false ? ' (not requested)' : ''}`,
   ].filter(Boolean);
@@ -1422,7 +1434,7 @@ export function renderMarkdown(report) {
   if (cv.overlap) out.push(`- Raised by: ${overlapText(cv.overlap)}`);
   if (cv.ledger) out.push(`- Coverage ledger: ${mdEsc(cv.ledger.line)}`);
   if (cv.blind) out.push(`- Blind audit: ${mdEsc(cv.blind.line)}`);
-  if (cv.reviewerPasses !== null) out.push(`- Reviewer passes: ${cv.reviewerPasses}; blind exchange: ${cv.blindExchange === null ? 'unknown' : cv.blindExchange ? 'yes' : 'no'}; fresh auditor: ${cv.freshAuditor ?? 'unknown'}; falsification verifiers run: ${cv.verifiersRun ?? 'unknown'}`);
+  if (cv.reviewerPasses !== null) out.push(`- Reviewer passes: ${cv.reviewerPasses}; blind exchange: ${cv.blindExchange === null ? 'unknown' : cv.blindExchange ? 'yes' : 'no'}${cv.exchange ? ` (exchange ${cv.exchange})` : ''}; fresh auditor: ${cv.freshAuditor ?? 'unknown'}; falsification verifiers run: ${cv.verifiersRun ?? 'unknown'}`);
   if (report.time) out.push(`- Time: ${timeText(report.time)}`);
   if (report.changeDiffs?.length > 0) out.push(`- Where tags (a hint from evidence file:line, never a grouping): ${report.changeDiffs.map((d) => `${mdEsc(d.name)} sha256 ${d.sha256.slice(0, 12)}`).join(', ')}`);
   out.push('');

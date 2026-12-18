@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   expandTagRange, parseArgs, isBlocker, shortTitle, compactTokens, seatCostRow, perCallNewInput, costTableLines, packetCriteria, criteriaGroup, buildCriteria, notesSections,
   parseOutcome, packetTicketMap, noteKinds, findingStatus, costNote, parseVerdict, buildTickets, groupFindings, renderChat, buildReport, renderText, renderMarkdown, renderHtml, loadRun, headingTags, outcomeOf, diffHunks, whereInChange,
-  notCheckedLine, unopenedWebConcedes, selectOpenFindings, renderSarif, citations, newCitations,
+  exchangeText, notCheckedLine, unopenedWebConcedes, selectOpenFindings, renderSarif, citations, newCitations,
 } from '../build-report.mjs';
 
 // The step in-process, as the script was run: env holds the variables set (or, undefined, removed) for the call.
@@ -119,6 +119,23 @@ test('buildCriteria: issue found beats checked beats NOT VERIFIED; a tag nobody 
   assert.equal(report.criteria.notVerified, 1);
   assert.deepEqual(report.criteria.rows[0].findings, ['F1']);
   assert.equal(buildCriteria(new Map(), [], new Map(), {}), null);
+});
+
+test('exchangeText and the coverage line: off with its reason, on with what it changed, nothing for an older manifest; a lowered severity shows both values', () => {
+  assert.equal(exchangeText(undefined), null);
+  assert.equal(exchangeText({ blinded: true }), null);
+  assert.equal(exchangeText({ enabled: false, setting_source: 'profile' }), 'off (default off for a review without Code)');
+  assert.equal(exchangeText({ enabled: false, setting_source: 'flag' }), 'off (set for this run)');
+  assert.equal(exchangeText({ enabled: true, ran: false }), 'on, not finished');
+  assert.equal(exchangeText({ enabled: true, ran: true, effect: { conceded: 2, disputed: 1, withdrawn: 1, severity_lowered: 3 } }), 'ran: 2 conceded, 1 disputed, 1 withdrawn, 3 severity lowered by the audit');
+  const off = buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, exchange: { ...MANIFEST.exchange, enabled: false, setting_source: 'profile', ran: false } }, packetText: '', seatTexts: {} });
+  assert.match(renderText(off), /exchange off \(default off for a review without Code\)/);
+  assert.match(renderMarkdown(off), /\(exchange off \(default off for a review without Code\)\)/);
+  const none = buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, packetText: '', seatTexts: {} });
+  assert.ok(!renderText(none).includes('exchange off') && !renderText(none).includes('exchange ran'));
+  const lowered = buildReport({ findingsDoc: { audit_depth: 'full', findings: [finding({ id: 'F1', severity: 'HIGH', severity_audited: 'MEDIUM' })] }, manifest: MANIFEST, packetText: '', seatTexts: {} });
+  assert.match(renderText(lowered), /claimed HIGH/);
+  assert.match(renderMarkdown(lowered), /claimed HIGH/);
 });
 
 test('buildReport: a hand-written redaction placeholder in a finding is a caveat naming the finding', () => {

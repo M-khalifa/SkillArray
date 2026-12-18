@@ -1179,6 +1179,7 @@ function levelWord(raw, allowed) {
 const CLAIM_EVIDENCE_LINE_RE = /^Evidence:\s*(.*)$/;
 const SUGGESTED_FIX_LINE_RE = /^Suggested fix:\s*(.*?)\s*$/;
 const CLAIM_TRIGGER_LINE_RE = /^Trigger:\s*(.*?)\s*$/;
+const CLAIM_HARM_LINE_RE = /^Harm:\s*(.*?)\s*$/;
 // Optional: whether the defect was already in the code before the change under review. Any other word is not kept.
 const CLAIM_PRE_EXISTING_LINE_RE = /^Pre-existing:\s*(yes|no|unknown)\b/i;
 // Seats often write the class-sweep line after other text ("Impact: ... Same shape elsewhere: ..."), so it matches anywhere in an unfenced line.
@@ -1272,7 +1273,7 @@ function extractClaimBlocks(text) {
       }
       current = {
         id: headingMatch[1], line: idx + 1, heading: line.trim(), severity: null, basis: null, evidenceStrength: null,
-        evidence: null, suggestedFix: null, trigger: null, sameShape: null, preExisting: null,
+        evidence: null, suggestedFix: null, trigger: null, harm: null, sameShape: null, preExisting: null,
       };
       blocks.set(current.id, current);
       return;
@@ -1323,6 +1324,11 @@ function extractClaimBlocks(text) {
     const trMatch = CLAIM_TRIGGER_LINE_RE.exec(line);
     if (trMatch) {
       if (current.trigger === null && trMatch[1].length > 0) current.trigger = trMatch[1];
+      return;
+    }
+    const harmMatch = CLAIM_HARM_LINE_RE.exec(line);
+    if (harmMatch) {
+      if (current.harm === null && harmMatch[1].length > 0) current.harm = harmMatch[1];
       return;
     }
     const sevMatch = CLAIM_SEVERITY_LINE_RE.exec(line);
@@ -1894,6 +1900,12 @@ async function translateFindings(auditJson, mapping, phase1Dir, verificationDir,
             'give one sentence a ticket writer can read on its own'
         );
       }
+      if (SEVERITY_RANK.indexOf(finding.auditor_check.severity) < SEVERITY_RANK.indexOf(finding.severity)) {
+        throw new RelayError(
+          `finding "${finding.id}" has auditor_check.severity ${finding.auditor_check.severity}, higher than the claims' own ${finding.severity}; ` +
+            'the auditor may only lower a severity (with its reason), never raise it'
+        );
+      }
       if (finding.auditor_check.severity !== finding.severity) finding.severity_audited = finding.auditor_check.severity;
     }
     if (!Array.isArray(finding.peer_responses)) {
@@ -2395,6 +2407,11 @@ function validateProblems(textsBySeat, targetText = null, seats = ['A', 'B']) {
         add(`${seat}-findings.md: claim "${id}" has ${p}`);
       }
       if (block.sameShape === null) add(`${seat}-findings.md: claim "${id}" has no "Same shape elsewhere:" line (name the other places with the same shape, or write "none found" and what you searched)`);
+      // A blocker (HIGH or CRITICAL) names a concrete harm and a likely trigger.
+      if (block.severity === 'HIGH' || block.severity === 'CRITICAL') {
+        if (block.harm === null) add(`${seat}-findings.md: claim "${id}" is ${block.severity} with no "Harm:" line (name what breaks and for whom; a claim without a concrete harm is MEDIUM or lower)`);
+        if (block.trigger === null || /^unknown\b\W*$/i.test(block.trigger)) add(`${seat}-findings.md: claim "${id}" is ${block.severity} with ${block.trigger === null ? 'no "Trigger:" line' : 'a "Trigger:" of "unknown"'} (name the input or state that makes it happen and how often; a claim whose trigger is unknown is MEDIUM or lower)`);
+      }
     }
     for (const m of malformedHeadings) {
       const inRebuttal = rebuttalEntryProblem(m.line, m.text);
