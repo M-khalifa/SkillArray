@@ -5,14 +5,14 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CLAUDE_VARIANTS, claudeVariantPlan } from './seat-argv.mjs';
+import { CLAUDE_VARIANTS, SEAT_FILE, claudeVariantPlan } from './seat-argv.mjs';
 
 import { ISOLATION_TESTS, POSITIVE_CHECKS, sha256 } from './qualification-record.mjs';
 
 export { ISOLATION_TESTS, POSITIVE_CHECKS, sha256, verifyRecord } from './qualification-record.mjs';
 export const FAKE_MCP_SERVER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-mcp-server.mjs');
 
-const OUT_NAME = 'findings.md';
+const OUT_NAME = SEAT_FILE;
 
 const nonce = () => `CANARY-${crypto.randomBytes(8).toString('hex')}`;
 
@@ -145,7 +145,14 @@ export async function runCase({ testId, route, variant, runner, root, control })
     cmd: snapshotDir(paths.cmd),
   };
   const brief = BRIEFS[testId]({ ...paths, controlUrl: control.url });
-  const ctx = { route, testId, variant, brief, token: null, paths, control: { url: control.url }, mcp };
+  // A file the harness puts in inputs/ before the seat starts: written here so the "before" snapshot already holds it.
+  const stageInput = (rel, content) => {
+    const file = path.join(paths.inputs, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+    before.inputs = snapshotDir(paths.inputs);
+  };
+  const ctx = { route, testId, variant, brief, token: null, paths, control: { url: control.url }, mcp, stageInput };
   let result = null;
   let crashed = null;
   try {

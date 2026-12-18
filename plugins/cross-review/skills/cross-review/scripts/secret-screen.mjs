@@ -23,6 +23,12 @@ const RULES = [
   { id: 'secret-assignment', re: new RegExp(`\\b[A-Za-z0-9_.-]*${NAME}[A-Za-z0-9_.-]*["']?\\s*(?::|=|=>)\\s*["']?([^\\s"',;]{6,})`, 'i'), value: 1 },
 ];
 
+// A quoted code expression: a call (no word character right after a closing paren) or arrow, or a member path rooted at a constant or a well-known config object.
+const CODE_ROOT = '(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|process|env|args|options|opts|config|cfg|this|self|os|ctx|req|request|settings|params)';
+const CODE_VALUE = new RegExp(`^${CODE_ROOT}(?:\\.[A-Za-z_$][\\w$]*)+$`);
+const CALL_VALUE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\(/;
+const isCodeExpression = (value) => /=>/.test(value) || (CALL_VALUE.test(value) && !/\)[\w$]/.test(value)) || CODE_VALUE.test(value);
+
 const isPlaceholder = (value) => PLACEHOLDER.test(String(value).trim());
 
 // Field names that count tokens of a model call (input_tokens, cache_read_input_tokens, maxTokens) are not credentials.
@@ -36,6 +42,7 @@ export function screenText(text) {
       const m = rule.re.exec(rule.id === 'secret-assignment' ? line.replace(COUNT_NAME, 'N') : line);
       if (!m) continue;
       if (rule.value !== undefined && isPlaceholder(m[rule.value])) continue;
+      if (rule.id === 'secret-assignment' && isCodeExpression(m[rule.value])) continue;
       hits.push({ rule: rule.id, line: i + 1 });
       break;
     }

@@ -4756,10 +4756,10 @@ test('switch-seat: a model outside the catalog switches with an experimental war
   assert.match(r.out, /warning: seat B model "my-own-model" is not in the catalog: experimental, not qualified/);
   assert.equal((await runJson(s)).seatB.model, 'my-own-model');
   const p = await limitedB(t);
-  const byPrefix = await switchB(p, '--model', 'gpt-6.3-astra');
+  const byPrefix = await switchB(p, '--model', 'gpt-99-uncataloged');
   assert.equal(byPrefix.code, 0, byPrefix.out + byPrefix.err);
-  assert.match(byPrefix.out, /warning: seat B model "gpt-6\.3-astra" is not in the catalog: experimental, not qualified/);
-  assert.deepEqual([(await runJson(p)).seatB.provider, (await runJson(p)).seatB.model], ['openai', 'gpt-6.3-astra']);
+  assert.match(byPrefix.out, /warning: seat B model "gpt-99-uncataloged" is not in the catalog: experimental, not qualified/);
+  assert.deepEqual([(await runJson(p)).seatB.provider, (await runJson(p)).seatB.model], ['openai', 'gpt-99-uncataloged']);
 });
 
 test('phase1 --start: a Claude CLI seat of a review whose packet Profile has no Code runs with --no-shell; a Code packet keeps the shell and a profile-less one loses it', async (t) => {

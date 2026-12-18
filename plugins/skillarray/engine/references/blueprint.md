@@ -12,7 +12,7 @@
 | `scripts/blueprint.mjs check-dispositions --file <f> --plan <plan.md> [--from-run <run>]` | Checks the list against the earlier run's findings (none missing, none invented): fixed, disputed or needs-owner, each with a reason; "fixed" names a real step | none |
 | `scripts/plan-check.mjs`, `references/plan-templates/` | Unchanged apart from the `Serves` column and the Requirements table in the templates | none |
 
-All exit 0 clean, 1 with errors, 2 on usage errors. The trace proves structure only. With `--design` it also checks that each numbered item (numbered once, 1, 2, 3, ...) under the design's "Proposed change" heading is cited by a requirement whose span holds only that item, or that names it (`obligations 2, 3`); a broad span alone covers nothing. A design with no such list gets a note: completeness was not checked. It never checks that a requirement keeps the item's meaning.
+All exit 0 clean, 1 with errors, 2 on usage errors. The trace proves structure only. With `--design` it also checks that each numbered item (numbered once, 1, 2, 3, ...) under the design's "Proposed change" heading is cited by a requirement whose span holds only that item, or that names it (`obligations 2, 3`); a broad span alone covers nothing. A design with no such list gets a note: completeness was not checked. It never checks that a requirement keeps the item's meaning. The check covers only that numbered "Proposed change" list: acceptance checks or numbered items elsewhere are mapped to steps by the writer, not checked mechanically; an indented next number, a second "Proposed change" heading or an unclosed code fence stops with exit 1.
 
 ## Plan format
 

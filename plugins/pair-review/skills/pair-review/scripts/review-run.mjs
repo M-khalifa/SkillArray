@@ -991,17 +991,19 @@ async function runWorktree(desc, role) {
 
 async function previousSession(desc, role, phase, resume = phase !== 'phase1', previousResult = null) {
   const actor = desc[`seat${role}`];
-  if (!resume) return { session: null, previous: null, worktree: (await readResultAt(resultFile(desc, 'phase1', role)))?.worktreePath ?? actor.worktreePath ?? (actor.runtime === 'claude' ? await runWorktree(desc, role) : null) };
+  // A Preflight seat works in its staged folder, which is not a git repository, so it never gets a worktree.
+  const noWorktree = preflightContext(desc) !== null;
+  if (!resume) return { session: null, previous: null, worktree: noWorktree ? null : (await readResultAt(resultFile(desc, 'phase1', role)))?.worktreePath ?? actor.worktreePath ?? (actor.runtime === 'claude' ? await runWorktree(desc, role) : null) };
   const current = resultFile(desc, 'phase1', role);
   for (const file of previousResult ? [previousResult, current] : [current]) {
     const record = (await readResultAt(file)) ?? {};
     const session = record.sessionId ?? record.threadId;
     if (session) assertSessionShape(session, file);
-    if (session) return { session, previous: file, worktree: record.worktreePath ?? actor.worktreePath };
+    if (session) return { session, previous: file, worktree: noWorktree ? null : record.worktreePath ?? actor.worktreePath };
   }
   if (actor.sessionId) assertSessionShape(actor.sessionId, 'run.json');
   if (!actor.sessionId) throw new StepError(`resume seat ${role}`, `no session id for seat ${role} in ${previousResult ? `${previousResult}, ` : ''}${current} or run.json; Phase 1 must have completed`);
-  return { session: actor.sessionId, previous: previousResult ?? current, worktree: actor.worktreePath };
+  return { session: actor.sessionId, previous: previousResult ?? current, worktree: noWorktree ? null : actor.worktreePath };
 }
 
 async function startSeat(desc, role, phase, brief, { resume = phase !== 'phase1', previousResult = null } = {}) {
@@ -1020,7 +1022,7 @@ async function startSeat(desc, role, phase, brief, { resume = phase !== 'phase1'
     const profile = packetProfile(packet);
     const noShell = !evidenceOnly && (profile === null || !isCodeProfile(profile));
     argv = ['--brief', brief, '--cd', seatCwd(desc, role), '--model', actor.model, ...effortFlags(actor), ...envFlags(actor), '--out-dir', seatOutputDir(desc, phase, role),
-      ...sourceFlags(desc), ...repoSourceFlags(desc, actor), ...(session ? ['--session', session] : []), ...(worktree ? ['--worktree', worktree] : []), ...(web && !evidenceOnly ? ['--web'] : []), ...(evidenceOnly ? ['--evidence-only'] : []), ...(noShell ? ['--no-shell'] : []), ...timeoutFlags(desc),
+      ...sourceFlags(desc), ...repoSourceFlags(desc, actor), ...(session ? ['--session', session] : []), ...(worktree ? ['--worktree', worktree] : []), ...(web && !evidenceOnly ? ['--web'] : []), ...(evidenceOnly ? ['--evidence-only', '--seat-file', path.basename(privateOutputPath(desc, phase, role))] : []), ...(noShell ? ['--no-shell'] : []), ...timeoutFlags(desc),
       ...(channelFor(actor, desc.host) === 'final-message' ? ['--final-message-out', raw] : []), '--detach'];
   } else if (actor.runtime === 'codex') {
     argv = ['--brief', brief, '--cd', seatCwd(desc, role), ...(session ? ['--session', session, '--previous-result', previous] : ['--sandbox', 'read-only']),
@@ -2641,7 +2643,7 @@ async function pfAuditorCall(desc, args, { stage, cwd, outDir, outFile, brief, r
   const startedAt = new Date().toISOString();
   if (!(await exists(result))) {
     const argv = auditor.runtime === 'claude'
-      ? ['--brief', briefPath, '--cd', cwd, '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), '--out-dir', outDir, '--evidence-only', ...timeoutFlags(desc),
+      ? ['--brief', briefPath, '--cd', cwd, '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), '--out-dir', outDir, '--evidence-only', '--seat-file', path.basename(outFile), ...timeoutFlags(desc),
         ...(channelFor(auditor, desc.host) === 'final-message' ? ['--final-message-out', outFile] : []), '--detach']
       : ['--brief', briefPath, '--cd', cwd, '--sandbox', 'read-only', '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), ...timeoutFlags(desc), '--final-message-out', outFile, '--detach'];
     await launchOnce(desc, { phase: `audit-stage-${stage}`, role: 'auditor', dir: resultDir, briefFile: briefPath, step: `auditor stage ${stage}`, dispatcher, argv });

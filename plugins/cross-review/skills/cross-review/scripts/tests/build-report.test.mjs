@@ -1897,9 +1897,9 @@ test('drift accepted while the seats worked (step phase1/phase2) says a seat may
 });
 
 test('a seat whose model is outside the catalog gets a caveat saying it is experimental and not qualified', () => {
-  const manifest = { ...MANIFEST, reviewers: [{ role: 'A', provider: 'anthropic', model_requested: 'opus' }, { role: 'B', provider: 'openai', model_requested: 'gpt-6.3-astra', model_status: 'not in the catalog: experimental, not qualified' }] };
+  const manifest = { ...MANIFEST, reviewers: [{ role: 'A', provider: 'anthropic', model_requested: 'opus' }, { role: 'B', provider: 'openai', model_requested: 'gpt-99-uncataloged', model_status: 'not in the catalog: experimental, not qualified' }] };
   const caveats = buildReport({ findingsDoc: { findings: [] }, manifest }).caveats.filter((c) => /catalog/.test(c));
-  assert.deepEqual(caveats, ['Seat B model gpt-6.3-astra is not in the catalog: experimental, not qualified.']);
+  assert.deepEqual(caveats, ['Seat B model gpt-99-uncataloged is not in the catalog: experimental, not qualified.']);
 });
 
 test('a seat switch is one minor note naming the models, their effort and the reason', () => {

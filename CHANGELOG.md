@@ -2,6 +2,7 @@
 
 ## 1.3.0 - Unreleased
 
+- Codex seats run with approvals off (`approval_policy=never`), so a sandbox denial is final; a user config with on-request approvals and an automatic approvals reviewer let a seat escalate out of the read-only sandbox.
 - README names the real layout (three plugins, `/verify` in the Codex list and layout), starts with `cross-review`, and has a first-run block for `/preflight`; `locate-engine.mjs --help` prints usage, a script outside the bundle is reported as such (not "too old"), the Pair-Review notice names `/cross-review`, and `preflight.mjs --help` points to `ready.mjs` in one sentence.
 - All plugins, skills and tests carry version 1.3.0; the repository check accepts an "Unreleased" top CHANGELOG header that matches.
 - Every CLI launch (seat, auditor, hand-started verifier) is checked against the run's allowed vendors inside the gate, using its real provider; a refused launch is not logged, and a verifier folder launched without `--run-dir` is refused.
@@ -11,7 +12,9 @@
 - `auth.json` is checked only where paid work is admitted (never on `--wait`, status, manifest or report), has no 168-hour expiry, and is written with a note only for a run made before request records existed; a run made by this release whose `auth.json` is gone is refused.
 - Wording: "authorization" is the "request record" and the `--max-tokens` "token limit" is the "forecast ceiling" in messages and `--help` (file names and JSON keys are unchanged).
 - A run belongs to its skill: a changed engine path prints a warning instead of refusing; `--adopt` stays as a no-op with a note; a `--wait` step writes no adopt line.
-- A model id outside the provider catalog (for example `gpt-6.3-astra`) is no longer refused at setup, ready check or `switch-seat`: it runs with the warning "not in the catalog: experimental, not qualified" in `review-config`, the ready check, the manifest and the report, and blocks READY; the provider comes from `--a-provider`/`--b-provider` or the id prefix, else the command asks for the flag.
+- A model id outside the provider catalog (for example `gpt-99-uncataloged`) is no longer refused at setup, ready check or `switch-seat`: it runs with the warning "not in the catalog: experimental, not qualified" in `review-config`, the ready check, the manifest and the report, and blocks READY; the provider comes from `--a-provider`/`--b-provider` or the id prefix, else the command asks for the flag.
+- Provider catalog: GPT-6.3 Astra added as the newest OpenAI model; Sonnet labelled 5.5.
+- Qualification: the Codex MCP switches are listed with the seat's own overrides, so a plugin-only server no longer fails every call; Preflight Claude seats read only their own, source and output folders and write only their own file.
 - Claude CLI seats get Bash only when the packet's Profile line names Code; a packet with no Profile line now runs them without Bash, and the ready check warns to add a Profile line.
 - New `/verify` skill in the skillarray plugin (`verify.mjs`): replays the reproducers and regression checks of a spec on a before and an after snapshot (folders or git refs) and reports each case as fixed, still-failing, regressed or inconclusive in `verify.json` and `verify.md`; `verify init --from-run` builds the spec skeleton from a review. It runs argv commands only, never edits the target and makes no model call.
 - `/verify` states it runs your commands with your own rights and has no command filter; fresh target copy per case; a signal, timeout or cut output is inconclusive.

@@ -274,7 +274,7 @@ test('an evidence-only Claude seat has no Bash and no web tools, and Edit only o
   assert.equal(tools(evidence), 'Read,Grep,Glob,Edit,Write');
   assert.ok(!allowed(evidence).includes('Bash') && !allowed(evidence).includes('WebFetch') && !allowed(evidence).includes('WebSearch'));
   assert.ok(allowed(base).includes('Bash'));
-  assert.deepEqual(allowed(evidence).filter((v) => !v.startsWith('Edit(')), ['Read', 'Grep', 'Glob']);
+  assert.ok(allowed(evidence).filter((v) => !v.startsWith('Edit(')).every((v) => /^Read\(.*seat-out\/\*\*\)$/.test(v)), 'reads are limited to the seat folders');
   assert.ok(allowed(evidence).filter((v) => v.startsWith('Edit(')).length >= 1);
   assert.ok(allowed(evidence).every((v) => !v.startsWith('Edit(') || v.includes('seat-out')), 'Edit is granted on the seat folder only');
   assert.deepEqual(evidence.filter((v) => v === '--strict-mcp-config' || v === '--restricted' || v === '--disable-slash-commands'), ['--restricted', '--strict-mcp-config', '--disable-slash-commands']);
@@ -396,6 +396,8 @@ test('phase1 --start of a Preflight run: Claude seat gets --evidence-only, both 
   const [claude, codex] = dispatches(s);
   assert.equal(claude.script, 'claude-dispatch.mjs');
   assert.ok(claude.argv.includes('--evidence-only'));
+  assert.equal(s.flag(claude, '--seat-file'), 'A-findings.md');
+  assert.ok(!codex.argv.includes('--seat-file'));
   assert.ok(!claude.argv.includes('--web'));
   assert.equal(s.flag(claude, '--cd'), path.join(`${s.run}-stage`, 'seat-A'));
   assert.equal(s.flag(claude, '--out-dir'), path.join(s.run, 'phase1', 'seat-A'));
@@ -433,7 +435,7 @@ test('a code-review run is unchanged: target as the working folder, web on, Bash
   const [claude, codex] = dispatches(s);
   assert.equal(s.flag(claude, '--cd'), s.target);
   assert.equal(s.flag(codex, '--cd'), s.target);
-  assert.ok(claude.argv.includes('--web') && !claude.argv.includes('--evidence-only'));
+  assert.ok(claude.argv.includes('--web') && !claude.argv.includes('--evidence-only') && !claude.argv.includes('--seat-file'));
   assert.deepEqual((await fs.readdir(s.base)).sort(), ['config', 'inputs', 'run', 'target']);
   assert.deepEqual((await fs.readdir(s.run)).filter((n) => /^preflight-/.test(n)), []);
 });

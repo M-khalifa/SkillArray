@@ -188,7 +188,7 @@ Optional:
                          cua_repl) runs outside the read-only sandbox. If that list cannot
                          be read, nothing is started. The user's config.toml still loads,
                          so its sandbox settings keep working.
-                         result.json "configOverrides" lists what was passed ([] with this flag).
+                         result.json "configOverrides" lists what was passed (only approval_policy=never with this flag).
                          "childThreads" lists every agent thread this call spawned, found in
                          CODEX_HOME/sessions ([] when none; null when the scan failed), each
                          with its own usage; a non-empty list is also printed as a WARNING.
@@ -566,7 +566,10 @@ export function resolvedEffort(rolloutText, effortRequested) {
   return rolloutEffort(rolloutText) ?? (effortRequested ? null : CODEX_DEFAULT_EFFORT);
 }
 
+// approval_policy "never" makes a sandbox denial final: no escalation request, whatever approvals_reviewer the user's config sets.
+const APPROVAL_OVERRIDE = 'approval_policy=never';
 const SEAT_CONFIG_OVERRIDES = [
+  APPROVAL_OVERRIDE,
   'agents.enabled=false',
   'features.multi_agent=false',
   'features.plugins=false',
@@ -613,7 +616,8 @@ function buildCodexArgs({ cd, session, sandbox, skipGitRepoCheck, forceSkipGitCh
   if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
   // Hosted web search stays off unless the run asked for web (--search above). The installed CLI validates this key: web_search = disabled | cached | indexed | live.
   if (!web) args.push('-c', 'web_search=disabled');
-  if (!userExtensions) for (const o of [...SEAT_CONFIG_OVERRIDES, ...mcpOverrides]) args.push('-c', o);
+  // --keep-user-extensions keeps the user's agents, plugins and servers; approvals stay off either way.
+  for (const o of userExtensions ? [APPROVAL_OVERRIDE] : [...SEAT_CONFIG_OVERRIDES, ...mcpOverrides]) args.push('-c', o);
   if (skipGitRepoCheck || forceSkipGitCheck) args.push('--skip-git-repo-check');
   args.push('--json', '-');
   return args;
@@ -1121,7 +1125,7 @@ async function dispatch(argv, { worker = null } = {}) {
   baseFields.usage_delta = buildUsageDelta(baseFields.usage, {
     session: args.session, threadId: codexResult.threadId, previous,
   });
-  baseFields.configOverrides = args.userExtensions ? [] : [...SEAT_CONFIG_OVERRIDES, ...mcpOverrides];
+  baseFields.configOverrides = args.userExtensions ? [APPROVAL_OVERRIDE] : [...SEAT_CONFIG_OVERRIDES, ...mcpOverrides];
   // Spawned agents bill the same account but are not in "usage"; list them so the cost is not hidden.
   const sessionsDir = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions');
   baseFields.childThreads = await findChildThreads(codexResult.threadId, startedAtMs, sessionsDir).catch((err) => {

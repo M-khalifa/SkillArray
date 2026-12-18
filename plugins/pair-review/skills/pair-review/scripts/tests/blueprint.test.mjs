@@ -531,3 +531,105 @@ test('handoff: a later failed run never leaves the earlier handoff looking curre
   assert.equal(await exists(path.join(w.out, 'handoff.txt')), false);
   assert.equal(await fs.readFile(path.join(w.out, 'handoff.previous.txt'), 'utf8'), earlier);
 });
+
+const BLOCK_LINE = '- [ ] BLOCKING: Is rollback required?';
+const utf16le = (s, bom = true) => Buffer.concat([bom ? Buffer.from([0xff, 0xfe]) : Buffer.alloc(0), Buffer.from(s, 'utf16le')]);
+async function inputRefused(w, r, what) {
+  assert.equal(r.code, 2, `${what}: ${r.err}${r.out}`);
+  assert.match(r.err, /No handoff was written/, what);
+  assert.doesNotMatch(r.err, /usage:/, what);
+  assert.doesNotMatch(r.err + r.out, /preflight\.mjs (prepare|recheck)/, what);
+  assert.equal(await exists(path.join(w.out, 'handoff.txt')), false, what);
+}
+
+test('input reading: a UTF-16 questions.md is refused, not read as an empty list', async (t) => {
+  const w = await world(t);
+  await fs.mkdir(w.out, { recursive: true });
+  await fs.writeFile(path.join(w.out, 'questions.md'), utf16le(`${BLOCK_LINE}\r\n`));
+  const r = await call(handoffArgs(w));
+  await inputRefused(w, r, 'utf16 questions');
+  assert.match(r.err, /UTF-16; resave it as UTF-8/);
+});
+
+test('input reading: a UTF-16 questions.md is refused on a revision too', async (t) => {
+  const w = await world(t);
+  const { env, runDir } = await earlierPreflight(w);
+  const prev = path.join(w.root, 'work', 'prev.md');
+  await fs.copyFile(w.plan, prev);
+  await fs.mkdir(w.out, { recursive: true });
+  await fs.writeFile(path.join(w.out, 'questions.md'), utf16le(`${BLOCK_LINE}\r\n`));
+  const r = await call(handoffArgs(w, ['--previous', prev, '--recheck-from', runDir]), env);
+  await inputRefused(w, r, 'utf16 questions, revision');
+  assert.doesNotMatch(r.err + r.out, /recheck/);
+});
+
+test('input reading: UTF-8 text with UTF-16LE text appended (no BOM) is refused for its NUL bytes', async (t) => {
+  const w = await world(t);
+  await fs.mkdir(w.out, { recursive: true });
+  await fs.writeFile(path.join(w.out, 'questions.md'), Buffer.concat([Buffer.from('- [x] ordinary\n'), utf16le(`${BLOCK_LINE}\r\n`, false)]));
+  const r = await call(handoffArgs(w));
+  await inputRefused(w, r, 'appended utf16');
+  assert.match(r.err, /NUL bytes/);
+  assert.match(r.err, /questions\.md/);
+});
+
+test('input reading: bytes that are not UTF-8 are refused', async (t) => {
+  const w = await world(t);
+  await fs.mkdir(w.out, { recursive: true });
+  await fs.writeFile(path.join(w.out, 'questions.md'), Buffer.concat([Buffer.from([0xff]), Buffer.from(`${BLOCK_LINE}\n`)]));
+  const r = await call(handoffArgs(w));
+  await inputRefused(w, r, 'invalid utf8');
+  assert.match(r.err, /not valid UTF-8/);
+});
+
+test('input reading: a UTF-16 design or plan is refused', async (t) => {
+  for (const which of ['design', 'plan']) {
+    const w = await world(t);
+    await fs.writeFile(w[which], utf16le(which === 'design' ? DESIGN : planText()));
+    const r = await call(handoffArgs(w));
+    await inputRefused(w, r, `utf16 ${which}`);
+    assert.match(r.err, /UTF-16/);
+  }
+});
+
+test('input reading: a questions.md that is a link to a missing file is refused', async (t) => {
+  const w = await world(t);
+  await fs.mkdir(w.out, { recursive: true });
+  try { await fs.symlink(path.join(w.root, 'nowhere.md'), path.join(w.out, 'questions.md')); } catch (e) {
+    if (e.code === 'EPERM' || e.code === 'EACCES') return t.skip(`cannot create a symlink here (${e.code})`);
+    throw e;
+  }
+  const r = await call(handoffArgs(w));
+  await inputRefused(w, r, 'broken link');
+  assert.match(r.err, /link to a missing file/);
+});
+
+test('input reading: no questions.md still hands off; a UTF-8 BOM questions.md with an open BLOCKING still stops', async (t) => {
+  const w = await world(t);
+  assert.equal((await call(handoffArgs(w))).code, 0);
+  await fs.writeFile(path.join(w.out, 'questions.md'), `\uFEFF${BLOCK_LINE}\n`);
+  const r = await call(handoffArgs(w));
+  assert.equal(r.code, 1, r.err + r.out);
+  assert.match(r.err, /BLOCKING/);
+  assert.equal(await exists(path.join(w.out, 'handoff.txt')), false);
+});
+
+test('BLOCKING scan stays blind to code fences: a blocker inside a fenced block of the design still stops', async (t) => {
+  const w = await world(t);
+  await fs.writeFile(w.design, `${DESIGN}\`\`\`${nl}${BLOCK_LINE}${nl}\`\`\`${nl}`);
+  const r = await call(handoffArgs(w));
+  assert.equal(r.code, 1, r.err + r.out);
+  assert.match(r.err, /BLOCKING/);
+  assert.equal(await exists(path.join(w.out, 'handoff.txt')), false);
+  assert.doesNotMatch(r.err + r.out, /preflight\.mjs prepare/);
+});
+
+test('handoff: a design whose obligation numbers repeat says why it was not checked', async (t) => {
+  const w = await world(t);
+  await fs.writeFile(w.design, ['# Design', '## Proposed change', '1. does a', '2. does b', '1. does c', '', '## Risks', 'none'].join(nl) + nl);
+  const r = await call(handoffArgs(w));
+  assert.equal(r.code, 0, r.err + r.out);
+  const text = await fs.readFile(path.join(w.out, 'handoff.txt'), 'utf8');
+  assert.match(text, /numbers .* repeat/);
+  assert.doesNotMatch(text, /has no checkable numbered/);
+});

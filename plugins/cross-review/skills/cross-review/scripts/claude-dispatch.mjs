@@ -41,7 +41,7 @@ Usage:
        [--effort <level>] [--session <id>] [--out-dir <seat output directory>]
        [--source-dir <read directory>] [--worktree <path>] [--no-isolate] [--web]
        [--timeout <seconds>] [--env-mode filtered|inherit] [--env-passthrough NAME,NAME]
-       [--evidence-only] [--no-shell] [--use-api-key] [--final-message-out <path>] [--replace-completed] [--run-dir <review run directory> [--redispatch]] [--detach]
+       [--evidence-only [--seat-file <name>]] [--no-shell] [--use-api-key] [--final-message-out <path>] [--replace-completed] [--run-dir <review run directory> [--redispatch]] [--detach]
   node claude-dispatch.mjs --wait <result.json> [--max-wait <seconds>]
   node claude-dispatch.mjs --wait-retry <result.json> [--max-wait <seconds>]
 
@@ -61,6 +61,7 @@ unknown outcome is launched again only with --redispatch (a possible duplicate c
 Submodules require --no-isolate. Non-git targets run in the target directory.
 File-tool writes are scoped to the output directory; shell writes are prompt-only.
 --evidence-only (a Preflight seat) removes the Bash tool and the web tools; Read, Grep, Glob, Edit and Write stay.
+--seat-file <name> (with --evidence-only) limits writes to that one file in --out-dir instead of the whole folder.
 --no-shell (a review whose packet Profile does not name Code, or has no Profile line) removes the Bash tool and names it in --disallowedTools; web tools follow --web.
 --restricted ignores the user's, the project's and the local settings files, so a project hook cannot load; the seat's own --settings file turns hooks off too.
 UNC paths are refused: use a mapped drive. No UNC permission syntax is assumed.
@@ -117,7 +118,7 @@ function parseArgs(argv) {
     brief: null, cd: null, model: null, effort: null, session: null,
     outDir: null, sourceDirs: [], worktree: null, isolate: true,
     timeout: DEFAULT_TIMEOUT_S, envMode: 'filtered', envPassthrough: [],
-    useApiKey: false, web: false, evidenceOnly: false, noShell: false, detach: false, replaceCompleted: false, finalMessageOut: null, runDir: null,
+    useApiKey: false, web: false, evidenceOnly: false, noShell: false, seatFile: null, detach: false, replaceCompleted: false, finalMessageOut: null, runDir: null,
   };
   const isolationFlags = new Set();
   for (let i = 0; i < argv.length; i++) {
@@ -153,6 +154,13 @@ function parseArgs(argv) {
       case '--web': args.web = true; break;
       case '--evidence-only': args.evidenceOnly = true; break;
       case '--no-shell': args.noShell = true; break;
+      case '--seat-file': {
+        if (args.seatFile !== null) throw new RelayError('--seat-file may be given once');
+        const name = takeValue();
+        if (!/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(name) || name === '..') throw new RelayError('--seat-file must be a bare file name (letters, digits, dot, dash, underscore), not a path');
+        args.seatFile = name;
+        break;
+      }
       case '--detach': args.detach = true; break;
       case '--replace-completed': args.replaceCompleted = true; break;
       case '--final-message-out': args.finalMessageOut = takeValue(); break;
@@ -193,9 +201,10 @@ function buildChildEnv({ envMode, envPassthrough = [], useApiKey = false, platfo
 
 // evidenceOnly (a Preflight seat): no Bash and no web tools, whatever --web says.
 // noShell (an Architecture or Document review): no Bash, web tools as asked; Bash is also named in --disallowedTools.
+// seatFile (evidenceOnly only): the one file name the seat may write in its out folder; without it the whole folder is writable.
 // --restricted ignores the user's, the project's and the local settings files (so a project hook cannot load); --settings
 // adds the seat's own file, which also turns hooks off. --setting-sources is not passed: it contradicts --restricted.
-function buildClaudeArgs({ model, effort, session, outDir, sourceDirs = [], web = false, evidenceOnly = false, noShell = false }) {
+function buildClaudeArgs({ model, effort, session, cwd = null, outDir, sourceDirs = [], web = false, evidenceOnly = false, noShell = false, seatFile = null }) {
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', model];
   if (effort) args.push('--effort', effort);
   if (session) args.push('--resume', session);
@@ -209,7 +218,12 @@ function buildClaudeArgs({ model, effort, session, outDir, sourceDirs = [], web 
   const outSpellings = pathSpellingsOf(outDir).filter((dir) => !/^(?:\\\\|\/\/)/.test(dir));
   for (const dir of outSpellings) args.push('--add-dir', dir);
   for (const dir of sourceDirs) args.push('--add-dir', dir);
-  args.push('--allowedTools', 'Read', 'Grep', 'Glob', ...(shell ? ['Bash'] : []), ...outSpellings.map((dir) => `Edit(${permissionPath(dir)}/**)`));
+  // A Preflight seat reads only its own folder, the source folders and the out folder (Read(path) also governs Grep and Glob).
+  const reads = evidenceOnly
+    ? [...new Set([cwd, ...sourceDirs, outDir].filter(Boolean).flatMap((dir) => pathSpellingsOf(dir)).filter((dir) => !/^(?:\\\\|\/\/)/.test(dir)))].map((dir) => `Read(${permissionPath(dir)}/**)`)
+    : ['Read', 'Grep', 'Glob'];
+  const editTarget = evidenceOnly && seatFile ? seatFile : '**';
+  args.push('--allowedTools', ...reads, ...(shell ? ['Bash'] : []), ...outSpellings.map((dir) => `Edit(${permissionPath(dir)}/${editTarget})`));
   if (web) args.push('WebFetch', 'WebSearch');
   if (noShell) args.push('--disallowedTools', 'Bash');
   args.push('--append-system-prompt', SEAT_RULES);

@@ -84,13 +84,13 @@ test('alias resolution: an unresolved model name is reported, a catalog name or 
 });
 
 test('a model outside the catalog runs with a warning but blocks a qualified READY claim; the provider is told by prefix', () => {
-  assert.deepEqual(['gpt-6.3-astra', 'o4-mini', 'codex-x', 'claude-new-9', 'fable-7', 'my-own'].map((m) => inferProviderByPrefix(m)), ['openai', 'openai', 'openai', 'anthropic', 'anthropic', null]);
-  const actors = { A: { model: 'opus', provider: 'anthropic', runtime: 'claude' }, B: { model: 'gpt-6.3-astra', provider: 'openai', runtime: 'codex' }, auditor: { model: 'sonnet', provider: 'anthropic', runtime: 'claude' } };
-  assert.deepEqual(experimentalWarnings(actors), ['seat B model "gpt-6.3-astra" is not in the catalog: experimental, not qualified']);
+  assert.deepEqual(['gpt-99-uncataloged', 'o4-mini', 'codex-x', 'claude-new-9', 'fable-7', 'my-own'].map((m) => inferProviderByPrefix(m)), ['openai', 'openai', 'openai', 'anthropic', 'anthropic', null]);
+  const actors = { A: { model: 'opus', provider: 'anthropic', runtime: 'claude' }, B: { model: 'gpt-99-uncataloged', provider: 'openai', runtime: 'codex' }, auditor: { model: 'sonnet', provider: 'anthropic', runtime: 'claude' } };
+  assert.deepEqual(experimentalWarnings(actors), ['seat B model "gpt-99-uncataloged" is not in the catalog: experimental, not qualified']);
   const check = checkModels({ seats: actors, writer: { kind: 'human' } });
   assert.equal(check.ok, true);
   assert.equal(check.readyPossible, false);
-  assert.match(check.readyBlockers.join(' '), /seat B model "gpt-6\.3-astra" is not in the catalog: experimental, not qualified: READY is impossible/);
+  assert.match(check.readyBlockers.join(' '), /seat B model "gpt-99-uncataloged" is not in the catalog: experimental, not qualified: READY is impossible/);
   const listed = checkModels({ seats: { ...actors, B: { ...actors.B, model: 'gpt-6.2-sol' } }, writer: { kind: 'human' } });
   assert.equal(listed.readyPossible, true);
 });

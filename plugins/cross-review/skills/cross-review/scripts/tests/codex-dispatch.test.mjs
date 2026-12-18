@@ -284,15 +284,35 @@ test('fresh and resumed argument vectors forward selections without resume sandb
   const options = { cd: '/target', sandbox: 'read-only', model: 'gpt-test', effort: 'high', userExtensions: true };
   assert.deepEqual(buildCodexArgs(options), [
     'exec', '-C', '/target', '-s', 'read-only', '--model', 'gpt-test',
-    '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', '--json', '-',
+    '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', '-c', 'approval_policy=never', '--json', '-',
   ]);
   assert.deepEqual(buildCodexArgs({ ...options, session: 'thread-123' }), [
     'exec', 'resume', 'thread-123', '--model', 'gpt-test',
-    '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', '--json', '-',
+    '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', '-c', 'approval_policy=never', '--json', '-',
   ]);
   const defaults = buildCodexArgs({ cd: '.', sandbox: 'read-only', userExtensions: true });
   assert.equal(defaults.includes('--model'), false);
-  assert.deepEqual(defaults.filter((_, i) => defaults[i - 1] === '-c'), ['web_search=disabled']);
+  assert.deepEqual(defaults.filter((_, i) => defaults[i - 1] === '-c'), ['web_search=disabled', 'approval_policy=never']);
+});
+
+test('buildCodexArgs: --keep-user-extensions keeps the user\'s extensions but still passes approval_policy=never, fresh and resumed', () => {
+  for (const session of [undefined, 'th-2']) {
+    const kept = buildCodexArgs({ cd: '/t', sandbox: 'read-only', session, userExtensions: true });
+    assert.deepEqual(kept.filter((_, i) => kept[i - 1] === '-c' && SEAT_CONFIG_OVERRIDES.includes(kept[i])), ['approval_policy=never']);
+    assert.equal(kept.includes('agents.enabled=false'), false);
+    const seat = buildCodexArgs({ cd: '/t', sandbox: 'read-only', session });
+    assert.equal(seat.filter((a) => a === 'approval_policy=never').length, 1, 'the seat mode passes it once');
+  }
+});
+
+test('buildCodexArgs: a seat runs with approvals off (approval_policy=never) on fresh AND resumed calls, so a sandbox denial is final', () => {
+  assert.ok(SEAT_CONFIG_OVERRIDES.includes('approval_policy=never'));
+  assert.ok(SEAT_CONFIG_OVERRIDES.every((o) => !/["%]/.test(o)), 'no override carries a character cmd.exe refuses to pass to codex.cmd');
+  for (const session of [undefined, 'th-1']) {
+    const args = buildCodexArgs({ cd: '/t', sandbox: 'read-only', session });
+    assert.equal(args[args.indexOf('approval_policy=never') - 1], '-c');
+    assert.ok(args.indexOf('approval_policy=never') < args.indexOf('--json'));
+  }
 });
 
 test('buildCodexArgs: a seat runs without sub-agents, plugins, apps or the skills catalog on fresh AND resumed calls unless --keep-user-extensions', () => {
@@ -341,12 +361,12 @@ test('findChildThreads: finds every descendant of the seat thread written during
 
 test('buildCodexArgs: --web prepends --search BEFORE "exec" (a global codex flag, rejected if placed after), on both fresh and resumed argv shapes', () => {
   const fresh = buildCodexArgs({ cd: '/target', sandbox: 'read-only', web: true, userExtensions: true });
-  assert.deepEqual(fresh, ['--search', 'exec', '-C', '/target', '-s', 'read-only', '--json', '-']);
+  assert.deepEqual(fresh, ['--search', 'exec', '-C', '/target', '-s', 'read-only', '-c', 'approval_policy=never', '--json', '-']);
   assert.equal(fresh[0], '--search', '--search must be argv[0], ahead of "exec"');
   assert.equal(fresh.indexOf('--search') < fresh.indexOf('exec'), true);
 
   const resumed = buildCodexArgs({ cd: '/target', sandbox: 'read-only', session: 'thread-123', web: true, userExtensions: true });
-  assert.deepEqual(resumed, ['--search', 'exec', 'resume', 'thread-123', '--json', '-']);
+  assert.deepEqual(resumed, ['--search', 'exec', 'resume', 'thread-123', '-c', 'approval_policy=never', '--json', '-']);
   assert.equal(resumed.indexOf('--search') < resumed.indexOf('exec'), true);
 
   const withoutWeb = buildCodexArgs({ cd: '/target', sandbox: 'read-only' });

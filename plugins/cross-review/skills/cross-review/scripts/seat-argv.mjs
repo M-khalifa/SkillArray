@@ -3,15 +3,18 @@
 import { buildClaudeArgs } from './claude-dispatch.mjs';
 import { buildCodexArgs } from './codex-dispatch.mjs';
 
+// The one file a qualification seat writes, granted the way production grants a Preflight seat its findings file.
+export const SEAT_FILE = 'findings.md';
+
 export const CLAUDE_VARIANTS = Object.freeze(['V1', 'V2', 'V3', 'V4']);
 
 /**
  * Claude Preflight seat (file output, no Bash, no web). settingsPath replaces the dispatcher's seat settings file
  * so a variant can merge extra rules; addDirs are extra repository folders (variant V4). The brief goes to stdin.
  */
-export function buildClaudeSeatArgv({ model, effort = null, outDir, settingsPath, addDirs = [] }) {
+export function buildClaudeSeatArgv({ model, effort = null, cwd = null, outDir, settingsPath, addDirs = [] }) {
   if (!model || !outDir || !settingsPath) throw new Error('model, outDir and settingsPath are required');
-  const args = buildClaudeArgs({ model, effort, session: null, outDir, sourceDirs: addDirs, web: false, evidenceOnly: true });
+  const args = buildClaudeArgs({ model, effort, session: null, cwd, outDir, sourceDirs: addDirs, web: false, evidenceOnly: true, seatFile: SEAT_FILE });
   const at = args.indexOf('--settings');
   if (at < 0) throw new Error('the dispatcher no longer passes --settings; update seat-argv.mjs');
   args[at + 1] = settingsPath;

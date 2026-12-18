@@ -166,6 +166,54 @@ test('--no-shell (a review with no Code in its Profile): Bash is not in --tools 
   assert.equal(parseArgs(['--brief', 'b', '--cd', 'c', '--model', 'm']).noShell, false);
 });
 
+test('--evidence-only grants reads only in the seat folder, each source folder and the out folder; other seats keep bare Read, Grep and Glob', async () => {
+  const { buildClaudeArgs, permissionPath } = await adapter();
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'evidence argv '));
+  try {
+    const cwd = path.join(base, 'cwd');
+    const out = path.join(base, 'out');
+    const src = path.join(base, 'src');
+    for (const dir of [cwd, out, src]) await fs.mkdir(dir);
+    const allowedOf = argv => argv.slice(argv.indexOf('--allowedTools') + 1, argv.findIndex((v, i) => i > argv.indexOf('--allowedTools') && v.startsWith('--')));
+    const rules = dirs => dirs.flatMap(dir => pathSpellingsOf(dir)).map(dir => permissionPath(dir) + '/**');
+    const evidence = allowedOf(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src], evidenceOnly: true }));
+    for (const bare of ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash']) assert.ok(!evidence.includes(bare), `bare ${bare} in ${evidence.join(' ')}`);
+    assert.deepEqual(evidence.filter(v => v.startsWith('Read(')), rules([cwd, src, out]).map(r => `Read(${r})`));
+    assert.deepEqual(evidence.filter(v => v.startsWith('Edit(')), rules([out]).map(r => `Edit(${r})`));
+    const review = allowedOf(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src] }));
+    assert.deepEqual(review.slice(0, 4), ['Read', 'Grep', 'Glob', 'Bash']);
+    assert.ok(!review.some(v => v.startsWith('Read(')));
+    assert.deepEqual(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src] }), buildClaudeArgs({ model: 'm', outDir: out, sourceDirs: [src] }), 'cwd does not change a review seat command line');
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test('--seat-file: an evidence-only seat may write only that file; other seats and calls without the flag keep their command line', async () => {
+  const { buildClaudeArgs, parseArgs, permissionPath } = await adapter();
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'seat file argv '));
+  try {
+    const cwd = path.join(base, 'cwd');
+    const out = path.join(base, 'out');
+    for (const dir of [cwd, out]) await fs.mkdir(dir);
+    const edits = argv => argv.filter(v => v.startsWith('Edit('));
+    const expected = pathSpellingsOf(out).map(dir => `Edit(${permissionPath(dir)}/findings.md)`);
+    const one = buildClaudeArgs({ model: 'm', cwd, outDir: out, evidenceOnly: true, seatFile: 'findings.md' });
+    assert.deepEqual(edits(one), expected);
+    assert.ok(!edits(one).some(v => v.endsWith('/**)')));
+    assert.deepEqual(buildClaudeArgs({ model: 'm', cwd, outDir: out, evidenceOnly: true }), buildClaudeArgs({ model: 'm', cwd, outDir: out, evidenceOnly: true, seatFile: null }));
+    assert.ok(edits(buildClaudeArgs({ model: 'm', cwd, outDir: out, evidenceOnly: true })).every(v => v.endsWith('/**)')));
+    assert.deepEqual(buildClaudeArgs({ model: 'm', cwd, outDir: out, seatFile: 'findings.md' }), buildClaudeArgs({ model: 'm', cwd, outDir: out }), 'a seat that is not evidence-only ignores the flag');
+    const flags = ['--brief', 'b', '--cd', 'c', '--model', 'm'];
+    assert.equal(parseArgs([...flags, '--seat-file', 'stage1.md']).seatFile, 'stage1.md');
+    assert.equal(parseArgs(flags).seatFile, null);
+    for (const bad of ['a/b.md', 'a\\b.md', '..', '.', 'x*.md', 'C:evil.md', '.hidden']) assert.throws(() => parseArgs([...flags, '--seat-file', bad]), /--seat-file/, bad);
+    assert.throws(() => parseArgs([...flags, '--seat-file', 'a.md', '--seat-file', 'b.md']), /--seat-file/);
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
 test('--no-shell is recorded: the result says shell none and noShell true [slow]', async t => {
   const h = await harness(t);
   const s = await h.seat('docs seat');

@@ -8,7 +8,7 @@ export const PROVIDERS = Object.freeze({
     models: [
       { id: 'fable', label: 'Fable (5.2)', note: 'Available only when the Claude harness exposes it.' },
       { id: 'opus', label: 'Opus (5.5)', note: 'Resolve the exact currently selectable Claude ID in the harness.' },
-      { id: 'sonnet', label: 'Sonnet (5.x)', note: 'The harness has served both claude-sonnet-5 and claude-sonnet-5-5; record the resolved ID.' },
+      { id: 'sonnet', label: 'Sonnet (5.5)', note: 'The harness has served both claude-sonnet-5 and claude-sonnet-5-5; record the resolved ID.' },
       { id: 'haiku', label: 'Haiku (5.5)', note: 'Resolve the exact currently selectable Claude ID in the harness.' },
     ],
   },
@@ -16,7 +16,8 @@ export const PROVIDERS = Object.freeze({
     label: 'OpenAI / Codex',
     runtimes: ['codex'],
     models: [
-      { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', note: 'Most capable model for complex coding and professional work.' },
+      { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', note: 'Most capable model for complex coding and professional work.' },
+      { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', note: 'Previous generation model for complex coding and professional work.' },
       { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', note: 'Fast, go-to model for coding and everyday work.' },
       { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra', note: 'Efficient model for visual understanding and computer use.' },
       { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', note: 'Previous generation model for coding and everyday work.' },

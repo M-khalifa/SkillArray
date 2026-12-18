@@ -28,38 +28,74 @@ const SPAN_RE = /:(\d+)(?:\s*-\s*(\d+))?\s*$/;
 
 // The numbered list under the design's "Proposed change" heading (null when there is none): one obligation per item.
 export function designObligations(designText) {
+  return scanDesign(designText).obligations;
+}
+
+// Fence state runs from the top of the document: it opens on 3+ backticks or tildes (0-3 spaces in) and closes on the same character, at least as long.
+function scanDesign(designText) {
   const lines = String(designText).replace(/^\uFEFF/, '').split(/\r?\n/);
-  const start = lines.findIndex((l) => /^#{1,6}\s+proposed changes?\s*$/i.test(l.trim()));
-  if (start < 0) return null;
+  const errors = [];
+  const live = [];
+  let fence = null;
+  let hiddenHeading = false;
+  for (let i = 0; i < lines.length; i++) {
+    let run = null;
+    if (fence === null) {
+      run = /^ {0,3}(`{3,}|~{3,})/.exec(lines[i]);
+      if (run) { fence = { ch: run[1][0], len: run[1].length, line: i + 1 }; hiddenHeading = false; }
+      live.push(run === null);
+      continue;
+    }
+    live.push(false);
+    run = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(lines[i]);
+    if (run && run[1][0] === fence.ch && run[1].length >= fence.len) fence = null;
+    else if (PROPOSED_RE.test(lines[i].trim())) hiddenHeading = true;
+  }
+  const heads = lines.flatMap((l, i) => (live[i] && PROPOSED_RE.test(l.trim()) ? [i] : []));
+  if (fence !== null && (heads.length > 0 || hiddenHeading)) errors.push({ code: 'design-fence-unclosed', line: fence.line, message: `the design has a code fence opened at line ${fence.line} that is never closed: close it, so the "Proposed change" list is read correctly` });
+  if (heads.length > 1) {
+    errors.push({ code: 'design-obligations-ambiguous', line: heads[1] + 1, message: `the design has ${heads.length} "Proposed change" headings (lines ${heads.map((i) => i + 1).join(', ')}): keep one, so the list that must be covered is clear` });
+    return { obligations: null, errors };
+  }
+  if (heads.length === 0) return { obligations: null, errors };
+  const start = heads[0];
   const level = /^#+/.exec(lines[start].trim())[0].length;
   const out = [];
-  let fence = false;
+  let highest = 0;
   for (let i = start + 1; i < lines.length; i++) {
-    if (/^\s*(```|~~~)/.test(lines[i])) { fence = !fence; continue; }
-    if (fence) continue;
+    if (!live[i]) continue;
     const head = /^(#{1,6})\s/.exec(lines[i]);
     if (head && head[1].length <= level) break;
     const m = /^(\d+)\.\s+\S/.exec(lines[i]);
-    if (m) out.push({ n: Number(m[1]), line: i + 1, requirements: [] });
+    if (m) { out.push({ n: Number(m[1]), line: i + 1, requirements: [] }); highest = Math.max(highest, Number(m[1])); continue; }
+    const indented = /^ {1,3}(\d+)\.\s+\S/.exec(lines[i]);
+    if (indented && Number(indented[1]) === highest + 1) errors.push({ code: 'design-obligation-indented', line: i + 1, message: `design line ${i + 1}: item ${indented[1]} is indented; it may be a top-level obligation. Remove the indent, or indent a sub-item under its parent` });
   }
-  return out.length > 0 ? out : null;
+  return { obligations: out.length > 0 ? out : null, errors };
 }
+const PROPOSED_RE = /^#{1,6}\s+proposed changes?\s*$/i;
 
 // "obligations 1, 2 and 3" in a requirement's text names the obligations one broad source span may cover.
 const namedObligations = (text) => [...String(text).matchAll(/\bobligations?\s+(\d+(?:\s*(?:,|&|\band\b)\s*\d+)*)/gi)].flatMap((m) => m[1].match(/\d+/g).map(Number));
 
 // Every numbered design obligation needs a requirement citing it alone, or naming it; a broad span alone covers nothing.
 function traceObligations(result, designText, problems) {
-  const obligations = designObligations(designText);
+  const { obligations, errors } = scanDesign(designText);
+  for (const e of errors) err(problems, e.code, e.message, { line: e.line });
   if (obligations === null) {
-    note(problems, 'design-obligations-unchecked', 'the design has no numbered list under a "Proposed change" heading: requirement completeness was not checked');
+    if (errors.length === 0) note(problems, 'design-obligations-unchecked', 'the design has no numbered list under a "Proposed change" heading: requirement completeness was not checked');
     return;
   }
   if (new Set(obligations.map((o) => o.n)).size !== obligations.length) {
-    note(problems, 'design-obligations-unchecked', 'the numbers of the design\'s "Proposed change" list repeat (number them 1, 2, 3, ... once): requirement completeness was not checked');
+    note(problems, 'design-obligations-unchecked', 'the numbers of the design\'s "Proposed change" list repeat (number them 1, 2, 3, ... once): requirement completeness was not checked', { reason: 'repeat' });
     return;
   }
   result.obligations = obligations;
+  const known = new Set(obligations.map((o) => o.n));
+  for (const q of result.requirements) {
+    const unknown = [...new Set(namedObligations(q.text))].filter((n) => !known.has(n));
+    if (unknown.length > 0) err(problems, 'req-names-unknown-obligation', `requirement ${q.id}: names obligation ${unknown.join(', ')}, which the design's "Proposed change" list does not have (it has ${obligations.map((o) => o.n).join(', ')})`, { requirement: q.id, line: q.line });
+  }
   for (const q of result.requirements) {
     const m = SPAN_RE.exec(q.source);
     if (!m) continue;

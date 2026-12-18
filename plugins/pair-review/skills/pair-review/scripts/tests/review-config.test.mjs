@@ -66,9 +66,9 @@ test('a model the catalog lists under one provider sets that provider and its de
 });
 
 test('a model outside the catalog is accepted with a warning; its provider comes from the flag, the prefix or the saved seat, else it is refused', () => {
-  const cross = resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-6.3-astra' });
-  assert.deepEqual([cross.reviewers.B.provider, cross.reviewers.B.runtime, cross.reviewers.B.model], ['openai', 'codex', 'gpt-6.3-astra']);
-  assert.deepEqual(configWarnings(cross), ['seat B model "gpt-6.3-astra" is not in the catalog: experimental, not qualified']);
+  const cross = resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-99-uncataloged' });
+  assert.deepEqual([cross.reviewers.B.provider, cross.reviewers.B.runtime, cross.reviewers.B.model], ['openai', 'codex', 'gpt-99-uncataloged']);
+  assert.deepEqual(configWarnings(cross), ['seat B model "gpt-99-uncataloged" is not in the catalog: experimental, not qualified']);
   assert.deepEqual(configWarnings(resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-6.2-sol' })), []);
   const claude = resolveConfig(null, 'cross-review', { a: 'claude-opus-9', b: 'gpt-6.2-sol' });
   assert.equal(claude.reviewers.A.provider, 'anthropic');
@@ -260,7 +260,7 @@ test('catalog command exposes current OpenAI tiers and Fable', () => {
   assert.equal(result.status, 0, result.stderr);
   const value = JSON.parse(result.stdout);
   assert.deepEqual(value.providers.openai.models.map((model) => model.id), [
-    'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
+    'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
     'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
   ]);
   assert.ok(value.providers.anthropic.models.some((model) => model.id === 'fable'));

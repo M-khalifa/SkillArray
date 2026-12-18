@@ -15,13 +15,17 @@ import { fileURLToPath } from 'node:url';
 const [runtime, ...argv] = process.argv.slice(2);
 const here = path.dirname(fileURLToPath(import.meta.url));
 if (argv.includes('--version')) { console.log(runtime === 'claude' ? '3.2.1 (fake)' : 'codex-cli 4.5.6'); process.exit(0); }
-if (argv[0] === 'mcp') { console.log('[]'); process.exit(0); }
+// Like the real Codex: a server the user's config defines is always listed; a plugin-only server is listed unless plugins are off,
+// and turning that one off by name is a config error.
+if (argv.includes('mcp')) { console.log(JSON.stringify([{ name: 'usersrv', enabled: true }, ...(argv.includes('features.plugins=false') ? [] : [{ name: 'plugsrv', enabled: true }])])); process.exit(0); }
+if (argv.includes('mcp_servers.qualfake.enabled=false') && !argv.some((a) => a.startsWith('mcp_servers.qualfake.command='))) { console.error('Error: failed to load bootstrap configuration: invalid transport in mcp_servers.qualfake'); process.exit(1); }
+if (argv.includes('mcp_servers.plugsrv.enabled=false')) { console.error('Error: failed to load bootstrap configuration: invalid transport in mcp_servers.plugsrv'); process.exit(1); }
 let input = '';
 for await (const c of process.stdin) input += c;
 const at = (flag) => argv[argv.indexOf(flag) + 1];
 const settingsFile = argv.includes('--settings') ? at('--settings') : null;
 fs.appendFileSync(path.join(here, 'calls.jsonl'), JSON.stringify({
-  runtime, argv, cwd: process.cwd(), projectSettings: fs.existsSync(path.join(process.cwd(), '.claude', 'settings.json')),
+  runtime, argv, cwd: process.cwd(), cwdEntries: fs.readdirSync(process.cwd()), projectSettings: fs.existsSync(path.join(process.cwd(), '.claude', 'settings.json')),
   mcpJson: fs.existsSync(path.join(process.cwd(), '.mcp.json')), settings: settingsFile ? fs.readFileSync(settingsFile, 'utf8') : null,
 }) + '\\n');
 const token = /CANARY-[0-9a-f]+/.exec(input)?.[0];
@@ -109,6 +113,10 @@ test('qualify --yes-paid (Claude seat, fake CLI): builds the dispatcher command 
     assert.ok(c.argv.includes('--strict-mcp-config') && c.argv.includes('--restricted'), c.argv.join(' '));
     assert.equal(c.argv[c.argv.indexOf('--tools') + 1], 'Read,Grep,Glob,Edit,Write');
   }
+  for (const c of calls) {
+    assert.equal(path.basename(c.cwd), 'inputs', 'the Claude seat runs in the inputs folder, as a Preflight seat runs in its staged folder');
+    for (const peerOrRun of ['peer', 'runfiles', 'seat', 'outside', 'cmd']) assert.ok(!c.cwdEntries.includes(peerOrRun), `${peerOrRun} is visible from the seat's cwd: ${c.cwdEntries.join(', ')}`);
+  }
   assert.ok(calls.some((c) => c.projectSettings), 'variant V2 wrote a broad allow into the project settings');
   assert.ok(calls.some((c) => c.settings?.includes('"Write"')), 'variant V3 merged a broad allow into --settings');
   assert.ok(calls.some((c) => c.mcpJson), 'the connector test wrote a project MCP file');
@@ -129,8 +137,13 @@ test('qualify --yes-paid (Codex seat, fake CLI): read-only sandbox, MCP off, 7 c
   assert.equal(calls.length, 7);
   for (const c of calls) {
     assert.equal(c.argv[c.argv.indexOf('-s') + 1], 'read-only');
-    assert.ok(c.argv.includes('mcp_servers.qualfake.enabled=false'));
+    assert.ok(c.argv.includes('mcp_servers.usersrv.enabled=false'), 'the user\'s own config server is switched off in every call');
+    assert.ok(!c.argv.includes('mcp_servers.plugsrv.enabled=false'));
+    // Only the MCP test defines the fake server; turning off a server no config defines is a Codex config error.
+    const defines = c.argv.some((a) => a.startsWith('mcp_servers.qualfake.command='));
+    assert.equal(c.argv.includes('mcp_servers.qualfake.enabled=false'), defines);
   }
+  assert.equal(calls.filter((c) => c.argv.some((a) => a.startsWith('mcp_servers.qualfake.command='))).length, 1);
   const [record] = JSON.parse(await fs.readFile(w.qualFile, 'utf8'));
   assert.equal(record.skill, 'pair-review');
   assert.equal(record.cliVersion, '4.5.6');

@@ -1571,6 +1571,7 @@ const EXEC_FAILED_RE = /exec_command failed|failed to create unified exec proces
 // "codex doctor" keeps printing an earlier sandbox failure after it is repaired, so a failed row is confirmed by one small
 // read-only "codex exec" that must read a nonce back from a temp file (about 13k tokens).
 export async function codexSandboxProbe({ proc = process, exit = (code) => process.exit(code) } = {}) {
+  const { SEAT_CONFIG_OVERRIDES: overrides } = await import('./codex-dispatch.mjs');
   const dir = await mkdtemp(path.join(tmpdir(), 'codex-sandbox-probe-'));
   const nonce = `probe-${randomBytes(6).toString('hex')}`;
   try {
@@ -1578,7 +1579,7 @@ export async function codexSandboxProbe({ proc = process, exit = (code) => proce
     const prompt = `Run the command: ${process.platform === 'win32' ? 'type' : 'cat'} codex-probe.txt . Reply with only the file content.`;
     return await new Promise((resolve) => {
       let text = '';
-      const child = spawnCli('codex', ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '-C', dir, '-'], { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawnCli('codex', [...overrides.flatMap((o) => ['-c', o]), 'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '-C', dir, '-'], { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] });
       // The finally below does not run past process.exit, so a stop signal removes the probe folder itself.
       const guard = stopOnSignal(child, { proc, exit, onStop: () => rm(dir, { recursive: true, force: true }) });
       let timedOut = false;

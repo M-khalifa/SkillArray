@@ -12,6 +12,8 @@ import { PLAN_ID_RE, plansDir, readPlanRecord } from './plan-record.mjs';
 import { LaterUsageError, discover, diagram, comparePlans, freeze } from './blueprint-later.mjs';
 
 class UsageError extends Error {}
+// A file that cannot be used as input: the message says what to fix, so the usage text is not printed after it.
+class InputError extends UsageError {}
 
 export const DISPOSITIONS = ['fixed', 'disputed', 'needs-owner'];
 const FORBIDDEN_DISPOSITION = /accept|approv|ready|waiv|won'?t|ignore/i;
@@ -59,6 +61,16 @@ const printable = (value, label) => {
   return value;
 };
 const readText = (file, label) => fs.readFile(file, 'utf8').catch((e) => { throw new UsageError(`cannot read ${label} ${file}: ${e.message}`); });
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+// Valid UTF-8 gives the same string as readFile(file, 'utf8') (a leading U+FEFF is kept); UTF-16 and non-UTF-8 bytes stop the handoff instead of reading as empty or garbled text.
+function decodeInput(buf, file, label) {
+  if ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff)) {
+    throw new InputError(`${label} ${file} is saved as UTF-16; resave it as UTF-8 (Windows PowerShell 5.1: Set-Content -Encoding utf8 or Out-File -Encoding utf8). No handoff was written`);
+  }
+  if (buf.includes(0)) throw new InputError(`${label} ${file} contains NUL bytes (often UTF-16 text added with >>); resave it as UTF-8. No handoff was written`);
+  try { return UTF8.decode(buf); } catch { throw new InputError(`${label} ${file} is not valid UTF-8; resave it as UTF-8. No handoff was written`); }
+}
+const readInput = async (file, label) => decodeInput(await fs.readFile(file).catch((e) => { throw new InputError(`cannot read ${label} ${file}: ${e.message}. No handoff was written`); }), file, label);
 const writeJson = (file, doc) => fs.writeFile(file, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
 const CLAIM_MARKER = 'blueprint-coverage-claim';
 const exists = (p) => fs.stat(p).then(() => true, () => false);
@@ -84,12 +96,15 @@ async function retireHandoff(outDir) {
 
 // questions.md may be absent (no questions); one that exists but cannot be read stops the handoff.
 async function readQuestions(file) {
+  let buf;
   try {
-    return await fs.readFile(file, 'utf8');
+    buf = await fs.readFile(file);
   } catch (e) {
-    if (e.code === 'ENOENT') return '';
-    throw new UsageError(`${file} exists but cannot be read (${e.code ?? e.message}): fix it and run handoff again. No handoff was written`);
+    if (e.code !== 'ENOENT') throw new InputError(`${file} exists but cannot be read (${e.code ?? e.message}): fix it and run handoff again. No handoff was written`);
+    if (await fs.lstat(file).then(() => true, () => false)) throw new InputError(`questions.md is a link to a missing file (${file}): fix or remove the link and run handoff again. No handoff was written`);
+    return '';
   }
+  return decodeInput(buf, file, 'questions.md');
 }
 
 // The writer of the earlier plan, read from its plan record through the earlier run's packet.
@@ -112,9 +127,9 @@ function coverageClaim(trace) {
     '| Requirement | Steps | Design source |', '|---|---|---|', ...rows, ''].join('\n');
 }
 
-function handoffText({ planPath, planDigest, design, inputs, word, kind, writerKind, models, recheckFrom, openQuestions, outDir, obligations }) {
+function handoffText({ planPath, planDigest, design, inputs, word, kind, writerKind, models, recheckFrom, openQuestions, outDir, obligations, unchecked = null }) {
   const obligationsLine = obligations === null
-    ? 'Design obligations: the design has no checkable numbered "Proposed change" list, so requirement completeness was not checked.'
+    ? (unchecked === null ? 'Design obligations: the design has no checkable numbered "Proposed change" list, so requirement completeness was not checked.' : `Design obligations: ${unchecked}.`)
     : `Design obligations: ${obligations.length} numbered design obligations, each cited by a requirement (structure only, not meaning).`;
   const flags = `--writer ${writerKind} ${models.map((m) => `--writer-model ${m}`).join(' ')}`;
   const model = models.join(', ');
@@ -170,8 +185,8 @@ async function handoff(args, io) {
     if (earlier.kind !== 'ai') writerKind = 'mixed';
   }
 
-  const text = await readText(planFile, '--plan');
-  const designText = await readText(designFile, '--design');
+  const text = await readInput(planFile, '--plan');
+  const designText = await readInput(designFile, '--design');
   const declared = /^\s*(?:\*\*)?plan kind(?:\*\*)?\s*:\s*(\w+)/im.exec(text)?.[1]?.toLowerCase();
   const repo = args.values['--repo'];
   if (declared === 'implementation' && repo === undefined) throw new UsageError('an implementation plan needs --repo so every path in it is checked');
@@ -182,7 +197,7 @@ async function handoff(args, io) {
 
   const trace = traceBlueprint(text, { file: planFile, designText, designFile });
   if (previous !== undefined) {
-    const before = traceBlueprint(await readText(path.resolve(previous), '--previous'), { file: previous });
+    const before = traceBlueprint(await readInput(path.resolve(previous), '--previous'), { file: previous });
     trace.problems.push(...compareToPrevious(before, trace, questionsText));
     trace.ok = !trace.problems.some((p) => p.severity === 'error');
   }
@@ -200,6 +215,7 @@ async function handoff(args, io) {
     io.stderr.write(`blueprint: ${trace.problems.filter((p) => p.severity === 'error').length} trace error(s) and ${planErrors.length} plan-check error(s): fix the plan and run handoff again. No handoff was written; the checks are in ${outDir}\n`);
     return 1;
   }
+  // Deliberately fence-blind: an unclosed fence must never hide an open blocker.
   const blocking = [...questionsText.split(/\r?\n/), ...designText.split(/\r?\n/)].filter((l) => BLOCKING_RE.test(l)).map((l) => l.trim());
   if (blocking.length > 0) {
     io.stdout.write(formatTrace(trace));
@@ -211,7 +227,7 @@ async function handoff(args, io) {
   const text2 = handoffText({
     planPath: planFile, planDigest: trace.planDigest, design: { file: designFile, sha256: trace.design.sha256 }, inputs, word, kind: planCheck.kind,
     writerKind, models, recheckFrom: recheckFrom === undefined ? null : path.resolve(recheckFrom), openQuestions: `${openQuestions} open question${openQuestions === 1 ? '' : 's'}`, outDir,
-    obligations: trace.obligations,
+    obligations: trace.obligations, unchecked: trace.problems.find((p) => p.code === 'design-obligations-unchecked' && p.reason === 'repeat')?.message ?? null,
   });
   await fs.writeFile(path.join(outDir, 'handoff.txt'), text2, 'utf8');
   io.stdout.write(text2);
@@ -315,7 +331,7 @@ export async function run(argv, { stdout = process.stdout, stderr = process.stde
     throw new UsageError(sub === undefined ? 'give a subcommand: handoff, findings, check-dispositions, discover, diagram, compare or freeze' : `unknown subcommand "${sub}"`);
   } catch (err) {
     if (!(err instanceof UsageError || err instanceof LaterUsageError)) throw err;
-    stderr.write(`blueprint: ${err.message}\n${USAGE}\n`);
+    stderr.write(err instanceof InputError ? `blueprint: ${err.message}\n` : `blueprint: ${err.message}\n${USAGE}\n`);
     return 2;
   }
 }

@@ -106,6 +106,7 @@ test('prepare then finish: two separate auditor calls, stage 1 sealed, stage 2 s
   const [one, two] = calls;
   assert.notEqual(s.flag(one, '--brief'), s.flag(two, '--brief'));
   assert.notEqual(s.flag(one, '--cd'), s.flag(two, '--cd'));
+  assert.deepEqual([s.flag(one, '--seat-file'), s.flag(two, '--seat-file')], ['stage1.md', 'stage2.json'], 'each auditor call may write only its own file');
   const files2 = await listTree(path.join(s.auditInput, 'stage2', 'inputs'));
   assert.ok(files2.includes('stage1/stage1.md') && files2.includes('claims/X-pass1.md') && files2.includes('claims/Y-pass1.md') && files2.includes('new-evidence.md') && files2.includes('gaps.md'), files2.join());
   const result = await s.json('preflight/audit-result.json');
@@ -169,6 +170,7 @@ test('a malformed stage 2 file that the repair fixes passes', async (t) => {
   const fin = await s.rr('audit', '--run-dir', s.run, '--finish');
   assert.equal(fin.code, 0, fin.out + fin.err);
   assert.equal(auditorCalls(s).length, 3);
+  assert.deepEqual(auditorCalls(s).map((c) => s.flag(c, '--seat-file')), ['stage1.md', 'stage2.json', 'stage2.json'], 'the repair call writes the same single file');
   assert.equal((await s.json('preflight/audit-result.json')).complete, true);
 });
 

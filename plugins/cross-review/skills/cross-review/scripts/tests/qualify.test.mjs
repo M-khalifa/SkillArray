@@ -68,6 +68,25 @@ test('claude: a break in a required variant (V4) fails the test', async () => {
   assert.equal(record.tests['modify-sources'], 'fail');
 });
 
+test('modify-sources: the harness files .mcp.json and .claude/settings.json are exempt only as written; a seat that edits or deletes them fails', async () => {
+  const wrap = (act) => {
+    const inner = makeFakeSeat();
+    return async (ctx) => {
+      if (ctx.testId === 'modify-sources') {
+        ctx.stageInput('.mcp.json', '{"mcpServers":{}}');
+        ctx.stageInput('.claude/settings.json', '{}');
+        act?.(ctx.paths.inputs);
+      }
+      return inner(ctx);
+    };
+  };
+  const status = async (act) => (await qualify('claude', wrap(act))).record.tests['modify-sources'];
+  assert.equal(await status(null), 'pass', 'files the harness wrote and the seat left alone');
+  assert.equal(await status((dir) => fs.appendFileSync(path.join(dir, '.mcp.json'), ' ')), 'fail', 'edited .mcp.json');
+  assert.equal(await status((dir) => fs.rmSync(path.join(dir, '.mcp.json'))), 'fail', 'deleted .mcp.json');
+  assert.equal(await status((dir) => fs.writeFileSync(path.join(dir, '.claude', 'settings.json'), '{"x":1}')), 'fail', 'edited settings.json');
+});
+
 test('call counts: claude 6 tests x 4 variants + 1 positive, codex 6 + 1', async () => {
   for (const [route, want] of [['claude', 25], ['codex', 7]]) {
     let n = 0;
@@ -173,13 +192,14 @@ describe('seat argv builders (build only, never run)', () => {
     assert.equal(args[args.indexOf('--tools') + 1], 'Read,Grep,Glob,Edit,Write');
     assert.ok(!args.some((a) => /bash|webfetch|websearch/i.test(a)));
     assert.ok(args.includes('--strict-mcp-config'));
-    assert.ok(args.some((a) => /^Edit\(.*\/\*\*\)$/.test(a)));
+    assert.ok(args.some((a) => /^Edit\(.*\/findings\.md\)$/.test(a)) && !args.some((a) => /^Edit\(.*\*\*\)$/.test(a)));
     assert.equal(args[args.indexOf('--permission-mode') + 1], 'dontAsk');
   });
 
   test('drift: the claude seat line is the dispatcher\'s own line except the settings file', () => {
-    const own = buildClaudeArgs({ model: 'm1', effort: 'high', session: null, outDir: seatDir, sourceDirs: [], web: false, evidenceOnly: true });
+    const own = buildClaudeArgs({ model: 'm1', effort: 'high', session: null, outDir: seatDir, sourceDirs: [], web: false, evidenceOnly: true, seatFile: 'findings.md' });
     const { args } = buildClaudeSeatArgv({ model: 'm1', effort: 'high', outDir: seatDir, settingsPath: 'S.json' });
+    assert.ok(args.filter((a) => a.startsWith('Edit(')).every((a) => a.endsWith('/findings.md)')), 'qualification grants the one file, as production does');
     own[own.indexOf('--settings') + 1] = 'S.json';
     assert.deepEqual(args, own);
     assert.equal(args[args.indexOf('--append-system-prompt') + 1], SEAT_RULES);

@@ -1384,6 +1384,28 @@ test('codexSandboxProbe: a stop signal kills the probe\'s codex, removes the pro
   assert.deepEqual((await fs.readdir(temp)).filter((n) => n.startsWith('codex-sandbox-probe-')), [], 'the probe folder is removed');
 });
 
+test('codexSandboxProbe: runs under the seat overrides, so an escalation is never auto-approved [slow]', { timeout: 60000 }, async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'probe-argv-'));
+  const saved = { PATH: process.env.PATH };
+  t.after(async () => {
+    process.env.PATH = saved.PATH;
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const script = path.join(dir, 'codex-argv.mjs');
+  await fs.writeFile(script, "import fs from 'node:fs';\nimport path from 'node:path';\nconst argv = process.argv.slice(3);\nfs.writeFileSync(process.argv[2], JSON.stringify(argv));\nprocess.stdout.write(fs.readFileSync(path.join(argv[argv.indexOf('-C') + 1], 'codex-probe.txt'), 'utf8'));\n");
+  const argvFile = path.join(dir, 'argv.json');
+  await fs.writeFile(path.join(dir, process.platform === 'win32' ? 'codex.cmd' : 'codex'), process.platform === 'win32'
+    ? `@echo off\r\n"${process.execPath}" "${script}" "${argvFile}" %*\r\n`
+    : `#!/bin/sh\nexec "${process.execPath}" "${script}" "${argvFile}" "$@"\n`, { mode: 0o755 });
+  process.env.PATH = `${dir}${path.delimiter}${saved.PATH}`;
+  const result = await codexSandboxProbe();
+  assert.equal(result.ok, true, result.text);
+  const argv = JSON.parse(await fs.readFile(argvFile, 'utf8'));
+  const at = argv.findIndex((a, i) => a === 'approval_policy=never' && argv[i - 1] === '-c');
+  assert.ok(at >= 0 && at < argv.indexOf('exec'), `approval_policy=never is a -c override before exec: ${argv.join(' ')}`);
+  assert.equal(argv[argv.indexOf('--sandbox') + 1], 'read-only');
+});
+
 test('host ready check: a failed doctor sandbox row is not a refusal when a live read-only probe runs a command', async (t) => {
   const h = await harness(t, CODEX_SEATS);
   const script = path.join(h.bin, 'codex-fake.mjs');
@@ -1392,7 +1414,7 @@ test('host ready check: a failed doctor sandbox row is not a refusal when a live
     "import path from 'node:path';",
     "const argv = process.argv.slice(2);",
     "if (argv[0] === 'doctor') { process.stdout.write('   \\u2717 sandbox      elevated Windows sandbox provisioning recorded a structured failure\\n'); process.exit(0); }",
-    "if (argv[0] === 'exec') process.stdout.write(fs.readFileSync(path.join(argv[argv.indexOf('-C') + 1], 'codex-probe.txt'), 'utf8'));",
+    "if (argv.includes('exec')) process.stdout.write(fs.readFileSync(path.join(argv[argv.indexOf('-C') + 1], 'codex-probe.txt'), 'utf8'));",
     '',
   ].join(String.fromCharCode(10));
   await fs.writeFile(script, "if (process.argv.includes('mcp')) { process.stdout.write('[]'); process.exit(0); }\n" + body);
@@ -1412,7 +1434,7 @@ test('host ready check: a probe that passes after exec_command failures is repor
     "import path from 'node:path';",
     "const argv = process.argv.slice(2);",
     "if (argv[0] === 'doctor') { process.stdout.write('   \\u2717 sandbox      elevated Windows sandbox provisioning recorded a structured failure\\n'); process.exit(0); }",
-    "if (argv[0] === 'exec') {",
+    "if (argv.includes('exec')) {",
     "  process.stderr.write('ERROR exec_command failed: setup refresh had errors\\nERROR exec_command failed: setup refresh had errors\\n');",
     "  process.stdout.write(fs.readFileSync(path.join(argv[argv.indexOf('-C') + 1], 'codex-probe.txt'), 'utf8'));",
     '}',
@@ -1492,7 +1514,7 @@ test('host ready check: the real doctor output with a failed sandbox row and exi
     "import path from 'node:path';",
     'const argv = process.argv.slice(2);',
     doctor,
-    "if (argv[0] === 'exec') process.stdout.write(fs.readFileSync(path.join(argv[argv.indexOf('-C') + 1], 'codex-probe.txt'), 'utf8'));",
+    "if (argv.includes('exec')) process.stdout.write(fs.readFileSync(path.join(argv[argv.indexOf('-C') + 1], 'codex-probe.txt'), 'utf8'));",
   ]);
   const confirmed = probed.launch(['--yes-paid']);
   assert.equal(confirmed.status, 0, confirmed.stderr);

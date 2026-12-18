@@ -1188,7 +1188,7 @@ test('--init marks a seat whose model is outside the catalog as experimental and
   const { runDir } = await fixtureRun(t);
   const descPath = path.join(runDir, 'run.json');
   const desc = JSON.parse(await fs.readFile(descPath, 'utf8'));
-  desc.seatB.model = 'gpt-6.3-astra';
+  desc.seatB.model = 'gpt-99-uncataloged';
   await fs.writeFile(descPath, JSON.stringify(desc));
   const out = path.join(runDir, 'body.json');
   await run(parseArgs(['--init', '--run-dir', runDir, '--out', out]));

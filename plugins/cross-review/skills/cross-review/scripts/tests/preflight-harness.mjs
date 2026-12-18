@@ -107,6 +107,7 @@ function fakeSteps(calls, ctl) {
     } else if (name === 'blind-relabel.mjs') {
       if (argv[0] === 'flip') fsSync.writeFileSync(get('--out'), '{"A":"X","B":"Y"}\n');
     } else if (/dispatch\.mjs$/.test(name) && argv[0] !== '--wait') {
+      if (name === 'claude-dispatch.mjs' && get('--worktree') !== null && !fsSync.existsSync(path.join(get('--cd'), '.git'))) throw new Error('--worktree requires a git target');
       const brief = get('--brief');
       const briefText = fsSync.readFileSync(brief, 'utf8');
       const dir = path.dirname(brief);
@@ -135,6 +136,7 @@ function fakeSteps(calls, ctl) {
         fsSync.mkdirSync(path.dirname(out), { recursive: true });
         fsSync.writeFileSync(out, text);
         result.sessionId = `sess-${role}`;
+        if (ctl.worktrees?.[role]) result.worktreePath = ctl.worktrees[role];
         result.cliVersion = ctl.cliVersion && role in ctl.cliVersion ? ctl.cliVersion[role] : SEAT_CLI_VERSION;
         result.modelResolved = ctl.resolved?.[role] ?? null;
       }

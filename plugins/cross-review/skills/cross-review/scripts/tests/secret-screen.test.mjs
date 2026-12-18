@@ -56,6 +56,19 @@ test('token-count field names are not secrets, a real token assignment still is'
   assert.deepEqual(screenText('token: abcdef0123456789abcdef').map((h) => h.rule), ['secret-assignment']);
 });
 
+test('a code expression quoted as the value is not a credential, a real secret next to it still is', () => {
+  const code = [
+    'qualify-command.mjs:144-151: allPass = ISOLATION_TESTS.every((id) => record.tests[id] === \'pass\'); ... if (!verdict.ok || !allPass)',
+    'token = getToken();',
+    'password = process.env.DB_PASSWORD',
+    'apiKey: config.apiKey',
+  ].join('\n');
+  assert.deepEqual(screenText(code), []);
+  for (const line of ['password = hunter2secret', 'api_key: sk_live_abcdef123456', 'token=abc.def.ghi123456', 'client_secret = "p.ssw0rd!x"', 'DB_PASSWORD=Sup3r.Secret', 'password = Pa(ss)word1', 'token: x9(abc)def']) {
+    assert.deepEqual(rules(line), ['secret-assignment'], line);
+  }
+});
+
 test('screenFolder scans every file, reports file:line, and the format never repeats the secret', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'secret-screen-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));

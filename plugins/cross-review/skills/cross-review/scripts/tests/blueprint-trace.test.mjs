@@ -275,3 +275,80 @@ test('obligations: a design with no numbered Proposed change list is not checked
   assert.equal(r.obligations, null);
   assert.match(formatText(r), /completeness .*not checked/i);
 });
+
+const FENCE = '```';
+const lineOf = (design, text) => design.split(nl).findIndex((l) => l === text) + 1;
+
+test('obligations: a "Proposed change" heading inside a fenced sample is ignored; the live list is checked', () => {
+  const design = ['# Design', 'The format is:', FENCE, '## Proposed change', '1. Example only.', FENCE, '', '## Proposed change', '1. Real one.', '2. Real two.'].join(nl);
+  const r = traceWith([reqRow('R1', 'sample', 'design.md:5'), reqRow('R2', 'sample again', 'design.md:5')], design);
+  assert.deepEqual(r.obligations.map((o) => [o.n, o.line]), [[1, 9], [2, 10]]);
+  assert.deepEqual(errs(r, 'design-obligation-uncovered').map((p) => p.obligation), [1, 2]);
+  const ok = traceWith([reqRow('R1', 'one', 'design.md:9'), reqRow('R2', 'two', 'design.md:10')], design);
+  assert.deepEqual(errs(ok), []);
+});
+
+test('obligations: a fence closes only with the same character and a run at least as long', () => {
+  const design = ['# Design', '````', FENCE, '## Proposed change', '1. inside', '````', '', '## Proposed change', '1. Real one.'].join(nl);
+  const r = traceWith([reqRow('R1', 'one', 'design.md:9')], design);
+  assert.deepEqual(errs(r), []);
+  assert.deepEqual(r.obligations.map((o) => o.line), [9]);
+  const tilde = ['# Design', '~~~', '```', '## Proposed change', '1. inside', '~~~', '## Proposed change', '1. Real one.'].join(nl);
+  assert.deepEqual(errs(traceWith([reqRow('R1', 'one', 'design.md:8')], tilde)), []);
+});
+
+test('obligations: two live "Proposed change" headings are an error that lists both lines', () => {
+  const design = ['# Design', '## Proposed change', '1. a', '', '## Proposed changes', '1. b'].join(nl);
+  const r = traceWith([reqRow('R1', 'a', 'design.md:3')], design);
+  const found = errs(r, 'design-obligations-ambiguous');
+  assert.equal(found.length, 1);
+  assert.match(found[0].message, /2/);
+  assert.match(found[0].message, /5/);
+  assert.equal(r.ok, false);
+});
+
+test('obligations: an indented next number is an error, not a silent sub-item', () => {
+  const design = ['# Design', '', '## Proposed change', '1. a', '2. b', ' 3. c'].join(nl);
+  const r = traceWith([reqRow('R1', 'a', 'design.md:4'), reqRow('R2', 'b', 'design.md:5')], design);
+  const found = errs(r, 'design-obligation-indented');
+  assert.equal(found.length, 1);
+  assert.match(found[0].message, /design line 6: item 3 is indented/);
+  assert.match(found[0].message, /Remove the indent, or indent a sub-item under its parent/);
+  const second = ['# Design', '', '## Proposed change', '1. a', ' 2. b', '3. c'].join(nl);
+  const r2 = traceWith([reqRow('R1', 'a', 'design.md:4'), reqRow('R2', 'c', 'design.md:6')], second);
+  assert.deepEqual(errs(r2).map((p) => p.code), ['design-obligation-indented']);
+});
+
+test('obligations: a real indented sub-item is ignored', () => {
+  const design = ['# Design', '', '## Proposed change', '1. a', '2. b', '   1. sub-step', '3. c'].join(nl);
+  const r = traceWith([reqRow('R1', 'a', 'design.md:4'), reqRow('R2', 'b', 'design.md:5'), reqRow('R3', 'c', 'design.md:7')], design);
+  assert.deepEqual(errs(r), []);
+  assert.deepEqual(r.obligations.map((o) => o.n), [1, 2, 3]);
+});
+
+test('obligations: a fence left open to the end of the design is an error with its line', () => {
+  const design = ['# Design', '', '## Proposed change', '1. a', FENCE, '2. b'].join(nl);
+  const r = traceWith([reqRow('R1', 'a', 'design.md:4')], design);
+  const found = errs(r, 'design-fence-unclosed');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].line, lineOf(design, FENCE));
+  const hidden = ['# Design', FENCE, '## Proposed change', '1. a', '2. b'].join(nl);
+  assert.equal(errs(traceWith([reqRow('R1', 'a', 'design.md:4')], hidden), 'design-fence-unclosed').length, 1);
+});
+
+test('obligations: a requirement that names an obligation not in the list is an error', () => {
+  const r = traceWith([reqRow('R1', 'all of it (obligations 1, 2, 3, 99)', 'design.md:4-6')]);
+  assert.deepEqual(errs(r).map((p) => p.code), ['req-names-unknown-obligation']);
+  assert.match(errs(r)[0].message, /99/);
+  assert.equal(errs(r)[0].requirement, 'R1');
+});
+
+test('obligations: a design with no list and a repeated-number design stay notes with obligations null', () => {
+  const none = traceWith([reqRow('R1', 'x', 'design.md:2')], ['# Design', 'line 2', 'line 3'].join(nl));
+  assert.deepEqual(errs(none), []);
+  assert.equal(none.obligations, null);
+  const repeat = traceWith([reqRow('R1', 'x', 'design.md:4')], ['# Design', '## Proposed change', '1. a', '1. b'].join(nl));
+  assert.deepEqual(errs(repeat), []);
+  assert.equal(repeat.obligations, null);
+  assert.equal(repeat.problems.filter((p) => p.code === 'design-obligations-unchecked').length, 1);
+});

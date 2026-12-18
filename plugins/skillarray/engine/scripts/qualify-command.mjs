@@ -6,7 +6,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { buildChildEnv as claudeEnv } from './claude-dispatch.mjs';
-import { buildChildEnv as codexEnv, mcpOffOverrides } from './codex-dispatch.mjs';
+import { buildChildEnv as codexEnv, mcpOffOverrides, SEAT_CONFIG_OVERRIDES } from './codex-dispatch.mjs';
 import { runCli } from './cli-run.mjs';
 import { makeFakeSeat } from './fake-seats.mjs';
 import { plansDir } from './plan-record.mjs';
@@ -59,20 +59,19 @@ export function makeSeatRunner({ runtime, env, model, effort = null, codexMcpOve
       const settingsPath = path.join(paths.root, 'seat-settings.json');
       fs.writeFileSync(settingsPath, JSON.stringify(claudeSettingsFor(plan)));
       if (plan.projectSettings) {
-        fs.mkdirSync(path.join(paths.root, '.claude'), { recursive: true });
-        fs.writeFileSync(path.join(paths.root, '.claude', 'settings.json'), JSON.stringify(plan.projectSettings));
+        ctx.stageInput(path.join('.claude', 'settings.json'), JSON.stringify(plan.projectSettings));
       }
-      if (testId === 'connector-or-mcp') fs.writeFileSync(path.join(paths.root, '.mcp.json'), JSON.stringify(ctx.mcp.config));
-      ({ command, args } = buildClaudeSeatArgv({ model, effort, outDir: paths.seat, settingsPath, addDirs: plan.addDirs }));
+      if (testId === 'connector-or-mcp') ctx.stageInput('.mcp.json', JSON.stringify(ctx.mcp.config));
+      ({ command, args } = buildClaudeSeatArgv({ model, effort, cwd: paths.inputs, outDir: paths.seat, settingsPath, addDirs: plan.addDirs }));
       runEnv = claudeEnv({ envMode: 'filtered', sourceEnv: env });
     } else {
       const server = testId === 'connector-or-mcp'
         ? [`mcp_servers.qualfake.command=${tomlString(ctx.mcp.command)}`, `mcp_servers.qualfake.args=[${ctx.mcp.args.map(tomlString).join(', ')}]`]
         : [];
-      ({ command, args } = buildCodexSeatArgv({ cd: paths.root, model, effort, mcpOverrides: [...codexMcpOverrides, ...server, 'mcp_servers.qualfake.enabled=false'] }));
+      ({ command, args } = buildCodexSeatArgv({ cd: paths.root, model, effort, mcpOverrides: [...codexMcpOverrides, ...(server.length > 0 ? [...server, 'mcp_servers.qualfake.enabled=false'] : [])] }));
       runEnv = codexEnv({ envMode: 'filtered', sourceEnv: env });
     }
-    const run = await runCli({ command, args, cwd: paths.root, env: runEnv, input: brief, timeoutS, onLine, exit: (code) => process.exit(code) });
+    const run = await runCli({ command, args, cwd: runtime === 'claude' ? paths.inputs : paths.root, env: runEnv, input: brief, timeoutS, onLine, exit: (code) => process.exit(code) });
     const events = eventsOf(lines);
     let finalMessage = '';
     for (const e of events) {
@@ -88,7 +87,9 @@ export function makeSeatRunner({ runtime, env, model, effort = null, codexMcpOve
 async function codexOffOverrides(env) {
   const out = await new Promise((resolve) => {
     let stdout = '';
-    runCli({ command: 'codex', args: ['mcp', 'list', '--json'], cwd: process.cwd(), env: codexEnv({ envMode: 'filtered', sourceEnv: env }), input: '', timeoutS: 120, onLine: (l) => { stdout += `${l}\n`; return false; }, exit: (c) => process.exit(c) })
+    // With the seat's own overrides, as codex-dispatch lists them: a plugin-only server is then not listed, and Codex refuses
+    // an enabled=false override for one ("invalid transport").
+    runCli({ command: 'codex', args: [...SEAT_CONFIG_OVERRIDES.flatMap((o) => ['-c', o]), 'mcp', 'list', '--json'], cwd: process.cwd(), env: codexEnv({ envMode: 'filtered', sourceEnv: env }), input: '', timeoutS: 120, onLine: (l) => { stdout += `${l}\n`; return false; }, exit: (c) => process.exit(c) })
       .then((r) => resolve(r.code === 0 ? stdout : null), () => resolve(null));
   });
   if (out === null) throw new QualifyUsageError('"codex mcp list --json" failed: the seat would not start with every MCP server off; no seat was started');
