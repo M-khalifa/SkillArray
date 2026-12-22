@@ -99,7 +99,7 @@ function taskText(f, raw, group, ctx) {
   if (shape.length > 0) out.push('', '## Same shape elsewhere (fix these too)', '', ...shape.map((t) => `- ${flat(t)}`));
   out.push('', '## How to confirm', '');
   if (ctx.reproducers.has(f.id)) {
-    out.push(`- Run the reproducer before and after the change: \`/verify run --spec ${ctx.specPath} --before <dir or git ref> --after <dir or git ref> --out <new run folder>\` (case ${f.id}; it must be fixed, nothing regressed).`);
+    out.push(`- Run the reproducer before and after the change: \`/skillarray:verify run --spec ${ctx.specPath} --before <dir or git ref> --after <dir or git ref> --out <new run folder>\` (on Codex, $verify; case ${f.id}; it must be fixed, nothing regressed).`);
   } else {
     out.push('- No runnable reproducer was recorded: repeat the check named in the evidence before and after the change, and keep its output.');
   }
@@ -192,7 +192,7 @@ export async function writeFixTasks({ runDir, out, all = false }) {
   const notes = [];
   let specText = null;
   if (cases.length > 0) {
-    specText = `${JSON.stringify({ schema: 'verify-spec/1', note: 'Commands come from "Reproducer:" lines of the findings; expect describes the fixed behavior. Read every command before /verify runs it.', cases }, null, 2)}\n`;
+    specText = `${JSON.stringify({ schema: 'verify-spec/1', note: 'Commands come from "Reproducer:" lines of the findings; expect describes the fixed behavior. Read every command before /skillarray:verify (on Codex, $verify) runs it.', cases }, null, 2)}\n`;
     try {
       parseSpec(specText);
     } catch (err) {
@@ -212,7 +212,7 @@ export async function writeFixTasks({ runDir, out, all = false }) {
   if (specText) await fs.writeFile(specPath, specText, { encoding: 'utf8', flag: 'wx' });
   const lines = [`wrote ${files.length} task file(s) to ${outDir}: ${files.join(', ')}`];
   if (specText) lines.push(`verify-spec.json: ${reproducerCount} reproducer case(s) (${cases.slice(0, reproducerCount).map((c) => c.id).join(', ')}); the other findings name no runnable "Reproducer:" line`);
-  else lines.push(`verify-spec.json: not written (${notes[0] ?? 'no finding has a "Reproducer: `<command>`" line in its evidence'}); /verify init --from-run builds a skeleton`);
+  else lines.push(`verify-spec.json: not written (${notes[0] ?? 'no finding has a "Reproducer: `<command>`" line in its evidence'}); /skillarray:verify init --from-run (on Codex, $verify) builds a skeleton`);
   lines.push(`verify-spec.json: ${carriedLine}`);
   if (earlier.skipped > 0) lines.push(`verify-spec.json: ${earlier.skipped} earlier regression case(s) skipped because the finding id is too long or has no usable characters`);
   if (leftOut) lines.push(leftOut);

@@ -384,8 +384,8 @@ function rarityOf(sig) {
 
 function compareRank(a, b) {
   return (
-    Number(a.passing_only) - Number(b.passing_only) ||
     SEVERITY[a.level] - SEVERITY[b.level] ||
+    Number(a.passing_only) - Number(b.passing_only) ||
     b.hosts_hit - a.hosts_hit ||
     rarityOf(a) - rarityOf(b) ||
     a.count - b.count ||
@@ -453,7 +453,7 @@ function analyzeSignatures(sigs, scan) {
   const sparse = covered > 0 && totalBuckets > SPARSE_RANGE_FACTOR * covered && totalBuckets - covered >= SPARSE_MIN_EXTRA_BUCKETS
     ? { range_seconds: Math.round((end - start) / 1000), covered_seconds: Math.round((covered * scan.buckets.ms) / 1000) }
     : null;
-  // A pattern seen only in logs whose own test summary reports 0 failures is output of passing tests.
+  // A pattern seen only in logs with a 0-failure test summary ranks last within its severity, never below a lower one.
   const passingLogs = new Set(scan.logs.filter((l) => l.test_fail === 0).map((l) => l.label));
   for (const s of sigs) s.passing_only = s.logs.length > 0 && s.logs.every((l) => passingLogs.has(l));
   if (scan.baseline) for (const s of sigs) s.new_since_baseline = !scan.baseline.sigs.has(s.hash);

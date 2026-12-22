@@ -137,7 +137,7 @@ intentional, not-worth-it and decided). rules-suggest reads past runs of one rep
 seat model, the findings, the auditor's confirmed and refuted counts, the author's outcomes, precision, fix rate, tokens per confirmed and per
 fixed finding, and whether the exchange ran and what it changed; counts and ids only, no finding text; it writes nothing and says when the
 sample is too small to read. fix-tasks turns each Fix now finding of a finished run (with --all, Fix next too) into one Markdown task file
-for a coding agent in --out, plus verify-spec.json for /verify when a finding's evidence has a "Reproducer: \`<command>\`" line; it writes
+for a coding agent in --out, plus verify-spec.json for /skillarray:verify (on Codex, $verify) when a finding's evidence has a "Reproducer: \`<command>\`" line; it writes
 only into --out (never inside the run folder or the target), never edits the target and makes no model call. rules-write adds the lines the user approved to the repository's REVIEW.md (at the git top level; default
 section "Always check"; a line already there is skipped; 8192 bytes at most, counting every REVIEW.md the review reads) and
 records the file's hash as approved, so the next review reads it without a commit; --approve-existing only records the hash of
@@ -4256,7 +4256,7 @@ async function run(argv, io = {}) {
   if (args.command === 'fix-tasks') {
     try {
       const lines = await writeFixTasks({ runDir: args.runDir, out: args.out, all: args.all });
-      out.write(`${[...lines.map(stripCtl), 'next: give each task file to a coding agent; after the fixes run /verify with verify-spec.json, then review-run outcome'].join('\n')}\n`);
+      out.write(`${[...lines.map(stripCtl), 'next: give each task file to a coding agent; after the fixes run /skillarray:verify (on Codex, $verify) with verify-spec.json, then review-run outcome'].join('\n')}\n`);
       return 0;
     } catch (err) {
       if (!(err instanceof FixTasksError)) throw err;

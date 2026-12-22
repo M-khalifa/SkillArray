@@ -83,6 +83,33 @@ export function compareVersions(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+const FALLBACK_VERSION = '1.3.0';
+
+function readText(file) {
+  try { return readFileSync(file, 'utf8'); } catch { return null; }
+}
+
+function ownVersion(pluginRoot) {
+  for (const dir of ['.claude-plugin', '.codex-plugin']) {
+    const found = /"version"\s*:\s*"([^"]+)"/.exec(readText(path.join(pluginRoot, dir, 'plugin.json')) ?? '');
+    if (found) return found[1];
+  }
+  return FALLBACK_VERSION;
+}
+
+// The skill folder's newest CHANGELOG heading, else a cache folder name that looks like a version, else null.
+function skillVersion(candidate) {
+  const heading = /^## (\d+\.\d+\.\d+[^\s]*)/m.exec(readText(path.join(candidate.skillDir, 'CHANGELOG.md')) ?? '');
+  if (heading) return heading[1];
+  return /^\d+\.\d+/.test(candidate.version ?? '') ? candidate.version : null;
+}
+
+// Compatible means major.minor at least this plugin's; an unknown version is not.
+function isCompatible(version, pluginRoot) {
+  const majorMinor = (v) => v.split('-')[0].split('.').slice(0, 2).join('.');
+  return version !== null && compareVersions(majorMinor(version), majorMinor(ownVersion(pluginRoot))) >= 0;
+}
+
 // Where the plugin folders of one marketplace sit: the cache layout <market>/<plugin>/<version>, or the repo layout plugins/<plugin>.
 function pluginBases(pluginRoot) {
   const bases = [];
@@ -149,8 +176,11 @@ export function locateEngine({ need, pluginRoot, home = os.homedir(), env = proc
     const scriptsDir = path.join(c.skillDir, 'scripts');
     const hasNeed = existsSync(path.join(scriptsDir, need));
     const hasMarker = existsSync(path.join(scriptsDir, ENGINE_MARKER));
-    if (hasNeed && hasMarker) usable.push({ ...c, scriptsDir, script: path.join(scriptsDir, need) });
-    else rejected.push({ ...c, reason: hasNeed ? `scripts/${need} is from an older release (no scripts/${ENGINE_MARKER})` : `no scripts/${need} (older release)` });
+    const external = !c.bundled && c.skillDir !== override;
+    const version = external ? skillVersion(c) : c.version;
+    if (!hasNeed || !hasMarker) rejected.push({ ...c, version, reason: hasNeed ? `scripts/${need} is from an older release (no scripts/${ENGINE_MARKER})` : `no scripts/${need} (older release)` });
+    else if (external && !isCompatible(version, pluginRoot)) rejected.push({ ...c, version, reason: `${version ? `version ${version}` : 'version unknown'} is not compatible with this skillarray plugin` });
+    else usable.push({ ...c, version, scriptsDir, script: path.join(scriptsDir, need) });
     if (override && c.skillDir === override && usable.length === 0) {
       return { ok: false, need, rejected, message: `SKILLARRAY_ENGINE_DIR is set to ${override}, but that folder has no usable scripts/${need} with scripts/${ENGINE_MARKER}. Fix or unset SKILLARRAY_ENGINE_DIR.` };
     }
@@ -158,6 +188,8 @@ export function locateEngine({ need, pluginRoot, home = os.homedir(), env = proc
   if (usable.length === 0) return { ok: false, need, rejected, message: notFoundMessage(need, rejected, hasBundle) };
   const [chosen, ...others] = usable;
   const warnings = [];
+  if (chosen.plugin === 'SKILLARRAY_ENGINE_DIR') warnings.push(`SKILLARRAY_ENGINE_DIR is set: using ${chosen.skillDir}, which is not checked against the bundled ${MANIFEST_NAME}${hasBundle ? '; the bundled engine was skipped' : ''}. Unset it to use the bundled engine.`);
+  else if (!chosen.bundled) warnings.push(`the skillarray plugin has no bundled engine; using ${chosen.plugin} ${chosen.version} at ${chosen.skillDir}, not checked against a manifest. Reinstall the skillarray plugin.`);
   if (route && ROUTES[route] && !chosen.bundled) {
     const found = ENGINES.find((e) => chosen.plugin === e || chosen.plugin.startsWith(`${e} `));
     if (found && found !== ROUTES[route]) warnings.push(`--route ${route} asked for ${ROUTES[route]}, but only ${found} was found (${chosen.skillDir}); using ${found}. The engine scripts are the same, the saved reviewer choices are not.`);
@@ -177,9 +209,14 @@ export function findPhaseSkill({ pluginRoot, home = os.homedir(), route }) {
     const skillDir = path.join(home, ...segments, engine);
     if (isDir(skillDir)) candidates.push({ plugin: `${engine} (skills folder)`, version: null, skillDir });
   }
-  const found = candidates.find((c) => hasSteps(c.skillDir));
-  if (found) return { ok: true, plugin: found.plugin, version: found.version, skillDir: found.skillDir };
-  return { ok: false, message: `The review phases (Phase 1 onward) need the ${engine} plugin, which is not installed, or is too old to carry the phase steps. Install it with /plugin install ${engine}@skillarray (Codex: codex plugin add ${engine}@skillarray), then run /preflight again. The skillarray plugin alone prepares the plan packet but cannot run the two-reviewer review.` };
+  const incompatible = [];
+  for (const c of candidates.filter((x) => hasSteps(x.skillDir))) {
+    const version = skillVersion(c);
+    if (isCompatible(version, pluginRoot)) return { ok: true, plugin: c.plugin, version, skillDir: c.skillDir };
+    incompatible.push(`${c.skillDir} (version ${version ?? 'unknown'})`);
+  }
+  const old = incompatible.length > 0 ? ` Found but not compatible with this skillarray plugin, so update it: ${incompatible.join(', ')}.` : '';
+  return { ok: false, message: `The review phases (Phase 1 onward) need the ${engine} plugin, which is not installed, or is too old to carry the phase steps.${old} Install it with /plugin install ${engine}@skillarray (Codex: codex plugin add ${engine}@skillarray), then run /preflight again. The skillarray plugin alone prepares the plan packet but cannot run the two-reviewer review.` };
 }
 
 function usableAt(skillDir, need) {
@@ -189,7 +226,7 @@ function usableAt(skillDir, need) {
 export function notFoundMessage(need, rejected, hasBundle = false) {
   const outside = rejected.filter((r) => !r.bundled);
   const old = outside.length > 0
-    ? ` Found but too old for ${need}: ${outside.map((r) => `${r.plugin}${r.version ? ` ${r.version}` : ''}`).join(', ')}. Update the plugin.`
+    ? ` Found but too old for ${need}: ${outside.map((r) => `${r.plugin}${r.version ? ` ${r.version}` : ' (version unknown)'}`).join(', ')}. Update the plugin.`
     : '';
   if (hasBundle) return `No review engine found for ${need}: scripts/${need} is not part of the bundled engine in the skillarray plugin (some scripts stay outside it on purpose). Check the script name, or set SKILLARRAY_ENGINE_DIR to a folder that has it.${old}`;
   return `No review engine found for ${need}: the skillarray plugin has no bundled engine folder (a damaged or old install). Reinstall or update the skillarray plugin, or install the cross-review plugin (/plugin install cross-review@skillarray, or codex plugin add cross-review@skillarray) or the pair-review plugin, or set SKILLARRAY_ENGINE_DIR to a cross-review or pair-review skill folder.${old}`;

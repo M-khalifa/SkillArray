@@ -39,6 +39,8 @@ node scripts/digest.mjs --log <file or folder> [--log ...] [--log-list <file>] -
 ```
 
 Example: `node scripts/digest.mjs --log web.log.gz --log app.log --repo . --out digest.json --md digest.md`.
+Relative paths resolve against the folder you run the command from; from your own folder, call the script by its full path.
+An existing `--out` or `--md` file is overwritten without asking; missing parent folders are created.
 A folder given to `--log` is read with its subfolders, in name order; `--log-list` takes one path per line (blank and `#` lines skipped).
 Exit 0 ok, 1 runtime error (unreadable log, an empty folder as `--log`, not a git repo, bad
 `--since`, bad `--baseline`), 2 bad arguments (also the removed `--no-mask` and `--max-sample-lines`). `--since`: full ISO time (no zone = UTC), a date, or a git ref.
@@ -130,11 +132,14 @@ The report is built from the validated digest only (no log text, no file names, 
 Signatures are ordered by these keys, in this order:
 
 1. severity: FATAL, CRITICAL, ERROR, WARN;
-2. hosts hit, more first (hosts come from syslog lines);
-3. rarity against the baseline of the same log: new since the `--baseline` run,
+2. within one severity, patterns seen only in logs whose own test summary reports 0 failures (node:test or TAP
+   `fail 0`) go last (warning `passing-tests-demoted`). This is per log file: in a combined CI and deploy log, the
+   deploy errors are marked too, but never rank below a lower severity;
+3. hosts hit, more first (hosts come from syslog lines);
+4. rarity against the baseline of the same log: new since the `--baseline` run,
    then `anomaly`, then `intermittent` / `unclassified`, then `baseline` noise;
-4. count, fewer first (rarer first inside a class);
-5. first seen, earlier first (no time last), then the signature text.
+5. count, fewer first (rarer first inside a class);
+6. first seen, earlier first (no time last), then the signature text.
 
 `rank_reason` prints the key values, for example
 `severity ERROR; 3 hosts hit; anomaly (first seen late in the log, blast-radius); count 6; first seen ...`

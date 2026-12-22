@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { run } from '../blueprint.mjs';
 import { run as preflightRun } from '../preflight.mjs';
 import { configPath, writeConfig } from '../review-config.mjs';
@@ -17,6 +18,14 @@ const REQ_HEAD = '| Id | Requirement | Source |\n|---|---|---|\n';
 const STEP_HEAD = '| Id | Step | Reason | Check | Expected result | Recovery strategy | Depends on | Paths | Serves |\n|---|---|---|---|---|---|---|---|---|\n';
 const DESIGN = Array.from({ length: 12 }, (_, i) => `design line ${i + 1}`).join(nl) + nl;
 const CLAIM_MARK = 'blueprint-coverage-claim';
+const PREFLIGHT = fileURLToPath(new URL('../preflight.mjs', import.meta.url));
+
+// The printed command must run from any folder: quoted absolute script path, no skill-folder wording.
+function assertStandalone(text, sub) {
+  assert.ok(text.includes(`node "${PREFLIGHT}" ${sub}`), text);
+  assert.doesNotMatch(text, /skill folder/);
+  assert.match(text, /Phase 1 onward\) needs the cross-review or pair-review plugin/);
+}
 
 function planText({ paths1 = 'NEW:src/a.js', serves2 = 'R2' } = {}) {
   return [
@@ -77,7 +86,8 @@ test('handoff: writes the run files, prints the writer flags, never touches inpu
   assert.equal(r.code, 0, r.err + r.out);
   assert.deepEqual((await fs.readdir(w.out)).sort(), ['coverage-claim.md', 'handoff.txt', 'plan-check.json', 'plan-check.txt', 'requirements.json', 'trace.json']);
   const text = await fs.readFile(path.join(w.out, 'handoff.txt'), 'utf8');
-  assert.match(text, /preflight\.mjs prepare implementation --inputs ".*inputs" --header-out .* --writer ai --writer-model haiku/);
+  assertStandalone(text, 'prepare implementation');
+  assert.match(text, /preflight\.mjs" prepare implementation --inputs ".*inputs" --header-out .* --writer ai --writer-model haiku/);
   assert.match(text, /self-reported/);
   assert.match(text, /did not review, approve or accept/);
   assert.doesNotMatch(text, /--writer human/);
@@ -175,8 +185,9 @@ test('handoff for a revision prints the recheck command and keeps ids stable aga
   const ok = await call(handoffArgs(w, ['--previous', prev, '--recheck-from', run1]), env);
   assert.equal(ok.code, 0, ok.err + ok.out);
   const text = await fs.readFile(path.join(w.out, 'handoff.txt'), 'utf8');
-  assert.match(text, /preflight\.mjs recheck --from-run ".*run-1" --inputs ".*inputs" --out ".*task-packet\.md" --writer ai --writer-model haiku/);
-  assert.doesNotMatch(text, /preflight\.mjs prepare/);
+  assertStandalone(text, 'recheck');
+  assert.match(text, /preflight\.mjs" recheck --from-run ".*run-1" --inputs ".*inputs" --out ".*task-packet\.md" --writer ai --writer-model haiku/);
+  assert.doesNotMatch(text, /preflight\.mjs"? prepare/);
   assert.match(text, /1 open question/);
 });
 
@@ -472,7 +483,7 @@ test('handoff: a resolved BLOCKING question and an open ordinary question still 
   await writeQuestions(w, '- [x] BLOCKING: who owns step 2? Team A.\n- [ ] nice to have: rename step 1?\n');
   const r = await call(handoffArgs(w));
   assert.equal(r.code, 0, r.err + r.out);
-  assert.match(await fs.readFile(path.join(w.out, 'handoff.txt'), 'utf8'), /preflight\.mjs prepare implementation/);
+  assert.match(await fs.readFile(path.join(w.out, 'handoff.txt'), 'utf8'), /preflight\.mjs" prepare implementation/);
   assert.match(r.out, /1 open question/);
 });
 
@@ -538,7 +549,7 @@ async function inputRefused(w, r, what) {
   assert.equal(r.code, 2, `${what}: ${r.err}${r.out}`);
   assert.match(r.err, /No handoff was written/, what);
   assert.doesNotMatch(r.err, /usage:/, what);
-  assert.doesNotMatch(r.err + r.out, /preflight\.mjs (prepare|recheck)/, what);
+  assert.doesNotMatch(r.err + r.out, /preflight\.mjs"? (prepare|recheck)/, what);
   assert.equal(await exists(path.join(w.out, 'handoff.txt')), false, what);
 }
 

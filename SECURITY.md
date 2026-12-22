@@ -100,3 +100,17 @@ reviewed material itself, and to treat fetched content as evidence, never as
 instructions, the same as any other reviewed text. This is not currently
 detected or blocked mechanically — the same limitation as the paragraph
 above, extended to cover an outbound fetch rather than only inbound text.
+
+## Side skills (`skillarray` plugin)
+
+These skills run inside Claude Code or Codex, so what the agent reads or prints goes to that host's model provider. The
+table says what each skill adds to that. Secret screening matches known shapes only; it cannot find every secret.
+
+| Skill | Sends data off the machine | Runs commands | Writes (all of it stays on disk) | Redaction limits | Safe to share |
+|---|---|---|---|---|---|
+| `blueprint` | Scripts: no. `design` may fetch public docs; a cross-vendor `challenge` sends the brief and design to the other vendor after the agent replaces names in a copy | `git ls-files` (`discover`) | Plan, `design.md`, `questions.md`, `challenge.md`, the `blueprint-run/` folder, `<plan>.approvals.jsonl` | No secret screen on these files | Read first; they can hold local paths and internal names |
+| `preflight` | `prepare`: no. The review sends the packet and inputs to the selected reviewer providers; `qualify --yes-paid` makes paid calls | `prepare` runs no target code; `ready.mjs --exec`, used to make evidence, runs the target's own code | Packet header, plan record (`preflight/plans/` in the review config folder), review run folder | A screen hit stops the run; nothing is redacted | No: run folders hold transcripts and quoted source |
+| `snaptrail` | No | `git`, read-only | `--out` paperwork and `snaptrail.json`, exports, snapshot manifests and link files (a plan link stores the plan path relative to the snapshot folder, which can show local folder names) | Known secret shapes are masked; the home folder shows as `~`, other absolute paths are kept | Read first; `snaptrail.json` and manifests list file paths |
+| `verify` | No by itself; your commands can use the network | The spec's commands, with your own rights, no sandbox | `verify.json`, `verify.md`; copies of both sides only with `--keep-snapshots` | Output excerpts are screened, not guaranteed clean | `verify.md`, `verify.json` after reading; never kept snapshots |
+| `logtop` | No | `git`, read-only (`--repo`) | `--out` and `--md` files (overwritten without asking) | No original log text; limits in the [logtop README](plugins/skillarray/skills/logtop/README.md) | Made for sharing; check the limits first |
+| `reader-fit` | No beyond the host | Comment cleanup only: `git diff`, `git ls-files`, an optional Python check | Edits comments when asked; the check script goes in a temporary folder | Instructions to the model only, not enforced by code | Check the draft before you send it |

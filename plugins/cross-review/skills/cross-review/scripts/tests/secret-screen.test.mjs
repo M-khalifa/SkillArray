@@ -113,6 +113,18 @@ test('a link is reported as not scanned and stops the run', async (t) => {
   assert.match(formatScreen(result), /link\.txt not a regular file/);
 });
 
+test('redactText removes a whole private key block, and everything after an unterminated one', async () => {
+  const { redactText } = await import('../secret-screen.mjs');
+  const END = ['-----END RSA ', 'PRIVATE KEY-----'].join('');
+  const mark = (rule) => `<${rule}>`;
+  assert.equal(redactText(`a\n${KEY}\nBODY1\nBODY2\n${END}\nz`, mark), 'a\n<private-key>\n<private-key>\n<private-key>\n<private-key>\nz');
+  assert.equal(redactText(`a\r\n${KEY}\r\nBODY1\r\nBODY2`, mark), 'a\n<private-key>\n<private-key>\n<private-key>');
+  assert.equal(redactText(`${KEY}BODY1${END}\nz`, mark), '<private-key>\nz');
+  assert.equal(redactText(`${KEY}\nBODY1\n${END}${KEY}\nBODY2\n${END}\nz`, mark).split('\n').at(-1), 'z');
+  assert.doesNotMatch(redactText(`${KEY}\nBODY1\n${END}${KEY}\nBODY2\n${END}\nz`, mark), /BODY/);
+  assert.equal(redactText('plain\r\ntext', mark), 'plain\r\ntext');
+});
+
 test('rule ids stay stable for the report', () => {
   assert.deepEqual(rules(KEY), ['private-key']);
 });

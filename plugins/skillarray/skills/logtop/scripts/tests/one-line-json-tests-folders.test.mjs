@@ -52,17 +52,27 @@ function failLog(failures) {
   ].join('\n');
 }
 
-test('FATAL text from a log whose own summary reports 0 failures ranks below a real failure', async () => {
-  const real = ['ERROR blind audit sent nothing', '# tests 3', '# fail 2', ''].join('\n');
+test('text from a passing test log ranks below a real failure of the same severity', async () => {
+  // count 2, so count order alone would put the passing one first
+  const real = ['fatal: blind audit sent nothing', 'fatal: blind audit sent nothing', '# tests 3', '# fail 2', ''].join('\n');
   const d = await digestOfFiles({ 'a-pass.log': failLog(0), 'b-real.log': real });
-  assert.equal(d.signatures[0].level, 'ERROR');
   assert.equal(d.signatures[0].passing_tests_only, undefined);
-  const fatal = d.signatures.find((s) => s.level === 'FATAL');
-  assert.equal(fatal.passing_tests_only, true);
-  assert.equal(fatal.rank, 2);
-  assert.match(fatal.rank_reason, /from passing test logs only \(ranked lower\)/);
+  assert.equal(d.signatures[1].passing_tests_only, true);
+  assert.match(d.signatures[1].rank_reason, /from passing test logs only \(ranked lower\)/);
   assert.ok(d.warnings.some((w) => w.type === 'passing-tests-demoted' && w.signatures === 1));
-  assert.match(renderMarkdown(d), /ranked below all others/);
+  assert.match(renderMarkdown(d), /ranked below other patterns of the same severity/);
+});
+
+test('mixed CI and deployment input: a passing summary never ranks ERROR or FATAL below WARN', async () => {
+  const combined = [
+    '2025-03-10 10:00:00 ERROR database connection refused during deploy',
+    '2025-03-10 10:00:01 FATAL service failed to start',
+    '# tests 3',
+    '# fail 0',
+    '',
+  ].join('\n');
+  const d = await digestOfFiles({ 'ci-deploy.log': combined, 'app.log': '2025-03-10 10:00:02 WARN cache is slow\n' });
+  assert.deepEqual(d.signatures.map((s) => s.level), ['FATAL', 'ERROR', 'WARN']);
 });
 
 test('a pattern also seen in a failing log is not demoted, and a log with no summary is not passing', async () => {

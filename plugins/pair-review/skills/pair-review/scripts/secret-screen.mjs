@@ -50,6 +50,27 @@ export function screenText(text) {
   return hits;
 }
 
+const KEY_BEGIN = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g;
+const KEY_END = /-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g;
+const lastAt = (line, re) => [...line.matchAll(re)].at(-1)?.index ?? -1;
+
+// The text with every flagged line replaced by mark(rule); a private key is replaced through its END line, or to the end of the text.
+export function redactText(text, mark = (rule) => `<redacted: ${rule}>`) {
+  const hits = new Map(screenText(text).map((h) => [h.line, h.rule]));
+  if (hits.size === 0) return text;
+  let inKey = false;
+  return String(text).split(/\r?\n/).map((line, i) => {
+    const rule = inKey ? 'private-key' : hits.get(i + 1);
+    if (rule === undefined) return line;
+    if (rule === 'private-key') {
+      const begin = lastAt(line, KEY_BEGIN);
+      const end = lastAt(line, KEY_END);
+      inKey = begin > end || (inKey && end === -1);
+    }
+    return mark(rule);
+  }).join('\n');
+}
+
 // A sentence naming the first hit (rule and line, never the matched text) in a text that is about to be sent; null when it is clean.
 export function screenProblem(text, label) {
   const hits = screenText(text);

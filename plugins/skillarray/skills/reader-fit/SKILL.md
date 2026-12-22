@@ -1,6 +1,7 @@
 ---
 name: reader-fit
 description: Use when drafting, rewriting or cleaning up any text a person will read, such as ticket comments, status updates, PR descriptions, commit messages, emails, chat or text messages, reports, summaries, docstrings and code comments, including comments, docstrings or prose that "sound like AI" ("these docstrings sound like AI, clean them up"), and especially when the request does not say who the reader is ("write the update for ticket 123", "reply to them", "text Sam", "clean this up", "fix these docstrings"). Not for routine coding, debugging or code review unless the user also asks for written text.
+disable-model-invocation: true
 license: MIT
 compatibility: >-
   No engine needed. The optional comment check in comments.md needs Python 3
@@ -16,6 +17,8 @@ Use the stated reader or infer one from the destination. Ask only if the answer 
 Adapt silently. Never name or describe the audience in the reply. A bare `/reader-fit` rewrites the previous assistant reply as a chat reply unless context specifies another destination.
 
 Tickets and external emails always exclude file, function, key, field, table and exception names. For status updates and reports, keep each explicitly requested field name exactly beside its value when supplied. Omit other code names. A name in the notes is not a request.
+
+It runs only when named: `/reader-fit` or `/skillarray:reader-fit` on Claude Code, `$reader-fit` on Codex. When `/snaptrail` writes paperwork, its format wins; never rewrite evidence lines, commands, hashes or IDs.
 
 The default reader below is a fallback. If the user's own CLAUDE.md or project instructions name a different default reader, that one wins.
 

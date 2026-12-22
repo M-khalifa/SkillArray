@@ -115,6 +115,23 @@
 - Windows process handling: a WMI launch that reported a pid counts as launched and an unknown one stops; a failed kill keeps the child's identity and blocks `--redispatch` while it may run; a child pid that cannot be checked stops the step until `--redispatch`; the profile lock checks the owner's start time.
 - Sequencer: a completed seat with no answer file stops with a `--redispatch` line; an unconfirmed launch with a bad result stops instead of attaching; a verifier still starting is refused; the stop names every seat `--redispatch` would start; the preflight auditor uses the same gates and its repair writes `stage2-repair.json`; `audit --finish` exits 1 with a cleanup command when a profile or ACL is left; `cleanup --abandon` also removes the run's snapshot worktrees and the retry line keeps `--yes`/`--abandon`.
 - Two seats of one vendor that ran the same model are refused in cross-review too; the ready check prints "exchange off" from the packet profile as a WARNING with the `--exchange on` fix.
+- Docs and task files say `/skillarray:verify` on Claude Code (it has its own `/verify`) and `$verify` on Codex.
+- `/reader-fit` runs only when named; SnapTrail's format wins over it.
+- README has a which-skill-at-each-step table; SECURITY.md has a table for the side skills.
+- Verify and SnapTrail docs give the real order: verify, decide, `review-run outcome`, `/snaptrail`.
+- Verify docs start from `review-run fix-tasks`; `init` is for missing cases only.
+- `/preflight` docs state its job and leave the review steps to the review skill.
+- Blueprint and SnapTrail extra commands moved to an advanced reference file beside each skill.
+- README gives the real `preflight.mjs qualify` path and says `SKILLARRAY_ENGINE_DIR` is for development.
+- `SKILLARRAY_ENGINE_DIR` warns on every run; a fallback or review-plugin engine must be the same major.minor or newer.
+- Verify deletes snapshots and work copies unless `--keep-snapshots`; new `expectBefore` case field.
+- Verify calls a one-sided file or a missing module inconclusive where it proves nothing, and re-hashes folder inputs after the run.
+- Verify redacts private-key blocks whole and refuses `--out` inside an input or the review run.
+- SnapTrail `check` fails on unknown links and a changed or missing plan; `--out` inside the run is refused.
+- SnapTrail masks private keys, JWTs and URL passwords in its paperwork.
+- Logtop keeps severity first; the passing-test demotion applies only within one severity.
+- Logtop's example calls the script by absolute path.
+- Blueprint hand-off prints the absolute `preflight.mjs` path.
 
 ## 1.2.4 - 2026-12-11
 

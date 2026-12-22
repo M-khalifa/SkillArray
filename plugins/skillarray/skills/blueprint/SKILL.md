@@ -41,7 +41,7 @@ Plan writer. Approved design in, traceable plan out, structure checks clean, inp
 
 ## Setup
 
-1. Find the engine. On Claude Code run `node "${CLAUDE_PLUGIN_ROOT}/scripts/locate-engine.mjs" --need blueprint.mjs`. On Codex run `node ../../scripts/locate-engine.mjs --need blueprint.mjs` from this skill's folder (use the full path to this folder). It prints one JSON line; `skillDir` is the engine folder bundled in this plugin (`<plugin>/engine`, checked against its `MANIFEST.json`; `SKILLARRAY_ENGINE_DIR` overrides it). If it exits 2, show its message to the user and stop: it names what to reinstall or update. Below, `scripts/` and `references/` mean those folders in `skillDir`. Read `references/blueprint.md` and the template `references/plan-templates/<kind>.md` there.
+1. Find the engine. On Claude Code run `node "${CLAUDE_PLUGIN_ROOT}/scripts/locate-engine.mjs" --need blueprint.mjs`. On Codex run `node ../../scripts/locate-engine.mjs --need blueprint.mjs` from this skill's folder (use the full path to this folder). It prints one JSON line; `skillDir` is the engine folder bundled in this plugin (`<plugin>/engine`, checked against its `MANIFEST.json`; `SKILLARRAY_ENGINE_DIR` overrides it). Show the user every `warning:` line it prints. If it exits 2, show its message to the user and stop: it names what to reinstall or update. Below, `scripts/` and `references/` mean those folders in `skillDir`. Read `references/blueprint.md` and the template `references/plan-templates/<kind>.md` there.
 2. Ask the user for: the approved design file (and who approved it: you cannot prove approval), the plan kind (`implementation`, `change` or `recovery`), the repository path (implementation plans), the folder for `blueprint-run/` (outside the owner's inputs folder), the owner's inputs folder, and your own model id for `--writer-model` (self-reported). Optional: the design's own review report.
 
 ## /blueprint plan
@@ -71,9 +71,7 @@ The coverage claim and `requirements.json` stay in `blueprint-run/`. Never put t
 Engine located as in Setup; none calls a model. Input: `discover` reads a design; `diagram`, `compare` and `freeze` read a plan, so run `plan` first (they refuse a design file).
 
 - `discover --repo <dir> --design <file> --out <report.md>`: which backticked paths and symbols of the design exist in the repository (`git ls-files`) and which are missing; also writes `<report>.json`. A file name found in several folders is `ambiguous` with every match listed; a symbol lists code files before docs. Write a file the design will create as `NEW:path` or `path` followed by (new); a name with `<...>` is a placeholder, not checked. Use it before `plan` and put each MISSING name in `questions.md`.
-- `diagram --plan <plan> --out <file.md>`: Mermaid flowchart of steps, dependencies and the requirements each serves.
-- `compare --plan <older> --plan <newer> [--out <report.md>] [--json]`: requirements and steps added, removed or changed; a changed step shows each changed column, old and new. Refuses a file with no Requirements or Steps table.
-- `freeze --plan <plan> --approver "<name>" --approval-note <file> [--writer-model <id>]`: appends a local approval note for this exact plan digest to `<plan>.approvals.jsonl`. The note is self-declared (the tool cannot prove who ran it): a record, not an approval. Only the owner runs it, in their own terminal. It refuses a missing approver, the writer model as approver, and a non-terminal run unless the owner passes `--i-am-the-approver`. `freeze --plan <plan> --check` says fresh or stale (exit 1): any plan change makes the note stale. Never run it for the owner.
+- `diagram`, `compare` and `freeze` (report and approval-note commands): read [references/advanced.md](references/advanced.md) before using one. Never run `freeze` for the owner.
 
 ## /blueprint design and /blueprint challenge
 

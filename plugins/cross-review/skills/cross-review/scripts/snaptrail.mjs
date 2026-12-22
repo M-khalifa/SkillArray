@@ -55,6 +55,10 @@ export function parseArgs(argv) {
 const flat = (text) => String(text ?? '').replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, ' ').trim();
 const MARK = '<redacted>';
 const SHAPES = [
+  // A private key block with no END line is masked to the end of the text.
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g,
+  /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}/g,
+  /(?<=\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@"']*:)[^\s/"']+(?=@)/gi,
   /\bsk-[A-Za-z0-9_-]{16,}/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
   /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
@@ -475,6 +479,23 @@ export async function buildSnapTrail(args, warn) {
 
 const existsFile = (p) => { try { return statSync(p).isFile(); } catch { return false; } };
 
+// Real path of the nearest existing ancestor plus the rest, so a link into a folder is seen.
+async function realTarget(p) {
+  const tail = [];
+  for (let head = p; ; head = path.dirname(head)) {
+    try { return path.join(await fs.realpath(head), ...tail); } catch { if (path.dirname(head) === head) return p; }
+    tail.unshift(path.basename(head));
+  }
+}
+
+async function refuseOutInRun(runDir, outDir) {
+  const run = await fs.realpath(runDir).catch(() => null);
+  if (run === null) return;
+  const rel = path.relative(run, await realTarget(outDir));
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return;
+  throw new UsageError(`--out must be outside the run folder, got ${outDir}`);
+}
+
 // All files go to a folder beside --out first and are moved in one by one; a failure removes what was moved.
 async function writeAll(outDir, all) {
   const outExisted = existsSync(outDir);
@@ -794,6 +815,7 @@ export async function main(argv, io = { out: (t) => process.stdout.write(t), err
     const args = parseArgs(rest);
     if (args.help) { io.out(`${USAGE}\n`); return 0; }
     const outDir = path.resolve(args.out);
+    await refuseOutInRun(path.resolve(args.runDir), outDir);
     const names = OUTPUTS[command];
     const existing = names.filter((n) => existsFile(path.join(outDir, n)));
     if (existing.length > 0) throw new UsageError(`refusing to overwrite ${existing.map((n) => path.join(outDir, n)).join(', ')}; choose another --out`);

@@ -189,7 +189,7 @@ test('before and after as git refs of a temp repo; the repo is not touched', asy
   gitIn(repo, 'commit', '-q', '-am', 'fix');
   const headBefore = gitIn(repo, 'rev-parse', 'HEAD');
   const statusBefore = gitIn(repo, 'status', '--porcelain');
-  const { r, doc, out } = await run(root, [caseOf()], { before: bugSha, after: 'HEAD', extra: ['--repo', repo] });
+  const { r, doc, out } = await run(root, [caseOf()], { before: bugSha, after: 'HEAD', extra: ['--repo', repo, '--keep-snapshots'] });
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.equal(doc.before.kind, 'git-ref');
   assert.equal(doc.before.commit, bugSha);
@@ -389,7 +389,7 @@ test('a relative symbolic link stays a link inside the copy: writing through it 
   const { dir, skip } = await linkTarget(root, 'relative');
   if (skip) return t.skip(skip);
   const after = await target(path.join(root, 'a'));
-  const { doc, out } = await run(root, [linkCase('link.txt')], { before: dir, after });
+  const { doc, out } = await run(root, [linkCase('link.txt')], { before: dir, after, extra: ['--keep-snapshots'] });
   assert.notEqual(doc, null);
   assert.equal(await fs.readFile(path.join(dir, 'real.txt'), 'utf8'), 'original');
   assert.equal(await fs.readFile(path.join(out, 'snapshots', 'before', 'real.txt'), 'utf8'), 'original');
@@ -409,3 +409,211 @@ for (const kind of ['absolute', 'junction']) {
     assert.equal(await fs.readFile(path.join(outside, 'secret.txt'), 'utf8'), 'original');
   });
 }
+
+const PEM_BEGIN = ['-----BEGIN RSA ', 'PRIVATE KEY-----'].join('');
+const PEM_END = ['-----END RSA ', 'PRIVATE KEY-----'].join('');
+const PEM_BODY = ['MIIEowIBAAKCAQEA0fakebodyline1', 'q9wfakebodyline2zzzz', 'Zm9vfakebodyline3'];
+for (const [name, stream, lines] of [
+  ['in stdout', 'stdout', [PEM_BEGIN, ...PEM_BODY, PEM_END]],
+  ['in stderr', 'stderr', [PEM_BEGIN, ...PEM_BODY, PEM_END]],
+  ['with no END line', 'stdout', [PEM_BEGIN, ...PEM_BODY]],
+]) {
+  test(`no private key body line survives in the report (${name})`, async (t) => {
+    const root = await tmp(t);
+    const printer = { 'check.js': `process.${stream}.write(${JSON.stringify(lines.join('\n'))}); process.exitCode = 1;` };
+    const before = await target(path.join(root, 'b'), { extra: printer });
+    const after = await target(path.join(root, 'a'));
+    const { doc, out } = await run(root, [caseOf()], { before, after });
+    const text = await fs.readFile(path.join(out, 'verify.json'), 'utf8') + await fs.readFile(path.join(out, 'verify.md'), 'utf8');
+    assert.match(doc.cases[0].before.excerpt, /redacted: private-key/);
+    for (const body of PEM_BODY) assert.ok(!text.includes(body), body);
+  });
+}
+
+async function pair(root, beforeFiles, afterFiles) {
+  const make = async (name, files) => {
+    const dir = path.join(root, name);
+    await fs.mkdir(dir, { recursive: true });
+    for (const [file, text] of Object.entries(files)) await fs.writeFile(path.join(dir, file), text);
+    return dir;
+  };
+  return { before: await make('b', beforeFiles), after: await make('a', afterFiles) };
+}
+const NEEDS_DEP = "require('./dep.js'); process.exit(0);";
+
+test('a reproducer file that only exists after the fix is inconclusive, not fixed', async (t) => {
+  const root = await tmp(t);
+  const sides = await pair(root, {}, { 'new.test.js': 'process.exit(0)' });
+  const { r, doc } = await run(root, [caseOf({ command: ['node', 'new.test.js'] })], sides);
+  assert.equal(r.status, 2, r.stdout);
+  assert.equal(doc.cases[0].outcome, 'inconclusive');
+  assert.match(doc.cases[0].reason, /new\.test\.js is missing on the before snapshot/);
+});
+
+test('a regression check file missing on the after side is inconclusive, not regressed', async (t) => {
+  const root = await tmp(t);
+  const sides = await pair(root, { 'old.test.js': 'process.exit(0)' }, {});
+  const { r, doc } = await run(root, [caseOf({ kind: 'regression', command: ['node', 'old.test.js'] })], sides);
+  assert.equal(r.status, 2, r.stdout);
+  assert.equal(doc.cases[0].outcome, 'inconclusive');
+  assert.match(doc.cases[0].reason, /old\.test\.js is missing on the after snapshot/);
+});
+
+for (const [name, kind, beforeFiles, afterFiles] of [
+  ['before side of a reproducer', 'reproducer', { 'check.js': NEEDS_DEP }, { 'check.js': NEEDS_DEP, 'dep.js': '' }],
+  ['both sides of a reproducer', 'reproducer', { 'check.js': NEEDS_DEP }, { 'check.js': NEEDS_DEP }],
+]) {
+  test(`a missing module on the ${name} is inconclusive and suggests expectBefore`, async (t) => {
+    const root = await tmp(t);
+    const sides = await pair(root, beforeFiles, afterFiles);
+    const { r, doc } = await run(root, [caseOf({ kind })], sides);
+    assert.equal(r.status, 2, r.stdout);
+    assert.equal(doc.cases[0].outcome, 'inconclusive');
+    assert.match(doc.cases[0].reason, /missing file or module.*expectBefore/);
+  });
+}
+
+test('a regression check that loses a module between two folders is regressed', async (t) => {
+  const root = await tmp(t);
+  const sides = await pair(root, { 'check.js': NEEDS_DEP, 'dep.js': '' }, { 'check.js': NEEDS_DEP });
+  const { r, doc } = await run(root, [caseOf({ kind: 'regression' })], sides);
+  assert.equal(r.status, 1, r.stdout);
+  assert.equal(doc.cases[0].outcome, 'regressed', JSON.stringify(doc.cases[0]));
+});
+
+test('a missing module in a regression check is inconclusive when one side is a git ref and the other a folder', async (t) => {
+  const root = await tmp(t);
+  const sides = await pair(root, { 'check.js': NEEDS_DEP, 'dep.js': '' }, { 'check.js': NEEDS_DEP });
+  gitIn(sides.before, 'init', '-q', '-b', 'main');
+  gitIn(sides.before, 'add', '.');
+  gitIn(sides.before, 'commit', '-q', '-m', 'one');
+  const { r, doc } = await run(root, [caseOf({ kind: 'regression' })], { before: 'HEAD', after: sides.after, extra: ['--repo', sides.before] });
+  assert.equal(r.status, 2, r.stderr + r.stdout);
+  assert.equal(doc.cases[0].outcome, 'inconclusive');
+  assert.match(doc.cases[0].reason, /missing file or module/);
+  assert.doesNotMatch(doc.cases[0].reason, /expectBefore/);
+});
+
+test('a regression check that passes on both sides holds even if a path argument is gone after', async (t) => {
+  const root = await tmp(t);
+  const sides = await pair(root, { 'check.js': 'process.exit(0)', 'old.txt': 'x' }, { 'check.js': 'process.exit(0)' });
+  const { doc } = await run(root, [caseOf({ kind: 'regression', command: ['node', 'check.js', 'old.txt'] })], sides);
+  assert.equal(doc.cases[0].outcome, 'held', JSON.stringify(doc.cases[0]));
+});
+
+test('expectBefore: the before side counts only when its output holds the text (stdout or stderr)', async (t) => {
+  const root = await tmp(t);
+  const sides = await pair(root, { 'check.js': "console.error('TypeError: name is null'); process.exit(1);" }, { 'check.js': 'process.exit(0)' });
+  const hit = await run(root, [caseOf({ expectBefore: { outputIncludes: 'name is null' } })], sides);
+  assert.equal(hit.r.status, 0, hit.r.stderr + hit.r.stdout);
+  assert.equal(hit.doc.cases[0].outcome, 'fixed');
+  await fs.rm(hit.out, { recursive: true, force: true });
+  const miss = await run(root, [caseOf({ expectBefore: { outputIncludes: 'some other failure' } })], sides);
+  assert.equal(miss.r.status, 2);
+  assert.match(miss.doc.cases[0].reason, /the before side failed, but not with the expected output/);
+});
+
+test('expectBefore decides over the missing-module list', async (t) => {
+  const root = await tmp(t);
+  const sides = await pair(root, { 'check.js': NEEDS_DEP }, { 'check.js': NEEDS_DEP, 'dep.js': '' });
+  const { r, doc } = await run(root, [caseOf({ expectBefore: { outputIncludes: "Cannot find module './dep.js'" } })], sides);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(doc.cases[0].outcome, 'fixed');
+});
+
+test('expectBefore is validated: unknown keys, empty text and a regression case are refused', async () => {
+  const { parseSpec } = await import(SCRIPT_URL);
+  const spec = (over) => JSON.stringify({ cases: [caseOf(over)] });
+  assert.throws(() => parseSpec(spec({ expectBefore: { outputIncludes: 'x', exit: 1 } })), /unknown expectBefore key "exit"/);
+  for (const expectBefore of [{}, { outputIncludes: '' }, { outputIncludes: ['x'] }, 'x', null]) assert.throws(() => parseSpec(spec({ expectBefore })), /expectBefore/);
+  assert.throws(() => parseSpec(spec({ kind: 'regression', expectBefore: { outputIncludes: 'x' } })), /only to reproducer/);
+  assert.equal('expectBefore' in parseSpec(spec({})).cases[0], false);
+});
+
+const gone = (p) => assert.rejects(fs.stat(p), { code: 'ENOENT' });
+
+test('snapshots and work copies are deleted after a run; --keep-snapshots keeps them', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { code: 1, extra: { '.env': 'x' } });
+  const after = await target(path.join(root, 'a'));
+  const first = await run(root, [caseOf()], { before, after });
+  assert.equal(first.r.status, 0, first.r.stderr);
+  await gone(path.join(first.out, 'snapshots'));
+  await gone(path.join(first.out, 'work'));
+  assert.equal(first.doc.snapshotsKept, false);
+  assert.match(await fs.readFile(path.join(first.out, 'verify.md'), 'utf8'), /Snapshots were deleted/);
+  await fs.rm(first.out, { recursive: true, force: true });
+  const second = await run(root, [caseOf()], { before, after, extra: ['--keep-snapshots'] });
+  assert.equal(second.r.status, 0, second.r.stderr);
+  assert.ok((await fs.stat(path.join(second.out, 'snapshots', 'before', '.env'))).isFile());
+  assert.equal(second.doc.snapshotsKept, true);
+  assert.match(await fs.readFile(path.join(second.out, 'verify.md'), 'utf8'), /Snapshots were kept/);
+});
+
+test('snapshots are deleted when the run stops with an error', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'));
+  const { r, out } = await run(root, [caseOf()], { before, after: 'no-such-ref', extra: ['--repo', before] });
+  assert.equal(r.status, 2);
+  await gone(path.join(out, 'snapshots'));
+});
+
+test('a command that writes to the original folder makes the verdict inconclusive', async (t) => {
+  const root = await tmp(t);
+  const marker = path.join(root, 'b', 'reached.txt');
+  const before = await target(path.join(root, 'b'), { code: 1 });
+  const after = await target(path.join(root, 'a'));
+  const writes = `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'x'); process.exit(0);`;
+  const { r, doc, out } = await run(root, [caseOf(), caseOf({ id: 'R1', kind: 'regression', command: ['node', '-e', writes] })], { before, after });
+  assert.equal(r.status, 2, r.stdout);
+  assert.equal(doc.verdict, 'inconclusive');
+  assert.deepEqual(doc.targetChanged, ['before']);
+  assert.match(doc.verdictReason, /before folder changed/);
+  assert.match(await fs.readFile(path.join(out, 'verify.md'), 'utf8'), /Warning:.*before folder changed/);
+});
+
+test('an untouched target with .git entries is not reported as changed, and the report does not claim it was safe', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { code: 1 });
+  await fs.mkdir(path.join(before, '.git'));
+  await fs.writeFile(path.join(before, '.git', 'HEAD'), 'x');
+  const after = await target(path.join(root, 'a'), { extra: { '.git': 'gitdir: elsewhere' } });
+  const { r, doc, out } = await run(root, [caseOf()], { before, after });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(doc.targetChanged, undefined);
+  const md = await fs.readFile(path.join(out, 'verify.md'), 'utf8');
+  assert.doesNotMatch(md, /Nothing in the target was changed/);
+  assert.match(md, /can still reach the original/);
+  assert.doesNotMatch(cli(['--help']).stdout, /never touched/);
+});
+
+test('run --out inside an input folder is refused before anything is created, also through a link', async (t) => {
+  const root = await tmp(t);
+  const before = await target(path.join(root, 'b'), { code: 1 });
+  const after = await target(path.join(root, 'a'));
+  const spec = await writeSpec(root, [caseOf()]);
+  const refused = (out) => {
+    const r = cli(['run', '--spec', spec, '--before', before, '--after', after, '--out', out]);
+    assert.equal(r.status, 2, r.stdout);
+    assert.match(r.stderr, /--out is inside the/);
+  };
+  refused(path.join(before, 'out'));
+  refused(path.join(after, 'deep', 'out'));
+  await gone(path.join(before, 'out'));
+  await gone(path.join(after, 'deep'));
+  const link = path.join(root, 'link');
+  try { await fs.symlink(before, link, 'junction'); } catch { return; }
+  refused(path.join(link, 'out2'));
+  await gone(path.join(before, 'out2'));
+});
+
+test('init --out inside the --from-run folder is refused', async (t) => {
+  const root = await tmp(t);
+  const runDir = path.join(root, 'review');
+  await fs.mkdir(path.join(runDir, 'phase3'), { recursive: true });
+  await fs.writeFile(path.join(runDir, 'phase3', 'findings.json'), JSON.stringify({ findings: [{ id: 'F1', summary: 'x' }] }));
+  const r = cli(['init', '--from-run', runDir, '--out', path.join(runDir, 'spec.json')]);
+  assert.equal(r.status, 2, r.stdout);
+  assert.match(r.stderr, /--out is inside the/);
+  await gone(path.join(runDir, 'spec.json'));
+});

@@ -4,6 +4,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
+import { fileURLToPath } from 'node:url';
 import { checkPlan, formatText as formatPlanCheck } from './plan-check.mjs';
 import { traceBlueprint, compareToPrevious, formatText as formatTrace } from './blueprint-trace.mjs';
 import { isInsidePath, isMainModule } from './path-utils.mjs';
@@ -73,6 +74,8 @@ function decodeInput(buf, file, label) {
 const readInput = async (file, label) => decodeInput(await fs.readFile(file).catch((e) => { throw new InputError(`cannot read ${label} ${file}: ${e.message}. No handoff was written`); }), file, label);
 const writeJson = (file, doc) => fs.writeFile(file, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
 const CLAIM_MARKER = 'blueprint-coverage-claim';
+// Ships beside this file in every copy (skill folder or bundled engine).
+const PREFLIGHT_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'preflight.mjs');
 const exists = (p) => fs.stat(p).then(() => true, () => false);
 const isDirectory = (p) => fs.stat(p).then((s) => s.isDirectory(), () => false);
 
@@ -134,16 +137,17 @@ function handoffText({ planPath, planDigest, design, inputs, word, kind, writerK
   const flags = `--writer ${writerKind} ${models.map((m) => `--writer-model ${m}`).join(' ')}`;
   const model = models.join(', ');
   const command = recheckFrom
-    ? `node scripts/preflight.mjs recheck --from-run "${recheckFrom}" --inputs "${inputs}" --out "<new run folder>/task-packet.md" ${flags}`
-    : `node scripts/preflight.mjs prepare ${word} --inputs "${inputs}" --header-out "<run folder>/header.md" ${flags}`;
+    ? `node "${PREFLIGHT_SCRIPT}" recheck --from-run "${recheckFrom}" --inputs "${inputs}" --out "<new run folder>/task-packet.md" ${flags}`
+    : `node "${PREFLIGHT_SCRIPT}" prepare ${word} --inputs "${inputs}" --header-out "<run folder>/header.md" ${flags}`;
   const lines = [
     'Blueprint handoff. Blueprint wrote the plan and ran its structure checks. It did not review, approve or accept anything, and it wrote no packet, basis/ or plan record.',
     '', `Plan: ${planPath}`, `Plan sha256: ${planDigest}`, `Plan kind: ${kind}`,
     `Design: ${design.file} sha256 ${design.sha256}`,
     '', `Writer: ${writerKind === 'ai' ? 'AI' : 'mixed (AI plan edited by a human)'}, model ${model} (self-reported: the model id was typed by the caller, not proven).`,
     `Never call the writer human. Seat A, seat B and the auditor must all differ from ${models.length > 1 ? 'every one of these models (the earlier writer is carried forward)' : 'this model'}; Preflight checks that.`,
-    '', recheckFrom ? 'Run, from the cross-review or pair-review skill folder:' : 'You still supply: plan/ (copy the plan), basis/ (the approved design, byte for byte), evidence/ and any ticket. Then run, from the cross-review or pair-review skill folder:',
+    '', recheckFrom ? 'Run:' : 'You still supply: plan/ (copy the plan), basis/ (the approved design, byte for byte), evidence/ and any ticket. Then run:',
     '', command,
+    '', 'The review itself (Phase 1 onward) needs the cross-review or pair-review plugin.',
   ];
   if (writerKind === 'mixed') lines.push('', 'Mixed authorship: READY is possible only when a human attests (add --attest-by <name>).');
   if (!recheckFrom && word === 'change') lines.push('', 'Use the word migration instead of change when the plan moves data.');
@@ -169,6 +173,7 @@ async function handoff(args, io) {
   if ((previous === undefined) !== (recheckFrom === undefined)) throw new UsageError('--previous and --recheck-from go together (a revision names the earlier plan and the earlier run)');
   for (const [v, label] of [[planFile, '--plan'], [inputs, '--inputs'], [outDir, '--out']]) printable(v, label);
   if (recheckFrom !== undefined) printable(path.resolve(recheckFrom), '--recheck-from');
+  printable(PREFLIGHT_SCRIPT, 'the skill install path');
   if (isInsidePath(outDir, inputs)) {
     throw new UsageError(`--out ${outDir} ${path.relative(inputs, outDir) === '' ? 'is the inputs folder' : 'is inside the inputs folder'}: the coverage claim would reach the reviewers. Name a folder outside it`);
   }

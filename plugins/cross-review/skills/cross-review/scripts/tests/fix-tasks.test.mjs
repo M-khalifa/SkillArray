@@ -65,7 +65,7 @@ test('fix-tasks builds verify-spec.json only from explicit Reproducer lines, and
   assert.equal(cases[0].expect.exit, 3);
   assert.equal(cases[0].kind, 'reproducer');
   assert.match(r.out, /1 reproducer case\(s\) \(F1\)/);
-  assert.match(await fs.readFile(path.join(s.out, 'F1.md'), 'utf8'), /\/verify run --spec .*verify-spec\.json .*case F1/);
+  assert.match(await fs.readFile(path.join(s.out, 'F1.md'), 'utf8'), /\/skillarray:verify run --spec.*verify-spec\.json .*case F1/);
   assert.match(await fs.readFile(path.join(s.out, 'F2.md'), 'utf8'), /No runnable reproducer was recorded/);
 });
 

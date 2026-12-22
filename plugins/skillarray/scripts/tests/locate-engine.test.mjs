@@ -26,6 +26,12 @@ function install(cache, plugin, version, scripts = ['preflight.mjs', 'snaptrail.
   return root;
 }
 
+// A skill folder's CHANGELOG.md, newest heading first.
+function changelog(skillDir, ...versions) {
+  mkdirSync(skillDir, { recursive: true });
+  writeFileSync(path.join(skillDir, 'CHANGELOG.md'), `# Changelog\n\n${versions.map((v) => `## ${v}\n\n- x\n`).join('\n')}`);
+}
+
 function layout(t) {
   const home = scratch(t);
   const cache = path.join(home, 'cache', 'skillarray');
@@ -166,9 +172,10 @@ test('repo layout: plugins/<plugin>/skills/<plugin> beside plugins/skillarray', 
   mkdirSync(scripts, { recursive: true });
   writeFileSync(path.join(scripts, 'preflight.mjs'), '// stub\n');
   writeFileSync(path.join(scripts, 'plan-record.mjs'), '// engine marker\n');
+  changelog(path.dirname(scripts), '1.3.0 - Unreleased');
   const r = locateEngine({ need: 'preflight.mjs', pluginRoot, home: path.join(home, 'nohome'), cwd: home, env: {} });
   assert.equal(r.plugin, 'pair-review');
-  assert.equal(r.version, null);
+  assert.equal(r.version, '1.3.0');
 });
 
 test('standalone skills folder in the home directory', (t) => {
@@ -177,6 +184,7 @@ test('standalone skills folder in the home directory', (t) => {
   mkdirSync(scripts, { recursive: true });
   writeFileSync(path.join(scripts, 'preflight.mjs'), '// stub\n');
   writeFileSync(path.join(scripts, 'plan-record.mjs'), '// engine marker\n');
+  changelog(path.dirname(scripts), '1.3.0');
   assert.match(find(l).plugin, /skills folder/);
 });
 
@@ -335,6 +343,7 @@ test('home skills folder is used only when the bundled engine is missing', (t) =
   mkdirSync(scripts, { recursive: true });
   writeFileSync(path.join(scripts, 'preflight.mjs'), '// stub\n');
   writeFileSync(path.join(scripts, 'plan-record.mjs'), '// engine marker\n');
+  changelog(path.dirname(scripts), '1.3.0');
   assert.match(find(l).plugin, /skills folder/);
   bundle(l.pluginRoot);
   assert.equal(find(l).plugin, 'skillarray');
@@ -346,16 +355,17 @@ test('route pair with only cross-review found: ok, but a warning names both engi
   const r = locateEngine({ need: 'preflight.mjs', pluginRoot: l.pluginRoot, home: l.home, cwd: l.cwd, env: {}, route: 'pair' });
   assert.equal(r.ok, true);
   assert.equal(r.plugin, 'cross-review');
-  assert.equal(r.warnings.length, 1);
-  assert.match(r.warnings[0], /pair-review/);
-  assert.match(r.warnings[0], /cross-review/);
+  const routeWarnings = r.warnings.filter((w) => w.startsWith('--route'));
+  assert.equal(routeWarnings.length, 1);
+  assert.match(routeWarnings[0], /pair-review/);
+  assert.match(routeWarnings[0], /cross-review/);
 });
 
 test('route cross with cross-review found gives no warning', (t) => {
   const l = layout(t);
   install(l.cache, 'cross-review', '1.3.0');
   const r = locateEngine({ need: 'preflight.mjs', pluginRoot: l.pluginRoot, home: l.home, cwd: l.cwd, env: {}, route: 'cross' });
-  assert.deepEqual(r.warnings, []);
+  assert.deepEqual(r.warnings.filter((w) => w.startsWith('--route')), []);
 });
 
 test('SKILLARRAY_ENGINE_DIR still wins over the bundled engine', (t) => {
@@ -420,4 +430,133 @@ test('command line: --phase-skill needs cross or pair and exits 2 with the messa
   const bad = spawnSync(process.execPath, [tool, '--phase-skill', 'both'], { encoding: 'utf8' });
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /--phase-skill/);
+});
+
+const phaseSkill = (l, route = 'cross') => findPhaseSkill({ pluginRoot: l.pluginRoot, home: l.home, route });
+
+function installPhase(l, version) {
+  const root = install(l.cache, 'cross-review', version);
+  withPhaseSteps(root, 'cross-review');
+  return path.join(root, 'skills', 'cross-review');
+}
+
+function homeSkill(l) {
+  const skillDir = path.join(l.home, '.claude', 'skills', 'cross-review');
+  withPhaseSteps(path.join(l.home, '.claude'), 'cross-review');
+  return skillDir;
+}
+
+function engineAt(dir) {
+  mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+  writeFileSync(path.join(dir, 'scripts', 'preflight.mjs'), '// stub\n');
+  writeFileSync(path.join(dir, 'scripts', 'plan-record.mjs'), '// engine marker\n');
+  return dir;
+}
+
+test('phase skill: an older release is refused and the message names its folder and version', (t) => {
+  const l = layout(t);
+  const skillDir = installPhase(l, '1.2.4');
+  changelog(skillDir, '1.2.4');
+  const r = phaseSkill(l);
+  assert.equal(r.ok, false);
+  assert.ok(r.message.includes(`${skillDir} (version 1.2.4)`), r.message);
+  assert.match(r.message, /\/plugin install cross-review@skillarray/);
+});
+
+test('phase skill: a folder with no readable version is refused as version unknown', (t) => {
+  const l = layout(t);
+  const skillDir = homeSkill(l);
+  const r = phaseSkill(l);
+  assert.equal(r.ok, false);
+  assert.ok(r.message.includes(`${skillDir} (version unknown)`), r.message);
+});
+
+test('phase skill: an old cache install is passed over for a compatible one, whose version is returned', (t) => {
+  const l = layout(t);
+  installPhase(l, '1.2.4');
+  const skillDir = homeSkill(l);
+  changelog(skillDir, '1.3.1 - Unreleased', '1.2.4');
+  const r = phaseSkill(l);
+  assert.equal(r.ok, true);
+  assert.equal(r.skillDir, skillDir);
+  assert.equal(r.version, '1.3.1');
+});
+
+test('phase skill: the first CHANGELOG heading beats the version folder name', (t) => {
+  const l = layout(t);
+  changelog(installPhase(l, '1.3.0'), '1.2.4');
+  assert.equal(phaseSkill(l).ok, false);
+});
+
+test('phase skill: without a CHANGELOG the version folder decides, compared as numbers', (t) => {
+  const l = layout(t);
+  installPhase(l, '1.10.0');
+  const r = phaseSkill(l);
+  assert.equal(r.ok, true);
+  assert.equal(r.version, '1.10.0');
+});
+
+test('phase skill: the needed major.minor comes from this plugin\'s plugin.json', (t) => {
+  for (const manifestDir of ['.claude-plugin', '.codex-plugin']) {
+    const l = layout(t);
+    installPhase(l, '1.3.0');
+    mkdirSync(path.join(l.pluginRoot, manifestDir), { recursive: true });
+    writeFileSync(path.join(l.pluginRoot, manifestDir, 'plugin.json'), '{"version":"1.4.0"}');
+    assert.equal(phaseSkill(l).ok, false, manifestDir);
+  }
+});
+
+test('fallback without a bundle: an old release is refused by version', (t) => {
+  const l = layout(t);
+  install(l.cache, 'cross-review', '1.2.4');
+  const r = find(l);
+  assert.equal(r.ok, false);
+  assert.equal(r.rejected.length, 1);
+  assert.match(r.rejected[0].reason, /1\.2\.4/);
+  assert.match(r.message, /cross-review 1\.2\.4/);
+});
+
+test('fallback without a bundle: a folder with no readable version is refused and called unknown', (t) => {
+  const l = layout(t);
+  engineAt(homeSkill(l));
+  const r = find(l);
+  assert.equal(r.ok, false);
+  assert.match(r.rejected[0].reason, /version unknown/);
+  assert.match(r.message, /\(skills folder\) \(version unknown\)/);
+});
+
+test('fallback without a bundle: a compatible release is used with a warning', (t) => {
+  const l = layout(t);
+  install(l.cache, 'cross-review', '1.3.0');
+  const r = find(l);
+  assert.equal(r.ok, true);
+  assert.equal(r.warnings.length, 1);
+  assert.ok(r.warnings[0].includes(`using cross-review 1.3.0 at ${r.skillDir}, not checked against a manifest`), r.warnings[0]);
+});
+
+test('SKILLARRAY_ENGINE_DIR: the result warns, and says the bundle was skipped only when there is one', (t) => {
+  const l = layout(t);
+  const own = engineAt(path.join(l.home, 'mine'));
+  l.env = { SKILLARRAY_ENGINE_DIR: own };
+  const without = find(l);
+  assert.equal(without.warnings.length, 1);
+  assert.ok(without.warnings[0].startsWith(`SKILLARRAY_ENGINE_DIR is set: using ${own}, which is not checked against the bundled MANIFEST.json.`), without.warnings[0]);
+  assert.doesNotMatch(without.warnings[0], /skipped/);
+  bundle(l.pluginRoot);
+  const withBundle = find(l);
+  assert.equal(withBundle.warnings.length, 1);
+  assert.match(withBundle.warnings[0], /the bundled engine was skipped\. Unset it to use the bundled engine\./);
+});
+
+test('command line: the SKILLARRAY_ENGINE_DIR warning goes to stderr', (t) => {
+  const dir = scratch(t);
+  const pluginRoot = path.join(dir, 'skillarray');
+  mkdirSync(path.join(pluginRoot, 'scripts'), { recursive: true });
+  copyFileSync(tool, path.join(pluginRoot, 'scripts', 'locate-engine.mjs'));
+  bundle(pluginRoot);
+  const own = engineAt(path.join(dir, 'mine'));
+  const r = spawnSync(process.execPath, [path.join(pluginRoot, 'scripts', 'locate-engine.mjs'), '--need', 'preflight.mjs'], { encoding: 'utf8', env: { ...process.env, SKILLARRAY_ENGINE_DIR: own } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /^warning: SKILLARRAY_ENGINE_DIR is set/);
+  assert.equal(JSON.parse(r.stdout).skillDir, own);
 });

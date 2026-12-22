@@ -126,7 +126,7 @@ function describeWarning(w) {
     case 'bucket-coarsened': return `time buckets widened to ${w.bucket_seconds} s`;
     case 'templates-without-words': return `${num(w.records)} of ${num(w.of_records)} records have a template with no readable word; different errors may share one pattern`;
     case 'baseline-incomplete': return 'the baseline hit the signature cap; "new" may be wrong';
-    case 'passing-tests-demoted': return `${count(w.signatures, 'pattern')} seen only in test logs whose own summary reports 0 failures (node:test or TAP "fail 0"); ranked below all others, since such lines are usually printed by tests that expect the error`;
+    case 'passing-tests-demoted': return `${count(w.signatures, 'pattern')} seen only in test logs whose own summary reports 0 failures (node:test or TAP "fail 0"); ranked below other patterns of the same severity, since such lines are usually printed by tests that expect the error`;
     case 'future-time': return `${count(w.signatures, 'pattern')} last seen more than a day after now (a wrong clock?)${w.git_window ? '; the git window ends a day after now' : ''}`;
     default: return Object.entries(w).filter(([k]) => k !== 'type').map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
   }
@@ -157,7 +157,7 @@ function renderMarkdown(d) {
     const timed = worst.count - (worst.no_timestamp_count ?? 0);
     const span = timed > 1 && worst.first_seen ? Date.parse(worst.last_seen) - Date.parse(worst.first_seen) : 0;
     const where = worst.first_seen && timed > 0 ? `${span > 0 ? ` in ${duration(span)}` : ''} (${stamp(worst.first_seen, false)} UTC)` : ', no time on the line';
-    out.push(`**Worst:** ${worst.level} ${code(worst.message)}: ${count(worst.count, 'time')}${where}, ${logsText(worst)}${worst.passing_tests_only ? '; seen only in passing test logs, so probably expected' : ''}.`, '');
+    out.push(`**Worst:** ${worst.level} ${code(worst.message)}: ${count(worst.count, 'time')}${where}, ${logsText(worst)}${worst.passing_tests_only ? '; seen only in logs with a passing test summary, so it may be expected' : ''}.`, '');
     if (d.views && d.views.widest_impact && d.views.widest_impact.length && d.hosts && d.hosts.known > 0 && d.views.widest_impact[0] !== worst.id) {
       out.push(`**Widest impact:** ${d.views.widest_impact.slice(0, 5).join(', ')} (most hosts hit).`, '');
     }

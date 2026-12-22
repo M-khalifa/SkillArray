@@ -1,6 +1,7 @@
 // SnapTrail snapshots: snapshot, delta, link, check. A snapshot is a manifest (path, size, sha256 per file) and a tree digest; no file contents are stored.
 // The store is write-once. Secret-like file names are listed by name only, with no size or digest.
 import { promises as fs } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -20,7 +21,7 @@ const USAGE = `Usage: node snaptrail.mjs snapshot --target <dir> --label <name> 
        node snaptrail.mjs link --snapshot <snapshot file> (--run <review run dir> | --plan <plan file>)
        node snaptrail.mjs check --snapshot <snapshot file> --target <dir>
 A snapshot stores paths, sizes and sha256 digests only (never file contents) in <store>/<label>.snapshot.json, and is never overwritten.
-Secret-like names (.env, *.pem, *.key, id_rsa*, credentials*) are listed by name only. check reports freshness and link validity on separate lines; it exits 1 when the target no longer matches or a linked review was made on other bytes.`;
+Secret-like names (.env, *.pem, *.key, id_rsa*, credentials*) are listed by name only. check reports freshness and link validity on separate lines; it exits 1 when the target no longer matches, a linked review was made on other bytes or cannot be tied to the snapshot, or a linked plan changed, is missing or cannot be rechecked.`;
 
 const VALUE_FLAGS = { snapshot: ['--target', '--label', '--out'], delta: ['--from', '--to', '--out'], link: ['--snapshot', '--run', '--plan'], check: ['--snapshot', '--target'] };
 const BOOL_FLAGS = { delta: ['--json'] };
@@ -112,22 +113,32 @@ async function writeOnce(file, text, { readOnly = false } = {}) {
 }
 
 async function readyHashOf(dir) {
-  try {
-    const { computeSnapshotHash } = await import('./ready.mjs');
-    return await computeSnapshotHash(dir);
-  } catch { return null; }
+  const { computeSnapshotHash } = await import('./ready.mjs');
+  return computeSnapshotHash(dir);
+}
+// One line with the target and home folders replaced, so no absolute path is stored.
+function hashErrorText(err, target) {
+  let text = String(err?.message ?? err);
+  for (const [dir, mark] of [[target, '<target>'], [os.homedir(), '~']]) {
+    for (const form of [dir, dir.replace(/\\/g, '/')]) if (form) text = text.replaceAll(form, mark);
+  }
+  return text.replace(/\s+/g, ' ').trim();
 }
 function headOf(dir) {
   try { return execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).toString('utf8').trim(); } catch { return null; }
 }
 
 export async function buildSnapshotDoc(target, label, { hashOf = readyHashOf } = {}) {
-  const readyHash = await hashOf(target);
+  let readyHashError;
+  const attempt = async () => {
+    try { return await hashOf(target); } catch (e) { readyHashError = hashErrorText(e, target); return null; }
+  };
+  const readyHash = await attempt();
   const { source, files } = await buildManifest(target);
-  if ((await hashOf(target)) !== readyHash) throw new SnapUsageError(`${target} changed while the snapshot was taken; run it again on a quiet target`);
+  if ((await attempt()) !== readyHash) throw new SnapUsageError(`${target} changed while the snapshot was taken; run it again on a quiet target`);
   return {
     schema: SNAPSHOT_SCHEMA, label, createdAt: new Date().toISOString(), targetName: path.basename(target), source,
-    headCommit: headOf(target), readyHash, fileCount: files.length,
+    headCommit: headOf(target), readyHash, ...(readyHashError ? { readyHashError } : {}), fileCount: files.length,
     secretLikeCount: files.filter((f) => f.secretLike).length, treeDigest: treeDigestOf(files), files,
     note: 'Manifest only: paths, sizes and sha256 digests. No file contents. Secret-like names have no digest, so a change inside them is not detected.',
   };
@@ -175,6 +186,30 @@ async function readLinks(snapFile) {
   return text.split('\n').filter((l) => l.trim() !== '').map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 }
 
+const unknownReason = (runHash, doc) => [
+  ...(runHash === null ? ['the run has no snapshotHash (run.json missing or no fingerprint)'] : []),
+  ...(doc.readyHash ? [] : [`the snapshot has no readyHash${doc.readyHashError ? `: ${doc.readyHashError}` : ''}`]),
+].join('; ');
+
+// Plan paths are stored relative to the snapshot's folder; the latest link of one plan counts.
+async function planProblems(links, snapFile) {
+  const latest = new Map();
+  for (const l of links.filter((x) => x.kind === 'plan')) {
+    // A link with a path replaces an earlier path-less link of the same name.
+    if (l.planPath) latest.delete(`\0${l.planName}`);
+    latest.set(l.planPath || `\0${l.planName}`, l);
+  }
+  const lines = [];
+  for (const l of latest.values()) {
+    const who = `${l.planName} (linked ${l.linkedAt})`;
+    if (!l.planPath) { lines.push(`snaptrail: link unknown: plan ${who}: the link has no plan path, so the plan cannot be rechecked`); continue; }
+    const bytes = await fs.readFile(path.resolve(path.dirname(snapFile), l.planPath)).catch(() => null);
+    if (bytes === null) lines.push(`snaptrail: plan stale: ${who} is missing or unreadable`);
+    else if (sha(bytes) !== l.planSha256) lines.push(`snaptrail: plan stale: ${who} changed since it was linked`);
+  }
+  return lines;
+}
+
 async function link(a, io) {
   const snap = await readSnapshot(need(a, '--snapshot'));
   const run = a.values['--run'];
@@ -190,14 +225,16 @@ async function link(a, io) {
     const runHash = typeof desc?.fingerprint?.snapshotHash === 'string' ? desc.fingerprint.snapshotHash : null;
     const ours = snap.doc.readyHash ?? null;
     const match = runHash === null || ours === null ? 'unknown' : runHash === ours ? 'match' : 'mismatch';
-    rec = { ...base, kind: 'review', runName: path.basename(dir), runSnapshotHash: runHash, snapshotReadyHash: ours, hashMatch: match };
+    rec = { ...base, kind: 'review', runName: path.basename(dir), runSnapshotHash: runHash, snapshotReadyHash: ours, hashMatch: match, ...(match === 'unknown' ? { unknownReason: unknownReason(runHash, snap.doc) } : {}) };
     line = match === 'match' ? 'run snapshotHash matches the snapshot'
       : match === 'mismatch' ? 'MISMATCH: the run snapshotHash does not match this snapshot, so the review may not be of these bytes'
-        : runHash === null ? 'the run has no snapshotHash (run.json missing or no fingerprint); match unknown' : 'the snapshot has no readyHash; match unknown';
+        : `${unknownReason(runHash, snap.doc)}; match unknown`;
   } else {
     const bytes = await fs.readFile(path.resolve(plan)).catch((e) => { throw new SnapUsageError(`cannot read --plan ${plan}: ${e.message}`); });
-    rec = { ...base, kind: 'plan', planName: path.basename(plan), planSha256: sha(bytes) };
-    line = 'plan linked by digest';
+    const rel = path.relative(path.dirname(snap.file), path.resolve(plan));
+    const planPath = path.isAbsolute(rel) ? null : rel.replace(/\\/g, '/');
+    rec = { ...base, kind: 'plan', planName: path.basename(plan), planPath, planSha256: sha(bytes) };
+    line = planPath === null ? 'plan linked by digest; it is on another drive than the snapshot, so check cannot recheck it' : 'plan linked by digest';
   }
   await fs.appendFile(linksFile(snap.file), `${JSON.stringify(rec)}\n`, 'utf8');
   io.out(`snaptrail: linked ${rec.kind} to snapshot ${snap.doc.label}: ${line}\n`);
@@ -227,9 +264,13 @@ async function check(a, io) {
     }
   }
   if (mismatched.length) lines.push(`snaptrail: link mismatch: ${mismatched.length} linked review record(s) were made on bytes that differ from this snapshot (${mismatched.map((l) => l.runName ?? 'record').join(', ')}); the review may not be of this snapshot`);
+  const unproven = links.filter((l) => l.kind === 'review' && l.hashMatch === 'unknown')
+    .map((l) => `snaptrail: link unknown: review run ${l.runName ?? 'record'} (linked ${l.linkedAt}): ${unknownReason(l.runSnapshotHash ?? null, snap.doc)}; the review cannot be tied to this snapshot`);
+  unproven.push(...(await planProblems(links, snap.file)));
+  lines.push(...unproven);
   if (d.secretLikePresent.length) lines.push(`  note: ${d.secretLikePresent.length} secret-like file(s) are compared by name only`);
   io.out(`${lines.join('\n')}\n`);
-  return stale || mismatched.length > 0 ? 1 : 0;
+  return stale || mismatched.length > 0 || unproven.length > 0 ? 1 : 0;
 }
 
 export async function runSnapshotCommand(command, argv, io) {

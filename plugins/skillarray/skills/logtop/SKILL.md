@@ -21,11 +21,15 @@ Full design, output schema and limits: [README.md](README.md).
 
 ## Run
 
-From this skill's folder:
+Stay in the user's working folder, so relative input and output paths mean what the user typed. Call the script by its
+absolute path (`<skill dir>` is the folder holding this SKILL.md):
 
 ```text
-node scripts/digest.mjs --log app.log [--log other.log | --log <folder>] [--log-list list.txt] --out digest.json [--md digest.md] [--repo <git repo> [--since <ISO time or commit>]] [--baseline earlier-digest.json]
+node "<skill dir>/scripts/digest.mjs" --log app.log [--log other.log | --log <folder>] [--log-list list.txt] --out digest.json [--md digest.md] [--repo <git repo> [--since <ISO time or commit>]] [--baseline earlier-digest.json]
 ```
+
+An existing `--out` or `--md` file is overwritten without asking; pick a new name to keep an earlier digest.
+Patterns are ordered by severity first; within one severity, those seen only in logs with a 0-failure test summary go last.
 
 Exit 0 ok, 1 runtime error, 2 bad arguments. Read `digest.md` (headline, worst pattern, one table, "where to look" per
 pattern, and a Limits section; it needs `--md`) or `digest.json`, and report the top patterns, their bursts and candidate commits. Do not claim a cause the digest does not show.

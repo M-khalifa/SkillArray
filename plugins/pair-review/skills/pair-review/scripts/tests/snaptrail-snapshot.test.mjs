@@ -224,6 +224,82 @@ test('check: a link mismatch is reported on its own line and fails the check eve
   assert.equal(r.code, 1);
 });
 
+test('snapshot: a failed ready hash keeps its reason, without the target path', async (t) => {
+  const root = await world(t);
+  const dir = await gitTarget(root);
+  const doc = await buildSnapshotDoc(dir, 's', { hashOf: async () => { throw new Error(`could not resolve HEAD in "${dir}"\nfake`); } });
+  assert.equal(doc.readyHash, null);
+  assert.match(doc.readyHashError, /^could not resolve HEAD in "<target>" fake$/);
+  assert.ok(!JSON.stringify(doc).includes('repo\\\\'));
+  const ok = await buildSnapshotDoc(dir, 's', { hashOf: async () => 'same' });
+  assert.ok(!('readyHashError' in ok));
+});
+
+test('check: a review link of unknown validity is reported with its reason and fails the check', async (t) => {
+  const root = await world(t);
+  const dir = path.join(root, 'nocommit');
+  await put(dir, 'a.txt', 'a\n');
+  git(dir, 'init', '-q');
+  const store = path.join(root, 'store');
+  await call(['snapshot', '--target', dir, '--label', 's', '--out', store]);
+  const snap = path.join(store, 's.snapshot.json');
+  const { readyHashError } = JSON.parse(await fs.readFile(snap, 'utf8'));
+  assert.match(readyHashError, /could not resolve HEAD/);
+  assert.ok(!readyHashError.includes(path.basename(root)), readyHashError);
+  await call(['link', '--snapshot', snap, '--run', await fakeRun(root, 'f'.repeat(64))]);
+  await call(['link', '--snapshot', snap, '--run', await fakeRun(path.join(root, 'x'), null)]);
+  const records = (await fs.readFile(`${snap}.links.jsonl`, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+  assert.match(records[0].unknownReason, /^the snapshot has no readyHash: could not resolve HEAD/);
+  assert.match(records[1].unknownReason, /^the run has no snapshotHash .*; the snapshot has no readyHash: could not resolve HEAD/);
+  const r = await call(['check', '--snapshot', snap, '--target', dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^snaptrail: fresh:/m);
+  assert.match(r.out, /^snaptrail: link unknown: review run run \(linked [^)]+\): the snapshot has no readyHash: could not resolve HEAD/m);
+  assert.match(r.out, /^snaptrail: link unknown: review run run \(linked [^)]+\): the run has no snapshotHash/m);
+});
+
+test('check: a linked plan that changed or is missing fails the check; the tree stays fresh', async (t) => {
+  const root = await world(t);
+  const dir = await gitTarget(root);
+  const store = path.join(root, 'store');
+  await call(['snapshot', '--target', dir, '--label', 's', '--out', store]);
+  const snap = path.join(store, 's.snapshot.json');
+  const plan = path.join(root, 'plan.md');
+  await fs.writeFile(plan, '# plan\n');
+  await call(['link', '--snapshot', snap, '--plan', plan]);
+  assert.ok(!(await fs.readFile(`${snap}.links.jsonl`, 'utf8')).includes(path.basename(root)), 'no absolute path stored');
+  const check = () => call(['check', '--snapshot', snap, '--target', dir]);
+  assert.equal((await check()).code, 0);
+  await fs.writeFile(plan, '# plan v2\n');
+  const changed = await check();
+  assert.equal(changed.code, 1, changed.out);
+  assert.match(changed.out, /^snaptrail: fresh:/m);
+  assert.match(changed.out, /^snaptrail: plan stale: plan\.md \(linked [^)]+\) changed since it was linked/m);
+  await call(['link', '--snapshot', snap, '--plan', plan]);
+  assert.equal((await check()).code, 0, 'the latest link of the same plan counts');
+  await fs.rm(plan);
+  const gone = await check();
+  assert.equal(gone.code, 1);
+  assert.match(gone.out, /^snaptrail: plan stale: plan\.md \(linked [^)]+\) is missing or unreadable/m);
+});
+
+test('check: a plan link without a stored path is reported as unknown', async (t) => {
+  const root = await world(t);
+  const dir = await gitTarget(root);
+  const store = path.join(root, 'store');
+  await call(['snapshot', '--target', dir, '--label', 's', '--out', store]);
+  const snap = path.join(store, 's.snapshot.json');
+  await fs.writeFile(`${snap}.links.jsonl`, `${JSON.stringify({ kind: 'plan', planName: 'old.md', planSha256: '0'.repeat(64), linkedAt: 'then' })}\n`);
+  const r = await call(['check', '--snapshot', snap, '--target', dir]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^snaptrail: link unknown: plan old\.md \(linked then\): the link has no plan path/m);
+  const plan = path.join(root, 'old.md');
+  await fs.writeFile(plan, 'x\n');
+  await call(['link', '--snapshot', snap, '--plan', plan]);
+  const again = await call(['check', '--snapshot', snap, '--target', dir]);
+  assert.equal(again.code, 0, again.out);
+});
+
 test('snapshot: a target that changes while the snapshot is taken is refused', async (t) => {
   const root = await world(t);
   const dir = await gitTarget(root);

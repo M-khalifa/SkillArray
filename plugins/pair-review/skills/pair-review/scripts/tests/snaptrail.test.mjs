@@ -812,6 +812,58 @@ test('28: links and junctions are not followed', async (t) => {
   assert.equal(r.stdout.trim().split('\n').length, 1);
 });
 
+const pemBegin = (kind) => `-----BEGIN ${kind}PRIVATE ${'KEY'}-----`;
+const pemEnd = (kind) => `-----END ${kind}PRIVATE ${'KEY'}-----`;
+const fakeJwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiJ0ZXN0In0', 'c2lnbmF0dXJlLXBhcnQ'].join('.');
+
+test('29: private key blocks are masked, to the end of the text when unterminated', () => {
+  for (const kind of ['', 'RSA ', 'OPENSSH ', 'ENCRYPTED ']) {
+    assert.equal(lb.redact(`a ${pemBegin(kind)}\nMIIEfakebody\n${pemEnd(kind)}\nz`), 'a <redacted>\nz', kind);
+    assert.equal(lb.redact(`a ${pemBegin(kind)}\nMIIEfakebody\nmorefake`), 'a <redacted>', kind);
+  }
+});
+
+test('30: JWTs are masked, also behind a key= name', () => {
+  assert.equal(lb.redact(`got ${fakeJwt} back`), 'got <redacted> back');
+  assert.equal(lb.redact(`token=${fakeJwt}`), 'token=<redacted>');
+});
+
+test('31: URL passwords are masked, the scheme, user and host stay', () => {
+  assert.equal(lb.redact(`postgres://svc:${'hunter2'}@db.local:5432/x`), 'postgres://svc:<redacted>@db.local:5432/x');
+  assert.equal(lb.redact(`redis://:${'p@ss#w?rd'}@cache/0`), 'redis://:<redacted>@cache/0');
+  assert.equal(lb.redact('see https://host:8443/a@b and https://user@host/'), 'see https://host:8443/a@b and https://user@host/');
+});
+
+test('32: finding text copied into the paperwork carries no key block, JWT or URL password', async (t) => {
+  const root = await tmp(t);
+  const summary = `Leaks ${fakeJwt} and ftp://bob:${'s3cretpw'}@nas/share then ${pemBegin('RSA ')}\nMIIEfakebody`;
+  const run = await fakeRun(root, { findings: (f) => [f({ id: 'F1', evidence: ['see origin'], summary })], notesText: '## Finding status\n- F1: fixed: masked\n' });
+  const out = path.join(root, 'out');
+  const r = cli(['--run-dir', run, '--out', out], root);
+  assert.equal(r.status, 0, r.stderr);
+  const text = await allText(out);
+  assert.match(await read(out, 'pr.md'), /Leaks <redacted>/);
+  for (const secret of [fakeJwt, 's3cretpw', 'MIIEfakebody']) assert.ok(!text.includes(secret), secret);
+});
+
+test('33: an --out inside the run folder is refused before anything is created there', async (t) => {
+  const root = await tmp(t);
+  const run = await fakeRun(root);
+  const before = (await fs.readdir(run, { recursive: true })).sort();
+  const outs = [run, path.join(run, 'trail'), path.join(run, 'phase3', 'deep', 'trail')];
+  const alias = path.join(root, 'alias');
+  try { await fs.symlink(run, alias, 'junction'); outs.push(path.join(alias, 'trail')); } catch (err) { t.diagnostic(`no junction: ${err.code}`); }
+  for (const command of ['report', 'capture']) {
+    for (const out of outs) {
+      const r = cliRaw([command, '--run-dir', run, '--out', out]);
+      assert.equal(r.status, 2, `${command} ${out}: ${r.stderr}`);
+      assert.match(r.stderr, /--out must be outside the run folder/);
+    }
+  }
+  assert.deepEqual((await fs.readdir(run, { recursive: true })).sort(), before);
+  assert.equal(cliRaw(['capture', '--run-dir', run, '--out', path.join(root, 'run-trail')]).status, 0, 'a sibling with the same prefix is fine');
+});
+
 test('12: temp folders are removed after each test', async (t) => {
   assert.deepEqual([...made], []);
   const d = await tmp(t);

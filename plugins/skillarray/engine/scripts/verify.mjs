@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Verify: replays the reproducers and regression checks of a verify spec on a before and an after snapshot and reports
-// fixed / still-failing / regressed / inconclusive per case. It makes no model call and never changes the target.
+// fixed / still-failing / regressed / inconclusive per case. It makes no model call; commands run in copies with the user's rights.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { hashInventory } from './snapshot-utils.mjs';
-import { screenText, screenProblem } from './secret-screen.mjs';
+import { screenText, screenProblem, redactText } from './secret-screen.mjs';
 import { buildChildEnv } from './env-filter.mjs';
 import { isInsidePath, realPath, isMainModule } from './path-utils.mjs';
 import { generatorInfo } from './build-report.mjs';
@@ -20,14 +20,19 @@ const MAX_TIMEOUT_SEC = 3600;
 const EXCERPT_BYTES = 2048;
 const KEEP_BYTES = 4 * 1024 * 1024;
 const RANK = { regressed: 4, 'still-failing': 3, inconclusive: 2, held: 0, fixed: 0 };
+const MISSING_RE = /Cannot find module|ERR_MODULE_NOT_FOUND|ModuleNotFoundError|No module named|No such file or directory|ENOENT|can't open file|is not recognized as an internal or external command/;
 
 class UsageError extends Error {}
 
 const USAGE = `Usage: node verify.mjs run --spec <verify-spec.json> --before <dir|git ref> --after <dir|git ref> --out <new run dir>
-                          [--repo <git repo, for refs; default: current folder>] [--timeout <seconds, default ${DEFAULT_TIMEOUT_SEC}>]
+                          [--repo <git repo, for refs; default: current folder>] [--timeout <seconds, default ${DEFAULT_TIMEOUT_SEC}>] [--keep-snapshots]
        node verify.mjs init --from-run <review run dir> --out <new spec file>
-run replays each case on a fresh copy of both snapshots (the target itself is never touched) and writes verify.json and verify.md into --out.
-There is no command filter: the commands in the spec run with your own rights, so read the spec before you run it.
+run replays each case on a fresh copy of both snapshots and writes verify.json and verify.md into --out.
+There is no command filter: commands start in the copies but run with your own rights, so read the spec before you run it.
+An absolute path, a shared cache or a database can still reach the original. A --before/--after folder that changed makes the verdict inconclusive.
+The copies (untracked and ignored files included) are deleted after the run; --keep-snapshots keeps them under --out/snapshots.
+A reproducer case may set "expectBefore": {"outputIncludes": "<text>"}: the before side then counts as failing only if its output holds that text.
+--out must not be inside a --before/--after folder or the --from-run folder.
 A run ended by a signal, a timeout or cut output is inconclusive, never a failure.
 A --before/--after value that is an existing folder is copied; anything else is read as a git ref of --repo.
 Exit 0: fixed. 1: still-failing or regressed. 2: inconclusive, or a usage error.
@@ -38,9 +43,10 @@ const flat = (text) => String(text ?? '').replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, '
 
 export function parseArgs(argv) {
   const [command, ...rest] = argv;
-  const args = { command, spec: null, before: null, after: null, out: null, repo: null, timeout: DEFAULT_TIMEOUT_SEC, fromRun: null, help: false };
+  const args = { command, spec: null, before: null, after: null, out: null, repo: null, timeout: DEFAULT_TIMEOUT_SEC, fromRun: null, keepSnapshots: false, help: false };
   const flags = { '--spec': 'spec', '--before': 'before', '--after': 'after', '--out': 'out', '--repo': 'repo', '--timeout': 'timeout', '--from-run': 'fromRun' };
   for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '--keep-snapshots') { args.keepSnapshots = true; continue; }
     const key = flags[rest[i]];
     if (!key) throw new UsageError(`unknown argument "${rest[i]}"`);
     const value = rest[++i];
@@ -96,7 +102,14 @@ export function parseSpec(text) {
     for (const key of ['stdoutIncludes', 'stdoutExcludes']) {
       if (expect[key] !== undefined && (!Array.isArray(expect[key]) || expect[key].some((s) => typeof s !== 'string' || s === ''))) throw new UsageError(`${label}: expect.${key} must be a list of non-empty strings`);
     }
-    return { id: raw.id, source: flat(raw.source ?? ''), kind, command: raw.command, cwd, expect: { exit: expect.exit ?? 0, stdoutIncludes: expect.stdoutIncludes ?? [], stdoutExcludes: expect.stdoutExcludes ?? [] } };
+    const { expectBefore } = raw;
+    if (expectBefore !== undefined) {
+      if (kind !== 'reproducer') throw new UsageError(`${label}: expectBefore applies only to reproducer cases`);
+      if (expectBefore === null || typeof expectBefore !== 'object' || Array.isArray(expectBefore)) throw new UsageError(`${label}: expectBefore must be an object`);
+      for (const key of Object.keys(expectBefore)) if (key !== 'outputIncludes') throw new UsageError(`${label}: unknown expectBefore key "${key}"`);
+      if (typeof expectBefore.outputIncludes !== 'string' || expectBefore.outputIncludes === '') throw new UsageError(`${label}: expectBefore.outputIncludes must be a non-empty string`);
+    }
+    return { id: raw.id, source: flat(raw.source ?? ''), kind, command: raw.command, cwd, ...(expectBefore ? { expectBefore } : {}), expect: { exit: expect.exit ?? 0, stdoutIncludes: expect.stdoutIncludes ?? [], stdoutExcludes: expect.stdoutExcludes ?? [] } };
   });
   if (placeholders.length > 0) throw new UsageError(`replace the "FILL:" command placeholders first (case ${placeholders.join(', ')}); Verify never invents a command`);
   const problem = screenProblem(JSON.stringify(cases), 'the spec');
@@ -156,16 +169,10 @@ async function materialize(input, dest, repo) {
   return { kind: 'git-ref', input, commit: commit.stdout };
 }
 
-function redact(text) {
-  const hits = new Map(screenText(text).map((h) => [h.line, h.rule]));
-  if (hits.size === 0) return text;
-  return text.split(/\r?\n/).map((line, i) => (hits.has(i + 1) ? `<redacted: ${hits.get(i + 1)}>` : line)).join('\n');
-}
-
 function excerptOf(stdout, stderr) {
   const parts = [];
-  if (stdout) parts.push(redact(stdout));
-  if (stderr) parts.push(`[stderr]\n${redact(stderr)}`);
+  if (stdout) parts.push(redactText(stdout));
+  if (stderr) parts.push(`[stderr]\n${redactText(stderr)}`);
   const buf = Buffer.from(parts.join('\n'), 'utf8');
   if (buf.length <= EXCERPT_BYTES) return buf.toString('utf8');
   return `${buf.subarray(0, EXCERPT_BYTES - 16).toString('utf8').replace(/�+$/, '')}...[cut]`;
@@ -231,7 +238,19 @@ function passes(res, expect) {
   return !expect.stdoutExcludes.some((s) => res.stdout.includes(s));
 }
 
-export function classify(kind, before, after, expect = null) {
+// facts: { missing: { side, arg }, expectedBefore: boolean, noModule: { before, after }, mixedKinds: boolean }; each can only turn an answer into inconclusive.
+function doubt(kind, outcome, { missing, expectedBefore, noModule, mixedKinds }) {
+  if (missing && (kind === 'reproducer' ? missing.side === 'before' : missing.side === 'after' && outcome === 'regressed')) return `${missing.arg} is missing on the ${missing.side} snapshot, so the two sides did not run the same check`;
+  if (expectedBefore === false) return 'the before side failed, but not with the expected output';
+  if (expectedBefore === true || !noModule) return null;
+  const side = outcome === 'fixed' ? 'before' : outcome === 'still-failing' || outcome === 'regressed' ? 'after' : null;
+  // Two snapshots of the same kind hold dependencies alike, so there a regression check that lost a module did regress.
+  if (side === null || !noModule[side] || (kind === 'regression' && !mixedKinds)) return null;
+  const next = kind === 'reproducer' ? 'add "expectBefore" to the case to say how the bug fails' : 'one side is a git ref and the other a folder, so check that the after side has the dependencies the check needs';
+  return `the ${side} side output names a missing file or module, so it may have failed for another reason; ${next}`;
+}
+
+export function classify(kind, before, after, expect = null, facts = {}) {
   const readsOutput = expect === null || expect.stdoutIncludes.length > 0 || expect.stdoutExcludes.length > 0;
   const crashFixed = kind === 'reproducer' && before.signal && !before.timedOut && before.startError === null && after.passed && !after.signal && !after.timedOut && after.startError === null;
   const trouble = (side, r) => (r.timedOut ? `${side}: timed out`
@@ -242,12 +261,34 @@ export function classify(kind, before, after, expect = null) {
   if (why.length > 0) return { outcome: 'inconclusive', reason: why.join('; ') };
   const b = before.passed;
   const a = after.passed;
-  if (kind === 'reproducer') {
-    if (b) return { outcome: 'inconclusive', reason: 'not-reproduced: the reproducer already passes on the before snapshot' };
-    return { outcome: a ? 'fixed' : 'still-failing' };
+  if (kind === 'reproducer' && b) return { outcome: 'inconclusive', reason: 'not-reproduced: the reproducer already passes on the before snapshot' };
+  if (kind !== 'reproducer' && !b) return { outcome: 'inconclusive', reason: 'the regression check already fails on the before snapshot' };
+  const outcome = kind === 'reproducer' ? (a ? 'fixed' : 'still-failing') : (a ? 'held' : 'regressed');
+  const reason = doubt(kind, outcome, facts);
+  return reason === null ? { outcome } : { outcome: 'inconclusive', reason };
+}
+
+// The first relative path argument that exists under the case folder of one snapshot only: { side: the side lacking it, arg }.
+async function missingPath(snapshots, c) {
+  for (const arg of c.command.slice(1)) {
+    if (arg.startsWith('-') || path.isAbsolute(arg)) continue;
+    const has = {};
+    for (const side of ['before', 'after']) {
+      const file = path.resolve(snapshots[side], c.cwd, arg);
+      has[side] = !path.relative(snapshots[side], file).startsWith('..') && await fs.stat(file).then(() => true, () => false);
+    }
+    if (has.before !== has.after) return { side: has.before ? 'after' : 'before', arg };
   }
-  if (!b) return { outcome: 'inconclusive', reason: 'the regression check already fails on the before snapshot' };
-  return { outcome: a ? 'held' : 'regressed' };
+  return null;
+}
+
+async function factsFor(snapshots, c, before, after) {
+  const output = (r) => `${r.stdout}\n${r.stderr}`;
+  return {
+    missing: await missingPath(snapshots, c),
+    ...(c.expectBefore ? { expectedBefore: output(before).includes(c.expectBefore.outputIncludes) } : {}),
+    noModule: { before: MISSING_RE.test(output(before)), after: MISSING_RE.test(output(after)) },
+  };
 }
 
 export function overall(cases) {
@@ -266,6 +307,8 @@ const WORDS = {
   held: 'The check passes on both snapshots.',
   inconclusive: 'No answer.',
 };
+const changedReason = (sides) => `the ${sides.join(' and ')} folder changed during the run, so the result cannot be trusted`;
+
 function renderMarkdown(doc) {
   const lines = [
     '# Verify result', '',
@@ -280,7 +323,14 @@ function renderMarkdown(doc) {
   for (const c of doc.cases) {
     lines.push(`| ${cell(c.id)} | ${cell(c.source)} | ${c.kind} | ${side(c.before)} | ${side(c.after)} | ${c.outcome} | ${cell(c.reason ?? WORDS[c.outcome])} |`);
   }
-  lines.push('', 'These commands ran with your own rights; only the target was copied (a fresh copy for every case). There is no command filter.', 'Output excerpts (secrets removed, 2 KB at most) and output digests are in verify.json. Nothing in the target was changed.', '');
+  if (doc.targetChanged) lines.push('', `**Warning:** ${changedReason(doc.targetChanged)}. Check it for unwanted changes.`);
+  lines.push(
+    '',
+    'Each case started in a fresh copy, but the commands ran with your own rights: an absolute path, a shared cache or a database can still reach the original. There is no command filter.',
+    'Output excerpts (secrets removed, 2 KB at most) and output digests are in verify.json.',
+    doc.snapshotsKept ? 'Snapshots were kept in the snapshots folder next to this file; they hold every file of both sides, untracked and ignored ones included.' : 'Snapshots were deleted after the run.',
+    '',
+  );
   return lines.join('\n');
 }
 
@@ -302,31 +352,68 @@ async function replay(snapshotDir, workDir, c, timeoutSec) {
   }
 }
 
+// Refuses an --out that resolves (links included) inside a folder the command reads.
+function refuseInside(out, folder, flag) {
+  if (isInsidePath(out, folder)) throw new UsageError(`--out is inside the ${flag} folder (${path.resolve(folder)}); choose a folder outside it`);
+}
+
+// Deletes the source copies; returns true when they may still be there.
+async function dropCopies(out, io) {
+  try {
+    for (const name of ['snapshots', 'work']) await fs.rm(path.join(out, name), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    return false;
+  } catch (err) {
+    io.err(`verify: could not delete the copies under ${out} (${err.message}); delete them by hand\n`);
+    return true;
+  }
+}
+
 async function runMain(args, io) {
   const specText = await fs.readFile(args.spec, 'utf8').catch((err) => { throw new UsageError(`cannot read --spec: ${err.message}`); });
   const { cases, sha256: specSha256 } = parseSpec(specText);
   const out = path.resolve(args.out);
+  const folders = {};
+  for (const name of ['before', 'after']) {
+    if (!(await fs.stat(args[name]).then((s) => s.isDirectory(), () => false))) continue;
+    refuseInside(out, args[name], `--${name}`);
+    folders[name] = path.resolve(args[name]);
+  }
   const existing = await fs.readdir(out).catch(() => null);
   if (existing !== null && existing.length > 0) throw new UsageError(`refusing to overwrite ${out}: it is not empty; choose another --out`);
-  await fs.mkdir(path.join(out, 'snapshots'), { recursive: true });
+  // The original folders are hashed before and after the cases, to notice a command that reached them.
+  const original = {};
+  for (const [name, dir] of Object.entries(folders)) original[name] = (await hashInventory(dir)).snapshotHash;
+  const snapshots = { before: path.join(out, 'snapshots', 'before'), after: path.join(out, 'snapshots', 'after') };
   const sides = {};
-  for (const name of ['before', 'after']) {
-    const dest = path.join(out, 'snapshots', name);
-    const info = await materialize(args[name], dest, args.repo);
-    const inv = await hashInventory(dest);
-    sides[name] = { ...info, snapshotHash: inv.snapshotHash, fileCount: Object.keys(inv.files).length };
-  }
   const results = [];
-  for (const [i, c] of cases.entries()) {
-    io.out(`verify: case ${c.id} (${i + 1} of ${cases.length})\n`);
-    const b = await replay(path.join(out, 'snapshots', 'before'), path.join(out, 'work', 'before'), c, args.timeout);
-    const a = await replay(path.join(out, 'snapshots', 'after'), path.join(out, 'work', 'after'), c, args.timeout);
-    const before = trim(b, passes(b, c.expect));
-    const after = trim(a, passes(a, c.expect));
-    results.push({ id: c.id, source: c.source, kind: c.kind, command: c.command, cwd: c.cwd, expect: c.expect, ...classify(c.kind, before, after, c.expect), before, after });
+  let kept = true;
+  try {
+    await fs.mkdir(path.join(out, 'snapshots'), { recursive: true });
+    for (const name of ['before', 'after']) {
+      const info = await materialize(args[name], snapshots[name], args.repo);
+      const inv = await hashInventory(snapshots[name]);
+      sides[name] = { ...info, snapshotHash: inv.snapshotHash, fileCount: Object.keys(inv.files).length };
+    }
+    for (const [i, c] of cases.entries()) {
+      io.out(`verify: case ${c.id} (${i + 1} of ${cases.length})\n`);
+      const b = await replay(snapshots.before, path.join(out, 'work', 'before'), c, args.timeout);
+      const a = await replay(snapshots.after, path.join(out, 'work', 'after'), c, args.timeout);
+      const before = trim(b, passes(b, c.expect));
+      const after = trim(a, passes(a, c.expect));
+      const facts = { ...await factsFor(snapshots, c, b, a), mixedKinds: sides.before.kind !== sides.after.kind };
+      const outcome = classify(c.kind, before, after, c.expect, facts);
+      results.push({ id: c.id, source: c.source, kind: c.kind, command: c.command, cwd: c.cwd, expect: c.expect, ...(c.expectBefore ? { expectBefore: c.expectBefore } : {}), ...outcome, before, after });
+    }
+  } finally {
+    if (!args.keepSnapshots) kept = await dropCopies(out, io);
   }
-  const { verdict, reason } = overall(results);
-  const doc = { schema: SCHEMA, toolVersion: generatorInfo().version, createdAt: new Date().toISOString(), specSha256, timeoutSec: args.timeout, before: sides.before, after: sides.after, verdict, ...(reason ? { verdictReason: reason } : {}), cases: results };
+  const targetChanged = [];
+  for (const [name, dir] of Object.entries(folders)) {
+    const now = await hashInventory(dir).then((inv) => inv.snapshotHash, () => null);
+    if (now !== original[name]) targetChanged.push(name);
+  }
+  const { verdict, reason } = targetChanged.length > 0 ? { verdict: 'inconclusive', reason: changedReason(targetChanged) } : overall(results);
+  const doc = { schema: SCHEMA, toolVersion: generatorInfo().version, createdAt: new Date().toISOString(), specSha256, timeoutSec: args.timeout, before: sides.before, after: sides.after, snapshotsKept: kept, ...(targetChanged.length > 0 ? { targetChanged } : {}), verdict, ...(reason ? { verdictReason: reason } : {}), cases: results };
   await fs.writeFile(path.join(out, 'verify.json'), `${JSON.stringify(doc, null, 2)}\n`);
   await fs.writeFile(path.join(out, 'verify.md'), renderMarkdown(doc));
   io.out(`verify: ${verdict}${reason ? ` (${reason})` : ''}\n${results.map((c) => `  ${c.id} ${c.kind}: ${c.outcome}${c.reason ? ` - ${c.reason}` : ''}`).join('\n')}\nverify: wrote verify.json and verify.md in ${out}\n`);
@@ -334,6 +421,7 @@ async function runMain(args, io) {
 }
 
 async function initMain(args, io) {
+  refuseInside(args.out, args.fromRun, '--from-run');
   const findingsFile = path.join(path.resolve(args.fromRun), 'phase3', 'findings.json');
   const text = await fs.readFile(findingsFile, 'utf8').catch(() => { throw new UsageError(`no phase3/findings.json in ${path.resolve(args.fromRun)}: is it a finished review run folder?`); });
   let findings;
@@ -345,7 +433,7 @@ async function initMain(args, io) {
     return { id: f.id, source: label ? `${f.id}: ${label}` : f.id, kind: 'reproducer', command: ['FILL: program', 'FILL: arguments'], cwd: '.', expect: { exit: 0 } };
   });
   if (cases.length === 0) throw new UsageError('the review has no findings to build cases from');
-  const doc = { schema: SPEC_SCHEMA, note: 'Replace every FILL: command with the argv of the reproducer; expect describes the correct (fixed) behavior. Use kind "regression" for a check that must keep passing.', cases };
+  const doc = { schema: SPEC_SCHEMA, note: 'Replace every FILL: command with the argv of the reproducer; expect describes the correct (fixed) behavior. Use kind "regression" for a check that must keep passing. A reproducer may add "expectBefore": {"outputIncludes": "<text the bug prints>"} so the before side counts only when it fails that way.', cases };
   const target = path.resolve(args.out);
   try {
     await fs.writeFile(target, `${JSON.stringify(doc, null, 2)}\n`, { flag: 'wx' });

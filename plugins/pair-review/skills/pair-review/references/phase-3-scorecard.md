@@ -404,7 +404,7 @@ the fix. It is not a loop that runs until clean.
    writes one `F<n>.md` per Fix now finding (`--all` adds Fix next): what is wrong, where (file:line), the seats' evidence and the
    auditor's check, the suggested fix, the same-shape places and how to confirm. A finding whose evidence has a line
    ``Reproducer: `<command>` `` (optionally followed by `expect exit <n>`; the command must run without a shell) also becomes a case
-   of `verify-spec.json` (schema `verify-spec/1`), so `/verify run` can check before and after; no other command is ever guessed. It
+   of `verify-spec.json` (schema `verify-spec/1`), so `/skillarray:verify run` (on Codex, `$verify`) can check before and after; no other command is ever guessed. It
    makes no model call and never writes inside the run folder or the target. When the run folder has a `previous-run.json` (written
    by `recheck`), the earlier runs in its chain (at most 10) add a `regression` case for each finding the author marked `fixed`
    whose evidence has a reproducer, with the id `<earlier-run-folder>.<finding id>`; duplicate commands are skipped.
