@@ -18,6 +18,12 @@ async function readText(file, label) {
   try { return await fs.readFile(path.resolve(file), 'utf8'); } catch (e) { throw new LaterUsageError(`cannot read ${label} ${file}: ${e.message}`); }
 }
 
+// writeFile and appendFile follow a link planted at the output name, so refuse one; a missing file is fine.
+export async function refuseLink(file) {
+  const st = await fs.lstat(file).catch((e) => { if (e.code === 'ENOENT') return null; throw e; });
+  if (st?.isSymbolicLink()) throw new LaterUsageError(`${file} is a link; refusing to write through it`);
+}
+
 // Writes each file once; an existing file is never replaced.
 async function writeOnce(files) {
   for (const [file] of files) {
@@ -280,6 +286,7 @@ export async function freeze(opts, { stdin }) {
     writerModels: writers, previousRecordSha256: current.records.at(-1)?.recordSha256 ?? null,
   };
   rec.recordSha256 = recordHash(rec);
+  await refuseLink(approvalsPath(planFile));
   await fs.appendFile(approvalsPath(planFile), `${JSON.stringify(rec)}\n`, 'utf8');
   return { code: 0, summary: `freeze: recorded ${approver}'s approval of plan sha256 ${planSha} in ${approvalsPath(planFile)}. Blueprint did not approve anything; this is the owner's recorded act.\n` };
 }

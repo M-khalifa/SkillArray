@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // Blueprint requirement-to-step trace (no model). Checks structure only: every requirement has a step, every step serves a requirement.
 // With a design it also checks each numbered "Proposed change" item is cited; whether a requirement keeps its meaning is the reviewers' job.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, lstatSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { readLines, readTables, readSections } from './plan-check.mjs';
 import { isMainModule } from './path-utils.mjs';
 
 export const TRACE_VERSION = 1;
+// writeFileSync follows a link planted at the output name, so refuse one; a missing file is fine.
+const refuseLink = (file) => { if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`${file} is a link; refusing to write through it`); };
 const ID_RE = /^R\d+$/;
 const PLACEHOLDER_RE = /^(?:<[^>]*>|tbd|todo|\.\.\.|\?+|none|n\/a|-)?$/i;
 const lower = (s) => String(s ?? '').toLowerCase().replace(/[*_`]/g, '').trim();
@@ -258,8 +260,8 @@ export function runCli(argv) {
   let out = opts.quiet ? '' : textOut;
   try {
     if (opts.json === '-') out = json;
-    else if (opts.json) writeFileSync(opts.json, json);
-    if (opts.text) writeFileSync(opts.text, textOut);
+    else if (opts.json) { refuseLink(opts.json); writeFileSync(opts.json, json); }
+    if (opts.text) { refuseLink(opts.text); writeFileSync(opts.text, textOut); }
   } catch (e) { return { code: 2, out: '', err: `blueprint-trace: cannot write output: ${e.message}\n` }; }
   return { code: result.ok ? 0 : 1, out, err: '' };
 }

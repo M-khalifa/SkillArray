@@ -4,7 +4,7 @@
 // generated ids only. No model calls, no network. Design: ../README.md.
 
 import { createReadStream } from 'node:fs';
-import { stat, writeFile, mkdir, readFile, open, readdir } from 'node:fs/promises';
+import { stat, lstat, writeFile, mkdir, readFile, open, readdir } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { createGunzip } from 'node:zlib';
 import path from 'node:path';
@@ -1644,11 +1644,19 @@ async function buildDigest(files, options = {}) {
   return finalizeDigest(raw, correlation);
 }
 
+// writeFile follows a link planted at the output name, so refuse one; a missing file is fine.
+async function refuseLink(file, option) {
+  const st = await lstat(file).catch((e) => { if (e.code === 'ENOENT') return null; throw e; });
+  if (st?.isSymbolicLink()) throw new DigestError(`the ${option} file is a link; refusing to write through it`);
+}
+
 async function writeOut(file, text, option) {
   try {
     await mkdir(path.dirname(path.resolve(file)), { recursive: true });
+    await refuseLink(file, option);
     await writeFile(file, text, 'utf8');
   } catch (err) {
+    if (err instanceof DigestError) throw err;
     throw new DigestError(`cannot write the ${option} file (${errorCode(err)})`);
   }
 }

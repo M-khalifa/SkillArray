@@ -50,6 +50,30 @@ test('a successful run prints no output path', async () => {
   });
 });
 
+test('a link at --out or --md is refused and its target is unchanged', async (t) => {
+  await withDir(async (dir) => {
+    const log = path.join(dir, 'ok.log');
+    await fs.writeFile(log, '2026-03-01T10:00:00Z ERROR disk full\n');
+    const victim = path.join(dir, 'zqvictim.txt');
+    await fs.writeFile(victim, 'keep me');
+    for (const option of ['--out', '--md']) {
+      const link = path.join(dir, `zqlink${option}`);
+      // 'junction' needs no privilege on Windows; other systems ignore it and make a symlink.
+      try { await fs.symlink(victim, link, 'junction'); } catch (e) {
+        if (e.code === 'EPERM' || e.code === 'EACCES') return t.skip(`cannot create a symlink here (${e.code})`);
+        throw e;
+      }
+      const out = option === '--out' ? link : path.join(dir, 'o.json');
+      const r = run(['--log', log, '--out', out, ...(option === '--md' ? ['--md', link] : [])]);
+      assert.equal(r.status, 1, `${option}: ${r.stderr}`);
+      assert.equal(r.stderr, `digest.mjs: the ${option} file is a link; refusing to write through it\n`);
+      clean(r, ['zqlink', 'zqvictim', dir]);
+      assert.equal(await fs.readFile(victim, 'utf8'), 'keep me', option);
+    }
+    for (const pass of [1, 2]) assert.equal(run(['--log', log, '--out', path.join(dir, 'n.json')]).status, 0, `write ${pass}`);
+  });
+});
+
 test('errors about --log, --baseline, unknown arguments and option values name the option only', async () => {
   await withDir(async (dir) => {
     const log = path.join(dir, 'ok.log');

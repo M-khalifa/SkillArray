@@ -112,6 +112,12 @@ async function writeOnce(file, text, { readOnly = false } = {}) {
   if (readOnly) await fs.chmod(file, 0o444).catch(() => {});
 }
 
+// appendFile follows a link planted at the sidecar name, so refuse one; a missing file is fine.
+async function refuseLink(file) {
+  const st = await fs.lstat(file).catch((e) => { if (e.code === 'ENOENT') return null; throw e; });
+  if (st?.isSymbolicLink()) throw new SnapUsageError(`${file} is a link; refusing to write through it`);
+}
+
 async function readyHashOf(dir) {
   const { computeSnapshotHash } = await import('./ready.mjs');
   return computeSnapshotHash(dir);
@@ -236,7 +242,8 @@ async function link(a, io) {
     rec = { ...base, kind: 'plan', planName: path.basename(plan), planPath, planSha256: sha(bytes) };
     line = planPath === null ? 'plan linked by digest; it is on another drive than the snapshot, so check cannot recheck it' : 'plan linked by digest';
   }
-  await fs.appendFile(linksFile(snap.file), `${JSON.stringify(rec)}\n`, 'utf8');
+  await refuseLink(linksFile(snap.file));
+  await fs.appendFile(linksFile(snap.file),`${JSON.stringify(rec)}\n`, 'utf8');
   io.out(`snaptrail: linked ${rec.kind} to snapshot ${snap.doc.label}: ${line}\n`);
   return 0;
 }

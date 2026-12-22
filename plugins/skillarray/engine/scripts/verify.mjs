@@ -24,11 +24,18 @@ const MISSING_RE = /Cannot find module|ERR_MODULE_NOT_FOUND|ModuleNotFoundError|
 
 class UsageError extends Error {}
 
+// writeFile follows a link planted at the output name, so refuse one; a missing file is fine.
+async function refuseLink(file) {
+  const st = await fs.lstat(file).catch((e) => { if (e.code === 'ENOENT') return null; throw e; });
+  if (st?.isSymbolicLink()) throw new UsageError(`${file} is a link; refusing to write through it`);
+}
+
 const USAGE = `Usage: node verify.mjs run --spec <verify-spec.json> --before <dir|git ref> --after <dir|git ref> --out <new run dir>
                           [--repo <git repo, for refs; default: current folder>] [--timeout <seconds, default ${DEFAULT_TIMEOUT_SEC}>] [--keep-snapshots]
        node verify.mjs init --from-run <review run dir> --out <new spec file>
 run replays each case on a fresh copy of both snapshots and writes verify.json and verify.md into --out.
 There is no command filter: commands start in the copies but run with your own rights, so read the spec before you run it.
+On Windows, start a program in the case folder with a path such as ./tool.exe.
 An absolute path, a shared cache or a database can still reach the original. A --before/--after folder that changed makes the verdict inconclusive.
 The copies (untracked and ignored files included) are deleted after the run; --keep-snapshots keeps them under --out/snapshots.
 A reproducer case may set "expectBefore": {"outputIncludes": "<text>"}: the before side then counts as failing only if its output holds that text.
@@ -414,7 +421,9 @@ async function runMain(args, io) {
   }
   const { verdict, reason } = targetChanged.length > 0 ? { verdict: 'inconclusive', reason: changedReason(targetChanged) } : overall(results);
   const doc = { schema: SCHEMA, toolVersion: generatorInfo().version, createdAt: new Date().toISOString(), specSha256, timeoutSec: args.timeout, before: sides.before, after: sides.after, snapshotsKept: kept, ...(targetChanged.length > 0 ? { targetChanged } : {}), verdict, ...(reason ? { verdictReason: reason } : {}), cases: results };
+  await refuseLink(path.join(out, 'verify.json'));
   await fs.writeFile(path.join(out, 'verify.json'), `${JSON.stringify(doc, null, 2)}\n`);
+  await refuseLink(path.join(out, 'verify.md'));
   await fs.writeFile(path.join(out, 'verify.md'), renderMarkdown(doc));
   io.out(`verify: ${verdict}${reason ? ` (${reason})` : ''}\n${results.map((c) => `  ${c.id} ${c.kind}: ${c.outcome}${c.reason ? ` - ${c.reason}` : ''}`).join('\n')}\nverify: wrote verify.json and verify.md in ${out}\n`);
   return verdict === 'fixed' ? 0 : verdict === 'inconclusive' ? 2 : 1;

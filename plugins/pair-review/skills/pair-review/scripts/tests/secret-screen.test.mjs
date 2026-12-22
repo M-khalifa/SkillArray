@@ -125,6 +125,52 @@ test('redactText removes a whole private key block, and everything after an unte
   assert.equal(redactText('plain\r\ntext', mark), 'plain\r\ntext');
 });
 
+test('a cleared first match does not clear the line: every match of a rule is checked', () => {
+  const pw = ['DB_PASS', 'WORD'].join('');
+  assert.deepEqual(rules(`API_KEY=\${API_KEY} ${pw}=FakeValue123`), ['secret-assignment']);
+  assert.deepEqual(rules(`{"password":"changeme","client_secret":"${'FakeValue123'}"}`), ['secret-assignment']);
+  assert.deepEqual(screenText(`API_KEY=\${API_KEY} ${pw}=<redacted>`), []);
+  assert.deepEqual(screenText('{"password":"changeme","client_secret":"<redacted>"}'), []);
+});
+
+test('screenFolder reads UTF-16 with or without a BOM and UTF-8; binary with NULs stays clean', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'secret-screen-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const text = `header\r\npassword=${'FakeValue123'}\r\n`;
+  const le = Buffer.from(text, 'utf16le');
+  await fs.writeFile(path.join(dir, 'a-le.txt'), Buffer.concat([Buffer.from([0xff, 0xfe]), le]));
+  await fs.writeFile(path.join(dir, 'b-be.txt'), Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(le).swap16()]));
+  await fs.writeFile(path.join(dir, 'c-nobom.txt'), le);
+  await fs.writeFile(path.join(dir, 'd-utf8.txt'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text, 'utf8')]));
+  await fs.writeFile(path.join(dir, 'e.bin'), Buffer.from([0, 1, 0, 2, 10, 0, 255]));
+  await fs.writeFile(path.join(dir, 'f.bin'), Buffer.from([0xfe, 0xff, 0]));
+  const result = await screenFolder(dir);
+  assert.deepEqual(result.hits, ['a-le.txt', 'b-be.txt', 'c-nobom.txt', 'd-utf8.txt'].map((file) => ({ file, line: 2, rule: 'secret-assignment' })));
+  assert.deepEqual(result.skipped, []);
+  assert.equal(result.files, 6);
+});
+
+test('single-byte text appended to a UTF-16 BOM file is still screened', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'secret-screen-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, 'mixed.txt'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('note=hello\r\n', 'utf16le'), Buffer.from(`password=${'FakeValue123'}\r\n`)]));
+  assert.deepEqual((await screenFolder(dir)).hits, [{ file: 'mixed.txt', line: 2, rule: 'secret-assignment' }]);
+});
+
+test('UTF-16 characters holding a 0x0A byte do not shift lines or hide a secret', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'secret-screen-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const text = (value) => `note 上 here\nplain line\npassword = "${value}"\nend\n`;
+  const le = Buffer.from(text(['Xq9vR2m', 'Lp7Tz'].join('')), 'utf16le');
+  await fs.writeFile(path.join(dir, 'a-le-bom.txt'), Buffer.concat([Buffer.from([0xff, 0xfe]), le]));
+  await fs.writeFile(path.join(dir, 'b-be-bom.txt'), Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(le).swap16()]));
+  await fs.writeFile(path.join(dir, 'c-le.txt'), le);
+  await fs.writeFile(path.join(dir, 'd-be.txt'), Buffer.from(le).swap16());
+  await fs.writeFile(path.join(dir, 'e-le-value.txt'), Buffer.from(text(['Xq9上vR2m', 'Lp7Tz'].join('')), 'utf16le'));
+  const files = ['a-le-bom.txt', 'b-be-bom.txt', 'c-le.txt', 'd-be.txt', 'e-le-value.txt'];
+  assert.deepEqual((await screenFolder(dir)).hits, files.map((file) => ({ file, line: 3, rule: 'secret-assignment' })));
+});
+
 test('rule ids stay stable for the report', () => {
   assert.deepEqual(rules(KEY), ['private-key']);
 });

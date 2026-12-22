@@ -1,12 +1,14 @@
 // Preflight plan structure and timing check (no model). Reports structure and arithmetic only, never a headline.
 // Reads a plan in Markdown: sections as headings, steps as a table under "Steps", timing as tables under "Timing".
 // A plan with no table under "Steps" is free text: nothing is checked and no indicator questions are emitted.
-import { readFileSync, writeFileSync, existsSync, realpathSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, realpathSync, lstatSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const PLAN_CHECK_VERSION = 2;
+// writeFileSync follows a link planted at the output name, so refuse one; a missing file is fine.
+const refuseLink = (file) => { if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`${file} is a link; refusing to write through it`); };
 export const KINDS = ['implementation', 'change', 'recovery'];
 export const STRATEGIES = ['Reverse', 'Restore', 'Reconcile', 'Fail forward', 'Irreversible'];
 
@@ -715,8 +717,8 @@ export function runCli(argv) {
   let out = opts.quiet ? '' : textOut;
   try {
     if (opts.json === '-') out = json;
-    else if (opts.json) writeFileSync(opts.json, json);
-    if (opts.text) writeFileSync(opts.text, textOut);
+    else if (opts.json) { refuseLink(opts.json); writeFileSync(opts.json, json); }
+    if (opts.text) { refuseLink(opts.text); writeFileSync(opts.text, textOut); }
   } catch (e) { return { code: 2, out: '', err: `plan-check: cannot write output: ${e.message}\n` }; }
   return { code: result.problems.some((p) => p.severity === 'error') ? 1 : 0, out, err: '' };
 }

@@ -70,7 +70,7 @@ HISTORY flags phrases for review. "Used to" can express purpose rather than hist
 Save the block as `check.sh` in a temporary folder and run `bash check.sh path/to/file.py`. Exit 0 means PASS, 1 means review the flagged lines, 2 means the check could not run. It reads whole files: fix flags on in-scope lines, and report flags on other lines without fixing them.
 
 ```bash
-python - "$@" <<'PY'
+python -I - "$@" <<'PY'
 import ast, io, re, sys, tokenize
 
 if len(sys.argv) < 2:

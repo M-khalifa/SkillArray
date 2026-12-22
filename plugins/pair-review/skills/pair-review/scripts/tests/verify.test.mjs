@@ -223,6 +223,29 @@ test('an existing run folder is never overwritten', async (t) => {
   assert.match(second.r.stderr, /overwrite/);
 });
 
+test('a link planted at an output name during the run is refused and its target is unchanged', async (t) => {
+  const root = await tmp(t);
+  // 'junction' needs no privilege on Windows; other systems ignore it and make a symlink.
+  try { await fs.symlink(path.join(root, 'nowhere'), path.join(root, 'probe'), 'junction'); } catch (e) {
+    if (e.code === 'EPERM' || e.code === 'EACCES') return t.skip(`cannot create a symlink here (${e.code})`);
+    throw e;
+  }
+  for (const name of ['verify.json', 'verify.md']) {
+    const dir = path.join(root, name.replace('.', '-'));
+    const victim = path.join(dir, 'victim.txt');
+    const link = path.join(dir, 'run', name);
+    const plant = { 'plant.js': `try { require('node:fs').symlinkSync(${JSON.stringify(victim)}, ${JSON.stringify(link)}, 'junction'); } catch (e) { if (e.code !== 'EEXIST') throw e; }` };
+    const before = await target(path.join(dir, 'b'), { extra: plant });
+    const after = await target(path.join(dir, 'a'), { extra: plant });
+    await fs.writeFile(victim, 'keep me');
+    const { r } = await run(dir, [caseOf({ command: ['node', 'plant.js'] })], { before, after });
+    assert.equal(r.status, 2, `${name}: ${r.stderr}${r.stdout}`);
+    assert.match(r.stderr, /is a link; refusing to write through it/, name);
+    assert.doesNotMatch(r.stderr, /unexpected error/, name);
+    assert.equal(await fs.readFile(victim, 'utf8'), 'keep me', name);
+  }
+});
+
 test('the target folders are not changed by a run', async (t) => {
   const root = await tmp(t);
   const writer = { 'check.js': "require('node:fs').writeFileSync('side.txt', 'x'); process.exit(1);" };

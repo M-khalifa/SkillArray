@@ -239,6 +239,21 @@ test('freeze: records who, when and digest; a plan edit makes it stale; the file
   assert.equal((await call(['freeze', '--plan', w.plan, '--check'])).code, 0);
 });
 
+test('freeze: a link at the approvals sidecar is refused and its target is unchanged', async (t) => {
+  const w = await freezeWorld(t);
+  const target = path.join(w.root, 'victim.txt');
+  await fs.writeFile(target, '');
+  // 'junction' needs no privilege on Windows; other systems ignore it and make a symlink.
+  try { await fs.symlink(target, w.approvals, 'junction'); } catch (e) {
+    if (e.code === 'EPERM' || e.code === 'EACCES') return t.skip(`cannot create a symlink here (${e.code})`);
+    throw e;
+  }
+  const r = await call(['freeze', '--plan', w.plan, '--approver', 'Dana Owner', '--approval-note', w.note], { tty: true });
+  assert.equal(r.code, 2);
+  assert.match(r.err, /is a link; refusing to write through it/);
+  assert.equal(await fs.readFile(target, 'utf8'), '');
+});
+
 test('freeze: --check without any approval is stale; a tampered record is reported', async (t) => {
   const w = await freezeWorld(t);
   const none = await call(['freeze', '--plan', w.plan, '--check']);

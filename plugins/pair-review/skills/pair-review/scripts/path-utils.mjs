@@ -11,6 +11,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
+// Windows starts a bare "git" from the child's working folder unless this process has the variable set.
+if (process.platform === 'win32') process.env.NoDefaultCurrentDirectoryInExePath = '1';
+
 // A packet path written through a variable ("$TMPDIR/run1/x", "${HOME}/x", "$env:TEMP\x", "%TEMP%\x"; the macOS default
 // run folder lives under TMPDIR), expanded from the environment so the run-folder and reach checks see the real path. On
 // Linux and macOS a backslash after the variable is a separator the packet's author meant, so it becomes "/".

@@ -23,6 +23,9 @@ const RULES = [
   { id: 'secret-assignment', re: new RegExp(`\\b[A-Za-z0-9_.-]*${NAME}[A-Za-z0-9_.-]*["']?\\s*(?::|=|=>)\\s*["']?([^\\s"',;]{6,})`, 'i'), value: 1 },
 ];
 
+// Global copies, so every match on a line is checked, not just the first.
+for (const rule of RULES) rule.all = new RegExp(rule.re.source, `${rule.re.flags}g`);
+
 // A quoted code expression: a call (no word character right after a closing paren) or arrow, or a member path rooted at a constant or a well-known config object.
 const CODE_ROOT = '(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|process|env|args|options|opts|config|cfg|this|self|os|ctx|req|request|settings|params)';
 const CODE_VALUE = new RegExp(`^${CODE_ROOT}(?:\\.[A-Za-z_$][\\w$]*)+$`);
@@ -39,10 +42,10 @@ export function screenText(text) {
   const hits = [];
   String(text).split(/\r?\n/).forEach((line, i) => {
     for (const rule of RULES) {
-      const m = rule.re.exec(rule.id === 'secret-assignment' ? line.replace(COUNT_NAME, 'N') : line);
-      if (!m) continue;
-      if (rule.value !== undefined && isPlaceholder(m[rule.value])) continue;
-      if (rule.id === 'secret-assignment' && isCodeExpression(m[rule.value])) continue;
+      const subject = rule.id === 'secret-assignment' ? line.replace(COUNT_NAME, 'N') : line;
+      const real = (m) => rule.value === undefined
+        || !(isPlaceholder(m[rule.value]) || (rule.id === 'secret-assignment' && isCodeExpression(m[rule.value])));
+      if (![...subject.matchAll(rule.all)].some(real)) continue;
       hits.push({ rule: rule.id, line: i + 1 });
       break;
     }
@@ -85,6 +88,35 @@ async function* walk(dir) {
   }
 }
 
+// swap16 needs an even length and edits in place, hence the trimmed copy.
+const utf16be = (buf) => Buffer.from(buf.subarray(0, buf.length - (buf.length % 2))).swap16().toString('utf16le');
+
+// File bytes as text: a BOM or the NUL byte parity of UTF-16 picks the encoding, anything else is read as latin1.
+function decode(buf) {
+  if (buf[0] === 0xff && buf[1] === 0xfe) return buf.subarray(2).toString('utf16le');
+  if (buf[0] === 0xfe && buf[1] === 0xff) return utf16be(buf.subarray(2));
+  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return buf.subarray(3).toString('utf8');
+  const pairs = Math.min(buf.length, 4096) >> 1;
+  const nuls = [0, 0];
+  for (let i = 0; i < pairs * 2; i += 1) if (buf[i] === 0) nuls[i % 2] += 1;
+  const [even, odd] = nuls;
+  if (pairs > 0 && odd >= pairs * 0.3 && even < pairs * 0.05) return buf.toString('utf16le');
+  if (pairs > 0 && even >= pairs * 0.3 && odd < pairs * 0.05) return utf16be(buf);
+  return buf.toString('latin1');
+}
+
+// Both hit lists in line order, one hit per line, the first list winning.
+function mergeHits(hits, more) {
+  const seen = new Set(hits.map((h) => h.line));
+  return [...hits, ...more.filter((h) => !seen.has(h.line))].sort((a, b) => a.line - b.line);
+}
+
+// Hits in a file's text; binary or latin1 text with NULs is screened again with them removed.
+function screenDecoded(text) {
+  const hits = screenText(text);
+  return text.includes('\0') ? mergeHits(hits, screenText(text.replaceAll('\0', ''))) : hits;
+}
+
 // Scans every file under dir. Returns { files, hits: [{ file, line, rule }], skipped: [{ file, why }] }; a file too large to scan is a skip the caller must treat as a stop.
 export async function screenFolder(dir) {
   const root = path.resolve(dir);
@@ -103,8 +135,13 @@ export async function screenFolder(dir) {
       continue;
     }
     out.files += 1;
-    const text = (await fs.readFile(full)).toString('latin1');
-    for (const h of screenText(text)) out.hits.push({ file: rel, ...h });
+    const buf = await fs.readFile(full);
+    const text = decode(buf);
+    const raw = buf.toString('latin1');
+    let hits = screenDecoded(text);
+    // A BOM file may hold appended single-byte text (cmd >> after PowerShell >), so a clean one is screened as raw bytes too.
+    if (text !== raw && hits.length === 0) hits = screenText(raw.replaceAll('\0', ''));
+    for (const h of hits) out.hits.push({ file: rel, ...h });
   }
   return out;
 }

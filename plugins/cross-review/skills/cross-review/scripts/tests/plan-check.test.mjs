@@ -411,6 +411,32 @@ test('CLI: exit 0 for a clean plan, 1 for errors, writes JSON and text evidence'
   }
 });
 
+test('CLI: a link at an output name is refused and its target is unchanged', (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'plancheck-link-'));
+  try {
+    const good = path.join(dir, 'good.md');
+    writeFileSync(good, changePlan({ start: '23:00' }));
+    const victim = path.join(dir, 'victim.txt');
+    writeFileSync(victim, 'keep me');
+    for (const flag of ['--json', '--text']) {
+      const link = path.join(dir, `link${flag}`);
+      // 'junction' needs no privilege on Windows; other systems ignore it and make a symlink.
+      try { symlinkSync(victim, link, 'junction'); } catch (e) {
+        if (e.code === 'EPERM' || e.code === 'EACCES') return t.skip(`cannot create a symlink here (${e.code})`);
+        throw e;
+      }
+      const r = cli(good, flag, link);
+      assert.equal(r.status, 2, `${flag}: ${r.stderr}`);
+      assert.match(r.stderr, /cannot write output: .* is a link; refusing to write through it/, flag);
+      assert.equal(readFileSync(victim, 'utf8'), 'keep me', flag);
+    }
+    const out = path.join(dir, 'out.json');
+    for (const pass of [1, 2]) assert.equal(cli(good, '--json', out).status, 0, `write ${pass}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---- review round: false passes ----
 const DATED = { windowStart: '2026-12-31 22:00', windowEnd: '2027-01-01 03:00', outageStart: '2027-01-01 01:00', start: '2026-12-31 23:30', obsDefault: '2027-01-01 01:00' };
 

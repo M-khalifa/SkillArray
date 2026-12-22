@@ -5,6 +5,9 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { validMs, isoOf } from './formats.mjs';
 
+// Windows starts a bare "git" from the child's working folder unless this process has the variable set.
+if (process.platform === 'win32') process.env.NoDefaultCurrentDirectoryInExePath = '1';
+
 class CorrelateError extends Error {}
 
 const DAY_MS = 24 * 60 * 60 * 1000;

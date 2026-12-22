@@ -1,7 +1,7 @@
 // blueprint-trace: requirement-to-step trace, both directions, structure only (no model).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -178,6 +178,30 @@ test('CLI: exit 0 clean, 1 with errors, 2 usage; writes json and text', () => {
     const reasons = path.join(dir, 'questions.md');
     writeFileSync(reasons, '- R3: dropped by owner decision\n');
     assert.equal(spawnSync(process.execPath, [CLI, good, '--previous', prev, '--reasons', reasons], { encoding: 'utf8' }).status, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('CLI: a link at an output name is refused and its target is unchanged', (t) => {
+  const dir = tmp();
+  try {
+    const good = path.join(dir, 'good.md');
+    writeFileSync(good, plan());
+    const victim = path.join(dir, 'victim.txt');
+    writeFileSync(victim, 'keep me');
+    for (const flag of ['--json', '--text']) {
+      const link = path.join(dir, `link${flag}`);
+      // 'junction' needs no privilege on Windows; other systems ignore it and make a symlink.
+      try { symlinkSync(victim, link, 'junction'); } catch (e) {
+        if (e.code === 'EPERM' || e.code === 'EACCES') return t.skip(`cannot create a symlink here (${e.code})`);
+        throw e;
+      }
+      const r = spawnSync(process.execPath, [CLI, good, flag, link], { encoding: 'utf8' });
+      assert.equal(r.status, 2, `${flag}: ${r.stderr}`);
+      assert.match(r.stderr, /cannot write output: .* is a link; refusing to write through it/, flag);
+      assert.equal(readFileSync(victim, 'utf8'), 'keep me', flag);
+    }
+    const out = path.join(dir, 'out.json');
+    for (const pass of [1, 2]) assert.equal(spawnSync(process.execPath, [CLI, good, '--json', out], { encoding: 'utf8' }).status, 0, `write ${pass}`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

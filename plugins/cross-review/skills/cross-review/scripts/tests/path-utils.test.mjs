@@ -606,3 +606,17 @@ test('renameRetry and renameRetrySync retry a rename Windows refuses for a momen
     assert.equal(other.calls.length, 1);
   }
 });
+
+test('a git.exe in the working folder is not the git that runs', async (t) => {
+  if (process.platform !== 'win32') return t.skip('Windows only');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'path-utils-git-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const planted = path.join(dir, 'git.exe');
+  await fs.link(process.execPath, planted).catch(() => fs.copyFile(process.execPath, planted));
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (key.toLowerCase() === 'nodefaultcurrentdirectoryinexepath') delete env[key];
+  const script = "const { spawnSync } = await import('node:child_process'); await import(process.argv[1]); process.stdout.write(spawnSync('git', ['--version'], { cwd: process.argv[2], encoding: 'utf8' }).stdout);";
+  const url = new URL('../path-utils.mjs', import.meta.url).href;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script, url, dir], { env, encoding: 'utf8' });
+  assert.match(res.stdout, /git version/, res.stderr);
+});

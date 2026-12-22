@@ -300,7 +300,31 @@ test('check: a plan link without a stored path is reported as unknown', async (t
   assert.equal(again.code, 0, again.out);
 });
 
-test('snapshot: a target that changes while the snapshot is taken is refused', async (t) => {
+test('link: a link at the .links.jsonl sidecar is refused and its target is unchanged', async (t) => {
+  const root = await world(t);
+  const dir = await gitTarget(root);
+  const store = path.join(root, 'store');
+  await call(['snapshot', '--target', dir, '--label', 's', '--out', store]);
+  const snap = path.join(store, 's.snapshot.json');
+  const plan = path.join(root, 'plan.md');
+  await fs.writeFile(plan, 'a plan\n');
+  const target = path.join(root, 'victim.txt');
+  await fs.writeFile(target, 'keep me');
+  // 'junction' needs no privilege on Windows; other systems ignore it and make a symlink.
+  try { await fs.symlink(target, `${snap}.links.jsonl`, 'junction'); } catch (e) {
+    if (e.code === 'EPERM' || e.code === 'EACCES') return t.skip(`cannot create a symlink here (${e.code})`);
+    throw e;
+  }
+  const r = await call(['link', '--snapshot', snap, '--plan', plan]);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /is a link; refusing to write through it/);
+  assert.equal(await fs.readFile(target, 'utf8'), 'keep me');
+  await fs.rm(`${snap}.links.jsonl`);
+  const ok = await call(['link', '--snapshot', snap, '--plan', plan]);
+  assert.equal(ok.code, 0, ok.err);
+});
+
+test('snapshot: a target that changes while the snapshot is taken is refused',async (t) => {
   const root = await world(t);
   const dir = await gitTarget(root);
   let n = 0;

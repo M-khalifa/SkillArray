@@ -615,7 +615,30 @@ test('input reading: a questions.md that is a link to a missing file is refused'
   assert.match(r.err, /link to a missing file/);
 });
 
-test('input reading: no questions.md still hands off; a UTF-8 BOM questions.md with an open BLOCKING still stops', async (t) => {
+test('output writing: a link at an output name is refused and its target is unchanged', async (t) => {
+  // handoff.txt gets a dangling link: a link to a file is renamed to handoff.previous.txt before the write.
+  for (const [name, dangling] of [['trace.json', false], ['plan-check.json', false], ['plan-check.txt', false], ['requirements.json', false], ['handoff.txt', true]]) {
+    const w = await world(t);
+    await fs.mkdir(w.out, { recursive: true });
+    const target = path.join(w.root, 'victim.txt');
+    if (!dangling) await fs.writeFile(target, 'keep me');
+    // 'junction' needs no privilege on Windows; other systems ignore it and make a symlink.
+    try { await fs.symlink(target, path.join(w.out, name), 'junction'); } catch (e) {
+      if (e.code === 'EPERM' || e.code === 'EACCES') return t.skip(`cannot create a symlink here (${e.code})`);
+      throw e;
+    }
+    const r = await call(handoffArgs(w));
+    assert.equal(r.code, 2, `${name}: ${r.err}`);
+    assert.match(r.err, /is a link; refusing to write through it/, name);
+    if (dangling) assert.equal(await exists(target), false, name);
+    else assert.equal(await fs.readFile(target, 'utf8'), 'keep me', name);
+  }
+  const w = await world(t);
+  assert.equal((await call(handoffArgs(w))).code, 0);
+  assert.equal((await call(handoffArgs(w))).code, 0, 'normal overwrite still works');
+});
+
+test('input reading: no questions.md still hands off;a UTF-8 BOM questions.md with an open BLOCKING still stops', async (t) => {
   const w = await world(t);
   assert.equal((await call(handoffArgs(w))).code, 0);
   await fs.writeFile(path.join(w.out, 'questions.md'), `\uFEFF${BLOCK_LINE}\n`);

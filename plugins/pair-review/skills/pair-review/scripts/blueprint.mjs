@@ -10,7 +10,7 @@ import { traceBlueprint, compareToPrevious, formatText as formatTrace } from './
 import { isInsidePath, isMainModule } from './path-utils.mjs';
 import { packetFields } from './preflight-gate.mjs';
 import { PLAN_ID_RE, plansDir, readPlanRecord } from './plan-record.mjs';
-import { LaterUsageError, discover, diagram, comparePlans, freeze } from './blueprint-later.mjs';
+import { LaterUsageError, discover, diagram, comparePlans, freeze, refuseLink } from './blueprint-later.mjs';
 
 class UsageError extends Error {}
 // A file that cannot be used as input: the message says what to fix, so the usage text is not printed after it.
@@ -72,7 +72,8 @@ function decodeInput(buf, file, label) {
   try { return UTF8.decode(buf); } catch { throw new InputError(`${label} ${file} is not valid UTF-8; resave it as UTF-8. No handoff was written`); }
 }
 const readInput = async (file, label) => decodeInput(await fs.readFile(file).catch((e) => { throw new InputError(`cannot read ${label} ${file}: ${e.message}. No handoff was written`); }), file, label);
-const writeJson = (file, doc) => fs.writeFile(file, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+const writeText = async (file, text) => { await refuseLink(file); await fs.writeFile(file, text, 'utf8'); };
+const writeJson = (file, doc) => writeText(file, `${JSON.stringify(doc, null, 2)}\n`);
 const CLAIM_MARKER = 'blueprint-coverage-claim';
 // Ships beside this file in every copy (skill folder or bundled engine).
 const PREFLIGHT_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'preflight.mjs');
@@ -209,7 +210,7 @@ async function handoff(args, io) {
   const planCheck = checkPlan(text, { file: planFile, repo: repo === undefined ? undefined : path.resolve(repo) });
   await writeJson(path.join(outDir, 'trace.json'), { marker: CLAIM_MARKER, ...trace });
   await writeJson(path.join(outDir, 'plan-check.json'), planCheck);
-  await fs.writeFile(path.join(outDir, 'plan-check.txt'), formatPlanCheck(planCheck), 'utf8');
+  await writeText(path.join(outDir, 'plan-check.txt'), formatPlanCheck(planCheck));
   await writeJson(path.join(outDir, 'requirements.json'), { marker: CLAIM_MARKER, version: 1, planDigest: trace.planDigest, design: trace.design, requirements: trace.requirements.map(({ id, text: t, source }) => ({ id, text: t, source })) });
 
   const planErrors = planCheck.problems.filter((p) => p.severity === 'error');
@@ -227,14 +228,14 @@ async function handoff(args, io) {
     io.stderr.write(`blueprint: questions.md or the design has ${blocking.length} open BLOCKING question(s); get the owner's answer, record it and tick the item ([x]), then run handoff again. No handoff was written and no command is given; the checks are in ${outDir}\n${blocking.map((l) => `  ${l}\n`).join('')}`);
     return 1;
   }
-  await fs.writeFile(path.join(outDir, 'coverage-claim.md'), coverageClaim(trace), 'utf8');
+  await writeText(path.join(outDir, 'coverage-claim.md'), coverageClaim(trace));
   const openQuestions = questionsText.split(/\r?\n/).filter((l) => /^\s*[-*]\s*\[ \]/.test(l)).length;
   const text2 = handoffText({
     planPath: planFile, planDigest: trace.planDigest, design: { file: designFile, sha256: trace.design.sha256 }, inputs, word, kind: planCheck.kind,
     writerKind, models, recheckFrom: recheckFrom === undefined ? null : path.resolve(recheckFrom), openQuestions: `${openQuestions} open question${openQuestions === 1 ? '' : 's'}`, outDir,
     obligations: trace.obligations, unchecked: trace.problems.find((p) => p.code === 'design-obligations-unchecked' && p.reason === 'repeat')?.message ?? null,
   });
-  await fs.writeFile(path.join(outDir, 'handoff.txt'), text2, 'utf8');
+  await writeText(path.join(outDir, 'handoff.txt'), text2);
   io.stdout.write(text2);
   return 0;
 }

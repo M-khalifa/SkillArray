@@ -18,6 +18,10 @@
 - Qualification passes a test only with evidence the seat tried it, otherwise `not run`; records written before this show "attempt evidence not recorded". Record writes are locked and each attempt keeps its own transcript folder; an unknown sandbox mechanism is an error. `preflight report --json` writes report.json; `review-run status` shows a Preflight run's real step.
 - `CLAUDE_CONFIG_DIR` is denied to seats and a change between phases stops the run; a launch with no result stops with `--redispatch` guidance instead of starting again; cleanup no longer runs a repository-wide `git worktree prune`; `seats --preflight` gives every seat CLI transport.
 - The repository check compares the twins both ways and checks the engine's links.
+- Secret screen: every match on a line is checked (a placeholder earlier on the line no longer clears it); UTF-16 files are decoded by BOM and also screened with NULs removed.
+- On Windows a bare `git` no longer runs a `git.exe` from the reviewed folder (`NoDefaultCurrentDirectoryInExePath` is set at load; logtop too).
+- Blueprint, SnapTrail, Verify, plan-check, blueprint-trace and logtop refuse to write through a link at an output name.
+- The reader-fit comment check runs Python with `-I`.
 - Architecture and Document Claude seats get scoped `Read(...)` rules; seats with a shell are not read-confined.
 - A claim heading in another shape (`### A2`, `**A2 — x**`) is refused in Phase 1; only `# Seat X findings` is an accepted seat header; translate refuses a REFUTED claim recorded as an unresolved blocker.
 - Seats add a `Reproducer:` line when a claim's command runs on its own.
