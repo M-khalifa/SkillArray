@@ -14,6 +14,7 @@ import { formatScreen, screenClean, screenFolder, SecretScreenError } from './se
 import { packetFields } from './preflight-gate.mjs';
 import { ResultError, currentBinding, currentHeadline, readVerifiedResult, recordAnswer, recordDecision, recordExpiry, renderReport } from './preflight-result.mjs';
 import { isMainModule } from './path-utils.mjs';
+import { seatLayoutProblem } from './codex-profile.mjs';
 import { runStep as recheckStep, splitSections } from './build-recheck-packet.mjs';
 
 class UsageError extends Error {}
@@ -31,10 +32,10 @@ export const USAGE = `usage:
   node preflight.mjs decide --run-dir <run dir> --candidate <id> --status confirmed|refuted --kind human|verifier --by <name> --evidence <text> [--effect <effect> --obligation <id> --state <state>] [--verifier-model <model>]
   node preflight.mjs answer --run-dir <run dir> --question <question id> --reason <text> --evidence <text> [--applies true|false]
   node preflight.mjs expiry --run-dir <run dir> --at <ISO time>
-  node preflight.mjs qualify --route cross|pair --runtime claude|codex [--dry-run | --yes-paid --model <model> [--effort <level>]] [--ttl-days <n>] [--os <platform>]
+  node preflight.mjs qualify --route cross|pair --runtime claude|codex [--dry-run | --yes-paid --model <model> [--effort <level>]] [--ttl-days <n>] [--os <platform>] [--mechanism profile|sandbox]
 For the setup check (reviewer seats ready), run ready.mjs instead.`;
 
-const OWN_VALUE_FLAGS = new Set(['--run-dir', '--candidate', '--status', '--kind', '--by', '--evidence', '--effect', '--obligation', '--state', '--verifier-model', '--inputs', '--header-out', '--writer', '--writer-model', '--attest-by', '--attest-at', '--external-ref', '--plan-id', '--route', '--from-run', '--out', '--question', '--reason', '--applies', '--at', '--runtime', '--os', '--model', '--effort', '--ttl-days']);
+const OWN_VALUE_FLAGS = new Set(['--run-dir', '--candidate', '--status', '--kind', '--by', '--evidence', '--effect', '--obligation', '--state', '--verifier-model', '--inputs', '--header-out', '--writer', '--writer-model', '--attest-by', '--attest-at', '--external-ref', '--plan-id', '--route', '--from-run', '--out', '--question', '--reason', '--applies', '--at', '--runtime', '--os', '--model', '--effort', '--ttl-days', '--mechanism']);
 const OWN_BOOL_FLAGS = new Set(['--sync-data', '--allow-same-author', '--dry-run', '--yes-paid']);
 
 function parseArgs(argv) {
@@ -83,9 +84,12 @@ function externalRefs(args) {
 }
 
 // Seats as saved, and the first catalog model of seat A's provider that keeps seat A, seat B, the auditor and the writer distinct as the auditor.
-export function routeFor(skill, config, { writer, allowSameAuthor }) {
+export function routeFor(skill, config, { writer, allowSameAuthor, platform = process.platform }) {
   if (config === null) return { skill, viable: false, reason: `${skill} has no saved reviewer choices: run /${skill} setup` };
   const { A, B } = config.reviewers;
+  // A Preflight seat runs as a CLI seat, so two Codex reviewers are the layout the start refuses on Windows.
+  const layout = seatLayoutProblem({ platform, preflight: true, seats: { A: { runtime: A.runtime, transport: 'cli' }, B: { runtime: B.runtime, transport: 'cli' } } });
+  if (layout !== null) return { skill, viable: false, layout: true, reason: `${skill} cannot run Preflight with these reviewers: ${layout.message}` };
   const catalogModels = PROVIDERS[A.provider]?.models.map((m) => ({ model: m.id, provider: A.provider })) ?? [];
   const candidates = [{ model: A.model, provider: A.provider }, { model: B.model, provider: B.provider }, ...catalogModels];
   if (!enoughDistinctModels(candidates, writer) && !allowSameAuthor) {
@@ -107,12 +111,14 @@ export function routeFor(skill, config, { writer, allowSameAuthor }) {
 }
 
 // Cross-review when two vendors give enough distinct identities, else pair-review, else refuse; a forced route runs the same check.
-export function chooseRoute({ configs, writer, allowSameAuthor = false, force = 'auto' }) {
-  const routes = { cross: routeFor('cross-review', configs['cross-review'], { writer, allowSameAuthor }), pair: routeFor('pair-review', configs['pair-review'], { writer, allowSameAuthor }) };
+export function chooseRoute({ configs, writer, allowSameAuthor = false, force = 'auto', platform = process.platform }) {
+  const routes = { cross: routeFor('cross-review', configs['cross-review'], { writer, allowSameAuthor, platform }), pair: routeFor('pair-review', configs['pair-review'], { writer, allowSameAuthor, platform }) };
   const order = force === 'auto' ? ['cross', 'pair'] : [force];
   const chosen = order.find((k) => routes[k].viable);
   if (chosen) return { ok: true, route: chosen, ...routes[chosen], considered: routes };
-  return { ok: false, refusal: `not enough distinct models: ${order.map((k) => routes[k].reason).join('; ')}. No paid call was made`, considered: routes };
+  const prefix = order.some((k) => routes[k].layout === true) ? 'no route can run Preflight here: ' : 'not enough distinct models: ';
+  const layoutHint = prefix.startsWith('no route') ? ' (two Codex seats on Windows: build the seats with review-config seats --preflight --auditor <claude model other than the writer> and pass that file)' : '';
+  return { ok: false, refusal: `${prefix}${order.map((k) => routes[k].reason).join('; ')}${layoutHint}. No paid call was made`, considered: routes };
 }
 
 async function loadConfigs(env) {
@@ -200,7 +206,7 @@ function reportRoute(choice, io) {
   const skill = SKILL_OF_ROUTE[choice.route];
   io.stdout.write(`preflight: route: ${skill}${choice.assurance === 'advisory' ? ' (advisory)' : ''}\n`);
   io.stdout.write(`preflight: seats: A ${choice.seats.A.model}, B ${choice.seats.B.model}, auditor ${choice.auditor} (start with --auditor ${choice.auditor}; it is not saved)\n`);
-  if (choice.mode === 'none') io.stdout.write('preflight: note: the saved mode is none; build the seats file with an exchange mode (review-config seats --mode adversarial, or collaborate for pair-review): Preflight refuses mode none\n');
+  if (choice.mode === 'none') io.stdout.write('preflight: note: the saved mode is none; build the seats file with an exchange mode (review-config seats --preflight --mode adversarial, or collaborate for pair-review): Preflight refuses mode none\n');
   io.stdout.write(`preflight: READY ${choice.readyPossible ? 'is possible' : `is impossible until this is fixed: ${choice.readyBlockers.join('; ')}`}\n`);
 }
 
@@ -227,7 +233,7 @@ async function prepare(args, io) {
   await inputsFolderExists(inputs);
   if (!(await screenOrStop(inputs, io))) return 3;
   const digests = await digestsOrStop(inputs);
-  const choice = chooseRoute({ configs: await loadConfigs(io.env), writer, allowSameAuthor: args.flags.has('--allow-same-author'), force: route });
+  const choice = chooseRoute({ configs: await loadConfigs(io.env), writer, allowSameAuthor: args.flags.has('--allow-same-author'), force: route, platform: io.platform });
   if (!choice.ok) {
     io.stderr.write(`preflight: ${choice.refusal}\n`);
     return 1;
@@ -272,7 +278,7 @@ async function recheck(args, io) {
     ? writerFromArgs(args, io.now)
     : { kind: earlier.writer?.kind ?? 'unknown', models: earlier.writer?.models ?? [], ...(unchanged && earlier.writer?.attestation ? { attestation: earlier.writer.attestation } : {}) };
   if (!given && !unchanged && earlier.writer?.attestation) io.stdout.write('preflight: the plan or basis changed: the authorship attestation is dropped; attest again with --attest-by\n');
-  const choice = chooseRoute({ configs: await loadConfigs(io.env), writer, allowSameAuthor: args.flags.has('--allow-same-author'), force: route });
+  const choice = chooseRoute({ configs: await loadConfigs(io.env), writer, allowSameAuthor: args.flags.has('--allow-same-author'), force: route, platform: io.platform });
   if (!choice.ok) {
     io.stderr.write(`preflight: ${choice.refusal}\n`);
     return 1;
@@ -306,7 +312,7 @@ async function recheck(args, io) {
   // A decided finding (--skip, notes) is written by the drafter as "- Previous finding ..." in any section, Known deviations included.
   const earlierLine = (l) => /^\W*(?:\[H\d+\]\s*)?Previous finding\b/i.test(l);
   const decidedLines = [];
-  const clean = (s) => ({ ...s, body: s.body.split('\n').filter((l) => !notFinding(l)).join('\n').replace(' The last hypothesis is a check on input edge values, not a previous finding.', '') });
+  const clean = (s) => ({ ...s, body: s.body.split('\n').filter((l) => !notFinding(l)).join('\n').replace(/ The last (?:hypothesis is a check on input edge values|two hypotheses are checks on input edge values and on the cheapest passing fix), not (?:a previous finding|previous findings)\./, '') });
   const seatSide = (s) => {
     const body = clean(s).body.split('\n').filter((l) => {
       if (!earlierLine(l)) return true;
@@ -397,7 +403,7 @@ async function secretScreenCommand(args, io) {
 async function qualifyCmd(args, io) {
   const { qualifyCommand, QualifyUsageError } = await import('./qualify-command.mjs');
   const one = (flag) => args.values[flag]?.at(-1);
-  const values = { route: one('--route'), runtime: one('--runtime'), os: one('--os'), model: one('--model'), effort: one('--effort'), ttlDays: one('--ttl-days') };
+  const values = { route: one('--route'), runtime: one('--runtime'), os: one('--os'), model: one('--model'), effort: one('--effort'), ttlDays: one('--ttl-days'), mechanism: one('--mechanism') };
   try {
     return await qualifyCommand({ values, flags: args.flags }, io);
   } catch (err) {
@@ -406,8 +412,8 @@ async function qualifyCmd(args, io) {
   }
 }
 
-export async function run(argv, { stdout = process.stdout, stderr = process.stderr, env = process.env, now = () => new Date().toISOString() } = {}) {
-  const io = { stdout, stderr, env, now };
+export async function run(argv, { stdout = process.stdout, stderr = process.stderr, env = process.env, now = () => new Date().toISOString(), platform = process.platform } = {}) {
+  const io = { stdout, stderr, env, now, platform };
   try {
     const args = parseArgs(argv);
     const command = args.positional[0];

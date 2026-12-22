@@ -106,6 +106,23 @@ test('--host freezes recipients in run.json, and runs a model that is no catalog
   assert.deepEqual(desc.recipients, SKILL === 'pair-review' ? ['anthropic'] : ['anthropic', 'openai']);
 });
 
+test('two Codex seats with a Claude CLI auditor: the ready check runs the Claude CLI check for the auditor and records anthropic as a recipient [slow]', async (t) => {
+  const codexSeat = (model) => ({ provider: 'openai', runtime: 'codex', model, transport: 'cli' });
+  const broken = HELP.replace('--restricted', '--other');
+  const claudeAuditor = await harness(t, { help: broken, seatA: codexSeat('gpt-6.3-astra'), seatB: codexSeat('gpt-6.2-astra'), auditor: { transport: 'cli' } });
+  const refused = claudeAuditor.launch([]);
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /"claude -p --help" does not list: --restricted/);
+  const codexAuditor = await harness(t, { help: broken, seatA: codexSeat('gpt-6.3-astra'), seatB: codexSeat('gpt-6.2-astra'), auditor: codexSeat('gpt-6.1-terra') });
+  assert.doesNotMatch(codexAuditor.launch([]).stderr, /claude -p --help/, 'no Claude actor, no Claude check');
+  const ok = await harness(t, { seatA: codexSeat('gpt-6.3-astra'), seatB: codexSeat('gpt-6.2-astra'), auditor: { transport: 'cli' } });
+  const r = ok.launch([]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(await ok.calls(), ['-p --help']);
+  const desc = await readRunDescriptor(ok.run);
+  assert.deepEqual([desc.auditor.provider, desc.auditor.runtime, desc.recipients], ['anthropic', 'claude', ['anthropic', 'openai']]);
+});
+
 test('Codex duplicate copies: a plugin copy plus a manual copy refuses the ready check until --use-copy names one [slow]', async (t) => {
   const h = await harness(t);
   const home = path.join(h.dir, 'home');
@@ -391,11 +408,11 @@ test('targetVendorWarning: warns where the blinding scan would stop (a name glue
   assert.equal(await names('We used gpt-5.4.'), 'gpt-');
 });
 
-test('targetVendorWarning: a name the scan treats as target-derived (a file name) or a git-ignored file raises no warning', async (t) => {
+test('targetVendorWarning: a name the target also uses as a file name still warns; a git-ignored file raises no warning', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vendor-warn-exempt-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(path.join(dir, 'CLAUDE.md'), 'Instructions for Claude.\n', 'utf8');
-  assert.equal(await targetVendorWarning(dir), null);
+  assert.match(await targetVendorWarning(dir), /names claude \(first in CLAUDE\.md\)/);
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'vendor-warn-git-'));
   t.after(() => fs.rm(repo, { recursive: true, force: true }));
   await fs.mkdir(path.join(repo, '.venv', 'lib'), { recursive: true });
@@ -705,7 +722,7 @@ test('--host freezes the exchange setting in run.json from the packet Profile, t
   };
   const doc = await launch('run-doc', 'Profile: Document. Target: x\n');
   assert.equal(doc.r.status, 0, doc.r.stderr);
-  assert.match(doc.r.stderr, /ready: exchange off \(the packet's profile is Document\)/);
+  assert.match(doc.r.stderr, /ready: WARNING: exchange off \(the packet's profile is Document\); for an adversarial review write the seats file again with --exchange on/);
   assert.deepEqual([doc.flags.exchange, doc.flags.exchangeSource, doc.flags.mode], [false, 'profile', 'none']);
   const code = await launch('run-code', 'Profile: Code. Target: x\n');
   assert.deepEqual([code.flags.exchange, code.flags.exchangeSource, code.flags.mode], [true, 'profile', 'adversarial']);
@@ -805,7 +822,7 @@ test('a skill folder without the dispatcher the seats need is refused with the f
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const scripts = path.join(root, 'cross-review', 'scripts');
   await fs.mkdir(scripts, { recursive: true });
-  for (const name of ['ready.mjs', 'env-filter.mjs', 'snapshot-utils.mjs', 'spawn-utils.mjs', 'run-descriptor.mjs', 'provider-catalog.mjs', 'review-config.mjs', 'host-support.mjs', 'path-utils.mjs', 'native-agent.mjs', 'rollout-utils.mjs', 'model-identity.mjs', 'copy-detect.mjs', 'dispatch-gate.mjs', 'detach-utils.mjs']) {
+  for (const name of ['ready.mjs', 'env-filter.mjs', 'snapshot-utils.mjs', 'spawn-utils.mjs', 'run-descriptor.mjs', 'provider-catalog.mjs', 'review-config.mjs', 'codex-profile.mjs', 'host-support.mjs', 'path-utils.mjs', 'native-agent.mjs', 'rollout-utils.mjs', 'model-identity.mjs', 'copy-detect.mjs', 'dispatch-gate.mjs', 'detach-utils.mjs']) {
     await fs.copyFile(path.join(SCRIPTS, name), path.join(scripts, name));
   }
   const h = await harness(t, { scriptsDir: scripts, seatB: CROSS_SEAT_B });

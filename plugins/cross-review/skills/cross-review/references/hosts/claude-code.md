@@ -1,8 +1,8 @@
 # Host: Claude Code
 
 This is cross-review's Claude Code host file. The two skills' host files differ where their
-transports differ, so host files are not parity files. Read it with SKILL.md and the current
-phase file.
+transports differ, so host files are not parity files. Read it with SKILL.md; open a phase
+file only in the cases SKILL.md lists under "What to read".
 
 ## Recognise the host
 
@@ -139,9 +139,9 @@ folder that holds its subagents' transcripts.
 
 With `transport: cli`, seat A, the auditor and the verifiers run through `claude-dispatch.mjs`
 in lean mode. Each gets its own worktree of the Phase 1 snapshot. Read-only is `fileTools:
-enforced, shell: prompt-only`: the file tools write only to the seat's own folder, but a shell
-can still read peer files and write by absolute path, so the report says so and `touchedFiles`
-is the check. A CLI seat resumes by session ID from any orchestrator session, so Phase 2 does not
+enforced`: the file tools write only to the seat's own folder. A seat's shell is `prompt-only` on a
+Code review and `none` otherwise (the auditor has none); a prompt-only shell can still read peer files and write by
+absolute path, so the report says so and `touchedFiles` is the check. A CLI seat resumes by session ID from any orchestrator session, so Phase 2 does not
 need the session that started Phase 1.
 
 ## Background shells

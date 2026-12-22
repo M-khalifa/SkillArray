@@ -33,6 +33,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: re-rendering (build-report, or a recheck that reads it) any run whose packet hypotheses use the positive polarity: every packet the shipped 1.1.0 build-recheck-packet wrote ("... Confirm it is fixed, or refute it with evidence."), and hand-written packets in the same style (the contoso-replay field run's H1-H4 read "No combination ... makes ...", "Every consumer ... handles ..."). Every 1.1.0 re-review run meets it. Holds on every platform.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```
 Fixture: copy of field run app-client-pr6064-2026-10-16-r3\run in my scratch folder; only change: packet line 52
@@ -152,6 +153,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: every packet build-recheck-packet writes (the intro line is not a FILL line, so nothing prompts the author to remove it); every round 2+ review. Holds on every platform.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```
 > node build-recheck-packet.mjs --from-run field-runs\app-client-pr6064-2026-10-16-r3\run --out <scratch>\rp\p.md --since-diff ...

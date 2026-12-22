@@ -159,7 +159,7 @@ test('--no-shell (a review with no Code in its Profile): Bash is not in --tools 
   const none = buildClaudeArgs({ model: 'm', outDir: out, web: true, noShell: true });
   assert.equal(none[none.indexOf('--tools') + 1], 'Read,Grep,Glob,Edit,Write,WebFetch,WebSearch');
   const allowed = none.slice(none.indexOf('--allowedTools') + 1, none.indexOf('--disallowedTools'));
-  assert.ok(!allowed.includes('Bash') && allowed.includes('Read') && allowed.includes('WebFetch'), allowed.join(' '));
+  assert.ok(!allowed.includes('Bash') && allowed.some(v => v.startsWith('Read(')) && allowed.includes('WebFetch'), allowed.join(' '));
   assert.equal(none[none.indexOf('--disallowedTools') + 1], 'Bash');
   assert.equal(none.at(-2), '--append-system-prompt', '--disallowedTools is variadic: a flag must follow its list');
   assert.equal(parseArgs(['--brief', 'b', '--cd', 'c', '--model', 'm', '--no-shell']).noShell, true);
@@ -184,6 +184,29 @@ test('--evidence-only grants reads only in the seat folder, each source folder a
     assert.deepEqual(review.slice(0, 4), ['Read', 'Grep', 'Glob', 'Bash']);
     assert.ok(!review.some(v => v.startsWith('Read(')));
     assert.deepEqual(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src] }), buildClaudeArgs({ model: 'm', outDir: out, sourceDirs: [src] }), 'cwd does not change a review seat command line');
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test('--no-shell (Architecture or Document review) gets the same scoped Read rules as an evidence-only seat, never bare Read, Grep or Glob; a Code seat is unchanged', async () => {
+  const { buildClaudeArgs, permissionPath } = await adapter();
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'noshell argv '));
+  try {
+    const cwd = path.join(base, 'cwd');
+    const out = path.join(base, 'out');
+    const src = path.join(base, 'src');
+    for (const dir of [cwd, out, src]) await fs.mkdir(dir);
+    const allowedOf = argv => argv.slice(argv.indexOf('--allowedTools') + 1, argv.findIndex((v, i) => i > argv.indexOf('--allowedTools') && v.startsWith('--')));
+    const noShell = allowedOf(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src], noShell: true }));
+    for (const bare of ['Read', 'Grep', 'Glob', 'Bash']) assert.ok(!noShell.includes(bare), `bare ${bare} in ${noShell.join(' ')}`);
+    const expected = [cwd, src, out].flatMap(dir => pathSpellingsOf(dir)).map(dir => `Read(${permissionPath(dir)}/**)`);
+    assert.deepEqual(noShell.filter(v => v.startsWith('Read(')), expected);
+    const evidence = allowedOf(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src], evidenceOnly: true }));
+    assert.deepEqual(noShell.filter(v => v.startsWith('Read(')), evidence.filter(v => v.startsWith('Read(')));
+    const code = allowedOf(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src] }));
+    assert.deepEqual(code.slice(0, 4), ['Read', 'Grep', 'Glob', 'Bash']);
+    assert.ok(!code.some(v => v.startsWith('Read(')));
   } finally {
     await fs.rm(base, { recursive: true, force: true });
   }
@@ -1306,5 +1329,27 @@ test('D7: a detached worker killed after the spawn, before and after the session
     for (const pid of pids) { if (process.platform === 'win32') spawnSync(taskkill, ['/pid', String(pid), '/T', '/F']); else { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } } }
     for (let i = 0; i < 50 && pids.some(alive); i++) await new Promise(resolve => setTimeout(resolve, 100));
     await new Promise(resolve => setTimeout(resolve, 500));
+  }
+});
+
+test('a failed tree kill after the timeout keeps the child identity and says it was not stopped [slow]', { skip: process.platform !== 'win32' }, async t => {
+  const h = await harness(t);
+  const pidFile = path.join(h.dir, 'pids-nokill.json');
+  const s = await h.seat('no kill', { hang: true, pidFile });
+  // The dispatcher gets a SystemRoot with no taskkill.exe; the shim restores it for the fake CLI, which node needs.
+  const breakSystemRoot = `--import=data:text/javascript,${encodeURIComponent('process.env.SystemRoot="C:/no-windows-folder"')}`;
+  const shim = path.join(h.bin, 'claude.cmd');
+  await fs.writeFile(shim, (await fs.readFile(shim, 'utf8')).replace('@echo off\r\n', `@echo off\r\nset "SystemRoot=${process.env.SystemRoot}"\r\nset "NODE_OPTIONS="\r\n`));
+  try {
+    const run = h.launch([...s.args, '--timeout', '15'], { NODE_OPTIONS: breakSystemRoot, REVIEW_SEAT_JOB: 'off' });
+    const record = await h.record(s);
+    assert.equal(record.status, 'timed-out', run.stderr);
+    assert.equal(record.stopIncomplete, true);
+    assert.equal(record.killFailed, true);
+    assert.ok(record.childPid > 0);
+    assert.ok(Date.parse(record.childStartedAt));
+    assert.match(run.stderr, /could not be stopped/);
+  } finally {
+    killFixturePids(await readPids(pidFile));
   }
 });

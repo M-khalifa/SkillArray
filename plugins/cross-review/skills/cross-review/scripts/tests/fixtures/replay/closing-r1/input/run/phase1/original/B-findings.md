@@ -6,6 +6,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: A zero-findings response contains `Blocked: none` only inside an indented Markdown code block. Deployment frequency unknown. Holds everywhere; reproduced on Windows.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 plugins/pair-review/skills/pair-review/scripts/review-run.mjs:765-770
@@ -42,6 +43,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: A CLI emits its terminal success event and complete answer, then hangs during shutdown. The sequencer supplies timeout zero by default, so this can persist indefinitely. Frequency unknown. Reproduced on Windows.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 plugins/pair-review/skills/pair-review/scripts/review-run.mjs:411-413

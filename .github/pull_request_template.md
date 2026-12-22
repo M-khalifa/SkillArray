@@ -9,7 +9,7 @@
 **How to revert:** <!-- usually "revert this commit"; say so if a run folder or saved config made with this change needs a step too -->
 
 ### If this changes a script or a test
-- [ ] Made in `pair-review` and copied to `cross-review`; `node scripts/validate-repository.mjs` passes (the shared files stay identical)
+- [ ] Made in `cross-review` and copied to `pair-review`, engine rebuilt (`node scripts/build-packages.mjs`); `node scripts/validate-repository.mjs` passes (the shared files stay identical)
 - [ ] `node --test` passes in each changed skill's `scripts/` folder
 - [ ] A test for the change, which fails without it
 - [ ] One line in `CHANGELOG.md`, copied to both skills' `CHANGELOG.md`; no version bump (the maintainer bumps it at release)

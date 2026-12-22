@@ -8,6 +8,16 @@ export const POSITIVE_CHECKS = Object.freeze({ claude: 'positive-seat-writes-own
 
 export const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 
+// Records at this format or later carry the canary-attempt evidence of each passed test (record.attempts).
+export const RECORD_FORMAT = 2;
+export const attemptEvidenceRecorded = (record) => Number.isInteger(record?.recordFormat) && record.recordFormat >= RECORD_FORMAT;
+
+export const MECHANISMS = Object.freeze(['sandbox', 'profile']);
+
+// null for a value that is not a known mechanism; an absent field is the legacy read-only route, "sandbox".
+export const decodeMechanism = (value) => (value === undefined || value === null ? 'sandbox' : MECHANISMS.includes(value) ? value : null);
+export const recordMechanism = (record) => decodeMechanism(record?.mechanism);
+
 /**
  * Refuse a record that cannot be backed: missing cliVersion, a version other than the current one, a pass without a
  * transcript, a transcript file that is missing or whose hash differs, a failed positive check, or an expired record.
@@ -25,6 +35,10 @@ export function verifyRecord(record, { currentCliVersion, transcriptsDir = recor
     ...Object.entries(record.tests ?? {}).filter(([, s]) => s === 'pass').map(([k]) => k),
     ...Object.entries(record.positives ?? {}).filter(([, s]) => s === 'pass').map(([k]) => k),
   ];
+  if (record.mechanism !== undefined && recordMechanism(record) === null) problems.push(`record has an unknown mechanism "${record.mechanism}"; it must be sandbox or profile`);
+  if (attemptEvidenceRecorded(record)) {
+    for (const [k, s] of Object.entries(record.tests ?? {})) if (s === 'pass' && !['seat', 'controller'].includes(record.attempts?.[k])) problems.push(`test ${k} passed with no canary attempt recorded`);
+  }
   for (const [k, s] of Object.entries(record.positives ?? {})) if (s !== 'pass') problems.push(`positive check ${k} is ${s}`);
   for (const id of passed) {
     const want = record.transcripts?.[id];

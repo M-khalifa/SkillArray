@@ -5,6 +5,7 @@ Severity: HIGH
 Basis: STATIC_TRACE
 Evidence strength: DETERMINISTIC
 Trigger: Step 3 as written, on any run whose run folder sits inside the target repository: the CLI-dispatch host's page (references/hosts/codex.md) tells the user to put it there (git-ignored by name), and preflight only checks the run folder and its audit-input sibling for ignore coverage. Also every run in which a seat pastes its own working-folder path (the brief forbids it, but the field runs show seats doing it).
+Harm: the defect named in this claim's heading.
 Evidence:
 ```
 references/hosts/codex.md:55  Put the run folder inside the folder Codex was started in (the native agent inherits the Codex sandbox, so its

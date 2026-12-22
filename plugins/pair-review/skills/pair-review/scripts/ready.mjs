@@ -688,7 +688,7 @@ export function jobLeftovers(report, { log = (m) => process.stderr.write(m) } = 
     return null;
   }
   if (read.refused !== undefined) {
-    log(`ready: WARNING: the command could not run in a job object (${read.refused}); scanning for leftover processes instead\n`);
+    log(`ready: WARNING: the command could not run in a job object (${read.refused}); scanning for leftover processes instead; child processes may outlive a kill\n`);
     return null;
   }
   if (read.exited !== undefined) {
@@ -1704,7 +1704,7 @@ async function packetReach(packetText, { cdAbs, runDir }) {
   }
   // A missing path inside the target or this run is the review's own business; one elsewhere is named so it is not silently dropped.
   const notFound = missing.filter((p) => !(isInsidePath(p, cdAbs) || isInsidePath(cdAbs, p) || isInsidePath(p, runDir) || isInsidePath(p, `${runDir}-audit-input`)));
-  return { otherRuns, outside, notFound };
+  return { otherRuns, outside, notFound, found };
 }
 
 // One WARNING per item a Codex seat cannot reach, or one line saying the probe itself did not run.
@@ -2111,19 +2111,17 @@ export function resolveExchange({ flags = {}, profile, preflight = false, skill 
 
 const TARGET_TEXT_RE = /\.(md|markdown|txt|rst|adoc|html?|tex|ya?ml|csv|org)$/i;
 
-// A warning when a non-Code target's text holds a word the blinding scan flags (its own matchers, file list and target-derived
-// exemptions), so a seat paraphrasing it costs a redaction round; else null.
+// A warning when a non-Code target's text holds a word the blinding scan flags (its own matchers and file list; a paraphrase
+// of a word the target holds is not exempt), so a seat paraphrasing it costs a redaction round; else null.
 export async function targetVendorWarning(dir) {
   const scan = await import('./blind-relabel.mjs');
   let entries;
-  let derived;
   try {
     entries = scan.gitListedNames(dir) ?? (await scan.walkNames(dir));
-    derived = (await scan.targetDerivedTokens(dir)).tokens;
   } catch {
     return null;
   }
-  const matchers = scan.buildTokenMatchers().filter((m) => !derived.has(m.token));
+  const matchers = scan.buildTokenMatchers();
   const names = new Set();
   let first = null;
   let scanned = 0;
@@ -2347,7 +2345,9 @@ async function hostReady(args) {
   if (seats.flags && Object.hasOwn(seats.flags, 'auditDepth')) throw new RelayError(`${args.seats}: flags.auditDepth is not a setting; every audit re-checks every claim. Write the seats file again with review-config seats, or delete the key; nothing was written`);
   const seatFlags = { falsification: false, mode: 'adversarial', ...(seats.flags ?? {}) };
   const exchange = resolveExchange({ flags: seatFlags, profile, preflight: PREFLIGHT_TYPE_LINE_RE.test(packetText), skill });
-  process.stderr.write(`ready: exchange ${exchange.exchange ? 'on' : 'off'} (${{ profile: `the packet's profile is ${profile ?? 'not stated, read as Code'}`, flag: 'the seats file says so', lite: 'mode none (lite)', preflight: 'Preflight' }[exchange.source]})${nl}`);
+  // A profile that turns the exchange off can override an adversarial request, so that line is a warning with the fix.
+  const offByProfile = !exchange.exchange && exchange.source === 'profile';
+  process.stderr.write(`ready: ${offByProfile ? 'WARNING: ' : ''}exchange ${exchange.exchange ? 'on' : 'off'} (${{ profile: `the packet's profile is ${profile ?? 'not stated, read as Code'}`, flag: 'the seats file says so', lite: 'mode none (lite)', preflight: 'Preflight' }[exchange.source]})${offByProfile ? '; for an adversarial review write the seats file again with --exchange on (review-config seats), then rerun this ready check' : ''}${nl}`);
   const descriptor = {
     skill,
     owner: currentOwner(skill, SCRIPTS_DIR),

@@ -28,11 +28,12 @@ import { parseSeatFile, hasPassContent, stripCtl } from './seat-file.mjs';
 import { START_WINDOW_MS, dispatchOutcome, rateLimitedStarted, processExists, processStartMs, processStartToken, recordedChildMayRun, recordedWorkerProven, workerGone, workerIsLive, retryDeadline, stopRecordedChild, stopRecordedWorker } from './detach-utils.mjs';
 import { findAgentTranscripts, findSessionTranscripts, agentState, agentLastReply, agentStats } from './native-agent.mjs';
 import { findThreadRollout } from './rollout-utils.mjs';
-import { comparablePath, foldsCase, isInsidePath, isMainModule, setFoldsCase } from './path-utils.mjs';
+import { comparablePath, foldsCase, isInsidePath, isMainModule, renameRetry, setFoldsCase } from './path-utils.mjs';
+import { PROBES_HELD, ProfileError, assertPlainRunDir, codexHomeFor, denyConflicts, legacySandboxProblem, profileHomeProblem, profileName, profileProblem, removeProfiles, seatLayoutProblem, writeProfiles } from './codex-profile.mjs';
 import { isCachePath } from './snapshot-utils.mjs';
 import { preserveEarlierResult } from './spawn-utils.mjs';
 import { PreflightError, auditorCallProblem, auditorDrift, checkSwitch, packetPreflight, preflightContext, preflightGate } from './preflight-gate.mjs';
-import { ResultError, currentHeadline, finalizeRun, preflightStep, runEffects, salvageStage2, stagedRemoval } from './preflight-result.mjs';
+import { ResultError, currentHeadline, finalizeRun, preflightStatusLine, preflightStep, runEffects, salvageStage2, stagedRemoval } from './preflight-result.mjs';
 import { formatScreen, screenClean, screenFolder, screenProblem } from './secret-screen.mjs';
 import { digestFolder } from './plan-record.mjs';
 import { SEAT_FORMAT_RULES, checkProposedStates, extractNewEvidence, reconcile, renderNewEvidence, sealObligations, verifySeal } from './preflight-extract.mjs';
@@ -56,6 +57,15 @@ let redispatchConsent = false;
 let activeRunsDir = path.join(os.tmpdir(), 'skillarray-active-runs');
 let activeReport = null;
 let stepsOverride = null;
+// io.platform lets a test run the Windows or the other-platform path on any machine.
+let platformName = process.platform;
+// io.stopChild lets a test report a CLI process that cannot be stopped or checked.
+let stopChildImpl = stopRecordedChild;
+// io.icacls stands in for the system icacls when the run's deny ACLs are removed (tests); unset means the real one.
+let icaclsImpl;
+// io.allowProbes lifts the probes hold for a test of the held code paths; nothing else sets it.
+let allowHeldProbes = false;
+let allowHeldLayout = false;
 const MAX_LINES = 10;
 // One --wait call spends at most this many seconds in total across both seats (and an agent); it stays under a 10-minute tool limit with the work around it.
 const DEFAULT_MAX_WAIT_S = 480;
@@ -80,7 +90,7 @@ Usage:
   node review-run.mjs phase1 --run-dir <dir> --start [--forecast] [--runs-root <dir>] [--max-tokens <n>] | --wait [--max-wait <seconds>] [--native-done <A|B|A,B>] [--native-agent <A|B>=<agent id, Codex thread id or rollout path>] [--accept-drift] [--limit-passed [A|B|A,B]] [--redispatch] [--local]
   node review-run.mjs phase2 --run-dir <dir> --start | --wait [--max-wait <seconds>] [--native-done <A|B|A,B>] [--native-agent <A|B>=<agent id, Codex thread id or rollout path>] [--accept-drift] [--limit-passed [A|B|A,B]] [--redispatch] [--incomplete-seat <A|B>] [--local]
   node review-run.mjs status --run-dir <dir> [--run-dir <dir>]...
-  node review-run.mjs cleanup --run-dir <dir> [--yes]
+  node review-run.mjs cleanup --run-dir <dir> [--yes] [--abandon]
   node review-run.mjs manifest --run-dir <dir> [--seat-transcript <role>=<agent id, .jsonl or auto@<start>/<end>>]... [--seat-usage <role>=<tokens>,<ms>[,clock|estimated]]... [--reviewer-result <role>=<result.json>]... [--extra-artifact <name>=<path>]... [--init]
   node review-run.mjs report   --run-dir <dir> [--format text|chat [--all]] [--notes <file>] [--color auto|always|never] [--out <report.md>] [--json <report.json>] [--html <report.html>] [--sarif <report.sarif>] [--change-diff <diff>]...
   node review-run.mjs recheck  --from-run <old-run-dir> --out <new-run-dir>/task-packet.md [--since-diff <diff> | --since-dirs <old> <new>... | --since-commit <commit>] [--ready <evidence ready.json>] [--since-only <path>]... [--target <dir>] [--repo-target <old>=<new>]... [--title <text>] [--skip F7,F8] [--drop-tag <tag>]... [--notes <file>] [--round N]
@@ -131,7 +141,7 @@ for a coding agent in --out, plus verify-spec.json for /verify when a finding's 
 only into --out (never inside the run folder or the target), never edits the target and makes no model call. rules-write adds the lines the user approved to the repository's REVIEW.md (at the git top level; default
 section "Always check"; a line already there is skipped; 8192 bytes at most, counting every REVIEW.md the review reads) and
 records the file's hash as approved, so the next review reads it without a commit; --approve-existing only records the hash of
-a REVIEW.md that is already there; --dry-run writes nothing. cleanup lists the seats' scratch folders of a finished run with their sizes; --yes deletes them.
+a REVIEW.md that is already there; --dry-run writes nothing. cleanup lists the seats' scratch folders of a finished run with their sizes; --yes deletes them. cleanup keeps the run's Codex profiles, profile-record.json and deny ACLs until the report is published (a run abandoned before then: --abandon removes them too, and the run's recorded snapshot worktrees, behind the same preview and --yes).
 --local adds a first line with the current time on this machine's clock and in UTC.
 switch-seat moves one CLI seat (in Phase 1, until it is validated) to another model and keeps the other seat's
 finished pass: the replaced files move to <run-dir>/replaced/<n>-<role>/ and seat-switches.json records it. Run it with the
@@ -164,13 +174,14 @@ function parseArgs(argv) {
     return { command, runDirs };
   }
   if (command === 'cleanup') {
-    const args = { command, runDir: null, yes: false };
+    const args = { command, runDir: null, yes: false, abandon: false };
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === '--yes') args.yes = true;
+      else if (rest[i] === '--abandon') args.abandon = true;
       else if (rest[i] === '--run-dir' && rest[i + 1] !== undefined && !rest[i + 1].startsWith('--')) args.runDir = rest[++i];
-      else throw new UsageError('cleanup takes --run-dir <dir> [--yes]');
+      else throw new UsageError('cleanup takes --run-dir <dir> [--yes] [--abandon]');
     }
-    if (!args.runDir) throw new UsageError('cleanup takes --run-dir <dir> [--yes]');
+    if (!args.runDir) throw new UsageError('cleanup takes --run-dir <dir> [--yes] [--abandon]');
     return args;
   }
   if (command === 'outcome') {
@@ -505,7 +516,7 @@ async function attemptReceipts(record) {
   let log = null;
   try {
     if (record.sessionId) log = (await findSessionTranscripts(record.sessionId))[0] ?? null;
-    else if (record.threadId) log = await findThreadRollout(record.threadId, path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'));
+    else if (record.threadId) log = await findThreadRollout(record.threadId, path.join(codexHomeFor({ env: process.env }), 'sessions'));
   } catch {
     log = null;
   }
@@ -1006,9 +1017,104 @@ async function previousSession(desc, role, phase, resume = phase !== 'phase1', p
   return { session: actor.sessionId, previous: previousResult ?? current, worktree: noWorktree ? null : actor.worktreePath };
 }
 
+const PROFILE_RECORD = 'profile-record.json';
+const MAX_COPY_PATH = 100;
+const copyPathOf = (desc, role) => path.join(`${desc.runDir}-worktrees`, role);
+const codexCliSeat = (actor) => actor.runtime === 'codex' && isCli(actor);
+
+// Probes is on for a Codex CLI seat only in a Code review (a packet with no Profile line is not enough) outside Preflight.
+async function probesOn(desc, role) {
+  const actor = desc[`seat${role}`];
+  if (actor.probes !== true || !codexCliSeat(actor) || preflightContext(desc) !== null) return false;
+  const profile = packetProfile(await fs.readFile(path.join(desc.runDir, 'task-packet.md'), 'utf8').catch(() => ''));
+  return profile !== null && isCodeProfile(profile);
+}
+
+function refuseProbes(role, why, next) {
+  return Object.assign(new StepError('probes', `probes for seat ${role}: ${why}; no seat was started`), { next });
+}
+
+// Refusals before any paid call: a probes seat needs Windows, a git target that is the repository root and a short copy path.
+async function assertProbes(desc, report) {
+  for (const role of SEATS) {
+    const actor = desc[`seat${role}`];
+    if (actor.probes !== true || !codexCliSeat(actor) || preflightContext(desc) !== null) continue;
+    if (platformName !== 'win32') throw refuseProbes(role, 'needs Windows (the Codex permission profile is generated there only; on this platform a Codex seat keeps --sandbox read-only)', 'remove probes for this seat from the seats file, or run on Windows');
+    if (!(await probesOn(desc, role))) {
+      report.lines.push(`warning: seat ${role} has probes set, but the packet's Profile does not name Code, so probes is off for it`);
+      continue;
+    }
+    const copy = copyPathOf(desc, role);
+    if (!(await isGitRepo(desc.targetDir).catch(() => false))) throw refuseProbes(role, `needs a git target; ${desc.targetDir} is not a git repository`, 'review a git repository at its root, or remove probes for this seat');
+    const top = spawnSync('git', ['-C', desc.targetDir, 'rev-parse', '--show-toplevel'], { windowsHide: true, encoding: 'utf8' });
+    if (top.status !== 0 || comparablePath(top.stdout.trim()) !== comparablePath(desc.targetDir)) throw refuseProbes(role, `needs the target to be the repository root; ${desc.targetDir} is not (a copy would snapshot the whole repository)`, 'point the review at the repository root, or remove probes for this seat');
+    if (copy.length > MAX_COPY_PATH) throw refuseProbes(role, `its copy path ${copy} is ${copy.length} characters, over the ${MAX_COPY_PATH} limit`, 'start the run from a shorter run folder path');
+  }
+}
+
+// The held layouts (probes; two Codex CLI seats in a Preflight run on Windows), refused at start, at launch and by switch-seat through one test.
+function assertSeatLayout(desc) {
+  const problem = seatLayoutProblem({ platform: platformName, seats: { A: desc.seatA, B: desc.seatB, auditor: desc.auditor }, preflight: preflightContext(desc) !== null, allowProbes: allowHeldProbes, allowLayout: allowHeldLayout });
+  if (problem === null) return;
+  if (problem.kind === 'probes') throw refuseProbes(problem.role, PROBES_HELD, problem.next);
+  throw Object.assign(new StepError('preflight', `${problem.message}; no seat was started`), { next: problem.next });
+}
+
+// Before Phase 2 starts any seat: a Codex seat whose Phase 1 ran under a profile resumes under that same profile or the run stops.
+// A Phase 1 result without the profile mechanism keeps the legacy resume; a missing profile is never regenerated here.
+async function assertSeatProfile(desc, role) {
+  const problem = await profileProblem({ runDir: desc.runDir, role, probes: await probesOn(desc, role), preflight: preflightContext(desc) !== null });
+  if (problem !== null) {
+    throw Object.assign(new StepError('resume profile', `seat ${role} ran under its Codex permission profile, but its profile cannot be used to resume: ${problem}; no seat was started`), { next: 'do not resume without the profile: start the review again (a new run folder, phase1 --start), or restore the profile and its record' });
+  }
+}
+
+async function assertResumeProfiles(desc) {
+  // A seat is launched with the Codex home now in effect, so every recorded seat's home is compared before any seat (a Claude one too) is resumed.
+  const homeProblem = await profileHomeProblem({ runDir: desc.runDir, platform: platformName });
+  if (homeProblem !== null) throw Object.assign(new StepError('codex profile', `${homeProblem}; no seat was started`), { next: 'set CODEX_HOME and CLAUDE_CONFIG_DIR as they were when the run started (or unset them if they were unset), then rerun the same command' });
+  for (const role of SEATS) {
+    if (codexCliSeat(desc[`seat${role}`]) && (await readResultAt(resultFile(desc, 'phase1', role)))?.mechanism === 'profile') await assertSeatProfile(desc, role);
+  }
+}
+
+async function profileRecord(desc) {
+  return readResultAt(path.join(desc.runDir, PROFILE_RECORD));
+}
+
+const asStepError = (err) => (err instanceof ProfileError ? Object.assign(new StepError('codex profile', err.message), { next: 'fix the problem named above, then rerun the same command' }) : err);
+
+// Both Codex seats' profiles are written before the first seat starts; a failed write leaves none.
+async function writeCodexProfiles(desc, roles) {
+  if (platformName !== 'win32' || roles.length === 0) return;
+  try {
+    await writeProfiles({ runDir: desc.runDir, platform: platformName, preflight: preflightContext(desc) !== null, seats: await Promise.all(roles.map(async (role) => ({ role, probes: await probesOn(desc, role) }))) });
+  } catch (err) {
+    throw asStepError(err);
+  }
+}
+
+// The Codex seat's confinement argv: its profile on Windows (with the copy for a probes seat), else today's read-only sandbox for a fresh seat.
+async function codexConfinement(desc, role, resume, previous = null) {
+  if (platformName !== 'win32') return resume ? [] : ['--sandbox', 'read-only'];
+  // The seat is launched with the Codex home now in effect, so it must be the one the run's profiles were written for.
+  const homeProblem = await profileHomeProblem({ runDir: desc.runDir, role, platform: platformName });
+  if (homeProblem !== null) throw Object.assign(new StepError('codex profile', `${homeProblem}; no seat was started`), { next: 'set CODEX_HOME and CLAUDE_CONFIG_DIR as they were when the run started (or unset them if they were unset), then rerun the same command' });
+  const recorded = (await profileRecord(desc))?.profiles?.[role];
+  // Every resume (Phase 2, a continued or rewritten Phase 1 seat) of a seat that ran under a profile, or whose record names one, needs that profile intact.
+  if (resume && (recorded || (await Promise.all([previous, resultFile(desc, 'phase1', role)].filter(Boolean).map((f) => readResultAt(f)))).some((r) => r?.mechanism === 'profile'))) await assertSeatProfile(desc, role);
+  // A run started before profiles existed has no record and its resume stays as it was.
+  if (resume && !recorded) return [];
+  // A fresh dispatch goes through the writer every time: it reuses an identical file and refuses a changed one.
+  if (!resume) await writeCodexProfiles(desc, [role]);
+  const probes = await probesOn(desc, role);
+  return ['--permission-profile', profileName(desc.runDir, role), ...(probes ? ['--probes', '--worktree', copyPathOf(desc, role)] : [])];
+}
+
 async function startSeat(desc, role, phase, brief, { resume = phase !== 'phase1', previousResult = null } = {}) {
   const actor = desc[`seat${role}`];
   const web = desc.flags.repoOnly !== true;
+  assertSeatLayout(desc);
   await pfScreenBrief(desc, brief, `the brief for seat ${role} (${phase})`);
   const found = await previousSession(desc, role, phase, resume, previousResult);
   const { session, worktree } = found;
@@ -1018,19 +1124,25 @@ async function startSeat(desc, role, phase, brief, { resume = phase !== 'phase1'
   if (actor.runtime === 'claude') {
     const evidenceOnly = preflightContext(desc) !== null;
     // A packet whose Profile has no Code (an Architecture or Document review) needs no shell; one with no Profile line gets none either.
-    const packet = await fs.readFile(path.join(desc.runDir, 'task-packet.md'), 'utf8').catch(() => '');
-    const profile = packetProfile(packet);
-    const noShell = !evidenceOnly && (profile === null || !isCodeProfile(profile));
+    const noShell = !evidenceOnly && !(await seatHasShell(desc, role));
     argv = ['--brief', brief, '--cd', seatCwd(desc, role), '--model', actor.model, ...effortFlags(actor), ...envFlags(actor), '--out-dir', seatOutputDir(desc, phase, role),
       ...sourceFlags(desc), ...repoSourceFlags(desc, actor), ...(session ? ['--session', session] : []), ...(worktree ? ['--worktree', worktree] : []), ...(web && !evidenceOnly ? ['--web'] : []), ...(evidenceOnly ? ['--evidence-only', '--seat-file', path.basename(privateOutputPath(desc, phase, role))] : []), ...(noShell ? ['--no-shell'] : []), ...timeoutFlags(desc),
       ...(channelFor(actor, desc.host) === 'final-message' ? ['--final-message-out', raw] : []), '--detach'];
   } else if (actor.runtime === 'codex') {
-    argv = ['--brief', brief, '--cd', seatCwd(desc, role), ...(session ? ['--session', session, '--previous-result', previous] : ['--sandbox', 'read-only']),
+    argv = ['--brief', brief, '--cd', seatCwd(desc, role), ...(session ? ['--session', session, '--previous-result', previous] : []), ...await codexConfinement(desc, role, Boolean(session), previous),
       '--model', actor.model, ...effortFlags(actor), ...envFlags(actor), ...(web && preflightContext(desc) === null ? ['--web'] : []), ...timeoutFlags(desc), '--final-message-out', raw, '--detach'];
   } else {
     throw new StepError(`start seat ${role}`, `no dispatcher is defined for runtime "${actor.runtime}"`);
   }
-  await launchOnce(desc, { phase, role, dir: dispatchDir(desc, phase, role), briefFile: brief, step: `start seat ${role}`, dispatcher: dispatcherFor(actor), argv });
+  return launchOnce(desc, { phase, role, dir: dispatchDir(desc, phase, role), briefFile: brief, step: `start seat ${role}`, dispatcher: dispatcherFor(actor), argv });
+}
+
+// Whether the seat's CLI has a shell, as startSeat dispatches it and the brief builder writes its first brief.
+async function seatHasShell(desc, role) {
+  const actor = desc[`seat${role}`];
+  if (actor.runtime !== 'claude' || actor.transport !== 'cli') return true;
+  const profile = packetProfile(await fs.readFile(path.join(desc.runDir, 'task-packet.md'), 'utf8').catch(() => ''));
+  return preflightContext(desc) === null && profile !== null && isCodeProfile(profile);
 }
 
 const actorOf = (desc, role) => (role === 'auditor' ? desc.auditor : desc[`seat${role}`]);
@@ -1055,7 +1167,12 @@ async function launchOnce(desc, { phase, role, dir, briefFile, step, dispatcher,
   noteMigrated(begun.migrated);
   if (begun.attached) {
     activeReport?.lines.push(`${role}: attached to the launch recorded at ${begun.since} (${begun.key}); not launched again, rerun with --redispatch to open a new attempt`);
-    return;
+    const result = path.join(dir, 'result.json');
+    const record = await readRecordAt(result);
+    if (record ? !endedBadly(record) : await exists(result)) return 'attached';
+    const again = phase.startsWith('audit') ? `review-run audit --run-dir ${cmdPath(desc.runDir)} --finish` : `review-run ${phase} --run-dir ${cmdPath(desc.runDir)} --wait`;
+    const what = record ? `an earlier launch (${begun.key}) was never confirmed and its result says ${endedAs(record)}` : `an earlier launch (${begun.key}) never wrote ${result}`;
+    throw Object.assign(new StepError(step, `${role}: ${what}, so its outcome is unknown (its CLI may have run and been charged) and it was not launched again`), { next: `rerun ${again} --redispatch to start it again (unknown outcome, possible duplicate charge), or report the review incomplete (rule 4: review-run manifest, then report)` });
   }
   try {
     await runScript(step, dispatcher, argv);
@@ -1064,6 +1181,7 @@ async function launchOnce(desc, { phase, role, dir, briefFile, step, dispatcher,
     throw err;
   }
   await endLaunch(desc, begun.key, 'launched');
+  return 'launched';
 }
 
 // A failed dispatcher frees its budget only when it is proven that no child ran: the script refused before work (exit 2, or it could
@@ -1162,9 +1280,56 @@ async function continueSeat(desc, role, record, report) {
   }
   const brief = path.join(dir, 'continue-brief.txt');
   const outputPath = channelFor(actor, desc.host) === 'file' ? privateOutputPath(desc, 'phase1', role) : null;
-  await fs.writeFile(brief, continueBrief({ status: endedAs(record), role, outputPath, timeLimitS: desc.flags.timeoutS > 0 ? desc.flags.timeoutS : 0 }), 'utf8');
-  await startSeat(desc, role, 'phase1', brief, { resume: true, previousResult });
-  return true;
+  await fs.writeFile(brief, continueBrief({ status: endedAs(record), role, outputPath, timeLimitS: desc.flags.timeoutS > 0 ? desc.flags.timeoutS : 0, shell: await seatHasShell(desc, role) }), 'utf8');
+  return startSeat(desc, role, 'phase1', brief, { resume: true, previousResult });
+}
+
+// The path a completed CLI seat should have written and did not, else null.
+async function missingAnswer(desc, phase, role, record) {
+  if (record?.status !== 'completed') return null;
+  const canonical = canonicalPath(desc, phase, role);
+  const own = channelFor(desc[`seat${role}`], desc.host) === 'file' ? privateOutputPath(desc, phase, role) : canonical;
+  return (await exists(canonical)) || (await exists(own)) ? null : own;
+}
+
+// The other seats that would also need --redispatch, so it is never offered for a seat that was not named.
+async function otherConsent(desc, phase, roles, role, args, again) {
+  const found = [];
+  for (const other of roles.slice(roles.indexOf(role) + 1).filter((r) => isCli(desc[`seat${r}`]))) {
+    const file = resultFile(desc, phase, other);
+    const prior = await recheckGone(file, await readResult(desc, phase, other));
+    if (!prior) continue;
+    const ended = await endedBadlyNow(file, prior);
+    const stop = ended ? await redispatchGate(`seat ${other}`, dispatchDir(desc, phase, other), ended, desc, args, again) : null;
+    if (stop) found.push(stop.message);
+    else if (await missingAnswer(desc, phase, other, prior)) found.push(`seat ${other} finished but wrote no answer file`);
+  }
+  return found;
+}
+
+function namingOthers(err, others) {
+  if (others.length === 0) return err;
+  err.message = `${err.message}; also: ${others.join('; ')}`;
+  err.next = `${err.next} (--redispatch starts every seat named above)`;
+  return err;
+}
+
+// Stops the CLI a dead worker left; returns the error that blocks a new dispatch while it may still run, else null.
+function blockedByChild(label, record, next, redispatch = false) {
+  const outcome = {};
+  stopChildImpl(record, { outcome });
+  // A pid whose identity cannot be read may belong to another process now: --redispatch passes it, a failed kill never.
+  if (outcome.unknown && !outcome.failed && !(record?.killFailed || record?.stopIncomplete)) {
+    if (redispatch) {
+      activeReport?.lines.push(`warning: ${label}: process ${record.childPid} could not be checked; it may be the old CLI or another process that reused its pid`);
+      return null;
+    }
+    return Object.assign(new StepError(label, `${label}: its recorded CLI process ${record.childPid} could not be checked (it may still run, or another process reused the pid), so nothing is dispatched`),
+      { next: `check process ${record.childPid}: if it is the old CLI, end it; then rerun ${next.replace(/ --redispatch$/, '')} --redispatch (possible duplicate charge); or report the review incomplete (rule 4: review-run manifest, then report)` });
+  }
+  if (!outcome.failed && !((record?.killFailed || record?.stopIncomplete) && recordedChildMayRun(record))) return null;
+  return Object.assign(new StepError(label, `${label}: its recorded CLI process ${record.childPid} may still be running (it could not be stopped or checked), so nothing is dispatched, also with --redispatch`),
+    { next: `end process ${record.childPid} and what it started, then rerun ${next}; or report the review incomplete (rule 4: review-run manifest, then report)` });
 }
 
 async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nativeDone = [], nativeAgents = {}, args = {}) {
@@ -1198,7 +1363,9 @@ async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nati
           throw Object.assign(new StepError(`seat ${role}`, `seat ${role} has no Phase 1 brief and no result.json (switch-seat moved its files aside, or phase1 --start did not run for it)`), { next: `review-run phase1 --run-dir ${cmdPath(desc.runDir)} --start` });
         }
       }
-      const ended = prior ? await endedBadlyNow(resultFile(desc, phase, role), prior) : null;
+      // A completed seat with no answer file is started again only on --redispatch.
+      const lost = Boolean(prior && args.redispatch && await missingAnswer(desc, phase, role, prior));
+      const ended = lost ? prior : prior ? await endedBadlyNow(resultFile(desc, phase, role), prior) : null;
       if (ended) rateLimitGate(`seat ${role}`, role, ended, args, again, alt);
       // A format rewrite that failed is dispatched again as the rewrite, on the same session, not as a new pass.
       const rewriteBrief = path.join(dispatchDir(desc, phase, role), 'rewrite-brief.txt');
@@ -1206,10 +1373,13 @@ async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nati
       const answerFiles = [...(channelFor(actor, desc.host) === 'file' ? [privateOutputPath(desc, phase, role)] : []), canonicalPath(desc, phase, role)];
       const gateStop = ended ? await redispatchGate(`seat ${role}`, dispatchDir(desc, phase, role), ended, desc, args, again, alt, [answerFiles, (text) => seatFileComplete(text, phase, role)]) : null;
       if (ended || neverStarted) {
-        stopRecordedChild(prior);
+        const blocked = blockedByChild(`seat ${role}`, prior, `${again}${args.redispatch ? ' --redispatch' : ''}`, args.redispatch);
         const earlier = prior ? await checkTouched(`seat ${role}`, resultFile(desc, phase, role), nativePeer) : '';
         if (earlier) report.lines.push(`seat ${role}: earlier attempt: ${earlier}`);
-        if (gateStop) throw gateStop;
+        if (blocked) throw blocked;
+        if (gateStop) throw namingOthers(gateStop, await otherConsent(desc, phase, roles, role, args, again));
+        // Every Codex seat's profile is checked before the first one is launched, so a damaged peer profile stops the step first.
+        await assertResumeProfiles(desc);
         await withDispatchLock(dispatchDir(desc, phase, role), `seat ${role}`, report, async () => sameAttempt(await readResultAt(resultFile(desc, phase, role)), ended ?? null), async () => {
           await assertFingerprint(desc, { report, step: phase });
           await assertDescriptorUnchanged(desc);
@@ -1234,12 +1404,14 @@ async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nati
             await fs.rename(leftover, kept);
             report.lines.push(`seat ${role}: the stopped attempt's file is kept as ${path.basename(kept)}`);
           }
-          if (args.redispatch) noteDuplicateRisk(report, `seat ${role}`, ended, dispatchDir(desc, phase, role));
+          if (args.redispatch && !lost) noteDuplicateRisk(report, `seat ${role}`, ended, dispatchDir(desc, phase, role));
           let resumed = false;
-          if (rewriting) await startSeat(desc, role, phase, rewriteBrief, { resume: true, previousResult: path.join(dispatchDir(desc, phase, role), 'result.before-rewrite.json') });
+          let how = null;
+          if (rewriting) how = await startSeat(desc, role, phase, rewriteBrief, { resume: true, previousResult: path.join(dispatchDir(desc, phase, role), 'result.before-rewrite.json') });
           else if (phase === 'phase1' && ended && !neverStarted && (ended.sessionId ?? ended.threadId)) resumed = await continueSeat(desc, role, ended, report);
-          if (!rewriting && !resumed) await startSeat(desc, role, phase, brief);
-          report.lines.push(prior
+          if (!rewriting && !resumed) how = await startSeat(desc, role, phase, brief);
+          if ((resumed || how) === 'attached') report.lines.push(`seat ${role}: not dispatched again; the recorded launch is attached`);
+          else report.lines.push(prior
             ? `seat ${role}: previous attempt ended with status ${endedAs(ended ?? prior)}; ${resumed ? 'resumed its session' : 'dispatched again'} (the earlier result is kept as an attempt file)`
             : `seat ${role}: not started by an earlier --start (no result.json); dispatched now`);
         });
@@ -1258,6 +1430,12 @@ async function waitSeats(desc, phase, roles, maxWait, report, nativeOutput, nati
       }
       if (!done) throw new StillRunning(`seat ${role} (${actor.runtime}) is still running; rerun this command`);
       const note = await checkTouched(`seat ${role}`, resultFile(desc, phase, role), nativePeer, { skipAttemptCache: redispatched });
+      const missing = await missingAnswer(desc, phase, role, await readResult(desc, phase, role));
+      if (missing) {
+        const others = args.redispatch ? [] : await otherConsent(desc, phase, roles, role, args, again);
+        throw namingOthers(Object.assign(new StepError(`seat ${role}`, `seat ${role} finished (status completed) but wrote no ${missing}; its final message is in ${resultFile(desc, phase, role)}`),
+          { next: `rerun ${again} --redispatch to run seat ${role} again (a new paid run), or report the review incomplete (rule 4: review-run manifest, then report)` }), others);
+      }
       report.lines.push(`seat ${role}: completed (cli ${actor.runtime})${note ? `; ${note}` : ''}`);
       await noteAnswerStop(desc, await readResult(desc, phase, role), `seat ${role}`, phase, report);
     } else {
@@ -1331,12 +1509,13 @@ async function holdIfUnreadable(desc, role, phase) {
 
 const storedBrief = (desc, role) => (isCli(desc[`seat${role}`]) ? path.join(dispatchDir(desc, 'phase1', role), 'brief.txt') : path.join(desc.runDir, 'phase1', `brief-${role}.txt`));
 
-function phase1BriefArgs(desc, role, brief, extra = []) {
+async function phase1BriefArgs(desc, role, brief, extra = []) {
   const actor = desc[`seat${role}`];
+  const probes = await probesOn(desc, role) && platformName === 'win32' ? ['--probes', '--worktree', copyPathOf(desc, role)] : [];
   const channel = channelFor(actor, desc.host);
   const output = channel !== 'file' ? [] : ['--output-path', isCli(actor) ? privateOutputPath(desc, 'phase1', role) : canonicalPath(desc, 'phase1', role)];
   return ['--mode', 'phase1', '--packet', path.join(desc.runDir, 'task-packet.md'), '--seat', role, '--out', brief, '--channel', channel, '--run-dir', desc.runDir, '--target-dir', seatCwd(desc, role), ...output,
-    ...(desc.flags.repoOnly === true ? ['--repo-only'] : []), ...rulesFlags(desc), ...timeLimitFlags(desc, actor), ...extra];
+    ...(desc.flags.repoOnly === true ? ['--repo-only'] : []), ...rulesFlags(desc), ...timeLimitFlags(desc, actor), ...probes, ...extra];
 }
 
 // The --timeout a CLI reader runs under (0 = none), stated in its brief; a native reader's budget is the host's, so none.
@@ -1418,6 +1597,14 @@ async function phase1Start(desc, args, report) {
   await requireFile('phase1 briefs', task, 'the task packet');
   const packetChars = (await fs.readFile(task, 'utf8')).trim().length;
   if (packetChars < MIN_PACKET_CHARS) throw Object.assign(new StepError('phase1 briefs', `the task packet ${task} is empty or nearly empty (${packetChars} characters); no seat was started`), { next: `write the review request into ${task} (what to review, the scope, the evidence), then rerun phase1 --start` });
+  assertSeatLayout(desc);
+  await assertProbes(desc, report);
+  if (platformName === 'win32' && SEATS.some((role) => codexCliSeat(desc[`seat${role}`]))) await assertPlainRunDir(desc.runDir).catch((err) => { throw asStepError(err); });
+  // A sandbox_mode setting that overrides the profile stops the step before the other seat is paid for.
+  for (const role of platformName === 'win32' ? SEATS.filter((r) => codexCliSeat(desc[`seat${r}`])) : []) {
+    const problem = await legacySandboxProblem({ env: process.env, cwd: seatCwd(desc, role) });
+    if (problem !== null) throw Object.assign(new StepError('codex profile', problem), { next: 'fix the problem named above, then rerun the same command' });
+  }
   try {
     const { created, auth } = await writeAuthorization(desc, { tokenLimit: args.maxTokens ?? null, callLimit: args.maxCalls ?? null });
     if (created) report.lines.push(`request record ${auth.id} written (${auth.recipients.join(', ')}; call limit ${auth.callLimit ?? 'none'}, forecast ceiling ${auth.tokenLimit ?? 'none'}); the record is written by this command, not confirmed by a person; the call limit counts one attempt per CLI launch and one per native prompt file`);
@@ -1446,6 +1633,18 @@ async function phase1Start(desc, args, report) {
   const unread = reach.outside.filter((p) => !read.has(p));
   const outsideWarning = codexSeat ? outsideReadWarning(unread) : null;
   if (outsideWarning) report.lines.push(`warning: ${outsideWarning.replace('--host ...', `--host ${desc.host} --cd <target> --run-dir ${cmdPath(desc.runDir)}`)} (no reach probe of this run read them)`);
+  const fresh = [];
+  for (const role of SEATS) if (codexCliSeat(desc[`seat${role}`]) && !(await alreadyStarted(desc, role, 'phase1'))) fresh.push(role);
+  if (platformName === 'win32') {
+    // A target or working folder the profile denies is refused; a packet path it denies is only warned about.
+    const clashes = fresh.flatMap((role) => denyConflicts({ runDir: desc.runDir, role, preflight: preflightContext(desc) !== null, platform: platformName,
+      paths: [{ what: 'the target', path: desc.targetDir }, { what: `seat ${role}'s working folder`, path: seatCwd(desc, role) }] }));
+    const packetClashes = [...new Set(fresh.flatMap((role) => denyConflicts({ runDir: desc.runDir, role, preflight: preflightContext(desc) !== null, platform: platformName,
+      paths: reach.found.map((p) => ({ what: 'the packet names', path: p })) })))];
+    if (packetClashes.length > 0) report.lines.push(`warning: ${packetClashes.slice(0, 3).join('; ')}${packetClashes.length > 3 ? `; and ${packetClashes.length - 3} more` : ''}; the Codex seat cannot read them`);
+    if (clashes.length > 0) throw Object.assign(new StepError('codex profile', `${[...new Set(clashes)].slice(0, 3).join('; ')}${clashes.length > 3 ? `; and ${clashes.length - 3} more` : ''}; no seat was started`), { next: 'review a copy of the target outside those folders, then rerun phase1 --start' });
+  }
+  await writeCodexProfiles(desc, fresh);
   for (const role of SEATS) {
     const actor = desc[`seat${role}`];
     const cli = isCli(actor);
@@ -1461,7 +1660,7 @@ async function phase1Start(desc, args, report) {
       const brief = storedBrief(desc, role);
       await fs.mkdir(path.dirname(brief), { recursive: true });
       if (cli && channel === 'file') await fs.mkdir(seatOutputDir(desc, 'phase1', role), { recursive: true });
-      await runScript(`build seat ${role} brief`, 'build-brief.mjs', phase1BriefArgs(desc, role, brief));
+      await runScript(`build seat ${role} brief`, 'build-brief.mjs', await phase1BriefArgs(desc, role, brief));
       if (preflightContext(desc) !== null) await fs.appendFile(brief, `\n${await seatBriefRules(desc)}\n`, 'utf8');
       if (cli) {
         await startSeat(desc, role, 'phase1', brief);
@@ -1616,6 +1815,7 @@ async function checkSeatFormat(desc, report) {
     err.next = `report the review as INCOMPLETE: run review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)} (both record the refusal); a new run starts the seats again`;
     throw err;
   }
+  await assertResumeProfiles(desc);
   // Each seat's rewrite is recorded as soon as it is sent, so a failure for the other seat cannot give it a second one.
   for (const { role, problems } of refused) {
     await requestRewrite(desc, role, problems, report);
@@ -1645,7 +1845,7 @@ async function requestRewrite(desc, role, problems, report) {
     '',
     `${where}, in the format your Phase 1 brief gives: each claim under "## ${role}<n> ...", then exactly "## Checks performed" (or only "## No findings" when you have no claim), and in that section exactly one line "Blocked: none" or "Blocked: <what>: <the error>"; every claim has a "Same shape elsewhere:" line (the other places with the same shape, or "none found" and what you searched). Quote any other Blocked text inside a code fence. Add a missing required line; change nothing else: keep every claim, its fields, evidence and wording. This is the only rewrite.`,
     file ? 'Reply with only the word written when the file is written.' : 'Your final message is the whole file and nothing else.',
-    ...(isCli(actor) ? [timeLimitText(desc.flags.timeoutS > 0 ? desc.flags.timeoutS : 0, 'Your rewritten file', file ? { short: true, once: true } : { short: true, reply: true })] : []),
+    ...(isCli(actor) ? [timeLimitText(desc.flags.timeoutS > 0 ? desc.flags.timeoutS : 0, 'Your rewritten file', { short: true, ...(file ? { once: true } : { reply: true }), shell: await seatHasShell(desc, role) })] : []),
     '',
   ].join(nl);
   if (isCli(actor)) {
@@ -1719,7 +1919,7 @@ async function phase1Wait(desc, args, report) {
   await checkSeatFormat(desc, report);
   if (preflightContext(desc) !== null) await sealPass1(desc, report);
   await assertSeatsRan(desc, report);
-  if (skillName === 'pair-review') {
+  if (skillName === 'pair-review' || desc.seatA.provider === desc.seatB.provider) {
     const ids = [];
     for (const role of SEATS) {
       const actor = desc[`seat${role}`];
@@ -1732,7 +1932,7 @@ async function phase1Wait(desc, args, report) {
     }
     const compared = bothResolved ? ids : [desc.seatA.model, desc.seatB.model];
     if (compared[0].toLowerCase() === compared[1].toLowerCase()) {
-      throw new StepError('distinct models', `both seats ran ${compared[0]}${bothResolved ? ' (init model id)' : ' (requested id)'}; pair-review needs two distinct models`);
+      throw new StepError('distinct models', `both seats ran ${compared[0]}${bothResolved ? ' (init model id)' : ' (requested id)'}; two seats of one vendor need two distinct models`);
     }
     report.lines.push(bothResolved ? 'models distinct: init ids differ' : 'models distinct: requested ids differ; effective distinctness unverified (recorded family-distinct)');
   }
@@ -1807,9 +2007,89 @@ async function moveLeftoverScratch(desc, report) {
   }
 }
 
+// A probes seat's copy (registration, folder, both snapshot markers), even a half-built one no result file names.
+// A folder is removed only when it is a registered worktree of the target and git itself removes it; anything else stays.
+// Returns null when the copy is gone, else the reason it was left.
+function registeredWorktree(desc, copy) {
+  const listed = spawnSync('git', ['-C', desc.targetDir, 'worktree', 'list', '--porcelain'], { windowsHide: true, encoding: 'utf8' });
+  if (listed.status !== 0) return false;
+  const want = comparablePath(copy);
+  return listed.stdout.split(/\r?\n/).some((line) => line.startsWith('worktree ') && comparablePath(line.slice('worktree '.length)) === want);
+}
+
+// One ownership check for every seat-copy removal: a plain folder at <run>-worktrees/<role> (neither it nor its parent a link,
+// its real path that same path), a registered worktree carrying a dispatcher snapshot marker. Returns why it is not, or null.
+// A path in some other run's -worktrees folder is a seat copy too, and is never this run's to remove.
+async function seatCopyProblem(desc, wt, recorded = null) {
+  const resolved = path.resolve(wt);
+  const same = (a, b) => (foldsCase() ? a.toLowerCase() === b.toLowerCase() : a === b);
+  const role = SEATS.find((r) => same(copyPathOf(desc, r), resolved));
+  if (role === undefined) {
+    if (path.basename(path.dirname(resolved)).endsWith('-worktrees')) return 'it is a seat copy folder, but not this run\'s';
+    return recorded === null || recorded.has(comparablePath(resolved)) ? null : 'no result file in this run\'s own dispatch folders names it';
+  }
+  const parent = path.dirname(resolved);
+  const linkAt = async (p) => (await fs.lstat(p).catch(() => null))?.isSymbolicLink() === true;
+  if (await linkAt(resolved) || await linkAt(parent)) return 'the copy folder or the folder holding it is a link';
+  const real = await fs.realpath(resolved).catch(() => null);
+  const wanted = path.join(await fs.realpath(path.dirname(desc.runDir)).catch(() => path.dirname(path.resolve(desc.runDir))), `${path.basename(desc.runDir)}-worktrees`, role);
+  if (real !== null && !same(real, wanted)) return `its real path ${real} is not ${wanted}`;
+  if (real !== null && !registeredWorktree(desc, resolved)) return 'it is not a registered worktree of the target';
+  if (!(await exists(`${resolved}.snapshot-complete`)) && !(await exists(`${resolved}.snapshot-building`))) return 'it has no dispatcher snapshot marker';
+  return null;
+}
+
+async function removeCopy(desc, role) {
+  const copy = copyPathOf(desc, role);
+  if (await exists(copy)) {
+    const own = await seatCopyProblem(desc, copy);
+    if (own !== null) return own;
+    const removed = spawnSync('git', ['-C', desc.targetDir, 'worktree', 'remove', '--force', copy], { windowsHide: true, encoding: 'utf8' });
+    if (removed.status !== 0) return `git worktree remove refused: ${tail(removed.stderr)}`;
+    if (await exists(copy)) return 'the folder is still there after git worktree remove';
+  }
+  for (const marker of ['.snapshot-building', '.snapshot-complete']) await fs.rm(`${copy}${marker}`, { force: true });
+  return null;
+}
+
+// The run's Codex permission profiles (found through profile-record.json, so a killed run is cleaned by running this again) and probes copies.
+async function cleanupCodexParts(desc, yes, abandon = false) {
+  const lines = [];
+  let aclFailed = false;
+  let kept = false;
+  const record = await profileRecord(desc);
+  const terminal = await finishedRecord(path.join(desc.runDir, 'manifest.json')) || await finishedRecord(path.join(desc.runDir, 'phase3', 'findings.json')) || typeof (await readResultAt(path.join(pfDir(desc), 'result.json')))?.headline === 'string';
+  if (record && !terminal && !abandon) {
+    kept = true;
+    lines.push(`kept the Codex permission profile(s) ${Object.values(record.profiles ?? {}).join(', ') || '(none named)'}, ${PROFILE_RECORD} and the deny ACLs until the report is published or --abandon is given`);
+  } else if (record) {
+    const names = Object.values(record.profiles ?? {}).join(', ');
+    let aclLines = [];
+    try {
+      if (yes) {
+        const removedAll = await removeProfiles({ runDir: desc.runDir, platform: platformName, icacls: icaclsImpl });
+        aclLines = removedAll.lines;
+        aclFailed = removedAll.failed === true;
+      }
+    } catch (err) {
+      throw new StepError('cleanup', `cannot remove the Codex profile(s) ${names}: ${err instanceof ProfileError ? err.message : err.code ?? err.message}`);
+    }
+    lines.push(`${yes ? 'removed' : 'would remove'} the Codex permission profile(s) ${names || '(none named)'} in ${record.codexHome}${aclFailed ? `; ${PROFILE_RECORD} is kept for the deny ACL(s) that failed` : ` and ${PROFILE_RECORD}`}`, ...aclLines);
+  }
+  for (const role of SEATS) {
+    if (desc[`seat${role}`].probes !== true || !codexCliSeat(desc[`seat${role}`])) continue;
+    const copy = copyPathOf(desc, role);
+    if (!(await exists(copy)) && !(await exists(`${copy}.snapshot-building`)) && !(await exists(`${copy}.snapshot-complete`))) continue;
+    const left = yes ? await removeCopy(desc, role) : null;
+    if (left !== null) lines.push(`warning: seat ${role}'s probes copy ${copy} was left in place (${left}); if it is yours, remove it by hand`);
+    else lines.push(`${yes ? 'removed' : 'would remove'} seat ${role}'s probes copy ${copy}`);
+  }
+  return { lines, aclFailed, kept };
+}
+
 // The seats' scratch folders of a run (in its phase folders and in <run-dir>-scratch-kept), with their sizes; with yes,
 // deleted. A seat may not be able to delete its own folder (a host safety check), so the orchestrator does it here.
-export async function cleanupScratch(runDir, yes) {
+export async function cleanupScratch(runDir, yes, abandon = false) {
   const desc = await readRunDescriptor(runDir);
   setFoldsCase(desc.flags.foldsCase);
   for (const phase of ['phase1', 'phase2']) {
@@ -1818,6 +2098,8 @@ export async function cleanupScratch(runDir, yes) {
       if (record?.status === 'running' && !workerGone(record)) throw new StepError('cleanup', `seat ${role} (${phase}) is still running; run cleanup after it ends`);
     }
   }
+  const auditor = abandon ? await readResultAt(path.join(auditDispatchDir(desc), 'result.json')) : null;
+  if (auditor?.status === 'running' && !workerGone(auditor)) throw new StepError('cleanup', 'the auditor is still running; run cleanup after it ends');
   const kept = `${desc.runDir}-scratch-kept`;
   const replacedRoot = path.join(desc.runDir, 'replaced');
   const replaced = (await fs.readdir(replacedRoot, { withFileTypes: true }).catch((err) => {
@@ -1867,19 +2149,34 @@ export async function cleanupScratch(runDir, yes) {
     await fs.rmdir(kept).catch(() => {});
   }
   const done = found.filter((f) => !failed.includes(f) && !failed.some((x) => x.full === f.full));
+  const codexParts = await cleanupCodexParts(desc, yes, abandon);
+  const worktreeLines = abandon ? await abandonedWorktrees(desc, yes) : [];
   const lines = [
     ...skipped.map((d) => `skipped ${d}: it is a link or lies behind one, so nothing under it is touched`),
     ...(yes ? done : found).map((f) => `${yes ? 'deleted' : 'would delete'} ${f.full} (${mb(f.bytes)})`),
     ...failed.map((f) => `could not delete ${f.full}: ${f.code} (a process may still use it)`),
+    ...codexParts.lines,
+    ...worktreeLines,
   ];
   const known = (list) => (list.some((f) => f.bytes === null) ? `${mb(list.reduce((n, f) => n + (f.bytes ?? 0), 0))} or more` : mb(list.reduce((n, f) => n + f.bytes, 0)));
   lines.push(found.length === 0 ? 'no seat scratch folder in this run' : yes ? `${done.length} of ${found.length} scratch folder(s) deleted, ${known(done)}` : `${found.length} scratch folder(s), ${known(found)}`);
-  if (failed.length > 0) throw Object.assign(new StepError('cleanup', `${failed.length} scratch folder(s) could not be deleted`), { lines });
-  lines.push(found.length > 0 && !yes ? `next: rerun with --yes to delete them, once every native seat's agent has finished: review-run cleanup --run-dir ${cmdPath(desc.runDir)} --yes` : 'next: nothing left to delete');
+  if (failed.length > 0 || codexParts.aclFailed) throw Object.assign(new StepError('cleanup', [failed.length > 0 ? `${failed.length} scratch folder(s) could not be deleted` : '', codexParts.aclFailed ? 'a Codex deny ACL could not be saved or removed (see the lines above)' : ''].filter(Boolean).join('; ')), { lines });
+  lines.push((found.length > 0 || worktreeLines.length > 0 || codexParts.lines.length > (codexParts.kept ? 1 : 0)) && !yes ? `next: rerun with --yes to delete them, once every native seat's agent has finished: review-run cleanup --run-dir ${cmdPath(desc.runDir)} --yes${abandon ? ' --abandon' : ''}` : 'next: nothing left to delete');
   return lines;
 }
 
+// A failure once the exchange is prepared cannot be cured by phase2 --start again (prepare refuses to run twice); --wait starts the seat that never started.
 async function phase2Start(desc, args, report) {
+  const state = { prepared: false };
+  try {
+    await phase2StartSteps(desc, args, report, state);
+  } catch (err) {
+    if (state.prepared && err instanceof StepError && err.next === undefined) err.next = `run: review-run phase2 --run-dir ${cmdPath(desc.runDir)} --wait`;
+    throw err;
+  }
+}
+
+async function phase2StartSteps(desc, args, report, state) {
   if (skipsPhase2(desc)) {
     report.lines.push('mode none: Phase 2 skipped, no exchange');
     report.next = `run: review-run audit --run-dir ${cmdPath(desc.runDir)} --prepare`;
@@ -1891,7 +2188,9 @@ async function phase2Start(desc, args, report) {
     err.next = `run: review-run phase1 --run-dir ${cmdPath(desc.runDir)} --wait (rerun it while it exits 3), then phase2 --start`;
     throw err;
   }
+  await assertResumeProfiles(desc);
   await moveLeftoverScratch(desc, report);
+  state.prepared = (await Promise.all(SEATS.flatMap((role) => briefOf(desc, role)).map(exists))).some(Boolean);
   const prepared = await runScript('exchange prepare', 'exchange.mjs', ['prepare', '--run-dir', desc.runDir, '--target-dir', desc.targetDir, '--tokens', tokens(desc), ...sourceFlags(desc), ...checklistFlags(desc)]);
   let out;
   try {
@@ -1899,6 +2198,7 @@ async function phase2Start(desc, args, report) {
   } catch {
     throw new StepError('exchange prepare', 'exchange.mjs did not print its JSON result');
   }
+  state.prepared = true;
   report.lines.push('exchange prepare: peer views and delta briefs built');
   if (preflightContext(desc) !== null) await resealRedacted(desc, report);
   for (const role of SEATS) {
@@ -1955,7 +2255,9 @@ async function phase2Wait(desc, args, report) {
       if (record?.status === 'running') {
         // Its worker first: before it has started the CLI, the worker is the only process to stop.
         const worker = await stopSeatWorker(record);
-        const child = stopRecordedChild(record);
+        const outcome = {};
+        const child = stopChildImpl(record, { outcome });
+        if (outcome.failed) report.lines.push(`warning: seat ${role}: its Phase 2 CLI (pid ${record.childPid}) could not be stopped or checked and may still be running; end it by hand`);
         report.lines.push(worker || child
           ? `seat ${role}: its Phase 2 ${[worker && 'worker', child && 'CLI'].filter(Boolean).join(' and ')} ${worker && child ? 'were' : 'was'} still running and ${worker && child ? 'were' : 'was'} stopped`
           : `warning: seat ${role}: its Phase 2 CLI is recorded as running but could not be stopped (worker pid ${record.workerPid ?? 'unknown'}, CLI pid ${record.childPid ?? 'unknown'}); check the process list`);
@@ -2018,7 +2320,7 @@ async function finishZeroClaimRun(desc, report, args) {
   if (earlier?.zero_claims !== true || earlier.audit_depth !== desc.flags.auditDepth) {
     const temp = `${file}.tmp-${process.pid}`;
     await fs.writeFile(temp, `${JSON.stringify({ audit_depth: desc.flags.auditDepth, zero_claims: true, findings: [] }, null, 2)}${String.fromCharCode(10)}`, 'utf8');
-    await fs.rename(temp, file);
+    await renameRetry(temp, file);
   }
   report.lines.push('no claims from either seat: the auditor and the scorecard are not needed; wrote phase3/findings.json with no findings');
   const { auth, ledger } = await recordLedger(desc, report);
@@ -2028,7 +2330,7 @@ async function finishZeroClaimRun(desc, report, args) {
     report.lines.push(`warning: the blind audit sample was not drawn (${err.message})`);
   }
   await runScript('clear-cache', 'blind-relabel.mjs', ['clear-cache']);
-  await removeWorktrees(desc, report);
+  assertProfilesRemoved(desc, await removeWorktrees(desc, report));
   report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}`;
 }
 
@@ -2184,9 +2486,10 @@ async function dispatchAuditor(desc, args, report, briefPath, outputExists) {
   const gateStop = ended ? await redispatchGate('the auditor', dir, ended, desc, args, again, '', [[auditFile], answerLooksComplete]) : null;
   const redispatch = !prior || Boolean(ended);
   if (redispatch) {
-    stopRecordedChild(prior);
+    const blocked = blockedByChild('auditor dispatch', prior, `${again}${args.redispatch ? ' --redispatch' : ''}`, args.redispatch);
     const earlier = prior ? await checkTouched('auditor', result) : '';
     if (earlier) report.lines.push(`auditor: earlier attempt: ${earlier}`);
+    if (blocked) throw blocked;
     if (gateStop) throw gateStop;
     await withDispatchLock(dir, 'the auditor', report, async () => sameAttempt(await readResultAt(result), ended ?? prior ?? null), async () => {
       await assertFingerprint(desc, { acceptDrift: args.acceptDrift, report, step: 'audit' });
@@ -2199,8 +2502,8 @@ async function dispatchAuditor(desc, args, report, briefPath, outputExists) {
           ...(channelFor(auditor, desc.host) === 'final-message' ? ['--final-message-out', path.join(auditInputDir(desc), 'findings.audit.json')] : []), '--detach']
         : ['--brief', briefPath, '--cd', desc.targetDir, '--sandbox', 'read-only', '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), ...timeoutFlags(desc),
           '--final-message-out', path.join(auditInputDir(desc), 'findings.audit.json'), '--detach'];
-      await launchOnce(desc, { phase: 'audit', role: 'auditor', dir, briefFile: briefPath, step: 'auditor dispatch', dispatcher, argv });
-      report.lines.push(prior ? `auditor: previous attempt ended with status ${endedAs(ended ?? prior)}; dispatched again (the earlier result is kept as an attempt file)` : `auditor: dispatched (cli ${auditor.runtime})`);
+      const how = await launchOnce(desc, { phase: 'audit', role: 'auditor', dir, briefFile: briefPath, step: 'auditor dispatch', dispatcher, argv });
+      report.lines.push(how === 'attached' ? 'auditor: not dispatched again; the recorded launch is attached' : prior ? `auditor: previous attempt ended with status ${endedAs(ended ?? prior)}; dispatched again (the earlier result is kept as an attempt file)` : `auditor: dispatched (cli ${auditor.runtime})`);
     });
   }
   if (redispatch || prior.status === 'running') {
@@ -2220,9 +2523,34 @@ async function dispatchAuditor(desc, args, report, briefPath, outputExists) {
   await noteAnswerStop(desc, await readResultAt(result), 'auditor', 'audit', report);
 }
 
-async function removeWorktrees(desc, report) {
+// cleanup --abandon: the recorded snapshot worktrees, listed or (with yes) removed under the same ownership checks.
+async function abandonedWorktrees(desc, yes) {
+  const { worktrees, recorded } = await runWorktrees(desc);
+  const probesCopies = SEATS.filter((r) => desc[`seat${r}`].probes === true && codexCliSeat(desc[`seat${r}`])).map((r) => comparablePath(copyPathOf(desc, r)));
+  const lines = [];
+  for (const wt of worktrees) {
+    if (probesCopies.includes(comparablePath(wt)) || !(await exists(wt))) continue;
+    const unmarked = [];
+    const problem = await seatCopyProblem(desc, wt, recorded);
+    if (problem !== null) unmarked.reasons = new Map([[wt, problem]]);
+    if (problem !== null || !(await exists(`${wt}.snapshot-complete`))) lines.push(keptWorktreeLine(desc, wt, unmarked));
+    else if (!yes) lines.push(`would remove worktree ${wt}`);
+    else {
+      await removeWorktreeList(desc, [wt], unmarked, recorded);
+      lines.push(`removed worktree ${wt}`);
+    }
+  }
+  return lines;
+}
+
+// Every worktree the run's actors or result files name; `recorded` holds those a result file in the run's own folders names.
+async function runWorktrees(desc) {
   const results = new Set();
-  const addResult = (file) => results.add(path.resolve(file));
+  const dispatched = new Set();
+  const addResult = (file, own = true) => {
+    results.add(path.resolve(file));
+    if (own) dispatched.add(path.resolve(file));
+  };
   for (const phase of ['phase1', 'phase2']) {
     for (const role of SEATS) {
       const dir = dispatchDir(desc, phase, role);
@@ -2245,28 +2573,57 @@ async function removeWorktrees(desc, report) {
     for (const f of await fs.readdir(dir)) if (/^result(\.attempt-\d+)?\.json$/.test(f)) addResult(path.join(dir, f));
   }
   const actors = [desc.seatA, desc.seatB, desc.auditor, ...desc.verifiers];
-  for (const actor of actors) if (actor.resultPath) addResult(actor.resultPath);
+  for (const actor of actors) if (actor.resultPath) addResult(actor.resultPath, false);
   const worktrees = new Set(actors.map((a) => a.worktreePath).filter(Boolean));
+  const recorded = new Set();
   for (const file of results) {
     try {
       const wt = (await readJson(file)).worktreePath;
-      if (typeof wt === 'string' && wt) worktrees.add(path.resolve(wt));
+      if (typeof wt === 'string' && wt) {
+        worktrees.add(path.resolve(wt));
+        if (dispatched.has(file)) recorded.add(comparablePath(wt));
+      }
     } catch {
       // a missing or unreadable result lists no worktree
     }
   }
-  // Only worktrees the dispatcher marked are removed: a result file can name any path, such as the user's own worktree.
-  const unmarked = [];
-  report.lines.push(`worktrees: removed ${await removeWorktreeList(desc, worktrees, unmarked)}`);
-  for (const wt of unmarked) report.lines.push(keptWorktreeLine(desc, wt));
+  return { worktrees, recorded };
 }
 
-const keptWorktreeLine = (desc, wt) => `warning: worktree ${wt} has no dispatcher snapshot marker, so it was not removed; if it is not one of yours, remove it with git -C "${desc.targetDir}" worktree remove --force "${wt}"`;
+// Returns false when the run's Codex profiles or deny ACLs were not all removed.
+async function removeWorktrees(desc, report) {
+  const { worktrees, recorded } = await runWorktrees(desc);
+  // Only worktrees the dispatcher marked are removed: a result file can name any path, such as the user's own worktree.
+  const unmarked = [];
+  report.lines.push(`worktrees: removed ${await removeWorktreeList(desc, worktrees, unmarked, recorded)}`);
+  for (const wt of unmarked) report.lines.push(keptWorktreeLine(desc, wt, unmarked));
+  if (!(await profileRecord(desc))) return true;
+  return removeProfiles({ runDir: desc.runDir, platform: platformName, icacls: icaclsImpl }).then(
+    (r) => { report.lines.push(...r.lines); return r.failed !== true; },
+    (err) => { report.lines.push(`warning: the Codex permission profile(s) of this run were not removed (${err.code ?? err.message})`); return false; },
+  );
+}
+
+// The audit is published, but the step fails while a profile or deny ACL of this run is left behind.
+function assertProfilesRemoved(desc, removed) {
+  if (removed) return;
+  throw Object.assign(new StepError('cleanup', 'a Codex permission profile or deny ACL of this run was not removed (see the lines above); the audit itself is done'),
+    { next: `run: review-run cleanup --run-dir ${cmdPath(desc.runDir)} --yes, then review-run manifest and report` });
+}
+
+const keptWorktreeLine = (desc, wt, list = null) => `warning: worktree ${wt} ${list?.reasons?.has(wt) ? `is not this run's own seat copy (${list.reasons.get(wt)})` : 'has no dispatcher snapshot marker'}, so it was not removed; if it is not one of yours, remove it with git -C "${desc.targetDir}" worktree remove --force "${wt}"`;
 
 // Counts only worktrees still on disk and removed now (a rerun reports 0); with `unmarked`, only .snapshot-complete ones are removed and the rest listed there.
-async function removeWorktreeList(desc, worktrees, unmarked = null) {
+// `recorded` (comparable paths) are the worktrees a result file in this run's own dispatch folders names; null skips that test.
+async function removeWorktreeList(desc, worktrees, unmarked = null, recorded = null) {
   let removed = 0;
   for (const wt of worktrees) {
+    const notOwn = unmarked && await exists(wt) ? await seatCopyProblem(desc, wt, recorded) : null;
+    if (notOwn !== null) {
+      unmarked.push(wt);
+      (unmarked.reasons ??= new Map()).set(wt, notOwn);
+      continue;
+    }
     if (unmarked && !(await exists(`${wt}.snapshot-complete`))) {
       if (await exists(wt)) unmarked.push(wt);
       continue;
@@ -2277,10 +2634,7 @@ async function removeWorktreeList(desc, worktrees, unmarked = null) {
       removed++;
     }
     await fs.rm(`${wt}.snapshot-complete`, { force: true });
-  }
-  if (worktrees.size > 0) {
-    const r = spawnSync('git', ['-C', desc.targetDir, 'worktree', 'prune'], { windowsHide: true, encoding: 'utf8' });
-    if (r.status !== 0) throw new StepError('worktree cleanup', `git worktree prune failed: ${tail(r.stderr)}`);
+    await fs.rm(`${wt}.snapshot-building`, { force: true });
   }
   return removed;
 }
@@ -2428,7 +2782,7 @@ async function auditFinish(desc, args, report) {
   await runScript('clear-cache', 'blind-relabel.mjs', ['clear-cache']);
   report.lines.push('translate, scorecard, clear-cache: done');
   await recordLedger(desc, report);
-  await removeWorktrees(desc, report);
+  assertProfilesRemoved(desc, await removeWorktrees(desc, report));
   report.next = `run: review-run manifest --run-dir ${cmdPath(desc.runDir)}, then review-run report --run-dir ${cmdPath(desc.runDir)}`;
 }
 
@@ -2641,7 +2995,21 @@ async function pfAuditorCall(desc, args, { stage, cwd, outDir, outFile, brief, r
   const result = path.join(resultDir, 'result.json');
   const dispatcher = dispatcherFor(auditor);
   const startedAt = new Date().toISOString();
-  if (!(await exists(result))) {
+  // The same outcome, usage-limit and --redispatch gates as the normal auditor.
+  const again = `review-run audit --run-dir ${cmdPath(desc.runDir)} --finish`;
+  const who = `auditor stage ${stage}`;
+  const prior = await recheckGone(result, await readRecordAt(result));
+  rateLimitGate(who, 'auditor', prior, args, again);
+  if (!prior && await exists(result)) throw Object.assign(new StepError(who, `${result} exists but cannot be read, so whether its CLI ran is unknown and it is not dispatched`), { next: `check ${result}; if it is damaged, move it aside and rerun ${again} (a new paid run), or report the review incomplete (rule 4)` });
+  const ended = prior ? await endedBadlyNow(result, prior) : null;
+  if (ended) rateLimitGate(who, 'auditor', ended, args, again);
+  const gate = ended ? await redispatchGate(who, resultDir, ended, desc, args, again, '', [[outFile], () => false]) : null;
+  if (!prior || ended) {
+    const blocked = blockedByChild(who, prior, `${again}${args.redispatch ? ' --redispatch' : ''}`, args.redispatch);
+    if (blocked) throw blocked;
+    if (gate) throw gate;
+    if (args.redispatch) noteDuplicateRisk(activeReport, who, ended, resultDir);
+    if (ended && await exists(outFile)) await renameRetry(outFile, `${outFile}.failed-${Date.now()}`);
     const argv = auditor.runtime === 'claude'
       ? ['--brief', briefPath, '--cd', cwd, '--model', auditor.model, ...effortFlags(auditor), ...envFlags(auditor), '--out-dir', outDir, '--evidence-only', '--seat-file', path.basename(outFile), ...timeoutFlags(desc),
         ...(channelFor(auditor, desc.host) === 'final-message' ? ['--final-message-out', outFile] : []), '--detach']
@@ -2782,13 +3150,14 @@ async function pfAuditFinishRun(desc, args, report) {
   let problems = [];
   for (let i = calls.length - 1; i >= 0; i--) if (calls[i].stage === 2) calls.splice(i, 1);
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (attempt === 1) await fs.rename(stage2File, path.join(out2, 'stage2.attempt-1.json')).catch(() => {});
+    // The repair writes its own file, so the first answer is never overwritten.
+    const answer = attempt === 0 ? stage2File : path.join(out2, 'stage2-repair.json');
     await pfVerifyPayload(desc, report, 'stage2', inputs2, calls);
-    const call = await pfAuditorCall(desc, args, { stage: 2, cwd: inputs2, outDir: out2, outFile: stage2File, brief: stage2Brief({ channel: pfChannel(desc), outFile: stage2File, stage1Sha256: seal.sha256, repairProblems: problems, expected }), resultDir: path.join(auditDispatchDir(desc), attempt === 0 ? 'stage2' : 'stage2-repair') });
+    const call = await pfAuditorCall(desc, args, { stage: 2, cwd: inputs2, outDir: out2, outFile: answer, brief: stage2Brief({ channel: pfChannel(desc), outFile: answer, stage1Sha256: seal.sha256, repairProblems: problems, expected }), resultDir: path.join(auditDispatchDir(desc), attempt === 0 ? 'stage2' : 'stage2-repair') });
     calls.push(call);
     await pfWrite(callsFile, calls);
     try {
-      doc = JSON.parse((await fs.readFile(stage2File, 'utf8')).replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
+      doc = JSON.parse((await fs.readFile(answer, 'utf8')).replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
     } catch (err) {
       doc = null;
       problems = [`the stage 2 file is not readable JSON: ${err.message}`];
@@ -2902,8 +3271,8 @@ export async function seatStatusLines(desc, phase, nativeAgents = {}, nowMs = Da
 
 // One line for a run folder: the step it has reached, and during a phase each seat's progress (runs nothing).
 // The first brief's time is the latest safe start of an orchestrator usage window (auto@<start>/<end>): a later start drops work.
-async function runStatus(dir) {
-  const line = await runStatusLine(dir);
+async function runStatus(dir, plansDirPath) {
+  const line = await runStatusLine(dir, plansDirPath);
   const first = await firstBriefTime(path.resolve(dir));
   return first === null ? line : `${line} (first brief ${new Date(first).toISOString()})`;
 }
@@ -2921,7 +3290,9 @@ async function auditorUnknownLine(desc) {
   return `audit: auditor ${desc.auditor.runtime} unknown outcome: its ${record.status === 'running' ? `worker${record.workerPid ? ` (pid ${record.workerPid})` : ''} is gone without a final result` : `attempt ended with status ${record.status}`} and its CLI may have run and been charged; audit --finish stops; --redispatch starts it again (possible duplicate charge)`;
 }
 
-async function runStatusLine(dir) {
+async function runStatusLine(dir, plansDirPath) {
+  const preflight = await preflightStatusLine(dir, plansDirPath === undefined ? {} : { plansDirPath });
+  if (preflight !== null) return preflight;
   let desc;
   try {
     desc = await readRunDescriptor(dir);
@@ -3378,7 +3749,7 @@ async function writeRules(args) {
   await fs.mkdir(path.dirname(approvedFile), { recursive: true });
   const tmp = `${approvedFile}.${process.pid}.tmp`;
   await fs.writeFile(tmp, `${JSON.stringify({ version: 1, approved: entries }, null, 2)}\n`, 'utf8');
-  await fs.rename(tmp, approvedFile);
+  await renameRetry(tmp, approvedFile);
   return { code: 0, lines: [...lines, `file: ${file}`, `size: ${ruleBytes(next)} bytes (limit ${limit} bytes)`, `approved: ${sha.slice(0, 12)} at ${at}`, RULES_NEXT] };
 }
 
@@ -3425,7 +3796,7 @@ async function writeJsonFile(file, data) {
   const temp = `${file}.${process.pid}.tmp`;
   try {
     await fs.writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-    await fs.rename(temp, file);
+    await renameRetry(temp, file);
   } catch (err) {
     const rmErr = await fs.rm(temp, { force: true }).then(() => null, (e) => e);
     throw new StepError('switch-seat', `could not write ${file}: ${err.code ?? err.message}${rmErr ? `; temp file ${temp} not removed: ${rmErr.code ?? rmErr.message}` : ''}`);
@@ -3459,12 +3830,16 @@ const listDir = (dir) => fs.readdir(dir).catch((err) => {
 // The worktrees a replaced actor's dispatch folder (result.json and its attempt files) and run.json name.
 async function recordedWorktrees(dir, actor) {
   const found = new Set(actor.worktreePath ? [path.resolve(actor.worktreePath)] : []);
+  const records = new Set();
   for (const f of await listDir(dir)) {
     if (!/^result(\.attempt-\d+)?\.json$/.test(f)) continue;
     const wt = (await readResultAt(path.join(dir, f)))?.worktreePath;
-    if (typeof wt === 'string' && wt) found.add(path.resolve(wt));
+    if (typeof wt === 'string' && wt) {
+      found.add(path.resolve(wt));
+      records.add(path.resolve(wt));
+    }
   }
-  return found;
+  return Object.assign(found, { records });
 }
 
 // A kept seat's stored Phase 1 brief must be what this version builds now, or its pass was made under other rules.
@@ -3481,7 +3856,7 @@ async function assertKeptBrief(desc, role) {
   }
   const probe = path.join(desc.runDir, `brief-check-${role}.tmp`);
   try {
-    await runScript(`rebuild seat ${role} brief`, 'build-brief.mjs', phase1BriefArgs(desc, role, probe, ['--no-record']));
+    await runScript(`rebuild seat ${role} brief`, 'build-brief.mjs', await phase1BriefArgs(desc, role, probe, ['--no-record']));
     const packet = await fs.readFile(path.join(desc.runDir, 'task-packet.md'), 'utf8').catch(() => '');
     if (packetPreflight(packet) !== null) await fs.appendFile(probe, `\n${await seatBriefRules(desc)}\n`, 'utf8');
     const now = await fs.readFile(probe, 'utf8');
@@ -3567,9 +3942,10 @@ async function settleSwitch(desc, entry) {
     else await fs.rm(warningsFile, { force: true });
   }
   const skipped = [];
-  const removed = await removeWorktreeList(desc, new Set((entry.worktrees ?? []).map((w) => path.resolve(w))), skipped);
+  const recorded = Array.isArray(entry.recorded) ? new Set(entry.recorded.map((w) => comparablePath(w))) : null;
+  const removed = await removeWorktreeList(desc, new Set((entry.worktrees ?? []).map((w) => path.resolve(w))), skipped, recorded);
   const earlier = await readResultAt(switchesFile(desc));
-  const { pending: _pending, worktrees: _worktrees, descriptor: _descriptor, ...done } = entry;
+  const { pending: _pending, worktrees: _worktrees, recorded: _recorded, descriptor: _descriptor, ...done } = entry;
   await writeJsonFile(switchesFile(desc), (Array.isArray(earlier) ? earlier : []).map((e) => (e?.pending === true && e.role === role ? done : e)));
   return { removed, skipped, leftovers };
 }
@@ -3577,7 +3953,7 @@ async function settleSwitch(desc, entry) {
 // The report lines both switch paths print after settleSwitch.
 function settledLines(desc, report, settled, movedTo) {
   if (settled.removed > 0) report.lines.push(`worktrees: removed ${settled.removed}`);
-  for (const wt of settled.skipped) report.lines.push(keptWorktreeLine(desc, wt));
+  for (const wt of settled.skipped) report.lines.push(keptWorktreeLine(desc, wt, settled.skipped));
   for (const name of settled.leftovers) report.lines.push(`warning: ${name} of the replaced model left its output open after it stopped, so a process it started may still run; the record is kept in ${movedTo}`);
 }
 
@@ -3728,6 +4104,8 @@ async function switchSeat(args, report, io) {
   if (moved !== null && !moved.ok) {
     throw refusal(`${who} cannot move to ${next[key].model}: ${moved.refusal}`, `pick a model that is none of the writer's, seat ${role === 'A' ? 'B' : 'A'}'s or the auditor's (${next.seatA.model}, ${next.seatB.model}, ${next.auditor.model}); nothing was changed`);
   }
+  const layout = seatLayoutProblem({ platform: platformName, seats: { A: next.seatA, B: next.seatB, auditor: next.auditor }, preflight: moved !== null, allowProbes: allowHeldProbes, allowLayout: allowHeldLayout });
+  if (layout !== null) throw refusal(`${who} on ${routeText(actor)} would leave the run with a layout that is refused: ${layout.message}; nothing was changed`, layout.next);
   const inRepo = await runFolderInRepo(desc.targetDir, desc.runDir, next,(await readJson(path.join(desc.runDir, 'target-copy.json')).catch(() => null))?.copied === true);
   if (inRepo) throw refusal(`"${inRepo}" is inside the git repository that holds the target and is not git-ignored; a Claude CLI actor snapshots that whole repository, so the run's own files would be copied into its snapshot`, 'start a new run with the run folder (and the evidence and work folders) outside the repository, or in a folder the repository ignores');
   const rows = evaluateSupport(next);
@@ -3757,7 +4135,7 @@ async function switchSeat(args, report, io) {
   const entry = { at: new Date().toISOString(), role, reason: args.reason, from: routeOf(old), to: routeOf(actor), skillFrom: desc.skill, skillTo: skillName, movedTo, worktreePath: [...worktrees][0] ?? null };
   // The pending record goes first, with the worktree list and the run.json to write, so a rerun can finish a switch that stopped anywhere after it.
   const history = Array.isArray(earlierSwitches) ? earlierSwitches : [];
-  const pendingEntry = { ...entry, pending: true, worktrees: [...worktrees], descriptor: next };
+  const pendingEntry = { ...entry, pending: true, worktrees: [...worktrees], recorded: [...worktrees.records], descriptor: next };
   await writeJsonFile(switchesFile(desc), [...history, pendingEntry]);
   try {
     await rewriteRunDescriptor(desc.runDir, next);
@@ -3781,6 +4159,11 @@ async function run(argv, io = {}) {
   const errOut = io.stderr ?? process.stderr;
   stepsOverride = io.steps ?? null;
   engineDir = io.engineDir ?? SCRIPTS;
+  platformName = io.platform ?? process.platform;
+  stopChildImpl = io.stopChild ?? stopRecordedChild;
+  icaclsImpl = io.icacls;
+  allowHeldProbes = io.allowProbes === true;
+  allowHeldLayout = io.allowLayout === true;
   activeReport = null;
   let args;
   try {
@@ -3903,18 +4286,18 @@ async function run(argv, io = {}) {
   }
   if (args.command === 'status') {
     const lines = [];
-    for (const dir of args.runDirs) lines.push(`${path.resolve(dir)}: ${await runStatus(dir)}`);
+    for (const dir of args.runDirs) lines.push(`${path.resolve(dir)}: ${await runStatus(dir, io.plansDir)}`);
     // No line cap here: every run gets its line.
     out.write([...lines, 'next: act on each run with its own command; rerun status to refresh', ''].join(String.fromCharCode(10)));
     return 0;
   }
   if (args.command === 'cleanup') {
     try {
-      out.write([...await cleanupScratch(args.runDir, args.yes), ''].join(String.fromCharCode(10)));
+      out.write([...await cleanupScratch(args.runDir, args.yes, args.abandon), ''].join(String.fromCharCode(10)));
       return 0;
     } catch (err) {
       if (!(err instanceof StepError) && !(err instanceof RunDescriptorError)) throw err;
-      out.write([...(err.lines ?? []), `FAILED cleanup: ${err.message}`, `next: rerun review-run cleanup --run-dir ${cmdPath(path.resolve(args.runDir))} once that is fixed`, ''].join(String.fromCharCode(10)));
+      out.write([...(err.lines ?? []), `FAILED cleanup: ${err.message}`, `next: rerun review-run cleanup --run-dir ${cmdPath(path.resolve(args.runDir))}${args.yes ? ' --yes' : ''}${args.abandon ? ' --abandon' : ''} once that is fixed`, ''].join(String.fromCharCode(10)));
       return 1;
     }
   }
@@ -3924,6 +4307,8 @@ async function run(argv, io = {}) {
   try {
     const desc = await readRunDescriptor(args.runDir);
     loadedDesc = desc;
+    // Before any staging or write: a linked run folder would key the profiles and denies to the link target's siblings.
+    if (platformName === 'win32' && SEATS.some((role) => codexCliSeat(desc[`seat${role}`]))) await assertPlainRunDir(args.runDir);
     // The steps run in this process: they read the run folder's letter case as ready check found it.
     setFoldsCase(desc.flags.foldsCase);
     const agentsFile = path.join(desc.runDir, 'native-agents.json');
@@ -3965,7 +4350,8 @@ async function run(argv, io = {}) {
     await handler(desc, args, report);
     print(report, out);
     return 0;
-  } catch (err) {
+  } catch (caught) {
+    const err = asStepError(caught);
     if (err instanceof StillRunning) {
       let others = '';
       if (loadedDesc && (args.command === 'phase1' || args.command === 'phase2')) {

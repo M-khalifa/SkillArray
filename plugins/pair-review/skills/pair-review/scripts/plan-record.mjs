@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { configPath } from './review-config.mjs';
+import { renameRetry } from './path-utils.mjs';
 
 export class PlanRecordError extends Error {}
 
@@ -79,7 +80,7 @@ async function writeRecord(file, record, { create = false } = {}) {
   }
   const temp = `${file}.${process.pid}.tmp`;
   await fs.writeFile(temp, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
-  await fs.rename(temp, file);
+  await renameRetry(temp, file);
 }
 
 export async function readPlanRecord(planId, { dir = plansDir() } = {}) {

@@ -5,6 +5,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: a seat pastes the run-folder path in a form other than absolute-with-drive or `/c/`, `/mnt/c/`: `~/...` or `~\...` (Git Bash prompts and many tool messages shorten home this way), `%USERPROFILE%\...` or `$HOME/...`, a drive-less `\Users\...`, a `.\` segment, a Windows 8.3 short name, or a path wrapped onto a second line. Uncommon per run, but the Linux field report (linux-3-selfreview) exists because seats do paste run-folder paths. Holds everywhere for the `~` and variable forms; the 8.3 and drive-less forms are Windows.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```
 path-utils.mjs scrubDir builds its alternatives only from pathSpellingsOf(dir) (typed path + realpath),
@@ -127,6 +128,7 @@ Severity: HIGH
 Basis: STATIC_TRACE
 Evidence strength: SUPPORTED
 Trigger: a seat's tool command starts a background process (a dev server, a watcher, `start /b`, a detached node child) that inherits the CLI's output, and the CLI then answers and exits. The seat brief forbids it, but the macOS and Linux field reports show seats doing it; every such run leaves the process alive until someone kills it. Windows (the Linux/macOS form is a Known deviation; the Windows form is not listed there).
+Harm: the defect named in this claim's heading.
 Evidence:
 ```
 claude-dispatch.mjs:280-289 (after-answer timer, CLI already exited):

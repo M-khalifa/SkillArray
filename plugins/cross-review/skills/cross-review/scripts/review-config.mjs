@@ -6,7 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { catalog, isSupportedPair, PROVIDERS } from './provider-catalog.mjs';
-import { isMainModule } from './path-utils.mjs';
+import { isMainModule, renameRetry } from './path-utils.mjs';
+import { PROBES_HELD, seatLayoutProblem } from './codex-profile.mjs';
 import { experimentalWarnings, inferProviderByPrefix, modelIdentity } from './model-identity.mjs';
 import { findCopies, duplicateCopyProblem } from './copy-detect.mjs';
 
@@ -265,7 +266,7 @@ export function applyPreset(config, preset, options = {}) {
 const NATIVE_RUNTIME_OF_HOST = { 'claude-code': 'claude', codex: 'codex' };
 
 // The seats file ready.mjs --host reads, built from a resolved configuration: an actor whose runtime is the host's own
-// is a native agent unless transport says cli; every other runtime runs through its CLI. The auditor repeats seat A unless --auditor names another model of the same provider.
+// is a native agent unless transport says cli; every other runtime runs through its CLI. The auditor repeats seat A unless --auditor names another model (of another vendor too).
 // --env ROLE=NAME,NAME, --env-mode ROLE=filtered|inherit and --use-api-key ROLE (each once per role) as run.json env settings.
 export function seatEnv(options = {}) {
   const out = {};
@@ -300,28 +301,48 @@ export function seatEnv(options = {}) {
   return out;
 }
 
-export function buildSeats(config, host, { transport = null, repoOnly = false, falsification = false, auditorModel = null, auditorEffort = null, env = {}, exchange = null } = {}) {
+// --probes ROLE (each once, A or B): the roles whose Codex CLI seat may write and run probe tests in its own copy of the target.
+export function seatProbes(options = {}) {
+  const roles = [];
+  for (const role of options.probes ?? []) {
+    if (!['A', 'B'].includes(role)) throw new Error('--probes takes a role: A or B (the auditor never runs probes)');
+    if (roles.includes(role)) throw new Error(`--probes given twice for ${role}`);
+    roles.push(role);
+  }
+  if (roles.length > 0) throw new Error(`--probes: ${PROBES_HELD}; run the seat without --probes (it keeps its read-only profile)`);
+  return roles;
+}
+
+export function buildSeats(config, host, { transport = null, repoOnly = false, falsification = false, auditorModel = null, auditorProvider = null, auditorEffort = null, env = {}, exchange = null, probes = [], preflight = false, platform = process.platform, allowHeldProbes = false } = {}) {
   const nativeRuntime = NATIVE_RUNTIME_OF_HOST[host];
   if (!nativeRuntime) throw new Error('--host must be claude-code or codex');
   if (transport !== null && !['native', 'cli'].includes(transport)) throw new Error('--transport must be native or cli');
   if (auditorModel !== null && !/^[^\s]+$/.test(auditorModel)) throw new Error('--auditor must be one model id with no spaces');
   if (auditorEffort !== null && auditorModel === null) throw new Error('--auditor-effort needs --auditor');
-  // The auditor runs on seat A's provider: a catalog model of another provider is refused here, as for a reviewer override.
-  if (auditorModel !== null) inferProvider(auditorModel, config.reviewers.A.provider);
+  if (auditorProvider !== null && auditorModel === null) throw new Error('--auditor-provider needs --auditor');
+  if (auditorProvider !== null && !Object.hasOwn(PROVIDERS, auditorProvider)) throw new Error(`--auditor-provider takes ${Object.keys(PROVIDERS).join(' or ')}`);
+  const { A, B } = config.reviewers;
+  // The auditor's provider: the catalog's for the model, else --auditor-provider, else seat A's.
+  const auditorOn = auditorModel === null ? A.provider : (inferProvider(auditorModel, auditorProvider ?? undefined) ?? A.provider);
   const actor = (seat) => ({
     provider: seat.provider, runtime: seat.runtime, model: seat.model,
     effort: seat.effort === 'default' ? null : seat.effort,
-    transport: seat.runtime === nativeRuntime ? (transport ?? 'native') : 'cli',
+    transport: seat.runtime === nativeRuntime ? (transport ?? (preflight ? 'cli' : 'native')) : 'cli',
   });
-  const { A, B } = config.reviewers;
+  if (auditorOn !== A.provider) {
+    const id = modelIdentity(auditorModel, auditorOn).id;
+    const clash = [['A', A], ['B', B]].find(([, s]) => modelIdentity(s.model, s.provider).id === id);
+    if (clash) throw new Error(`--auditor ${auditorModel} is the same model as seat ${clash[0]}; the auditor must differ from both seats`);
+  }
+  const auditor = auditorModel === null ? actor(A)
+    : { ...actor(auditorOn === A.provider ? A : { provider: auditorOn, runtime: defaultRuntime(auditorOn), model: auditorModel, effort: 'default' }), model: auditorModel, effort: auditorEffort };
   const seats = {
-    seatA: actor(A), seatB: actor(B),
-    auditor: auditorModel === null ? actor(A) : { ...actor(A), model: auditorModel, effort: auditorEffort },
+    seatA: actor(A), seatB: actor(B), auditor,
     flags: { falsification, mode: config.mode, repoOnly: repoOnly === true, ...(typeof exchange === 'boolean' ? { exchange } : {}) },
   };
-  // The auditor runs on seat A's provider, so it takes seat A's setting unless it has its own.
+  // An auditor on seat A's provider takes seat A's setting unless it has its own; one on another provider has only its own.
   for (const [role, key] of [['A', 'seatA'], ['B', 'seatB'], ['auditor', 'auditor']]) {
-    const own = env[role] ?? (role === 'auditor' ? env.A : undefined);
+    const own = env[role] ?? (role === 'auditor' && auditorOn === A.provider ? env.A : undefined);
     if (!own) continue;
     if (seats[key].transport !== 'cli') {
       if (env[role]) throw new Error(`the environment options for ${role} apply to a CLI actor only; ${role} runs as a native agent (use --transport cli)`);
@@ -330,6 +351,14 @@ export function buildSeats(config, host, { transport = null, repoOnly = false, f
     if (own.apiKey && seats[key].runtime !== 'claude') throw new Error(`--use-api-key ${role}: ANTHROPIC_API_KEY is for a Claude CLI actor; name the variable with --env ${role}=NAME instead`);
     seats[key].env = { ...own };
   }
+  // Set after the auditor copy of seat A is made, so the auditor never carries it.
+  for (const role of probes) {
+    const seat = seats[`seat${role}`];
+    if (seat.runtime !== 'codex' || seat.transport !== 'cli') throw new Error(`probes applies to a Codex CLI seat only; seat ${role} is ${seat.runtime === 'codex' ? 'a native Codex agent (use --transport cli)' : `a ${seat.runtime} seat`}`);
+    seat.probes = true;
+  }
+  const layout = seatLayoutProblem({ platform, preflight, allowProbes: allowHeldProbes, seats: { A: seats.seatA, B: seats.seatB, auditor: seats.auditor } });
+  if (layout !== null) throw new Error(`${layout.message}; ${layout.next}`);
   return seats;
 }
 
@@ -339,7 +368,7 @@ export async function writeConfig(file, config) {
   const temp = `${file}.${randomUUID()}.tmp`;
   try {
     await fs.writeFile(temp, JSON.stringify(normalized, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-    await fs.rename(temp, file);
+    await renameRetry(temp, file);
   } finally {
     try { await fs.unlink(temp); } catch (err) { if (err.code !== 'ENOENT') throw err; }
   }
@@ -351,8 +380,8 @@ export function parseOptions(argv) {
   const options = {};
   const allowed = ['a', 'b', 'a-effort', 'b-effort', 'a-provider', 'b-provider', 'a-runtime', 'b-runtime', 'mode', 'skill'];
   if (command === 'checklists') allowed.push('name');
-  if (command === 'seats') allowed.push('host', 'transport', 'out', 'auditor', 'auditor-effort', 'env', 'env-mode', 'use-api-key', 'preset', 'exchange');
-  const repeatable = command === 'seats' ? ['env', 'env-mode', 'use-api-key'] : [];
+  if (command === 'seats') allowed.push('host', 'transport', 'out', 'auditor', 'auditor-provider', 'auditor-effort', 'env', 'env-mode', 'use-api-key', 'preset', 'exchange', 'probes');
+  const repeatable = command === 'seats' ? ['env', 'env-mode', 'use-api-key', 'probes'] : [];
   if (rest.includes('--help') || rest.includes('-h')) return { command: '--help', options: {} };
   for (let i = 0; i < rest.length; i += 2) {
     if (repeatable.includes(rest[i]?.replace(/^--/, '')) && rest[i].startsWith('--')) {
@@ -360,7 +389,7 @@ export function parseOptions(argv) {
       (options[rest[i].slice(2)] ??= []).push(rest[i + 1]);
       continue;
     }
-    if (command === 'seats' && (rest[i] === '--repo-only' || rest[i] === '--falsification' || rest[i] === '--replace')) {
+    if (command === 'seats' && (rest[i] === '--repo-only' || rest[i] === '--falsification' || rest[i] === '--replace' || rest[i] === '--preflight')) {
       const flag = rest[i].slice(2);
       if (options[flag]) throw new Error(`Duplicate option: ${rest[i]}`);
       options[flag] = true;
@@ -412,7 +441,7 @@ async function main() {
   if (command === '--help') {
     process.stdout.write('review-config.mjs show|catalog|setup|resolve|seats|checklists|reset\n' +
       'checklists [--name NAME]: lists your own bug checklists (<config dir>/checklists/NAME.md, one "- item" per line, never in the repository), or prints one so its items can go into the task packet as hypotheses.\n' +
-      'seats: --host claude-code|codex [--transport native|cli] [--repo-only] [--falsification] [--preset quick|standard|deep (this run only: effort low or high on seats left on default; deep also turns on deep verify)] [--auditor MODEL [--auditor-effort LEVEL]] [--env ROLE=NAME,NAME] [--env-mode ROLE=filtered|inherit] [--use-api-key ROLE] [--exchange on|off (this run only; the default is on for a review whose packet Profile includes Code, off otherwise; Preflight always runs it)] [--out FILE [--replace]] [--a MODEL --b MODEL --a-effort LEVEL --b-effort LEVEL --mode MODE, and the other resolve overrides, for this run only]: prints (or writes) the seats file ready.mjs --host reads, built from the saved choices.\n' +
+      'seats: --host claude-code|codex [--transport native|cli] [--repo-only] [--falsification] [--preflight (the seats file of a Preflight run)] [--preset quick|standard|deep (this run only: effort low or high on seats left on default; deep also turns on deep verify)] [--auditor MODEL [--auditor-provider anthropic|openai] [--auditor-effort LEVEL] (a model of another vendor than seat A adds that vendor to the recipients)] [--env ROLE=NAME,NAME] [--env-mode ROLE=filtered|inherit] [--use-api-key ROLE] [--probes ROLE (held: refused for now, see references/configuration.md)] [--exchange on|off (this run only; the default is on for a review whose packet Profile includes Code, off otherwise; Preflight always runs it)] [--out FILE [--replace]] [--a MODEL --b MODEL --a-effort LEVEL --b-effort LEVEL --mode MODE, and the other resolve overrides, for this run only]: prints (or writes) the seats file ready.mjs --host reads, built from the saved choices.\n' +
       'setup/resolve: --a-provider PROVIDER --a-runtime RUNTIME --a MODEL [--a-effort LEVEL] (same for B) [--mode MODE]\n' +
       'setup saves; resolve overrides for one run without saving; reset removes only this skill config.\n');
     return;
@@ -451,7 +480,7 @@ async function main() {
       const kept = preset.kept.length ? `; kept as set: ${preset.kept.join(', ')}` : '';
       process.stderr.write(`review-config: note: preset ${options.preset}: ${preset.applied.join(', ') || 'nothing to change'}${kept}.\n`);
     }
-    const seats = buildSeats(config, options.host, { transport: options.transport ?? null, repoOnly: options['repo-only'] === true, falsification, auditorModel: options.auditor ?? null, auditorEffort, env: seatEnv(options), exchange: options.exchange === undefined ? null : options.exchange === 'on' });
+    const seats = buildSeats(config, options.host, { transport: options.transport ?? null, repoOnly: options['repo-only'] === true, falsification, auditorModel: options.auditor ?? null, auditorProvider: options['auditor-provider'] ?? null, auditorEffort, env: seatEnv(options), exchange: options.exchange === undefined ? null : options.exchange === 'on', probes: seatProbes(options), preflight: options.preflight === true });
     // The manifest's selection_source: "saved" when the seat's model came from the saved choices, "explicit" when this run
     // chose another model, provider or runtime (an effort override alone keeps the saved model).
     for (const role of ['A', 'B']) {
@@ -460,6 +489,8 @@ async function main() {
     }
     const text = JSON.stringify(seats, null, 2) + '\n';
     for (const warning of experimentalWarnings({ A: seats.seatA, B: seats.seatB, auditor: seats.auditor })) process.stderr.write(`review-config: WARNING: ${warning}\n`);
+    const seatVendors = [seats.seatA.provider, seats.seatB.provider];
+    if (!seatVendors.includes(seats.auditor.provider)) process.stderr.write(`review-config: note: the auditor runs on ${seats.auditor.provider} (${seats.auditor.model}), a vendor neither seat uses; recipients (the vendors that may receive any part of the target): ${[...new Set([...seatVendors, seats.auditor.provider])].sort().join(', ')}\n`);
     // No effort is chosen for the user; the note says where Codex takes its default from, which the rollout may not report.
     for (const role of ['A', 'B']) {
       const seat = seats[`seat${role}`];

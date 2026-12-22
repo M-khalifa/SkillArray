@@ -34,8 +34,8 @@ dispatch. Do not change authentication or provider configuration during setup.
 ## Rules that apply throughout
 
 After a context compaction during a review, re-read this whole file and the phase file of the step you are on before the
-next command: a compaction keeps only about the first 20,000 characters of a skill, and the phase steps and run checklist
-come later in this file.
+next command: a compaction keeps only a limited token budget of each invoked skill (its start) and may drop older skills, and the
+phase steps and run checklist come later in this file.
 
 1. **Keep the orchestrator's context small.** Run Phase 1 and Phase 2 in one
    session (a native seat resumes only from the session that started it).
@@ -54,10 +54,10 @@ come later in this file.
 4. After the exchange has started, a seat is resumed or the review is reported
    incomplete, never replaced. Before it, a seat whose provider is unavailable
    may move to another provider (review-run switch-seat; phase 1, Stalled or unavailable seats).
-   Seat A keeps its provider while the auditor and verifiers run on it.
+   Seat A keeps its provider while the auditor and verifiers run on it (they follow the auditor, on seat A's provider unless `--auditor` names another vendor).
 5. Never hand-edit or retype reviewer or auditor output: return it to its seat
    and apply the reply with `review-run splice`.
-6. A scan hit: delete the relabeled file and allow one redaction round. Each hit
+6. A scan hit: delete the relabeled file and allow one redaction round per file. Each hit
    names the matched token: if the second scan names the same token, stop the run and
    report; if it names a different one, the first round fixed its token, so one more
    round is allowed.
@@ -78,6 +78,7 @@ come later in this file.
     Markdown, HTML, JSON, and any PDF or document made from them. Paste the chat
     report verbatim and put your own notes after it; never shorten a report in a
     way that drops this line.
+14. An unknown outcome stops; a `--redispatch` needs the user's approval.
 
 ## Quickstart
 
@@ -90,7 +91,7 @@ replaced, a scan stops the run, or you run the falsification pass or a re-review
 `references/review-profiles.md` when you write the packet. Your host file (below) says how each actor is started.
 
 ```text
-node "<skill-dir>/scripts/review-config.mjs" seats --host <claude-code|codex> --out "<work>/seats.json"   # decide web on or off (--repo-only) first: it cannot change once run.json exists; --falsification runs the deep-verify pass before the audit (a deep verify asked for after the audit works without it only with a native auditor, which can be resumed); from the saved choices; add --a <model> --b <model> (also --a-provider, --a-runtime, --a-effort) to override them for this run only, --auditor <model> to run the auditor on another model than seat A, --repo-only when web verification is off
+node "<skill-dir>/scripts/review-config.mjs" seats --host <claude-code|codex> --out "<work>/seats.json"   # decide web on or off (--repo-only) first: it cannot change once run.json exists; --falsification runs the deep-verify pass before the audit (a deep verify asked for after the audit works without it only with a native auditor, which can be resumed); from the saved choices; add --a <model> --b <model> (also --a-provider, --a-runtime, --a-effort) to override them for this run only, --auditor <model> to run the auditor on another model than seat A (a model of another vendor adds that vendor to the recipients), --repo-only when web verification is off; an adversarial or cross-examined review asked for an Architecture or Document packet needs --exchange on (the default there is off)
 node "<skill-dir>/scripts/ready.mjs" --cd "<target>" --compact --out "<evidence-dir>/ready.json" [--exec "<test command>"] [--timeout <seconds>] [--base <commit>]   # evidence for the packet (--base: list work already committed since that commit): run the tests here, always when a seat runs on Codex, which cannot run them itself (--exec is refused with --host); keep <evidence-dir> outside the run folder
 <write <run-dir>/task-packet.md from references/task-packet-template.md>
 node "<skill-dir>/scripts/ready.mjs" --host <host> --cd "<target>" --run-dir "<run-dir>" --seats "<work>/seats.json" [--base <commit>] [--keep-target-copy]   # --base (the same commit as the first check): writes <run-dir>/changed-files.json so the coverage numbers count the changed files; without it they count the whole target; --keep-target-copy keeps the target as reviewed in <run-dir>-target-copy, so the run can become a bench case (bench/case-from-run.mjs --target); it holds the target's code: delete it with the run folders
@@ -116,7 +117,7 @@ Step 0 on Claude Code, by default for a code review (the packet's Profile includ
 
 Project knowledge: when you write `task-packet.md`, first read the project's own instructions (CLAUDE.md, AGENTS.md, REVIEW.md), the user's memory notes and local skills that concern this target, and its docs. Put the facts that matter for this review into the packet (Scope or Start here, Known deviations, Hypotheses to test), after you remove model and vendor names and earlier review verdicts (a finding marked fixed comes back as a hypothesis to recheck; one decided or accepted goes under Known deviations). The user's own bug checklists come from `review-config.mjs checklists`. No seat is given the user's memory or skills, so the packet is how that knowledge reaches them. A CLI seat reads only the target and the project's CLAUDE.md, AGENTS.md and REVIEW.md. A native seat or auditor (started with the host's agent tool) also gets whatever the host loads into every agent, such as the user's global instructions and memory: its brief tells it to treat that as unchecked context, never as evidence. Use CLI seats when that matters. REVIEW.md is for code reviews only: the second ready check reads it only when the packet's Profile line names Code. A REVIEW.md that git does not track, or that the working tree edited, is not used (the change under review could have written it) unless the user approved that exact copy with `review-run rules-write`: ready check warns, and when it is the user's own rules file, show them the whole file and ask, then run `review-run rules-write --repo <repository> --approve-existing` (or they commit it on the default branch; a commit on the feature branch is still not used).
 Each `review-run` phase call (`phase1`, `phase2`, `audit`) prints at most ten lines and a `next:` line; exit 3 means a seat is still running, so rerun the same command (a larger `--max-wait`, default 480 s, means fewer reruns; keep the shell timeout above it). A CLI seat whose call never reached the CLI, or that the CLI refused before running it (login, model, flag), is restarted alone by the next `--wait` of its phase, once; the seat that finished is kept, so never start the phase over. A seat that stopped part way (a reboot, a crash, a killed worker, a failure after its session began, including a real login or model error that arrives after a session id, a usage limit after one, a time-out) has an UNKNOWN OUTCOME: its call may have run and been charged, so `--wait` stops and names the attempt and its session or thread id. Ask the user, then rerun with `--redispatch` (a possible duplicate charge; the attempt is kept as `result.attempt-<n>.json`; Phase 1 resumes its session, Phase 2 starts its exchange again on its Phase 1 session) or report the review incomplete. A second failure stops the step the same way. The real CLIs issue the session or thread id before any API call, so practically every usage limit needs `--redispatch` after the reset (the `next:` line names `--limit-passed <seat> --redispatch` when both are needed).
-`review-run status --run-dir <a> --run-dir <b>` prints one line per run (its step, and each seat's progress) and runs nothing, for several runs at once. `review-run cleanup --run-dir <dir>` lists the seats' scratch folders of a finished run with their sizes, and `--yes` deletes them (a seat may not be allowed to delete its own). `review-config seats ... --out <file> --replace` overwrites an existing seats file, for example to switch a seat's transport before ready check.
+`review-run status --run-dir <a> --run-dir <b>` prints one line per run (its step, and each seat's progress) and runs nothing, for several runs at once. `review-run cleanup --run-dir <dir>` lists the seats' scratch folders of a finished run with their sizes, and `--yes` deletes them (a seat may not be allowed to delete its own). It keeps the run's Codex profiles, `profile-record.json` and deny ACLs until the report is published; `--abandon` removes them for a run that will not continue. `review-config seats ... --out <file> --replace` overwrites an existing seats file, for example to switch a seat's transport before ready check.
 `phase1 --start --forecast` (optional, off by default) prints a token forecast from earlier runs of this repository with the same models (`--runs-root <dir>`, default the run folder's parent, then one folder up); `--max-tokens <n>` or `--runs-root` alone also turns it on, and `--max-tokens` refuses to start above it, as a start gate only (`references/phase-1-independent-passes.md`).
 When `phase1 --wait`, `phase2` or `audit --finish` stops because the target changed after the Phase 1 snapshot, it names the changed files. If they are outside what the review covers (another session edited the same repository), rerun the same command with `--accept-drift`: the manifest and the report record it, and say that a seat or the auditor may have read the changed files. `phase1 --start` never accepts drift. A run started with an older release whose target had untracked cache files may still stop on cache-only changes; rerun with `--accept-drift`.
 Do not pipe a script into `Select-Object -First` or `head` on PowerShell: PowerShell itself reports exit 255 (-1) for any program it stops early, even `node -e` with no script of ours. The output is already short; redirect it to a file instead.
@@ -154,8 +155,8 @@ pass the result to `ready.mjs --host`:
 `CODEX_THREAD_ID` and `CLAUDECODE` are hints only; both markers cross host boundaries, and both
 CLIs are often installed. A non-interactive run that is ambiguous fails with "pass --host".
 A run reads this file, ONE host file —
-[Claude Code](references/hosts/claude-code.md) or [Codex](references/hosts/codex.md) — and the
-current phase file. The host file holds the native spawn and resume rules, or the dispatch
+[Claude Code](references/hosts/claude-code.md) or [Codex](references/hosts/codex.md) — and a phase
+file only in the cases under What to read. The host file holds the native spawn and resume rules, or the dispatch
 commands and the Codex sandbox finding.
 
 ## Start here: model setup
@@ -200,8 +201,9 @@ stops working, remove that file (it holds only this setting), and type the skill
 
 `lite` runs the two seats blind (Phase 1), skips the Phase 2 exchange and goes to the auditor (Phase 3): cheaper, for small
 changes and re-checks. Build the seats file with `review-config seats --mode none`; the run records mode `none`, and the
-manifest and report state that no exchange ran. Use the full run (the default, adversarial exchange) for designs and
-high-risk changes. `lite` is not `--preset quick`, which only lowers effort.
+manifest and report state that no exchange ran. Use the full run for designs and high-risk
+changes; for an Architecture or Document packet that means `--exchange on`, also when the user asks for an adversarial
+review. `lite` is not `--preset quick`, which only lowers effort.
 
 The Phase 2 exchange is on by default when the Profile includes Code and off for Architecture or Document alone (the seats
 go straight to the auditor). `review-config seats --exchange on|off` overrides it for one run; Preflight always keeps it.
@@ -225,13 +227,13 @@ ask for it in the task text, in any words (for example "deep verify disputed
 high-severity findings"). It is a paid step: the orchestrator never starts it
 on its own, and it does not run without an explicit request from the user.
 
-The auditor re-checks every claim, also the ones the other reviewer conceded and the ones both reviewers raised: agreement between two seats is not proof that a finding is right.
+The auditor re-checks every claim, also the ones the other reviewer conceded and the ones both reviewers raised: agreement between two seats is not proof that a finding is right. It runs on seat A's provider unless `--auditor` names a model of another vendor; two Codex reviewers on Windows need `--auditor opus` (or another Claude model), which adds anthropic to the recipients.
 
 Explicit choices override saved values for one run only. A changed provider,
 runtime, or model resets that seat's old effort to `default` unless effort is
 also supplied. Cross-review uses the adversarial exchange (or none, in lite
-mode, never collaborate) and requires different providers. For two models from one vendor (Claude or OpenAI) or collaborative mode,
-use pair-review.
+mode, never collaborate). Its seats use two providers, or two distinct models of one vendor (Claude or OpenAI);
+collaborative mode is pair-review's.
 
 ## Ready check
 
@@ -242,7 +244,7 @@ use pair-review.
 2. Check the selected runtime only: Claude harness model metadata for `claude`,
    `codex --version`, `codex login status`, `codex exec --help`, and
    `codex exec resume --help` for `codex`. Do not read
-   credential files. Confirm the two selected provider IDs differ.
+   credential files. Confirm the two seats are two distinct models (two vendors, or two models of one vendor).
 3. Resolve this skill's actual directory from the loaded SKILL.md location.
    Verify the linked references and bundled dispatcher exist. No sibling skill
    installation is required.
@@ -259,10 +261,10 @@ use pair-review.
 
 ## Review phases
 
-Read the reference for the phase being executed:
+The phase references (when to read one: What to read, above):
 
 1. [Independent passes](references/phase-1-independent-passes.md):
-   run Claude and Codex concurrently against the same snapshot.
+   run both seats concurrently against the same snapshot.
 2. [Cross-examination](references/phase-2-cross-examination.md):
    exchange completed findings once, preserving both original passes.
    `review-run phase2 --start` builds both delta briefs and `--wait`
@@ -275,7 +277,7 @@ Read the reference for the phase being executed:
 `scripts/review-run.mjs` runs the three phase commands from `run.json`: `phase1`, `phase2`
 and `audit`, each with two halves (`--start` and `--wait`; `--prepare` and `--finish`), then
 `manifest` and `report`. It builds every brief, appends the rebuttals and stages the auditor's
-folder. Each phase call prints at most ten lines and one `next:` line, stops at the first failed step and keeps
+folder. It stops at the first failed step and keeps
 every artifact. The phase files say what each step does and checks. `review-run splice` and
 `review-run scan` are the redaction round's tools, `review-run verifier-brief` builds a
 falsification verifier's brief, and `review-run recheck` drafts a re-review packet;
@@ -290,7 +292,7 @@ native Claude seat uses the host's explicit model/effort mechanism. All argument
 Result metadata records requested model/effort; it is not proof of server-side
 selection. Use runtime evidence for resolved values, otherwise record `null`
 and explain what could not be verified. Any dispatcher error or missing seat
-means the review is incomplete; do not synthesize a completed two-vendor verdict.
+means the review is incomplete; do not synthesize a completed two-reviewer verdict.
 
 ## Run checklist
 
@@ -299,7 +301,7 @@ means the review is incomplete; do not synthesize a completed two-vendor verdict
    `ready.mjs`, the frozen `task-packet.md`, then `review-run phase1 --start`
    (both briefs, both seats at the same time) and `phase1 --wait`.
 3. Completion gate: `review-run phase1 --wait` validates both seat files against
-   the target and the task packet and passes only when both are valid. A seat file must be in the strict format (`scripts/seat-file.mjs`: claim headings, exactly `## Checks performed` or only `## No findings`, and in that section exactly one `Blocked:` line; every claim has a `Same shape elsewhere:` line); `review-run phase1 --wait` returns a refused file to its seat once to rewrite (a CLI seat is resumed, a native seat gets a message file), and a file refused again makes the review INCOMPLETE (`phase1/format-refused.json`, shown by the manifest and the report). A `## No findings` seat that names a block is incomplete; a seat with claims and a block gets the "may have reviewed blind" caveat.
+   the target and the task packet and passes only when both are valid. The strict seat-file format, its one rewrite and the blocked-seat rules: Phase 1, Completion gate.
 4. [Phase 2](references/phase-2-cross-examination.md): `review-run phase2 --start`
    (relabel, scan, both delta briefs; a CLI seat is resumed on its Phase 1 session, a native
    seat by the resume action the host file names), then `phase2 --wait` (appends both rebuttal

@@ -6,6 +6,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: A reviewer quotes a run path as an encoded file URL or with dot segments. Applies everywhere; deployment frequency unknown.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 Command: node --input-type=module
@@ -36,6 +37,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: A “No findings” file contains an earlier healthy declaration followed by a real block written as a task-list item, heading, or beneath an emphasized section heading. Applies everywhere; frequency unknown.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 Command: node --input-type=module
@@ -75,6 +77,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: A native reviewer has usable output from an earlier turn, then completes another turn without a final reply. Applies everywhere; frequency unknown.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 Command: node --input-type=module
@@ -112,6 +115,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: A run retains valid final findings JSON, but a reviewer file is empty, truncated or otherwise unusable when the manifest is rebuilt. Applies everywhere; frequency unknown.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 Command: node --input-type=module

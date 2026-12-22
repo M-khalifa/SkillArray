@@ -5,6 +5,7 @@ Severity: HIGH
 Basis: SOURCE_CITATION
 Evidence strength: SUPPORTED
 Trigger: Step 8 finds a serious regression through a constructed fixture, such as accepting stale native output or publishing COMPLETE from truncated findings.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 C:/Users/dev/cross-review-runs/closing-plan/evidence/restructure-plan-v2.md:107-108:
@@ -32,6 +33,7 @@ Severity: HIGH
 Basis: STATIC_TRACE
 Evidence strength: SUPPORTED
 Trigger: Step 3 relocates working folders while a native prompt, output destination, resumed brief, or diagnostic still contains a canonical run path.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 C:/Users/dev/cross-review-runs/closing-plan/evidence/restructure-plan-v2.md:70:
@@ -61,6 +63,7 @@ Severity: HIGH
 Basis: STATIC_TRACE
 Evidence strength: DETERMINISTIC
 Trigger: Step 5 introduces a new sweep claim after peer exposure while retaining audit-prep and translate unchanged as section 3 promises.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 C:/Users/dev/cross-review-runs/closing-plan/evidence/restructure-plan-v2.md:71:
@@ -89,6 +92,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: Step 4 removes dispatcher commands for a deployment that requires explicit environment passthrough, such as a Bedrock reviewer.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 plugins/cross-review/skills/cross-review/SKILL.md:65:

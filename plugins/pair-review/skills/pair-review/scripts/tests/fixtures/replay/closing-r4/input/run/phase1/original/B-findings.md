@@ -5,6 +5,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: Windows, when packet text or findings cite the run folder through a relative path beginning with a directory name. Frequency unknown.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 plugins/pair-review/skills/pair-review/scripts/build-brief.mjs:246-276
@@ -39,6 +40,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: Everywhere; reproduced on Windows. A no-findings file has an earlier clean declaration and later reports a block beneath an emphasized or parenthesized checks heading. Frequency unknown.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 plugins/pair-review/skills/pair-review/scripts/review-run.mjs:773-796
@@ -166,6 +168,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: SUPPORTED
 Trigger: Windows: a command exits while inherited output remains open, then a stop signal or applicable timeout arrives after its PID has been reused. The reuse window is uncommon; frequency unknown.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 plugins/pair-review/skills/pair-review/scripts/preflight.mjs:550-561

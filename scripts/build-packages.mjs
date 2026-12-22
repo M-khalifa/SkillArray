@@ -13,6 +13,8 @@ const CANONICAL = "plugins/cross-review/skills/cross-review";
 const TWIN = "plugins/pair-review/skills/pair-review";
 const TARGET = "plugins/skillarray/engine";
 const SKILLS_DIR = "plugins/skillarray/skills";
+// The only shared-folder files the twins intentionally keep different.
+const SKILL_SPECIFIC = [/^references\/hosts\//, /^references\/phase-1-independent-passes\.md$/, /^references\/phase-2-cross-examination\.md$/, /^scripts\/tests\/dispatch-(integration|coverage-note)\.test\.mjs$/];
 const TEXT_FILE = /\.(mjs|json|md|txt|yaml|yml)$/;
 const USAGE = "usage: node scripts/build-packages.mjs [--check] [--root <repo root>]\n";
 
@@ -45,6 +47,49 @@ function sharedFiles(root, sub, skip) {
     else differing.push(file);
   }
   return { shared, differing, canonicalOnly };
+}
+
+// Every file under scripts/ and references/ in either twin must exist in both with the same bytes, except SKILL_SPECIFIC.
+export function twinParity(root) {
+  const problems = [];
+  const dirs = [path.join(root, CANONICAL), path.join(root, TWIN)];
+  const lists = dirs.map((dir) => new Set(["scripts", "references"].flatMap((sub) => (existsSync(path.join(dir, sub)) ? walk(dir, sub) : [])).filter((rel) => !SKILL_SPECIFIC.some((re) => re.test(rel)))));
+  for (const [i, name] of ["cross-review", "pair-review"].entries()) {
+    for (const rel of lists[i]) if (!lists[1 - i].has(rel)) problems.push(`${rel} is in ${name} but not in ${i === 0 ? "pair-review" : "cross-review"}`);
+  }
+  for (const rel of lists[0]) {
+    if (lists[1].has(rel) && !readFileSync(path.join(dirs[0], rel)).equals(readFileSync(path.join(dirs[1], rel)))) problems.push(`${rel}: pair-review and cross-review copies differ`);
+  }
+  return problems.sort();
+}
+
+// Relative markdown links and the relative references the engine scripts name must resolve inside the generated engine.
+export function engineLinkProblems(root) {
+  const problems = [];
+  const dir = path.join(root, TARGET);
+  if (!existsSync(dir)) return problems;
+  const files = new Set(walk(dir));
+  for (const rel of files) {
+    if (!rel.endsWith(".md")) continue;
+    const text = readFileSync(path.join(dir, rel), "utf8").replace(/```[\s\S]*?```/g, "");
+    for (const m of text.matchAll(/\]\(([^)\s#]+)(?:#[^)\s]*)?\)/g)) {
+      if (/^(?:[a-z][a-z0-9+.-]*:|\/)/i.test(m[1])) continue;
+      const target = path.posix.normalize(path.posix.join(path.posix.dirname(rel), decodeURIComponent(m[1])));
+      if (!files.has(target)) problems.push(`${TARGET}/${rel} links ${m[1]}, which is not in the engine`);
+    }
+  }
+  for (const rel of files) {
+    if (!rel.startsWith("scripts/") || !rel.endsWith(".mjs") || rel.startsWith("scripts/tests/")) continue;
+    const code = stripComments(readFileSync(path.join(dir, rel), "utf8"));
+    for (const m of code.matchAll(/\b(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g)) {
+      const target = path.posix.normalize(path.posix.join(path.posix.dirname(rel), m[1]));
+      if (!files.has(target)) problems.push(`${TARGET}/${rel} imports ${m[1]}, which is not in the engine`);
+    }
+    for (const m of code.matchAll(/["'`]references\/([A-Za-z0-9_./-]+\.(?:md|json))["'`]/g)) {
+      if (!files.has(`references/${m[1]}`)) problems.push(`${TARGET}/${rel} names references/${m[1]}, which is not in the engine`);
+    }
+  }
+  return problems;
 }
 
 const stripComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
@@ -133,6 +178,13 @@ function main(argv) {
     return 1;
   }
   const expected = expectedTree(files);
+  if (check) {
+    const broken = engineLinkProblems(root);
+    if (broken.length > 0) {
+      process.stderr.write(`build-packages: ${TARGET} has broken links or references:\n${broken.map((p) => `  ${p}`).join("\n")}\n`);
+      return 1;
+    }
+  }
   const targetDir = path.join(root, TARGET);
   const diffs = diffTree(expected, targetDir);
   if (check) {

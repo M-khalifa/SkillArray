@@ -1,3 +1,4 @@
+import './isolated-codex-home.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
@@ -59,7 +60,7 @@ const brief = get('--brief');
 const out = get('--final-message-out');
 const role = /[\\\\/]A-(findings|rebuttals)/.test(out) ? 'A' : 'B';
 const resolved = ctl.codexResolved && role in ctl.codexResolved ? ctl.codexResolved[role] : get('--model');
-fs.writeFileSync(path.join(path.dirname(brief), 'result.json'), JSON.stringify({ status: 'completed', threadId: 'thread-' + role, worktreePath: null, modelResolved: resolved, ...(role === 'B' ? ctl.recordB : null) }));
+fs.writeFileSync(path.join(path.dirname(brief), 'result.json'), JSON.stringify({ status: 'completed', threadId: 'thread-' + role, worktreePath: null, mechanism: argv.includes('--permission-profile') ? 'profile' : 'sandbox', modelResolved: resolved, ...(role === 'B' ? ctl.recordB : null) }));
 fs.writeFileSync(out, path.basename(out) === 'findings.audit.json' ? '{"fake":true}\\n' : (role === 'B' && ctl.finalB) || '# findings from ' + role + '\\n' + (/-findings\\.md$/.test(out) ? '\\n## No findings\\n\\nBlocked: none\\n' : ''));
 `,
   'build-brief.mjs': `
@@ -140,7 +141,7 @@ function inProcessRunner(hook) {
   };
 }
 
-async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = {}, seatB = {}, auditor = {}, flags = {}, verifiers = [], fingerprint = null, git = false, probed = false, phase1Done = true, authorize = true, owner = null, limits = {} } = {}) {
+async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = {}, seatB = {}, auditor = {}, flags = {}, verifiers = [], fingerprint = null, git = false, probed = false, phase1Done = true, authorize = true, owner = null, limits = {}, platform = null } = {}) {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'review run '));
   t.after(() => fs.rm(base, { recursive: true, force: true }));
   const hook = path.join(base, 'hook');
@@ -187,7 +188,7 @@ async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = 
     await authorizeNow();
     let out = '';
     let err = '';
-    const io = { stdout: { write: (chunk) => { out += chunk; } }, stderr: { write: (chunk) => { err += chunk; } }, steps: inProcessRunner(hook), skill: state.runAs, activeRunsDir: path.join(base, 'active'), ...(state.engineDir ? { engineDir: state.engineDir } : {}) };
+    const io = { stdout: { write: (chunk) => { out += chunk; } }, stderr: { write: (chunk) => { err += chunk; } }, steps: inProcessRunner(hook), skill: state.runAs, activeRunsDir: path.join(base, 'active'), allowProbes: state.holdProbes !== true, allowLayout: state.holdLayout !== true, ...(state.stopChild ? { stopChild: state.stopChild } : {}), icacls: state.icacls ?? (async () => ({ code: 0, stdout: '', stderr: '' })),...(platform ? { platform } : {}), ...(state.engineDir ? { engineDir: state.engineDir } : {}) };
     return runInProcess(args, io).then((code) => ({ code, out, err }));
   };
   const rr = async (...args) => {
@@ -228,7 +229,7 @@ test('an argument error exits 2 and still ends with a next: line', async (t) => 
 });
 
 test('phase1 --start builds both briefs from run.json, starts the CLI seats detached and reports one next: line', async (t) => {
-  const s = await setup(t);
+  const s = await setup(t, { platform: 'linux' });
   const r = await s.rr('phase1', '--run-dir', s.run, '--start');
   assert.equal(r.code, 0, r.out + r.err);
   const calls = await s.calls();
@@ -457,7 +458,7 @@ const OPENAI_PAIR = {
 
 test('an OpenAI pair-review runs both seats through codex-dispatch, read-only, and compares the rollout model ids', async (t) => {
   for (const [codexResolved, code] of [[{ A: 'gpt-5.6-sol', B: 'gpt-5.6-terra' }, 0], [{ A: 'gpt-5.6-sol', B: 'GPT-5.6-SOL' }, 1]]) {
-    const s = await setup(t, OPENAI_PAIR);
+    const s = await setup(t, { ...OPENAI_PAIR, platform: 'linux' });
     await s.ctl({ codexResolved });
     assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
     const starts = (await s.calls()).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
@@ -496,6 +497,64 @@ test('audit --finish with a Codex auditor: final-message brief, read-only codex-
   assert.equal(await fs.readFile(path.join(s.run, 'phase3', 'findings.audit.json'), 'utf8'), '{"fake":true}\n');
 });
 
+const OPENAI_PAIR_CLAUDE_AUDITOR = {
+  skill: 'cross-review', platform: 'win32',
+  seatA: { provider: 'openai', runtime: 'codex', model: 'gpt-6.3-astra' },
+  seatB: { provider: 'openai', runtime: 'codex', model: 'gpt-6.2-astra' },
+  auditor: { provider: 'anthropic', runtime: 'claude', model: 'opus' },
+};
+
+test('cross-review with two OpenAI seats and a Claude auditor on Windows: Codex seats, Claude auditor dispatch, manifest and report name the other vendor', async (t) => {
+  const s = await setup(t, { ...OPENAI_PAIR_CLAUDE_AUDITOR, phase1Done: false });
+  s.state.holdLayout = true;
+  assert.deepEqual(s.desc.recipients, ['anthropic', 'openai']);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const r1 = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  assert.equal(r1.code, 0, r1.out + r1.err);
+  assert.equal((await s.rr('phase2', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.rr('phase2', '--run-dir', s.run, '--wait')).code, 0);
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  const before = (await s.calls()).length;
+  await s.ctl({ recordAuditor: { modelRequested: 'opus', isolated: true, usageSemantics: 'per-call', usage: { input_tokens: 40, output_tokens: 5 }, durationMs: 400 } });
+  const fin = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.equal(fin.code, 0, fin.out + fin.err);
+  for (const phase of ['phase1', 'phase2']) {
+    for (const role of ['A', 'B']) {
+      const file = path.join(s.run, phase, role, 'result.json');
+      const earlier = JSON.parse(await fs.readFile(file, 'utf8').catch(() => '{}'));
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, JSON.stringify({ ...earlier, status: 'completed', modelRequested: s.desc[`seat${role}`].model, usageSemantics: 'per-call', usage: { input_tokens: 50, cached_input_tokens: 10, output_tokens: 7 }, durationMs: 500 }));
+    }
+  }
+  const calls = await s.calls();
+  assert.deepEqual(calls.filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach')).map((c) => s.flag(c, '--model')).sort(), ['gpt-6.2-astra', 'gpt-6.2-astra', 'gpt-6.3-astra', 'gpt-6.3-astra']);
+  const audit = calls.slice(before).find((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach'));
+  assert.equal(s.flag(audit, '--model'), 'opus');
+  assert.equal(calls.slice(before).some((c) => c.script === 'codex-dispatch.mjs'), false, 'the auditor does not run on Codex');
+  let err = '';
+  assert.equal(await runInProcess(['manifest', '--run-dir', s.run], { stdout: { write: () => {} }, stderr: { write: (c) => { err += c; } } }), 0, err);
+  const manifest = JSON.parse(await fs.readFile(path.join(s.run, 'manifest.json'), 'utf8'));
+  assert.deepEqual([manifest.topology, manifest.exchange.auditor_model_family, manifest.exchange.auditor_provider, manifest.recipients], ['same-vendor', 'other', 'anthropic', ['anthropic', 'openai']]);
+  assert.deepEqual(manifest.actors.find((a) => a.role === 'auditor').provider, 'anthropic');
+  await fs.writeFile(path.join(s.run, 'phase3', 'findings.json'), '{"findings":[]}\n');
+  let out = '';
+  err = '';
+  const code = await runInProcess(['report', '--run-dir', s.run], { stdout: { write: (c) => { out += c; } }, stderr: { write: (c) => { err += c; } } });
+  assert.equal(code, 0, err + out);
+  const text = out + await fs.readFile(path.join(s.run, 'report.md'), 'utf8').catch(() => '');
+  assert.match(text, /same vendor, two distinct models; auditor: another vendor \(anthropic; recipients: anthropic, openai\)/);
+  assert.match(text, /auditor \(anthropic\)/);
+});
+
+test('a Codex CLI auditor behind two Codex CLI seats on Windows is still refused at phase1 start; the Claude auditor is not', async (t) => {
+  const s = await setup(t, { ...OPENAI_PAIR_CLAUDE_AUDITOR, auditor: { provider: 'openai', runtime: 'codex', model: 'gpt-6.1-terra' }, phase1Done: false });
+  s.state.holdLayout = true;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0);
+  assert.match(r.out + r.err, /two Codex CLI seats and a Codex CLI auditor.*Windows/is);
+  assert.match(r.out + r.err, /--auditor opus/);
+});
+
 test('phase2 --start runs exchange prepare, resumes every CLI seat on its Phase 1 session and phase2 --wait runs exchange finish', async (t) => {
   const s = await setup(t);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
@@ -517,6 +576,21 @@ test('phase2 --start runs exchange prepare, resumes every CLI seat on its Phase 
   assert.equal(wait.code, 0, wait.out + wait.err);
   assert.deepEqual(names((await s.calls()).slice(before + 3)), ['claude-dispatch:--wait', 'codex-dispatch:--wait', 'exchange:finish']);
   assert.ok(wait.lines.some((l) => /exchange finish: done \(appended A,B; concede 1, dispute 2\)/.test(l)));
+});
+
+test('phase2 --start that fails after exchange prepare points at phase2 --wait, not at --start again; before prepare it keeps the generic line', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
+  await s.ctl({ failStart: true });
+  const r = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /exchange prepare: peer views and delta briefs built/);
+  assert.match(r.out, /FAILED start seat A: /);
+  assert.match(r.lines.at(-1), /^next: run: review-run phase2 --run-dir .* --wait$/);
+  const early = await setup(t, { phase1Done: false });
+  const refused = await early.rr('phase2', '--run-dir', early.run, '--start');
+  assert.doesNotMatch(refused.lines.at(-1), /phase2 --run-dir .* --wait$/, 'a failure before prepare is not redirected to --wait');
 });
 
 test('restructure round 2 F10: phase2 --wait --incomplete-seat finishes the exchange without a seat that cannot be resumed', async (t) => {
@@ -780,6 +854,19 @@ test('on a Codex host a Claude CLI seat\'s answer reaches its file through --wai
   assert.ok(await fs.stat(path.join(s.run, 'phase2', 'A-rebuttals-raw.md')), 'the dispatcher wrote the Phase 2 answer');
 });
 
+test('audit --finish --redispatch starts no auditor while the recorded CLI cannot be stopped or checked', async (t) => {
+  const s = await prepared(t);
+  const dir = `${s.run}-audit-dispatch`;
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ status: 'error', error: 'boom', childPid: 4242, startedAt: dispatchedAt(), touchedFiles: [] }));
+  s.state.stopChild = (record, { outcome }) => { outcome.failed = true; return false; };
+  const before = (await s.calls()).length;
+  const r = await s.rr('audit', '--run-dir', s.run, '--finish', '--redispatch');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /process 4242 may still be running/);
+  assert.equal((await s.calls()).slice(before).filter((c) => c.argv.includes('--detach')).length, 0);
+});
+
 test('audit --finish with a CLI auditor: the full-audit brief, dispatch, translate, scorecard, clear-cache, in the documented order', async (t) => {
   const s = await prepared(t, { flags: { falsification: true } });
   await fs.writeFile(path.join(s.run, 'phase3', 'verification-X1.md'), 'verified\n');
@@ -1035,6 +1122,27 @@ test('audit --finish removes every actor worktree named in the result files and 
   const again = await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor');
   assert.equal(again.code, 0, again.out + again.err);
   assert.ok(again.lines.includes('worktrees: removed 0'), 'a rerun counts what it removed, not what was recorded');
+});
+
+test('audit --finish removes its own worktrees and never runs a repository-wide git worktree prune [slow]', async (t) => {
+  const s = await setup(t, { git: true, auditor: { transport: 'native' } });
+  const stale = path.join(s.base, 'wt-someone-elses');
+  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', stale], { cwd: s.target }).status, 0);
+  await fs.rm(stale, { recursive: true, force: true });
+  const ours = path.join(s.base, 'wt-ours');
+  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', ours], { cwd: s.target }).status, 0);
+  await fs.writeFile(`${ours}.snapshot-complete`, 'ok');
+  await fs.mkdir(path.join(s.run, 'phase1', 'A'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'completed', worktreePath: ours }));
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  await fs.writeFile(path.join(`${s.run}-audit-input`, 'findings.audit.json'), '{}');
+  const r = await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.ok(r.lines.includes('worktrees: removed 1'));
+  const listed = spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: s.target, encoding: 'utf8' }).stdout;
+  assert.ok(listed.includes('prunable'), `the stale entry of another worktree is still listed as prunable:\n${listed}`);
+  assert.ok(!listed.includes('wt-ours'));
+  assert.doesNotMatch(await fs.readFile(fileURLToPath(new URL('../review-run.mjs', import.meta.url)), 'utf8'), /'worktree',\s*'prune'/, 'no automatic prune anywhere in the sequencer');
 });
 
 test('audit --finish keeps a worktree with no snapshot marker that a result file names, and warns [slow]', async (t) => {
@@ -1851,6 +1959,7 @@ test('R2-F16: a failed Phase 1 seat with a session id is resumed on it in the sa
 
 test('a failed Phase 1 Claude seat with a session id is resumed with a continuation brief that names its file and the format check; a second failure still stops', async (t) => {
   const s = await setup(t);
+  await codeProfilePacket(s);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   const dir = path.join(s.run, 'phase1', 'A');
   const failed = { status: 'error', error: 'boom', sessionId: 'sess-failed', touchedFiles: [] };
@@ -6418,9 +6527,16 @@ test('M2 a launch whose confirmation is missing attaches to its recorded attempt
   await fs.writeFile(file, `${kept.join('\n')}\n`);
   await fs.rm(path.join(s.run, 'phase1', 'A', 'result.json'));
   const r = await s.rr('phase1', '--run-dir', s.run, '--start');
-  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(r.code, 1, r.out + r.err);
   assert.match(r.out, /A: attached to the launch recorded at .* not launched again/);
+  assert.match(r.out, /FAILED start seat A: .*never wrote .*result\.json.*outcome is unknown/);
+  assert.match(r.lines.at(-1), /^next: rerun review-run phase1 --run-dir .* --wait --redispatch .*possible duplicate charge/);
+  assert.doesNotMatch(r.out, /seat A: started|dispatched now/, 'nothing is reported started');
   assert.equal((await launches(s)).length, 2, 'no second launch');
+  const waited = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.equal(waited.code, 1, waited.out);
+  assert.match(waited.lines.at(-1), /^next: rerun review-run phase1 --run-dir .* --wait --redispatch /);
+  assert.equal((await launches(s)).length, 2, 'a plain --wait does not launch it either');
 });
 
 test('M2 the same operation key with another payload is refused before any launch', async (t) => {
@@ -6619,4 +6735,786 @@ test('phase1 --start warns, without refusing, when another review run has a live
   assert.equal(busy.code, 0, busy.out);
   assert.match(busy.out, /warning: another review run on this machine is dispatching paid seats \(seat A of .*other-run\)/);
   assert.ok((await second.calls()).some((c) => c.argv.includes('--detach')), 'the start itself went ahead');
+});
+
+// ---- Plan step 1(e): the sequencer runs every fresh Codex CLI seat under a per-run profile on Windows (R1-R6, R8, R9) ----
+// The platform seam is io.platform (setup option platform); CODEX_HOME points at a temp folder so no real profile is written.
+const WIN_ONLY = process.platform !== 'win32' && 'the profile generator and path rules are Windows-only';
+
+async function profileWorld(t, opts = {}) {
+  const codexHome = await fs.mkdtemp(path.join(os.tmpdir(), 'codex home '));
+  const saved = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codexHome;
+  t.after(async () => {
+    if (saved === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = saved;
+    await fs.rm(codexHome, { recursive: true, force: true });
+  });
+  const s = await setup(t, { platform: 'win32', ...opts });
+  t.after(() => fs.rm(`${s.run}-worktrees`, { recursive: true, force: true }));
+  const profileFiles = async () => (await fs.readdir(codexHome).catch(() => [])).filter((n) => /^skillarray-.*\.config\.toml$/.test(n)).sort();
+  const starts = async () => (await s.calls()).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
+  return { ...s, codexHome, profileFiles, starts };
+}
+
+const codeProfilePacket = (s) => fs.writeFile(path.join(s.run, 'task-packet.md'), '# packet\n\nProfile: Code. Target: the repository root.\n\nReview the target for defects.\n');
+
+test('phase1 --start on Windows: a fresh Codex seat gets --permission-profile skillarray-<run key>-<role> and no --sandbox; the auditor stays read-only [slow]', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  const starts = await s.starts();
+  assert.equal(starts.length, 2);
+  const names = starts.map((c) => s.flag(c, '--permission-profile')).sort();
+  assert.match(names[0], /^skillarray-[0-9a-f]{12}-A$/);
+  assert.match(names[1], /^skillarray-[0-9a-f]{12}-B$/);
+  assert.equal(names[0].slice(0, -2), names[1].slice(0, -2), 'one run key for both seats');
+  for (const c of starts) assert.equal(c.argv.includes('--sandbox'), false, 'no --sandbox with a profile');
+  assert.deepEqual(await s.profileFiles(), names.map((n) => `${n}.config.toml`));
+  const record = JSON.parse(await fs.readFile(path.join(s.run, 'profile-record.json'), 'utf8'));
+  assert.equal(record.codexHome, s.codexHome);
+  const prep = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  assert.equal(prep.code, 0, prep.out + prep.err);
+});
+
+test('phase1 --start on Windows with probes: the seat gets --probes and --worktree <run>-worktrees/<role>; the other seat gets neither [slow]', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+  await codeProfilePacket(s);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  const [a, b] = (await s.starts()).sort((x, y) => s.flag(x, '--permission-profile').localeCompare(s.flag(y, '--permission-profile')));
+  assert.equal(a.argv.includes('--probes'), false);
+  assert.equal(a.argv.includes('--worktree'), false);
+  assert.ok(b.argv.includes('--probes'));
+  assert.equal(s.flag(b, '--worktree'), path.join(`${s.run}-worktrees`, 'B'));
+  assert.equal(s.flag(b, '--cd'), s.target, '--cd stays the real target');
+  const briefs = (await s.calls()).filter((c) => c.script === 'build-brief.mjs');
+  const briefB = briefs.find((c) => s.flag(c, '--role') === 'B' || c.argv.includes('B'));
+  assert.ok(briefB && briefB.argv.includes('--probes'), 'the brief builder is told about probes');
+  assert.equal(s.flag(briefB, '--worktree'), path.join(`${s.run}-worktrees`, 'B'));
+});
+
+test('phase1 --start on Windows: probes is refused before any seat starts when the target is not a git repository or is a subdirectory of the repository', { skip: WIN_ONLY }, async (t) => {
+  for (const [name, opts, expected] of [
+    ['non-git target', { ...OPENAI_PAIR, seatB: { ...OPENAI_PAIR.seatB, probes: true } }, /probes.*git|git.*probes/i],
+    ['subdirectory target', { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true }, subdir: true }, /probes.*repository root|repository root.*probes/i],
+  ]) {
+    const s = await profileWorld(t, opts);
+    await codeProfilePacket(s);
+    if (opts.subdir) {
+      await fs.mkdir(path.join(s.target, 'sub'));
+      await fs.writeFile(path.join(s.target, 'sub', 'f.txt'), 'x');
+      const desc = JSON.parse(await fs.readFile(path.join(s.run, 'run.json'), 'utf8'));
+      desc.targetDir = path.join(s.target, 'sub');
+      await fs.writeFile(path.join(s.run, 'run.json'), JSON.stringify(desc));
+    }
+    const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+    assert.notEqual(r.code, 0, name + r.out);
+    assert.match(r.out + r.err, expected, name);
+    assert.deepEqual(await s.starts(), [], `${name}: no seat started`);
+  }
+});
+
+test('phase1 --start on Windows: probes is refused before any seat starts when <run>-worktrees/<role> is over 100 characters', { skip: WIN_ONLY }, async (t) => {
+  const long = await fs.mkdtemp(path.join(os.tmpdir(), `long ${'x'.repeat(70)} `));
+  t.after(() => fs.rm(long, { recursive: true, force: true }));
+  const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP };
+  process.env.TEMP = long;
+  process.env.TMP = long;
+  let s;
+  try {
+    s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+  assert.ok(path.join(`${s.run}-worktrees`, 'B').length > 100, 'the copy path is long enough for this test');
+  await codeProfilePacket(s);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /probes.*over the 100|over the 100.*probes/i);
+  assert.deepEqual(await s.starts(), []);
+});
+
+test('probes is held: a seats file with probes on a Codex CLI seat is refused on any platform before any seat starts, naming the shared deny ACLs', async (t) => {
+  for (const platform of ['win32', 'linux']) {
+    const s = await setup(t, { ...OPENAI_PAIR, platform, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+    s.state.holdProbes = true;
+    await codeProfilePacket(s);
+    const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+    assert.notEqual(r.code, 0, platform + r.out);
+    assert.match(r.out + r.err, /probes for seat B: .*held.*deny ACL/is, platform);
+    assert.match(r.out + r.err, /remove probes/i, platform);
+    assert.deepEqual((await s.calls()).filter((c) => c.script === 'codex-dispatch.mjs'), [], `${platform}: no seat started`);
+  }
+});
+
+test('probes is refused on a platform without the profile generator (Linux/macOS keep read-only)', async (t) => {
+  const s = await setup(t, { ...OPENAI_PAIR, platform: 'linux', git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+  await codeProfilePacket(s);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /probes.*Windows|Windows.*probes/i);
+  assert.deepEqual((await s.calls()).filter((c) => c.script === 'codex-dispatch.mjs'), []);
+});
+
+test('probes without a Profile: Code line in the packet, and probes in a Preflight run, never gets --probes (characterization of the packet gate)', { skip: WIN_ONLY }, async (t) => {
+  for (const packet of ['# packet\n\nReview the target for defects.\n', '# packet\n\nProfile: Document. Review the text.\n']) {
+    const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+    await fs.writeFile(path.join(s.run, 'task-packet.md'), packet);
+    const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+    const codex = await s.starts();
+    if (r.code === 0) for (const c of codex) assert.equal(c.argv.includes('--probes'), false, 'no probes outside a Code profile');
+    else assert.match(r.out + r.err, /probes.*Code|Code.*probes/i);
+  }
+});
+
+test('phase2 --start on Windows resumes without a profile switch: --cd is the real target, --worktree is the recorded copy, no --sandbox [slow]', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+  await codeProfilePacket(s);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
+  const before = (await s.calls()).length;
+  const start = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(start.code, 0, start.out + start.err);
+  const resumed = (await s.calls()).slice(before).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
+  const b = resumed.find((c) => s.flag(c, '--session') === 'thread-B');
+  assert.ok(b, 'seat B was resumed on its Phase 1 thread');
+  assert.equal(s.flag(b, '--cd'), s.target);
+  assert.equal(s.flag(b, '--worktree'), path.join(`${s.run}-worktrees`, 'B'));
+  assert.match(s.flag(b, '--permission-profile'), /^skillarray-[0-9a-f]{12}-B$/);
+  assert.equal(b.argv.includes('--sandbox'), false);
+});
+
+// Resume evidence: a Phase 1 result that records the profile mechanism needs its profile intact before Phase 2 starts any seat.
+async function phase1UnderProfiles(t) {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
+  const record = path.join(s.run, 'profile-record.json');
+  return { ...s, record, file: (role) => path.join(s.codexHome, `${JSON.parse(fsSync.readFileSync(record, 'utf8')).profiles[role]}.config.toml`) };
+}
+
+test('phase2 --start resumes both Codex seats under their profiles when the records are healthy', { skip: WIN_ONLY }, async (t) => {
+  const s = await phase1UnderProfiles(t);
+  const before = (await s.calls()).length;
+  const start = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(start.code, 0, start.out + start.err);
+  const resumed = (await s.calls()).slice(before).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
+  assert.equal(resumed.length, 2);
+  for (const c of resumed) assert.match(s.flag(c, '--permission-profile'), /^skillarray-[0-9a-f]{12}-[AB]$/);
+});
+
+test('phase2 --start stops before any dispatch when a seat that ran under a profile has a damaged profile record or file; it never regenerates one', { skip: WIN_ONLY }, async (t) => {
+  const damages = [
+    ['malformed record', 'A', async (s) => fs.writeFile(s.record, '{ not json')],
+    ['missing record', 'A', async (s) => fs.rm(s.record)],
+    ['record without seat B', 'B', async (s) => { const r = JSON.parse(await fs.readFile(s.record, 'utf8')); delete r.profiles.B; await fs.writeFile(s.record, JSON.stringify(r)); }],
+    ['profile file of seat B deleted', 'B', async (s) => fs.rm(s.file('B'))],
+    ['profile file of seat A changed', 'A', async (s) => fs.appendFile(s.file('A'), '# edited\n')],
+  ];
+  for (const [name, role, damage] of damages) {
+    const s = await phase1UnderProfiles(t);
+    const files = await s.profileFiles();
+    await damage(s);
+    const filesAfterDamage = await s.profileFiles();
+    const before = (await s.calls()).length;
+    const start = await s.rr('phase2', '--run-dir', s.run, '--start');
+    assert.notEqual(start.code, 0, `${name}: ${start.out}`);
+    assert.match(start.out + start.err, new RegExp(`seat ${role}[^\\n]*profile`, 'i'), `${name}: names the seat`);
+    assert.match(start.out + start.err, /rerun phase1|start the review again|do not resume/i, `${name}: names the fix`);
+    assert.deepEqual((await s.calls()).slice(before).filter((c) => /dispatch\.mjs$/.test(c.script)), [], `${name}: nothing was dispatched`);
+    assert.deepEqual(await s.profileFiles(), filesAfterDamage, `${name}: no profile was regenerated`);
+    void files;
+  }
+});
+
+test('a failed Phase 1 Codex seat that ran under a profile is not continued without it: a missing record stops before the start', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const dir = path.join(s.run, 'phase1', 'B');
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ status: 'failed', error: 'boom', threadId: 'thread-failed', mechanism: 'profile' }));
+  await fs.rm(path.join(s.run, 'profile-record.json'));
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /seat [AB] ran under its Codex permission profile/, 'every seat is checked before the first launch, so the first damaged one is named');
+  assert.deepEqual((await s.calls()).slice(before).filter((c) => c.argv.includes('--detach')), [], 'no seat was resumed without its profile');
+});
+
+test('phase2 --start keeps the legacy resume for a seat whose Phase 1 result has no profile mechanism', { skip: WIN_ONLY }, async (t) => {
+  const s = await phase1UnderProfiles(t);
+  for (const role of ['A', 'B']) {
+    const file = path.join(s.run, 'phase1', role, 'result.json');
+    const record = JSON.parse(await fs.readFile(file, 'utf8'));
+    record.mechanism = 'sandbox';
+    await fs.writeFile(file, JSON.stringify(record));
+  }
+  await fs.rm(s.record);
+  const start = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(start.code, 0, start.out + start.err);
+});
+
+test('cleanup --yes after a killed run removes the run\'s profile files and profile-record.json; a second cleanup is a no-op', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.profileFiles()).length, 2);
+  const dry = await s.rr('cleanup', '--run-dir', s.run);
+  assert.equal(dry.code, 0, dry.out + dry.err);
+  assert.equal((await s.profileFiles()).length, 2, 'a dry cleanup deletes nothing');
+  const kept = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(kept.code, 0, kept.out + kept.err);
+  assert.equal((await s.profileFiles()).length, 2, 'an unfinished run keeps its profiles');
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes', '--abandon');
+  assert.equal(done.code, 0, done.out + done.err);
+  assert.deepEqual(await s.profileFiles(), []);
+  await assert.rejects(() => fs.access(path.join(s.run, 'profile-record.json')));
+  const again = await s.rr('cleanup', '--run-dir', s.run, '--yes', '--abandon');
+  assert.equal(again.code, 0, again.out + again.err);
+});
+
+test('cleanup --yes exits non-zero and prints the line when a Codex deny ACL could not be saved or removed; the rest of cleanup still finished', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const recordFile = path.join(s.run, 'profile-record.json');
+  const record = JSON.parse(await fs.readFile(recordFile, 'utf8'));
+  for (const e of Object.values(record.entries)) e.denyAcl = [{ path: s.run, preExisting: false }];
+  await fs.writeFile(recordFile, JSON.stringify(record));
+  s.state.icacls = async () => null;
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes', '--abandon');
+  assert.equal(done.code, 1, done.out + done.err);
+  assert.match(done.out, /Codex deny ACL .*: failed \(could not save the ACL first/);
+  assert.match(done.out, /FAILED cleanup: .*Codex deny ACL/);
+  assert.match(done.lines.at(-1), /cleanup --run-dir .* --yes --abandon/);
+  assert.deepEqual(await s.profileFiles(), [], 'the profile files were still removed');
+  const left = JSON.parse(await fs.readFile(recordFile, 'utf8'));
+  for (const e of Object.values(left.entries)) assert.deepEqual(e.denyAcl.map((d) => d.path), [s.run], 'the record stays with the failed path, so a rerun can retry it');
+});
+
+test('cleanup --yes between Phase 1 and Phase 2 keeps the Codex profiles, the record and the ACLs, so phase2 --start still resumes; --abandon or a finished run removes them', { skip: WIN_ONLY }, async (t) => {
+  const s = await phase1UnderProfiles(t);
+  const kept = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(kept.code, 0, kept.out + kept.err);
+  assert.match(kept.out, /kept the Codex permission profile\(s\) .*until the report is published or --abandon is given/);
+  assert.doesNotMatch(kept.out, /next: rerun with --yes/);
+  assert.equal((await s.profileFiles()).length, 2);
+  await fs.access(s.record);
+  const start = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(start.code, 0, start.out + start.err);
+  await fs.writeFile(path.join(s.run, 'manifest.json'), JSON.stringify({ status: 'completed' }));
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(done.code, 0, done.out + done.err);
+  assert.deepEqual(await s.profileFiles(), [], 'a published run drops its profiles');
+  await assert.rejects(() => fs.access(s.record));
+});
+
+test('phase1 --start on Windows refuses two Codex CLI seats (and the Codex CLI auditor) before any profile or seat is started', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  s.state.holdLayout = true;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /two Codex CLI seats.*Windows.*CodexSandboxUsers deny ACEs lock the auditor out.*Claude seat.*non-Windows host/is);
+  assert.equal((await s.starts()).length, 0, 'no seat was started');
+  assert.deepEqual(await s.profileFiles(), [], 'no profile was written');
+});
+
+test('cleanup lists a half-built probes copy (no result file) and --yes removes its worktree registration and .snapshot-building marker [slow]', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+  const copy = path.join(`${s.run}-worktrees`, 'B');
+  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', copy], { cwd: s.target }).status, 0);
+  await fs.writeFile(path.join(copy, '.snapshot-building'), '');
+  await fs.writeFile(`${copy}.snapshot-building`, '');
+  const dry = await s.rr('cleanup', '--run-dir', s.run);
+  assert.match(dry.out, /worktrees[\\/]B/);
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(done.code, 0, done.out + done.err);
+  await assert.rejects(() => fs.access(path.join(copy, '.snapshot-building')));
+  await assert.rejects(() => fs.access(`${copy}.snapshot-building`), 'the sibling marker is gone');
+  const listed = spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: s.target, encoding: 'utf8' }).stdout;
+  assert.equal(listed.includes(copy.replace(/\\/g, '/')), false, 'the registration is gone');
+  const again = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(again.code, 0, 'a second cleanup is harmless: ' + again.out + again.err);
+});
+
+test('cleanup --yes leaves a folder at the copy path that is not a registered worktree of the target, and names it in one recovery line', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+  const copy = path.join(`${s.run}-worktrees`, 'B');
+  await fs.mkdir(copy, { recursive: true });
+  await fs.writeFile(path.join(copy, 'sentinel.txt'), 'mine\n');
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(done.code, 0, done.out + done.err);
+  assert.equal(await fs.readFile(path.join(copy, 'sentinel.txt'), 'utf8'), 'mine\n', 'the unowned folder and its file survive');
+  const recovery = done.lines.filter((l) => l.includes(copy));
+  assert.equal(recovery.length, 1, done.out);
+  assert.match(recovery[0], /left in place/i);
+  assert.match(recovery[0], /not a registered worktree/i, 'the reason is our own ownership check, not only git\'s refusal');
+  assert.doesNotMatch(done.out, /removed seat B's probes copy/);
+});
+
+test('cleanup --yes leaves a registered copy when git refuses to remove it (a locked worktree), instead of deleting the folder', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+  const copy = path.join(`${s.run}-worktrees`, 'B');
+  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', copy], { cwd: s.target }).status, 0);
+  assert.equal(spawnSync('git', ['worktree', 'lock', copy], { cwd: s.target }).status, 0);
+  await fs.writeFile(path.join(copy, 'sentinel.txt'), 'mine\n');
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(done.code, 0, done.out + done.err);
+  assert.equal(await fs.readFile(path.join(copy, 'sentinel.txt'), 'utf8'), 'mine\n', 'the folder survives a git refusal');
+  assert.equal(done.lines.filter((l) => l.includes(copy)).length, 1, done.out);
+  spawnSync('git', ['worktree', 'unlock', copy], { cwd: s.target });
+});
+
+test('a run on Linux keeps --sandbox read-only for the auditor and for every seat (characterization of the non-Windows path)', async (t) => {
+  const s = await setup(t, { ...OPENAI_PAIR, platform: 'linux' });
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  for (const c of (await s.calls()).filter((x) => x.script === 'codex-dispatch.mjs' && x.argv.includes('--detach'))) {
+    assert.equal(s.flag(c, '--sandbox'), 'read-only');
+    assert.equal(c.argv.includes('--permission-profile'), false);
+  }
+});
+
+// ---- profile hardening (round 2 review) ----
+
+const profileFileOf = async (s, role) => path.join(s.codexHome, `${JSON.parse(await fs.readFile(path.join(s.run, 'profile-record.json'), 'utf8')).profiles[role]}.config.toml`);
+const failSeat = (s, role, extra = {}) => fs.writeFile(path.join(s.run, 'phase1', role, 'result.json'), JSON.stringify({ status: 'failed', error: 'boom', ...extra }));
+const seatLaunchesSince = async (s, before) => (await s.calls()).slice(before).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
+
+test('F3: a Phase 1 seat dispatched again from its full brief refuses a profile file that changed, and launches nothing', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const file = await profileFileOf(s, 'B');
+  await fs.appendFile(file, '# edited\n');
+  const edited = await fs.readFile(file, 'utf8');
+  await failSeat(s, 'B');
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /changed since this run wrote it/);
+  assert.deepEqual(await seatLaunchesSince(s, before), [], 'no seat was launched under a changed profile');
+  assert.equal(await fs.readFile(file, 'utf8'), edited, 'the changed file was not overwritten');
+});
+
+test('F3: a resume whose earlier results do not say mechanism profile, but whose record names the seat, still checks the profile file', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  await fs.appendFile(await profileFileOf(s, 'B'), '# edited\n');
+  await failSeat(s, 'B', { threadId: 'thread-b' });
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /seat B[^\n]*profile[^\n]*(changed|cannot be used)/i);
+  assert.deepEqual(await seatLaunchesSince(s, before), []);
+});
+
+test('F2: two seats to continue and a damaged profile on the later one: no seat is launched before the damage is found', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  for (const role of ['A', 'B']) await failSeat(s, role, { threadId: `thread-${role}`, mechanism: 'profile' });
+  await fs.appendFile(await profileFileOf(s, 'B'), '# edited\n');
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /seat B ran under its Codex permission profile/);
+  assert.deepEqual(await seatLaunchesSince(s, before), [], 'seat A was not continued before seat B\'s profile was checked');
+});
+
+test('F2: a format rewrite checks every Codex seat\'s profile before the first rewrite is sent', { skip: WIN_ONLY }, async (t) => {
+  const s = await phase1UnderProfiles(t);
+  await fs.appendFile(s.file('B'), '# edited\n');
+  const before = (await s.calls()).length;
+  const sent = [];
+  for (const role of ['A', 'B']) {
+    const canonical = path.join(s.run, 'phase1', `${role}-findings.md`);
+    await fs.writeFile(canonical, 'not a findings file\n');
+    sent.push(canonical);
+  }
+  await fs.rm(path.join(s.run, 'phase1-done.json'), { force: true });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /seat B ran under its Codex permission profile|profile/i);
+  assert.deepEqual(await seatLaunchesSince(s, before), [], 'no rewrite was launched');
+});
+
+test('F1/F6: a Codex home that differs from the recorded one stops every start and resume, naming both homes', { skip: WIN_ONLY }, async (t) => {
+  const s = await phase1UnderProfiles(t);
+  const other = await fs.mkdtemp(path.join(os.tmpdir(), 'other codex home '));
+  t.after(() => fs.rm(other, { recursive: true, force: true }));
+  process.env.CODEX_HOME = other;
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.ok((r.out + r.err).includes(s.codexHome) && (r.out + r.err).includes(other), r.out);
+  assert.deepEqual(await seatLaunchesSince(s, before), []);
+  await assert.rejects(fs.access(path.join(other, path.basename(s.file('A')))), { code: 'ENOENT' }, 'nothing was written into the other home');
+});
+
+test('F13: a probes setting held after the run started stops a seat dispatched again, before any launch', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+  await codeProfilePacket(s);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  await failSeat(s, 'B');
+  s.state.holdProbes = true;
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /probes for seat B: .*held/is);
+  assert.deepEqual(await seatLaunchesSince(s, before), []);
+});
+
+test('F16: a target inside a folder the profile denies is refused before any profile is written or seat started', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  const denied = path.join(os.homedir(), '.claude');
+  const inside = path.join(denied, 'skills', 'x');
+  s.desc.targetDir = inside;
+  await fs.rm(path.join(s.run, 'run.json'));
+  await writeRunDescriptor(s.run, s.desc);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /the target .* equals or lies inside .*\.claude.*denies/);
+  assert.deepEqual(await s.profileFiles(), [], 'no profile was written');
+  assert.deepEqual(await seatLaunchesSince(s, 0), []);
+});
+
+test('F16: a packet path inside the run folder or the codex sessions folder only warns, naming the path and the deny, and the seats start', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  const sessions = path.join(s.codexHome, 'sessions');
+  await fs.mkdir(sessions, { recursive: true });
+  await fs.writeFile(path.join(sessions, 'a.jsonl'), 'x');
+  const evidence = path.join(sessions, 'a.jsonl');
+  await fs.writeFile(path.join(s.run, 'task-packet.md'), ['# packet', '', `Review the target. Evidence: \`${evidence}\` and nothing else.`, ''].join('\n'));
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  const line = r.lines.find((l) => l.startsWith('warning: the packet names') && l.includes('which the Codex profile for seat'));
+  assert.ok(line && line.includes(evidence) && line.includes(sessions) && line.endsWith('the Codex seat cannot read them'), r.out);
+  assert.notDeepEqual(await seatLaunchesSince(s, 0), []);
+});
+
+test('F9: cleanup --yes leaves a probes copy that is a junction to a registered worktree, and the worktree it points to', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+  const real = path.join(s.base, 'someone elses worktree');
+  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', real], { cwd: s.target }).status, 0);
+  await fs.mkdir(`${s.run}-worktrees`, { recursive: true });
+  const copy = path.join(`${s.run}-worktrees`, 'B');
+  fsSync.symlinkSync(real, copy, 'junction');
+  await fs.writeFile(`${copy}.snapshot-complete`, 'ok');
+  await fs.writeFile(path.join(real, 'sentinel.txt'), 'mine\n');
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(done.code, 0, done.out + done.err);
+  assert.equal(await fs.readFile(path.join(real, 'sentinel.txt'), 'utf8'), 'mine\n', 'the linked worktree is untouched');
+  assert.equal(done.lines.filter((l) => l.includes(copy)).length, 1, done.out);
+  assert.match(done.out, /left in place|link/i);
+  assert.doesNotMatch(done.out, /removed seat B's probes copy/);
+});
+
+test('F9: the automatic cleanup keeps a marked worktree that lives in another run\'s -worktrees folder', async (t) => {
+  const s = await setup(t, { git: true, auditor: { transport: 'native' } });
+  const foreign = path.join(`${path.join(s.base, 'other-run')}-worktrees`, 'A');
+  await fs.mkdir(path.dirname(foreign), { recursive: true });
+  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', foreign], { cwd: s.target }).status, 0);
+  await fs.writeFile(`${foreign}.snapshot-complete`, 'ok');
+  await fs.mkdir(path.join(s.run, 'phase1', 'A'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'completed', worktreePath: foreign }));
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  await fs.writeFile(path.join(`${s.run}-audit-input`, 'findings.audit.json'), '{}');
+  const r = await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor');
+  assert.equal(r.code, 0, r.out + r.err);
+  await fs.access(foreign);
+  assert.ok(r.lines.some((l) => l.includes(foreign) && /not this run's own seat copy/.test(l)), r.out);
+  spawnSync('git', ['worktree', 'remove', '--force', foreign], { cwd: s.target });
+});
+
+test('F4: phase1 --start refuses a run folder that is itself a junction before any profile is written or seat started, naming the path', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, { ...OPENAI_PAIR, authorize: false });
+  const link = path.join(s.base, 'linked-run');
+  fsSync.symlinkSync(s.run, link, 'junction');
+  const r = await s.rr('phase1', '--run-dir', link, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.ok((r.out + r.err).includes(link) && /junction or symlink/.test(r.out + r.err), r.out);
+  assert.deepEqual(await s.profileFiles(), []);
+  await assert.rejects(fs.access(path.join(s.run, 'auth.json')), { code: 'ENOENT' }, 'refused before the request record is written');
+  assert.deepEqual(await seatLaunchesSince(s, 0), []);
+});
+
+test('F2: a mixed pair (Claude seat A, Codex CLI seat B) resumed under another Codex home launches no seat, naming both homes', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, { seatB: { provider: 'openai', runtime: 'codex', model: 'gpt-5.6-terra' } });
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
+  const other = await fs.mkdtemp(path.join(os.tmpdir(), 'other codex home '));
+  t.after(() => fs.rm(other, { recursive: true, force: true }));
+  process.env.CODEX_HOME = other;
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.ok((r.out + r.err).includes(s.codexHome) && (r.out + r.err).includes(other), r.out);
+  const launched = (await s.calls()).slice(before).filter((c) => /-dispatch\.mjs$/.test(c.script) && c.argv.includes('--detach'));
+  assert.deepEqual(launched, [], 'the Claude seat is not resumed before the Codex seat\'s home is compared');
+});
+
+test('F1: a relative CODEX_HOME stops phase1 --start before any profile or seat, naming an absolute path', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  process.env.CODEX_HOME = 'relative-codex-home';
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /absolute path/);
+  assert.deepEqual(await seatLaunchesSince(s, 0), []);
+  assert.deepEqual(await s.profileFiles(), []);
+});
+
+test('F12: the target refusal does not tell the operator to edit the packet, and the reference says a packet path there is only warned about', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  s.desc.targetDir = path.join(os.homedir(), '.claude', 'skills', 'x');
+  await fs.rm(path.join(s.run, 'run.json'));
+  await writeRunDescriptor(s.run, s.desc);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.doesNotMatch(r.out + r.err, /task packet/);
+  const reference = await fs.readFile(fileURLToPath(new URL('../../references/configuration.md', import.meta.url)), 'utf8');
+  assert.match(reference, /a packet path inside a folder the profile denies is warned about and the Codex seat cannot read it/);
+  assert.doesNotMatch(reference, /target, working folder or packet path inside a folder the profile denies is refused/);
+});
+
+test('F5: the automatic cleanup keeps a marked worktree outside any -worktrees folder unless a result file in this run\'s own dispatch folders names it', async (t) => {
+  const s = await setup(t, { git: true, auditor: { transport: 'native' } });
+  const mark = async (name) => {
+    const wt = path.join(s.base, name);
+    assert.equal(spawnSync('git', ['worktree', 'add', '--detach', wt], { cwd: s.target }).status, 0);
+    await fs.writeFile(`${wt}.snapshot-complete`, 'ok');
+    return wt;
+  };
+  const viaDescriptor = await mark('foreign-descriptor');
+  const viaOutside = await mark('foreign-outside-record');
+  const viaRun = await mark('own-record');
+  const outsideResult = path.join(s.base, 'elsewhere-result.json');
+  await fs.writeFile(outsideResult, JSON.stringify({ status: 'completed', worktreePath: viaOutside }));
+  s.desc.seatA.worktreePath = viaDescriptor;
+  s.desc.seatB.resultPath = outsideResult;
+  await fs.rm(path.join(s.run, 'run.json'));
+  await writeRunDescriptor(s.run, s.desc);
+  await fs.mkdir(path.join(s.run, 'phase1', 'A'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'completed', worktreePath: viaRun }));
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  await fs.writeFile(path.join(`${s.run}-audit-input`, 'findings.audit.json'), '{}');
+  const r = await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor');
+  assert.equal(r.code, 0, r.out + r.err);
+  await fs.access(viaDescriptor);
+  await fs.access(viaOutside);
+  await assert.rejects(fs.access(viaRun), { code: 'ENOENT' });
+  for (const kept of [viaDescriptor, viaOutside]) assert.ok(r.lines.some((l) => l.includes(kept) && /not this run's own seat copy/.test(l)), r.out);
+  for (const kept of [viaDescriptor, viaOutside]) spawnSync('git', ['worktree', 'remove', '--force', kept], { cwd: s.target });
+});
+
+test('F5: switch-seat keeps a marked worktree outside any -worktrees folder that only run.json names, and removes one its result file names', async (t) => {
+  const s = await limitedB(t, { git: true, seatB: { worktreePath: path.join(os.tmpdir(), 'placeholder') } });
+  const mark = async (name) => {
+    const wt = path.join(s.base, name);
+    assert.equal(spawnSync('git', ['-C', s.target, 'worktree', 'add', '-q', '--detach', wt]).status, 0);
+    await fs.writeFile(`${wt}.snapshot-complete`, '');
+    return wt;
+  };
+  const viaDescriptor = await mark('wt-descriptor');
+  const viaRecord = await mark('wt-record');
+  const desc = await runJson(s);
+  desc.seatB.worktreePath = viaDescriptor;
+  await fs.rm(path.join(s.run, 'run.json'));
+  await writeRunDescriptor(s.run, desc);
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'rate-limited', worktreePath: viaRecord, touchedFiles: [] }));
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 0, r.out + r.err);
+  await fs.access(viaDescriptor);
+  await assert.rejects(fs.access(viaRecord), { code: 'ENOENT' });
+  assert.ok(r.lines.some((l) => l.includes(viaDescriptor) && /not this run's own seat copy/.test(l)), r.out);
+  spawnSync('git', ['-C', s.target, 'worktree', 'remove', '--force', viaDescriptor]);
+});
+
+const unknownRecord = () => ({ status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: dispatchedAt(), dispatch: { state: 'intent', at: dispatchedAt() }, touchedFiles: [] });
+const seatDir = (s, role) => path.join(s.run, 'phase1', role);
+const writeResult = (s, role, record) => fs.writeFile(path.join(seatDir(s, role), 'result.json'), JSON.stringify(record));
+const detached = async (s, from = 0) => (await s.calls()).slice(from).filter((c) => c.script.endsWith('dispatch.mjs') && c.argv.includes('--detach'));
+async function startedRun(t, options) {
+  const s = await setup(t, options);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  return s;
+}
+const wait1 = (s, ...extra) => s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1', ...extra);
+
+test('two unknown seats are both named before --redispatch is offered, and nothing is started', async (t) => {
+  const s = await startedRun(t);
+  for (const role of ['A', 'B']) await writeResult(s, role, unknownRecord());
+  const before = (await s.calls()).length;
+  const r = await wait1(s);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.lines.at(-2), /seat A ended with an UNKNOWN OUTCOME.*seat B ended with an UNKNOWN OUTCOME/);
+  assert.match(r.lines.at(-1), /--redispatch.*starts every seat named above/);
+  assert.equal((await detached(s, before)).length, 0);
+});
+
+test('--redispatch is refused while a CLI that could not be killed may still run', async (t) => {
+  const s = await startedRun(t);
+  // The pid is this test process, so the real stop routine must never see it.
+  s.state.stopChild = () => false;
+  for (const flags of [{ killFailed: true, stopIncomplete: true }, { stopIncomplete: true }]) {
+    await writeResult(s, 'A', { status: 'timed-out', ...flags, childPid: process.pid, startedAt: dispatchedAt(), touchedFiles: [] });
+    const before = (await s.calls()).length;
+    const r = await wait1(s, '--redispatch');
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /process \d+ may still be running/);
+    assert.equal((await detached(s, before)).length, 0);
+  }
+});
+
+test('--redispatch is refused when the recorded CLI process cannot be stopped or checked', async (t) => {
+  const s = await startedRun(t);
+  s.state.stopChild = (record, { outcome }) => { outcome.failed = true; outcome.unknown = true; return false; };
+  await writeResult(s, 'A', { ...unknownRecord(), childPid: 4242 });
+  const before = (await s.calls()).length;
+  const r = await wait1(s, '--redispatch');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /process 4242 may still be running/);
+  assert.equal((await detached(s, before)).length, 0);
+});
+
+test('a recorded CLI pid whose identity cannot be checked stops the step, and --redispatch passes it with a warning', async (t) => {
+  const s = await startedRun(t);
+  s.state.stopChild = (record, { outcome }) => { outcome.unknown = true; return false; };
+  await writeResult(s, 'A', { ...unknownRecord(), childPid: 4242 });
+  let before = (await s.calls()).length;
+  let r = await wait1(s);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /process 4242 could not be checked/);
+  assert.equal((await detached(s, before)).length, 0);
+  before = (await s.calls()).length;
+  r = await wait1(s, '--redispatch');
+  assert.match(r.out, /warning: seat A: process 4242 could not be checked/);
+  assert.equal((await detached(s, before)).length, 1, r.out);
+});
+
+test('an unknown WMI launch (running, no worker pid, intent only) is never dispatched again without --redispatch', async (t) => {
+  const s = await startedRun(t);
+  await writeResult(s, 'A', { status: 'running', dispatchProtocol: 2, workerPid: null, startedAt: new Date(Date.now() - 600000).toISOString(), dispatch: { state: 'intent', at: dispatchedAt() }, touchedFiles: [] });
+  const before = (await s.calls()).length;
+  const r = await wait1(s);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /UNKNOWN OUTCOME/);
+  assert.equal((await detached(s, before)).length, 0);
+});
+
+test('an unconfirmed launch with a failed result says --redispatch and never claims it dispatched again', async (t) => {
+  const s = await setup(t);
+  await s.ctl({ failStart: true });
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 1);
+  await s.ctl({});
+  await fs.mkdir(seatDir(s, 'A'), { recursive: true });
+  await writeResult(s, 'A', { status: 'error', error: 'CLI not found', startedAt: dispatchedAt(), dispatch: { state: 'not-spawned' }, touchedFiles: [] });
+  const before = (await s.calls()).length;
+  const r = await wait1(s);
+  assert.equal(r.code, 1, r.out);
+  assert.doesNotMatch(r.out, /dispatched again|resumed its session/);
+  assert.match(r.lines.at(-1), /--redispatch/);
+  assert.equal((await detached(s, before)).length, 0);
+  const again = await wait1(s, '--redispatch');
+  assert.equal((await detached(s, before)).length >= 1, true, again.out);
+});
+
+test('a completed seat that wrote no findings file stops with a --redispatch next line that works', async (t) => {
+  const s = await startedRun(t);
+  await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), { force: true });
+  await fs.rm(path.join(s.run, 'phase1', 'A-findings.md'), { force: true });
+  const before = (await s.calls()).length;
+  const r = await wait1(s);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.lines.at(-2), /seat A finished .*wrote no .*A-findings\.md/);
+  assert.match(r.lines.at(-1), /phase1 --run-dir .* --wait --redispatch/);
+  assert.equal((await detached(s, before)).length, 0);
+  const again = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.equal(again.code, 0, again.out + again.err);
+  assert.equal((await detached(s, before)).length, 1);
+});
+
+test('cross-review: two seats of one vendor that ran the same model are refused', async (t) => {
+  const s = await setup(t, { seatB: { provider: 'anthropic', runtime: 'claude', model: 'model-B' } });
+  await s.ctl({ resolved: { A: 'same-id', B: 'same-id' } });
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.lines.at(-2), /^FAILED distinct models: both seats ran same-id/);
+});
+
+test('a continuation brief for a seat without a shell carries no format-check command', async (t) => {
+  const s = await startedRun(t);
+  await writeResult(s, 'A', { status: 'error', error: 'boom', sessionId: 'sess-failed', startedAt: dispatchedAt(), touchedFiles: [] });
+  await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'));
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.doesNotMatch(await fs.readFile(path.join(seatDir(s, 'A'), 'continue-brief.txt'), 'utf8'), /seat-file\.mjs|REVIEW_STARTED_AT/);
+});
+
+test('cleanup --abandon lists and removes the run\'s recorded snapshot worktree; without it the worktree stays', async (t) => {
+  const s = await startedRun(t, { git: true });
+  const wt = path.join(`${s.run}-worktrees`, 'A');
+  t.after(() => fs.rm(`${s.run}-worktrees`, { recursive: true, force: true }));
+  assert.equal(spawnSync('git', ['-C', s.target, 'worktree', 'add', '-q', '--detach', wt]).status, 0);
+  await fs.writeFile(`${wt}.snapshot-complete`, '');
+  await writeResult(s, 'A', { status: 'error', error: 'boom', worktreePath: wt, touchedFiles: [] });
+  assert.equal((await s.rr('cleanup', '--run-dir', s.run, '--yes')).code, 0);
+  await fs.access(wt);
+  const dry = await s.rr('cleanup', '--run-dir', s.run, '--abandon');
+  assert.ok(dry.lines.some((l) => l.startsWith('would remove') && l.includes(wt)), dry.out);
+  assert.match(dry.lines.at(-1), /--yes --abandon/);
+  await fs.access(wt);
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes', '--abandon');
+  assert.equal(done.code, 0, done.out + done.err);
+  await assert.rejects(fs.access(wt), { code: 'ENOENT' });
+});
+
+test('switch-seat on Windows refuses to create two Codex CLI seats behind a Codex CLI auditor, before anything changes', async (t) => {
+  const s = await setup(t, { platform: 'win32', auditor: { provider: 'openai', runtime: 'codex', model: 'gpt-6.1-terra' } });
+  s.state.holdLayout = true;
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  await writeResult(s, 'A', JSON.parse(LIMIT()));
+  const runBefore = await fs.readFile(path.join(s.run, 'run.json'), 'utf8');
+  const before = (await s.calls()).length;
+  const r = await switchAs(s, 'A', '--model', 'gpt-6.2-sol');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out, /two Codex CLI seats and a Codex CLI auditor/i);
+  assert.equal(await fs.readFile(path.join(s.run, 'run.json'), 'utf8'), runBefore);
+  assert.equal((await detached(s, before)).length, 0);
+});
+
+test('cleanup --yes keeps a registered worktree at the probes path that carries no dispatcher marker', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+  const copy = path.join(`${s.run}-worktrees`, 'B');
+  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', copy], { cwd: s.target }).status, 0);
+  await fs.writeFile(path.join(copy, 'sentinel.txt'), 'mine\n');
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(done.code, 0, done.out + done.err);
+  assert.equal(await fs.readFile(path.join(copy, 'sentinel.txt'), 'utf8'), 'mine\n');
+  assert.ok(done.lines.some((l) => l.includes(copy) && /no dispatcher snapshot marker/.test(l)), done.out);
+  assert.ok(spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: s.target, encoding: 'utf8' }).stdout.includes(copy.replace(/\\/g, '/')));
+});
+
+test('phase1 --start stops before any seat when a config sets sandbox_mode over the Codex permission profile', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  await fs.writeFile(path.join(s.codexHome, 'config.toml'), 'sandbox_mode = "workspace-write"\n');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /config\.toml line 1 sets sandbox_mode/);
+  assert.equal((await s.starts()).length, 0, 'no seat was started');
+});
+
+test('audit --finish exits non-zero with a cleanup retry command when a deny ACL could not be removed', { skip: WIN_ONLY }, async (t) => {
+  const s = await phase1UnderProfiles(t);
+  assert.equal((await s.rr('phase2', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.rr('phase2', '--run-dir', s.run, '--wait')).code, 0);
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  const record = JSON.parse(await fs.readFile(s.record, 'utf8'));
+  for (const e of Object.values(record.entries)) e.denyAcl = [{ path: s.run, preExisting: false }];
+  await fs.writeFile(s.record, JSON.stringify(record));
+  s.state.icacls = async () => null;
+  const r = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.lines.at(-1), /review-run cleanup --run-dir .* --yes/);
+  s.state.icacls = undefined;
+  // The fake translate writes no JSON; the real one does, and that lets cleanup remove the profiles.
+  await fs.writeFile(path.join(s.run, 'phase3', 'findings.json'), '{"findings":[]}\n');
+  const retry = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(retry.code, 0, retry.out + retry.err);
+  await assert.rejects(fs.access(s.record), { code: 'ENOENT' }, 'the retry line removes what was left');
 });

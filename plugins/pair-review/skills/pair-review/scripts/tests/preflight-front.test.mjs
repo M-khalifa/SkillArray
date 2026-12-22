@@ -335,3 +335,16 @@ test('the real policy file loads from the skill folder and its version is record
   const policy = JSON.parse(await fs.readFile(path.join(SCRIPTS, '..', 'references', 'preflight-policy.json'), 'utf8'));
   assert.equal((await readPlanRecord(planId, { dir: plansDir(w.env) })).digests.policyVersion, policy.policyVersion);
 });
+
+test('route choice: two Codex reviewers are refused for Preflight on Windows with the layout reason; the same pair routes on Linux, and a Claude plus Codex pair routes everywhere', () => {
+  const human = { kind: 'human', models: [] };
+  const CODEX_PAIR = { version: 2, skill: 'pair-review', mode: 'collaborate', reviewers: { A: seat('openai', 'gpt-6.2-sol'), B: seat('openai', 'gpt-6.1-terra') } };
+  const configs = { 'cross-review': null, 'pair-review': CODEX_PAIR };
+  const win = chooseRoute({ configs, writer: human, platform: 'win32' });
+  assert.equal(win.ok, false);
+  assert.match(win.refusal, /two Codex CLI seats.*Windows.*deny ACL/is);
+  assert.doesNotMatch(win.refusal, /not enough distinct models/, 'the reason is the layout, not the model count');
+  assert.match(win.refusal, /No paid call was made/);
+  assert.equal(chooseRoute({ configs, writer: human, platform: 'linux' }).route, 'pair');
+  assert.equal(chooseRoute({ configs: { 'cross-review': CROSS, 'pair-review': null }, writer: human, platform: 'win32' }).route, 'cross');
+});

@@ -6,6 +6,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: On every platform, a reviewer writes a strict clean declaration plus a real block inside an ordered list or with emphasis around the label alone. Frequency unknown.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 plugins/pair-review/skills/pair-review/scripts/review-run.mjs:772
@@ -77,6 +78,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: A native reviewer’s current turn aborts after leaving schema-valid partial output. Its transcript has either no final reply or an earlier turn’s “written” reply. Holds on every platform using the permitted native route; frequency unknown.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 plugins/pair-review/skills/pair-review/scripts/native-agent.mjs:95-99

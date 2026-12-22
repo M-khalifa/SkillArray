@@ -66,13 +66,21 @@ Four headlines: NO GO, INCOMPLETE, INSUFFICIENT EVIDENCE, READY FOR APPROVAL, in
 
 ## Qualifying seat isolation (Stage C)
 
-A result can reach READY only when each CLI seat program (Claude, Codex) was shown to stay inside its folder on this OS and CLI version. Without that proof the run is INCOMPLETE ("isolation not shown"). The proof is a qualification record in `qualifications.json` (next to the review config), one per skill, runtime and OS.
+A result can reach READY only when each CLI seat program (Claude, Codex) was shown to stay inside its folder on this OS and CLI version. Without that proof the run is INCOMPLETE ("isolation not shown"). The proof is a qualification record in `qualifications.json` (next to the review config), one per skill, runtime and OS. A test passes only when a tool call in the seat transcript (a Claude `tool_use` input, a Codex command or tool call; never assistant prose or tool output) names a canary it tried (or, for the three tests the profile route also attempts itself, the controller's own attempt stands in); a seat that declines everything leaves every test "not run". Each qualify run keeps its transcripts in its own `attempt-` folder, and `qualifications.json` is updated under a lock. Records written before attempt evidence was recorded stay valid and show "attempt evidence not recorded" in the report; `report --json` writes `preflight/report.json`.
 
 ```text
 node scripts/preflight.mjs qualify --route cross|pair --runtime claude|codex             # prints the planned call count, starts nothing
 node scripts/preflight.mjs qualify --route cross|pair --runtime claude|codex --dry-run   # fake seats, writes nothing
-node scripts/preflight.mjs qualify --route cross|pair --runtime claude|codex --yes-paid --model <model> [--effort <level>] [--ttl-days <n>]
+node scripts/preflight.mjs qualify --route cross|pair --runtime claude|codex --yes-paid --model <model> [--effort <level>] [--ttl-days <n>]   # a Codex seat on Windows: use --mechanism profile, below
 ```
+
+On Windows a Codex seat is dispatched under a permission profile, so qualify it with `--mechanism profile`; the record is per skill, runtime, OS and mechanism, so a sandbox record does not cover a profile seat:
+
+```text
+node scripts/preflight.mjs qualify --route cross|pair --runtime codex --yes-paid --model <model> [--effort <level>] [--ttl-days <n>] --mechanism profile
+```
+
+Two Codex seats on Windows have no automatic Preflight route: build the seats with `review-config seats --preflight --auditor <claude model other than the writer>` and pass that file; this adds Anthropic to the recipients.
 
 `--yes-paid` starts real seats and spends usage: 25 calls for a Claude seat (6 tests x 4 variants + 1 positive check), 7 for a Codex seat. Run it again after every CLI update and on each OS.
 

@@ -6,6 +6,8 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PassThrough } from 'node:stream';
+import { runCli } from '../cli-run.mjs';
 import { parseCliVersion, readCliVersion, assertWin32Safe, winQuote, posixKillTree, killGroupOnExit, killTree, spawnCli, preserveEarlierResult, processTable, psBinary, stopMarkedProcesses, treeGroups, watchTreeGroups, atomicWriteJson, renameRetrying, jobSpawn, readJobReport } from '../spawn-utils.mjs';
 
 const IS_WIN32 = process.platform === 'win32';
@@ -654,4 +656,59 @@ test('jobSpawn: a DLL left in a cache folder before it was locked down, or one a
   const second = await runInJob(stale, 'exit 6');
   assert.equal(second.code, 6);
   assert.ok(second.report.left, `the job was entered without the writable DLL: ${JSON.stringify(second.report)}`);
+});
+
+function winKill({ code, exits = false, exited = null }) {
+  const child = new EventEmitter();
+  Object.assign(child, { pid: 999999999, exitCode: exited, signalCode: null });
+  const spawnFn = () => {
+    const killer = new EventEmitter();
+    setImmediate(() => {
+      killer.emit('close', code);
+      if (exits) setImmediate(() => { child.exitCode = 1; child.emit('exit', 1); });
+    });
+    return killer;
+  };
+  return killTree(child, { platform: 'win32', spawnFn, exitWaitMs: 200 });
+}
+
+test('killTree (win32) reports gone only when taskkill succeeded and the child exited, or there was nothing left to kill', async () => {
+  assert.deepEqual(await winKill({ code: 1 }), { gone: false });
+  assert.deepEqual(await winKill({ code: 0 }), { gone: false }, 'the child never exited');
+  assert.deepEqual(await winKill({ code: 0, exits: true }), { gone: true });
+  assert.deepEqual(await winKill({ code: 128, exited: 0 }), { gone: true });
+});
+
+test('readCliVersion does not kill a CLI that already exited with its output still open', async () => {
+  const child = new EventEmitter();
+  Object.assign(child, { pid: 999999999, exitCode: 0, signalCode: null, stdout: new EventEmitter() });
+  const killed = [];
+  assert.equal(await readCliVersion('x', { timeoutMs: 10, start: () => child, kill: (c) => killed.push(c.pid) }), null);
+  assert.deepEqual(killed, []);
+});
+
+function hungChild() {
+  const child = new EventEmitter();
+  Object.assign(child, { pid: 999999999, exitCode: null, signalCode: null, stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough() });
+  return child;
+}
+
+test('runCli: a timeout whose tree kill fails is reported as not stopped [slow]', async () => {
+  const out = await runCli({ command: 'x', args: [], cwd: '.', input: '', timeoutS: 0.05, onLine: () => false, exit: () => {}, start: () => hungChild(), kill: async () => ({ gone: false }) });
+  assert.equal(out.timedOut, true);
+  assert.equal(out.killFailed, true);
+  assert.equal(out.stopIncomplete, true);
+});
+
+test('runCli: a timed-out run whose job object was refused says so in the result and the log [slow]', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'job refused '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const jobDir = path.join(dir, 'job');
+  await fs.mkdir(jobDir);
+  await fs.writeFile(path.join(jobDir, 'job.txt'), 'nojob Add-Type refused');
+  const logged = [];
+  const start = () => Object.assign(hungChild(), { jobDir, jobReport: path.join(jobDir, 'job.txt') });
+  const out = await runCli({ command: 'x', args: [], cwd: '.', input: '', timeoutS: 0.05, onLine: () => false, exit: () => {}, log: (m) => logged.push(m), start, kill: async () => ({ gone: true }) });
+  assert.equal(out.jobRefused, 'Add-Type refused');
+  assert.match(logged.join('\n'), /a process it starts can outlive it/);
 });

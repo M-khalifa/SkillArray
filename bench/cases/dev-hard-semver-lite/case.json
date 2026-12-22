@@ -1,0 +1,8 @@
+{
+  "id": "dev-hard-semver-lite",
+  "description": "Version ordering, range matching and resolver (clean; unusual behaviour is documented).",
+  "target": "bench/targets/semver-lite",
+  "scope": null,
+  "kind": "clean",
+  "split": "dev"
+}

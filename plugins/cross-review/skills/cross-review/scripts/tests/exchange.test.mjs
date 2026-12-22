@@ -112,6 +112,33 @@ test('Linux round: a run-folder path a seat pasted reaches the peer view and the
   assert.equal(await fs.readFile(path.join(runDir, 'phase1', 'A-findings.md'), 'utf8'), a, 'the seat file itself is unchanged');
 });
 
+test('a path into a seat\'s own copy of the target (the fixed <run>-worktrees/<role> and the recorded worktreePath) reaches the peer view and the delta brief as the repo-relative name, so the seat letter stays out; the seat file keeps it [slow]', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'exchange-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const runDir = path.join(root, 'run');
+  const target = path.join(root, 'target');
+  const recordedCopy = path.join(root, 'elsewhere', 'snapshot-A');
+  const fixedCopy = path.join(`${runDir}-worktrees`, 'A');
+  const pasted = [`ran ${path.join(fixedCopy, 'main.py')}`, `ran ${path.join(fixedCopy, 'pkg', 'util.py').replace(/\\/g, '/')}`, `ran ${path.join(recordedCopy, 'main.py')}`].join('\n');
+  const a = `# Seat A findings\n\n${claim('A1', `\n${pasted}`)}${claim('A2')}`;
+  await fs.mkdir(path.join(runDir, 'phase1', 'A'), { recursive: true });
+  await fs.mkdir(target);
+  await fs.writeFile(path.join(target, 'main.py'), 'print("hello")\n');
+  await fs.writeFile(path.join(runDir, 'phase1', 'A-findings.md'), a);
+  await fs.writeFile(path.join(runDir, 'phase1', 'B-findings.md'), B_TEXT);
+  await fs.writeFile(path.join(runDir, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'completed', worktreePath: recordedCopy }));
+  const r = await run(['prepare', '--run-dir', runDir, '--target-dir', target, '--tokens', TOKENS]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /a path into a seat's copy of the target in seat A's file written as its repo-relative name in peer-view-for-B\.md/);
+  for (const f of [path.join(runDir, 'phase2', 'peer-view-for-B.md'), path.join(runDir, 'phase2', 'B', 'delta-brief.txt')]) {
+    const text = await fs.readFile(f, 'utf8');
+    assert.doesNotMatch(text, /worktrees|snapshot-A/i, f);
+    assert.match(text, /ran main\.py/, f);
+    assert.match(text, /ran pkg[\\/]util\.py/, f);
+  }
+  assert.equal(await fs.readFile(path.join(runDir, 'phase1', 'A-findings.md'), 'utf8'), a, 'the seat file itself is unchanged');
+});
+
 test('closing round 3: a run-folder spelling the rewrite cannot read (~, $HOME) stops prepare for that seat instead of reaching the peer [slow]', async (t) => {
   const s = await setup(t);
   const rel = path.relative(os.homedir(), s.runDir);

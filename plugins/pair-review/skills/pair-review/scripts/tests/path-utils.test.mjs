@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { gitConfigNoFsmonitor, comparablePath, copyEntry, decodeFileUrls, expandPathVars, expandWorkingFolderForms, probeFoldsCase, setFoldsCase, isInsidePath, realPath, entrySha256, entryKey, entryPath, gitNames, gitRepoFromProbe, linkSpellingOf, nameBytes, pathSpellingsOf, scrubDir, foldsCase, continuesName } from '../path-utils.mjs';
+import { gitConfigNoFsmonitor, comparablePath, copyEntry, decodeFileUrls, expandPathVars, expandWorkingFolderForms, probeFoldsCase, setFoldsCase, isInsidePath, realPath, entrySha256, entryKey, entryPath, gitNames, gitRepoFromProbe, linkSpellingOf, nameBytes, pathSpellingsOf, scrubDir, foldsCase, continuesName, renameRetry, renameRetrySync } from '../path-utils.mjs';
 import { buildClaudeArgs } from '../claude-dispatch.mjs';
 import { scanText } from '../blind-relabel.mjs';
 import { computeSnapshotHash, runTier1, runTier2, runWithTimeout } from '../ready.mjs';
@@ -585,4 +585,24 @@ test('macOS compares the composed and decomposed forms of a path as one, also fo
   const apart = { platform: 'darwin', sameEntry: () => false };
   assert.notEqual(comparablePath(nfd, apart), comparablePath(nfc, apart), 'two entries: two names');
   assert.ok(!isInsidePath(path.join(nfd, 'x'), nfc, apart));
+});
+
+const busy = (code) => Object.assign(new Error(`rename ${code}`), { code });
+const failing = (codes) => {
+  const calls = [];
+  return { calls, rename: (from, to) => { calls.push([from, to]); const code = codes[calls.length - 1]; if (code) throw busy(code); } };
+};
+
+test('renameRetry and renameRetrySync retry a rename Windows refuses for a moment, and throw the last error when it persists', async () => {
+  for (const retry of [renameRetry, async (...a) => renameRetrySync(...a)]) {
+    const transient = failing(['EPERM', 'EBUSY']);
+    await retry('a', 'b', { rename: transient.rename, delayMs: 1 });
+    assert.equal(transient.calls.length, 3);
+    const persistent = failing(['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EACCES', 'EPERM']);
+    await assert.rejects(() => retry('a', 'b', { rename: persistent.rename, delayMs: 1 }), /rename EACCES/);
+    assert.equal(persistent.calls.length, 5);
+    const other = failing(['ENOENT']);
+    await assert.rejects(() => retry('a', 'b', { rename: other.rename, delayMs: 1 }), /rename ENOENT/);
+    assert.equal(other.calls.length, 1);
+  }
 });

@@ -300,7 +300,7 @@ test('there is no command filter: a shell wrapper runs', async (t) => {
 
 test('output cut at the keep limit is inconclusive, never a failure', async (t) => {
   const root = await tmp(t);
-  const big = { 'check.js': "process.stdout.write('x'.repeat(5 * 1024 * 1024)); process.exit(1);" };
+  const big = { 'check.js': "require('node:fs').writeSync(1, 'x'.repeat(5 * 1024 * 1024)); process.exit(1);" };
   const before = await target(path.join(root, 'b'), { extra: big });
   const after = await target(path.join(root, 'a'));
   const { doc } = await run(root, [caseOf({ expect: { exit: 0, stdoutExcludes: ['BAD'] } })], { before, after });
@@ -328,7 +328,7 @@ test('classify: a signal or a truncated side is inconclusive', async () => {
 
 test('output over the keep limit does not matter when the case only checks the exit code', async (t) => {
   const root = await tmp(t);
-  const big = (code) => ({ 'check.js': `process.stdout.write('x'.repeat(5 * 1024 * 1024)); process.exit(${code});` });
+  const big = (code) => ({ 'check.js': `require('node:fs').writeSync(1, 'x'.repeat(5 * 1024 * 1024)); process.exit(${code});` });
   const before = await target(path.join(root, 'b'), { extra: big(1) });
   const after = await target(path.join(root, 'a'), { extra: big(0) });
   const { r, doc } = await run(root, [caseOf()], { before, after });
@@ -338,7 +338,7 @@ test('output over the keep limit does not matter when the case only checks the e
 
 test('output over the keep limit stays inconclusive when the case reads stdout', async (t) => {
   const root = await tmp(t);
-  const big = { 'check.js': "process.stdout.write('x'.repeat(5 * 1024 * 1024)); process.exit(0);" };
+  const big = { 'check.js': "require('node:fs').writeSync(1, 'x'.repeat(5 * 1024 * 1024)); process.exit(0);" };
   const before = await target(path.join(root, 'b'), { extra: big });
   const after = await target(path.join(root, 'a'), { extra: big });
   const { doc } = await run(root, [caseOf({ expect: { exit: 0, stdoutExcludes: ['BAD'] } })], { before, after });

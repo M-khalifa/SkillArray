@@ -289,6 +289,15 @@ export async function gateHandLaunch({ runDir, brief, model, provider = null, re
   if (record?.status === 'running' && Number.isInteger(record.workerPid) && workerIsLive(record.workerPid, record.workerStartedAt, { recordedToken: record.workerStartToken })) {
     throw new GateError(`${role} is still running (worker pid ${record.workerPid}); nothing was dispatched`, 'wait for it: rerun the dispatcher with --wait <result.json>');
   }
+  // A recorded attempt whose worker has not written its pid may be running.
+  const starting = !record || (record.status === 'running' && !Number.isInteger(record.workerPid));
+  if (starting && !redispatch) {
+    const events = await readAttempts(desc.runDir);
+    const failed = new Set(events.filter((e) => e.event === 'failed').map((e) => e.key));
+    if (events.some((e) => e.event === 'begin' && e.phase === 'verify' && e.role === role && !failed.has(e.key))) {
+      throw new GateError(`${role} is still starting (a launch is recorded and no worker pid yet); nothing was dispatched`, 'wait a minute and rerun; if no worker is running, rerun with --redispatch (possible duplicate charge)');
+    }
+  }
   if (record && record.status !== 'completed' && !redispatch && !(record.status === 'rate-limited' && !rateLimitedStarted(record)) && dispatchOutcome(record) === 'unknown') {
     throw new GateError(`${role} has an earlier attempt with an UNKNOWN OUTCOME (status ${record.status}): its CLI may have run and been charged, and a new launch is another paid call (possible duplicate charge); nothing was dispatched`, 'rerun the same command with --redispatch to launch it again');
   }

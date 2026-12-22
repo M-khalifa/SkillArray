@@ -6,6 +6,10 @@ Severity letters: C critical, H high, M medium, L low. Languages: JavaScript (.m
 
 | case | split | kind | language | defects | severities |
 |---|---|---|---|---|---|
+| dev-hard-backup-planner | dev | defect | JavaScript | 4 | 1 C, 1 H, 1 M, 1 L |
+| dev-hard-csv-report | dev | defect | JavaScript | 3 | 1 H, 1 M, 1 L |
+| dev-hard-log-quota | dev | defect | Python | 4 | 1 C, 1 H, 1 M, 1 L |
+| dev-hard-semver-lite | dev | clean | JavaScript | 0 | - |
 | dev-playlist | dev | defect | JavaScript | 2 | 2 M |
 | dev-slugify | dev | clean | JavaScript | 0 | - |
 | dev-temperature-log | dev | defect | Python | 3 | 1 H, 1 M, 1 L |
@@ -26,6 +30,7 @@ Severity letters: C critical, H high, M medium, L low. Languages: JavaScript (.m
 | eval-ttl-cache | eval | defect | JavaScript | 3 | 1 H, 1 M, 1 L |
 
 Totals:
-- dev: 3 cases (2 defect, 1 clean), 5 planted defects
+- dev: 7 cases (5 defect, 2 clean), 16 planted defects
 - eval: 15 cases (11 defect, 4 clean), 33 planted defects
+- dev-hard-* cases are candidates: their difficulty is not yet shown by a model run.
 - `fixture-trivial-defect` is a plumbing fixture for the runner tests, not part of the corpus.

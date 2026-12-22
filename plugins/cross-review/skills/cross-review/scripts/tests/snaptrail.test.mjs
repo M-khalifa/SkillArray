@@ -315,7 +315,8 @@ test('4c: snaptrail.json records runDir, repo and sources with ~ for the home fo
   assert.equal(rec.repo, '~/repo');
   assert.ok(rec.sources.length > 0);
   for (const src of rec.sources) assert.ok(src.startsWith('~/') || !path.isAbsolute(src), src);
-  assert.ok(!JSON.stringify(rec).includes(s.root));
+  const text = JSON.stringify(rec);
+  for (const form of [s.root, JSON.stringify(s.root).slice(1, -1), s.root.replace(/\\/g, '/')]) assert.ok(!text.includes(form), `absolute path ${form} in the record`);
   assert.ok(rec.homeNote);
 });
 

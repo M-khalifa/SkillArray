@@ -1,3 +1,4 @@
+import './isolated-codex-home.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
@@ -379,7 +380,7 @@ async function preflightRun(t, { skill = 'cross-review', writer = { kind: 'ai', 
   const rr = async (...args) => {
     let out = '';
     let err = '';
-    const io = { stdout: { write: (c) => { out += c; } }, stderr: { write: (c) => { err += c; } }, steps: fakeSteps(calls, ctl), skill, plansDir: plans };
+    const io = { stdout: { write: (c) => { out += c; } }, stderr: { write: (c) => { err += c; } }, steps: fakeSteps(calls, ctl), skill, plansDir: plans, ...(ctl.platform ? { platform: ctl.platform } : {}) };
     const code = await runInProcess(args, io);
     return { code, out, err, lines: out.trim().split('\n') };
   };
@@ -391,6 +392,7 @@ const dispatches = (s) => s.calls.filter((c) => /dispatch\.mjs$/.test(c.script) 
 
 test('phase1 --start of a Preflight run: Claude seat gets --evidence-only, both seats work in their own staged folder, no web, Codex stays read-only', async (t) => {
   const s = await preflightRun(t);
+  s.ctl.platform = 'linux';
   const r = await s.start();
   assert.equal(r.code, 0, r.out + r.err);
   const [claude, codex] = dispatches(s);
@@ -414,6 +416,68 @@ test('phase1 --start of a Preflight run: Claude seat gets --evidence-only, both 
   const stage = JSON.parse(await fs.readFile(path.join(s.run, 'preflight-stage.json'), 'utf8'));
   assert.equal(stage.planId, s.rec.planId);
   assert.deepEqual(stage.digests, { planDigest: (await digestFolder(path.join(s.base, 'inputs', 'plan'))).digest, basisDigest: (await digestFolder(path.join(s.base, 'inputs', 'basis'))).digest, evidenceDigest: (await digestFolder(path.join(s.base, 'inputs', 'evidence'))).digest });
+});
+
+// ---- Plan step 1(e): on Windows a Preflight Codex seat runs under a profile; it never gets probes or a worktree copy. ----
+test('phase1 --start of a Preflight run on Windows: the Codex seat runs under its profile (-p via --permission-profile, no --sandbox), still in its staged folder, with no --probes and no --worktree', { skip: process.platform !== 'win32' && 'the profile generator is Windows-only' }, async (t) => {
+  const codexHome = await tmp(t, 'codex home ');
+  const saved = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codexHome;
+  t.after(() => { if (saved === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = saved; });
+  const s = await preflightRun(t);
+  s.ctl.platform = 'win32';
+  const r = await s.start();
+  assert.equal(r.code, 0, r.out + r.err);
+  const [, codex] = dispatches(s);
+  assert.match(s.flag(codex, '--permission-profile'), /^skillarray-[0-9a-f]{12}-B$/);
+  assert.equal(codex.argv.includes('--sandbox'), false);
+  assert.equal(codex.argv.includes('--probes'), false, 'Preflight never gets probes');
+  assert.equal(codex.argv.includes('--worktree'), false);
+  assert.equal(s.flag(codex, '--cd'), path.join(`${s.run}-stage`, 'seat-B'));
+  const files = (await fs.readdir(codexHome)).filter((n) => /\.config\.toml$/.test(n));
+  assert.ok(files.length >= 1, 'the profile file was written');
+  const toml = await fs.readFile(path.join(codexHome, files.find((n) => n.endsWith('-B.config.toml'))), 'utf8');
+  assert.match(toml, /seat-A/, 'the Preflight profile also denies the peer\'s staged folder');
+});
+
+test('cleanup keeps a Preflight run\'s Codex profile until its verified result is published, then removes it', { skip: process.platform !== 'win32' && 'the profile generator is Windows-only' }, async (t) => {
+  const codexHome = await tmp(t, 'codex home ');
+  const saved = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codexHome;
+  t.after(() => { if (saved === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = saved; });
+  const s = await preflightRun(t);
+  s.ctl.platform = 'win32';
+  assert.equal((await s.start()).code, 0);
+  const profiles = async () => (await fs.readdir(codexHome)).filter((n) => /\.config\.toml$/.test(n));
+  assert.equal((await profiles()).length, 1);
+  for (const role of ['A', 'B']) await fs.writeFile(path.join(s.run, 'phase1', role, 'result.json'), JSON.stringify({ status: 'rate-limited', retryAfter: '11:00 AM', finishedAt: new Date().toISOString(), touchedFiles: [] }));
+  const early = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(early.code, 0, early.out + early.err);
+  assert.match(early.out, /kept the Codex permission profile/);
+  assert.equal((await profiles()).length, 1, 'an unpublished Preflight run keeps its profile');
+  await fs.mkdir(path.join(s.run, 'preflight'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'preflight', 'result.json'), JSON.stringify({ headline: 'READY FOR APPROVAL' }));
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(done.code, 0, done.out + done.err);
+  assert.deepEqual(await profiles(), [], 'a published Preflight run drops its profile');
+  await assert.rejects(() => fs.access(path.join(s.run, 'profile-record.json')));
+});
+
+test('phase1 --start of a Preflight run with two Codex CLI seats on Windows is refused before any dispatch; one Codex seat, or another platform, is not', async (t) => {
+  const twoCodex = { provider: 'openai', runtime: 'codex', model: 'gpt-6.1-sol', transport: 'cli' };
+  const win = await preflightRun(t, { seatA: twoCodex, auditor: { ...twoCodex, model: 'gpt-6.1-terra' } });
+  win.ctl.platform = 'win32';
+  const refused = await win.start();
+  assert.notEqual(refused.code, 0, refused.out);
+  assert.match(refused.out + refused.err, /two Codex CLI seats.*Windows.*deny ACL/is);
+  assert.match(refused.out + refused.err, /Claude seat|non-Windows host/i, 'names the next step');
+  assert.deepEqual(dispatches(win), [], 'nothing was dispatched');
+  assert.deepEqual(win.calls.filter((c) => c.script === 'build-brief.mjs'), [], 'no brief was built');
+  const linux = await preflightRun(t, { seatA: twoCodex });
+  linux.ctl.platform = 'linux';
+  const fine = await linux.start();
+  assert.equal(fine.code, 0, fine.out + fine.err);
+  assert.equal(dispatches(linux).length, 2);
 });
 
 test('an implementation plan also gives a Claude seat the repository as a read-only source folder', async (t) => {
@@ -606,4 +670,41 @@ test('switch-seat on a code-review run is not touched by the identity check', as
   assert.equal((await s.start()).code, 0);
   await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'rate-limited', retryAfter: '11:00 AM', finishedAt: new Date().toISOString(), touchedFiles: [] }));
   assert.equal((await switchB(s, 'gpt-6.2-astra')).code, 0);
+});
+
+test('switch-seat in a Preflight run on Windows refuses a move that leaves two Codex CLI seats, says nothing was changed, and leaves run.json alone', async (t) => {
+  const codex = (model) => ({ provider: 'openai', runtime: 'codex', model, transport: 'cli' });
+  const s = await preflightRun(t, { skill: 'pair-review', writer: { kind: 'ai', models: [{ model: 'fable', provider: 'anthropic' }] }, seatA: codex('gpt-6.2-sol'), seatB: codex('gpt-6.1-sol'), auditor: codex('gpt-6.1-terra') });
+  s.ctl.platform = 'linux';
+  assert.equal((await s.start()).code, 0);
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'rate-limited', retryAfter: '11:00 AM', finishedAt: new Date().toISOString(), touchedFiles: [] }));
+  const before = await fs.readFile(path.join(s.run, 'run.json'), 'utf8');
+  s.ctl.platform = 'win32';
+  const refused = await switchB(s, 'gpt-6-luna');
+  assert.equal(refused.code, 1, refused.out);
+  assert.match(refused.out, /two Codex CLI seats.*Windows.*deny ACL/is);
+  assert.match(refused.out, /nothing was changed/);
+  assert.equal(await fs.readFile(path.join(s.run, 'run.json'), 'utf8'), before, 'run.json is unchanged');
+  s.ctl.platform = 'linux';
+  const ok = await switchB(s, 'gpt-6-luna');
+  assert.equal(ok.code, 0, ok.out);
+});
+
+test('F4: a Preflight run on Windows with a Codex CLI seat refuses a junction run folder before any staging, on start and on resume', { skip: process.platform !== 'win32' && 'junctions and the profile generator are Windows-only' }, async (t) => {
+  const codexHome = await tmp(t, 'codex home ');
+  const saved = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codexHome;
+  t.after(() => { if (saved === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = saved; });
+  const s = await preflightRun(t);
+  s.ctl.platform = 'win32';
+  const link = path.join(s.base, 'linked-run');
+  fsSync.symlinkSync(s.run, link, 'junction');
+  for (const half of ['--start', '--wait']) {
+    const r = await s.rr('phase1', '--run-dir', link, half);
+    assert.notEqual(r.code, 0, r.out);
+    assert.match(r.out + r.err, /junction or symlink/);
+  }
+  assert.deepEqual((await fs.readdir(s.base)).filter((n) => /-stage$/.test(n)), [], 'no stage folder was made');
+  assert.equal(fsSync.existsSync(path.join(s.run, 'preflight-stage.json')), false, 'no stage record');
+  assert.deepEqual(dispatches(s), []);
 });

@@ -1,7 +1,7 @@
 // Path and file-entry helpers that see through symlinks (macOS /tmp -> /private/tmp, a symlinked
 // home or skills folder) and git calls that ignore the user's diff settings.
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, promises as fs, readFileSync, realpathSync as jsRealpath, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, promises as fs, readFileSync, realpathSync as jsRealpath, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 
 // The native realpath restores the on-disk case on case-insensitive volumes (macOS APFS, Windows), where the JS
 // implementation keeps the case the caller typed: "myrepo" for a folder on disk called "MyRepo" must equal git's spelling.
@@ -328,4 +328,29 @@ export function compareVersions(a, b) {
     if (d !== 0) return d > 0 ? 1 : -1;
   }
   return 0;
+}
+
+const RENAME_BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+// Renames a temp file into place, retrying while another process holds the target; the last error is thrown and the temp file kept.
+export async function renameRetry(from, to, { rename = fs.rename, tries = 5, delayMs = 100 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await rename(from, to);
+    } catch (err) {
+      if (!RENAME_BUSY.has(err.code) || attempt >= tries) throw err;
+      await new Promise((r) => setTimeout(r, delayMs * attempt));
+    }
+  }
+}
+
+export function renameRetrySync(from, to, { rename = renameSync, tries = 5, delayMs = 100 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return rename(from, to);
+    } catch (err) {
+      if (!RENAME_BUSY.has(err.code) || attempt >= tries) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs * attempt);
+    }
+  }
 }

@@ -15,7 +15,8 @@ Resolve configuration and complete SKILL.md ready check before this phase.
 
 ## Run directory and source snapshot
 
-Create a unique directory under the harness scratchpad or OS temporary directory.
+Create a unique directory under the harness scratchpad or OS temporary directory (on a Codex host: inside the folder
+Codex was started in, see the host file).
 Keep it outside the target (ready check refuses a run folder inside it, also in a git-ignored folder), and
 outside the target's git repository unless it sits in a git-ignored folder (ready check refuses that layout
 with a Claude CLI seat).
@@ -304,7 +305,7 @@ guess. Accept any seat-written file only after validating it. Never replace evid
 
 **Read-only is enforced two different ways.** A Codex seat's `read-only` sandbox is enforced by
 the Codex CLI itself. A CLI Claude seat is read-only another way: `fileTools` are enforced
-(its file tools write only into its own folder) and `shell` is prompt-only, with its working
+(its file tools write only into its own folder) and `shell` is prompt-only on a Code review (`none` otherwise), with its working
 directory a worktree of the snapshot (the target itself when the target is not a git repository). A shell can still read
 peer files and write by absolute path, so the report says so, and `touchedFiles` in each seat's
 `result.json` is the check; read it after every seat.
@@ -460,8 +461,8 @@ Run one `review-run` command at a time per run folder. Rules:
 - Seat letters never change, because claim IDs carry them. A pair-review OpenAI
   pair whose seat B moves to Claude is refused by both skills.
 - Run the command with the `review-run.mjs` of the skill that will run the
-  review after the switch (two models of one vendor: pair-review; two vendors:
-  cross-review). It is the only command that accepts a run made by the other
+  review after the switch (two vendors: cross-review; two models of one vendor:
+  cross-review or pair-review). It is the only command that accepts a run made by the other
   skill, and it then rewrites `skill` and `skillDir` in `run.json`. If the new
   pairing fits only the other skill, it refuses and names that skill. Moving to
   cross-review keeps mode `none` and sets any other mode to `adversarial`.

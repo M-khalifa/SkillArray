@@ -521,3 +521,23 @@ test('--min-diff and --confidence: parsed in points and percent, validated, and 
   assert.equal((await aggregate({ run: runDir, casesDir })).paired.verdict, 'better', '+10 points clears the 5 point minimum');
   assert.equal((await aggregate({ run: runDir, casesDir, minDiff: 0.2 })).paired.verdict, 'not shown');
 });
+
+test('real_unplanted: per-arm total in the JSON and the "unplanted real" column; refuted and real-unplanted findings are not false alarms', async (t) => {
+  const { casesDir, runDir } = await tmpRoot(t);
+  await writeCase(casesDir, 'clean1', []);
+  const findings = [
+    { id: 'N1', severity: 'LOW', evidence: ['noise'] },
+    { id: 'R1', severity: 'LOW', evidence: ['real'] },
+    { id: 'X1', severity: 'LOW', final_state: 'settled-refuted', evidence: ['refuted'] },
+  ];
+  await writeArm(runDir, 'clean1', { arm: 'skillarray', findings, kind: 'clean', mapping: { real_unplanted: ['R1'] } });
+  await writeArm(runDir, 'clean1', { arm: 'union', findings: [], kind: 'clean' });
+  const r = await aggregate({ run: runDir, split: 'eval', casesDir });
+  assert.equal(r.arms.skillarray.real_unplanted, 1);
+  assert.equal(r.arms.skillarray.false_alarms_per_clean_case, 1);
+  assert.equal(r.arms.union.real_unplanted, 0);
+  const lines = renderText(r).split('\n');
+  const head = lines.find((l) => l.startsWith('arm'));
+  assert.match(head, /false alarms\/clean +unplanted real +cost/);
+  assert.match(lines.find((l) => l.startsWith('skillarray')), /1\.00 +1 +n\/a/);
+});

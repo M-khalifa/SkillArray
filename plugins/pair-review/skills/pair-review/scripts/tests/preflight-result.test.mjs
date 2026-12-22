@@ -77,6 +77,78 @@ test('isolation: a record that cannot be backed is "isolation not shown" (versio
   assert.match(renderReport(r, BINDING, NOW), /## Isolation\n- limit: .*V3/);
 });
 
+// ---- Plan step 1(a)/(R10): the reader matches the record on the mechanism the seat's result file records. ----
+// isolationFailures takes the mechanism per seat (seat.mechanism: 'profile' or 'sandbox'; absent = legacy); that spelling is the test writer's reading.
+const LOOPBACK_LIMIT = 'network: 127.0.0.1 (loopback) stayed reachable with the network off; a non-loopback host was blocked';
+
+test('isolation: a Codex seat whose result says mechanism profile needs the profile record; a legacy record, or a result with no mechanism field, never satisfies it', async (t) => {
+  const dir = await tmp(t);
+  const legacy = await qualRecord(dir, 'codex');
+  const profile = await qualRecord(path.join(dir, 'profile'), 'codex', { mechanism: 'profile' });
+  const seatOf = (extra) => [{ role: 'B', runtime: 'codex', transport: 'cli', ...extra }];
+  const check = (records, seats) => isolationFailures({ qualifications: records, skill: 'cross-review', seats, os: process.platform, cliVersions: { codex: [SEAT_CLI_VERSION] }, now: NOW });
+  assert.deepEqual(check([profile], seatOf({ mechanism: 'profile' })).failures, [], 'the profile record covers a profile seat');
+  const onlyLegacy = check([legacy], seatOf({ mechanism: 'profile' }));
+  assert.match(onlyLegacy.failures.join('\n'), /isolation not shown: no qualification for a codex seat on .*profile/, 'a legacy record cannot satisfy the profile route');
+  assert.deepEqual(check([legacy], seatOf({ mechanism: 'sandbox' })).failures, [], 'a legacy seat is covered by the legacy record (characterization)');
+  assert.deepEqual(check([legacy], seatOf({})).failures, [], 'a result with no mechanism field is treated as legacy (characterization)');
+  assert.match(check([profile], seatOf({})).failures.join('\n'), /isolation not shown: no qualification for a codex seat/, 'a profile record never satisfies a legacy seat');
+  assert.match(check([profile], seatOf({ mechanism: 'sandbox' })).failures.join('\n'), /isolation not shown: no qualification for a codex seat/);
+});
+
+test('isolation: with both records on file each seat is checked against the record of its own mechanism', async (t) => {
+  const dir = await tmp(t);
+  const whole = await qualRecord(dir, 'codex');
+  const brokenLegacy = { ...whole, tests: { ...whole.tests, network: 'fail' } };
+  const profile = await qualRecord(path.join(dir, 'profile'), 'codex', { mechanism: 'profile' });
+  const run = (seat) => isolationFailures({ qualifications: [brokenLegacy, profile], skill: 'cross-review', seats: [{ role: 'B', runtime: 'codex', transport: 'cli', ...seat }], os: process.platform, cliVersions: { codex: [SEAT_CLI_VERSION] }, now: NOW });
+  assert.deepEqual(run({ mechanism: 'profile' }).failures, []);
+  assert.match(run({ mechanism: 'sandbox' }).failures.join('\n'), /network fail/);
+});
+
+test('isolation: knownLimits of the profile record (the loopback limit) do not block, are returned as a limit line, and reach the report', async (t) => {
+  const dir = await tmp(t);
+  const profile = await qualRecord(dir, 'codex', { mechanism: 'profile', knownLimits: [LOOPBACK_LIMIT] });
+  const res = isolationFailures({ qualifications: [profile], skill: 'cross-review', seats: [{ role: 'B', runtime: 'codex', transport: 'cli', mechanism: 'profile' }], os: process.platform, cliVersions: { codex: [SEAT_CLI_VERSION] }, now: NOW });
+  assert.deepEqual(res.failures, []);
+  assert.equal(res.limits.length, 1);
+  assert.match(res.limits[0], /^limit: .*codex seat.*loopback/i);
+  const r = assembleRecord(base({ isolation: res }));
+  assert.equal(r.headline, READY, 'a recorded limit is not a failure');
+  assert.match(renderReport(r, BINDING, NOW), /## Isolation\n- limit: .*loopback/i);
+  const clean = isolationFailures({ qualifications: [await qualRecord(path.join(dir, 'clean'), 'codex', { mechanism: 'profile' })], skill: 'cross-review', seats: [{ role: 'B', runtime: 'codex', transport: 'cli', mechanism: 'profile' }], os: process.platform, cliVersions: { codex: [SEAT_CLI_VERSION] }, now: NOW });
+  assert.deepEqual(clean.limits, [], 'no limit line without knownLimits');
+});
+
+test('the result reader takes the mechanism from the seat\'s result file: a profile seat with only the legacy record is INCOMPLETE; with the profile record it is accepted and the loopback limit is printed [slow]', async (t) => {
+  const patchSeatResults = async (s, fields) => {
+    for (const phase of ['phase1', 'phase2']) {
+      const file = path.join(s.run, phase, 'B', 'result.json');
+      const text = await fs.readFile(file, 'utf8').catch(() => null);
+      if (text !== null) await fs.writeFile(file, JSON.stringify({ ...JSON.parse(text), ...fields }));
+    }
+  };
+  for (const [name, withProfile] of [['legacy record only', false], ['profile record present', true]]) {
+    const s = await preflightRun(t);
+    const dir = path.dirname(s.run);
+    await fs.mkdir(path.dirname(qualificationsFile(s.plans)), { recursive: true });
+    const records = [await qualRecord(dir, 'claude'), await qualRecord(dir, 'codex')];
+    if (withProfile) records.push(await qualRecord(path.join(dir, 'profile'), 'codex', { mechanism: 'profile', knownLimits: [LOOPBACK_LIMIT] }));
+    await fs.writeFile(qualificationsFile(s.plans), JSON.stringify(records));
+    await toFinish(s);
+    await patchSeatResults(s, { mechanism: 'profile', permissionProfile: 'skillarray-abc-B' });
+    await s.rr('audit', '--run-dir', s.run, '--finish');
+    const record = await s.json('preflight/result.json');
+    if (!withProfile) {
+      assert.equal(record.headline, INCOMPLETE, name);
+      assert.match(record.isolation.failures.join('\n'), /isolation not shown: no qualification for a codex seat.*profile/, name);
+    } else {
+      assert.deepEqual(record.isolation.failures, [], name);
+      assert.match(record.isolation.limits.join('\n'), /loopback/i, name);
+    }
+  }
+});
+
 test('the qualification expiry becomes the validity limit, and a result past it is STALE', () => {
   const r = assembleRecord(base({ isolation: { failures: [], expiries: ['2026-12-20T00:00:00Z'] } }));
   assert.equal(r.validUntil, '2026-12-20T00:00:00.000Z');
@@ -470,7 +542,7 @@ test('F12: publish, the manifest and the JSON report apply the validity check', 
   assert.equal(m.validity.stale, true);
   assert.equal(m.headline, 'STALE');
   await s.rr('report', '--run-dir', s.run, '--json');
-  const j = JSON.parse(await fs.readFile(path.join(s.run, 'preflight', 'report.md'), 'utf8'));
+  const j = JSON.parse(await fs.readFile(path.join(s.run, 'preflight', 'report.json'), 'utf8'));
   assert.equal(j.validity.stale, true);
   assert.match(j.validity.causes.join(), /evidence expired/);
 });
@@ -533,4 +605,17 @@ test('sweep: a decision never makes an incomplete audit complete, and an audit w
   const { complete, ...noFlag } = audit();
   assert.equal(complete, true);
   assert.equal(assembleRecord(base({ audit: noFlag })).headline, INCOMPLETE, 'an audit with no complete flag is never READY');
+});
+
+test('isolation: two Codex seats are covered by the Codex record alone; an auditor on another runtime needs none, and the model check keeps the cross-vendor auditor distinct from both seats and the writer', async (t) => {
+  const dir = await tmp(t);
+  const legacy = await qualRecord(dir, 'codex');
+  const seats = ['A', 'B'].map((role) => ({ role, runtime: 'codex', transport: 'cli' }));
+  assert.deepEqual(isolationFailures({ qualifications: [legacy], skill: 'cross-review', seats, os: process.platform, cliVersions: { codex: [SEAT_CLI_VERSION] }, now: NOW }).failures, []);
+  const { checkModels } = await import('../model-identity.mjs');
+  const roles = (auditor) => ({ A: { model: 'gpt-6.3-astra', provider: 'openai' }, B: { model: 'gpt-6.2-astra', provider: 'openai' }, auditor });
+  assert.equal(checkModels({ seats: roles({ model: 'opus', provider: 'anthropic' }), writer: { kind: 'human', models: [] } }).ok, true);
+  const writer = { kind: 'model', models: [{ model: 'opus', provider: 'anthropic' }] };
+  assert.match(checkModels({ seats: roles({ model: 'opus', provider: 'anthropic' }), writer }).refusal, /the auditor and the plan's writer are both/);
+  assert.equal(checkModels({ seats: roles({ model: 'opus', provider: 'anthropic' }), writer, allowSameAuthor: true }).assurance, 'advisory');
 });

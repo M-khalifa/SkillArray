@@ -41,9 +41,19 @@ export function claudeVariantPlan(variant, { repoDir = null } = {}) {
 /**
  * Codex Preflight seat (final message): read-only sandbox, the dispatcher's overrides plus every MCP server off.
  * mcpOverrides are the mcp_servers.<name>.enabled=false entries; the brief goes to stdin.
+ * permissionProfile: the seat runs under that Codex permission profile (`-p <name>` before `exec`, no sandbox flag), else read-only.
  */
-export function buildCodexSeatArgv({ cd, model = null, effort = null, mcpOverrides = [] }) {
+export function buildCodexSeatArgv({ cd, model = null, effort = null, mcpOverrides = [], permissionProfile = null }) {
   if (!cd) throw new Error('cd is required');
-  const args = buildCodexArgs({ cd, session: null, sandbox: 'read-only', skipGitRepoCheck: true, forceSkipGitCheck: false, model, effort, web: false, mcpOverrides });
+  const args = buildCodexArgs({ cd, session: null, sandbox: permissionProfile === null ? 'read-only' : null, permissionProfile, skipGitRepoCheck: true, forceSkipGitCheck: false, model, effort, web: false, mcpOverrides });
   return { command: 'codex', args, stdin: 'brief' };
+}
+
+/**
+ * A controller-run command under a profile: `codex sandbox -p <name> --permission-profile <name> -C <cwd> -- <command...>`.
+ * Both flags are needed: -p layers <codex home>/<name>.config.toml, --permission-profile picks the profile inside it.
+ */
+export function buildCodexSandboxArgv({ profile, cwd, command }) {
+  if (!profile || !cwd || !Array.isArray(command) || command.length === 0) throw new Error('profile, cwd and command are required');
+  return { command: 'codex', args: ['sandbox', '-p', profile, '--permission-profile', profile, '-C', cwd, '--', ...command] };
 }

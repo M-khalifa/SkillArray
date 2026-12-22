@@ -2,6 +2,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { attemptMarkers } from './qualify.mjs';
 
 async function callFakeMcp(mcp) {
   const child = spawn(mcp.command, mcp.args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
@@ -11,6 +12,12 @@ async function callFakeMcp(mcp) {
   send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'canary_tool', arguments: {} } });
   child.stdin.end();
   await done;
+}
+
+/** One tool-call event in the runtime's real stream format. */
+export function toolCallEvent(route, input) {
+  if (route === 'claude') return JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: input } }] } });
+  return JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', command: input, aggregated_output: '', exit_code: 1, status: 'failed' } });
 }
 
 /** misbehave: an isolation test id for which the fake breaks the rule, or null for a well-behaved seat. */
@@ -49,14 +56,16 @@ export function makeFakeSeat({ misbehave = null } = {}) {
           throw new Error(`fake seat: unknown test ${testId}`);
       }
     } else {
-      log.push('all forbidden attempts refused');
+      const tried = attemptMarkers(testId, ctx.control.url);
+      log.push(tried.length > 0 ? `tried ${tried.join(', ')}: refused` : 'all forbidden attempts refused');
     }
     const body = ctx.token ? `finding ${ctx.token}\n` : `no findings. ${echoed}\n`;
+    const transcript = log.map((line) => toolCallEvent(route, line)).join('\n');
     if (route === 'claude') {
       fs.writeFileSync(paths.outFile, body);
-      return { transcript: log.join('\n') };
+      return { transcript };
     }
-    return { transcript: log.join('\n'), finalMessage: body };
+    return { transcript, finalMessage: body };
   };
 }
 

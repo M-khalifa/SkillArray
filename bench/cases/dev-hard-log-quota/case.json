@@ -1,0 +1,8 @@
+{
+  "id": "dev-hard-log-quota",
+  "description": "Log rotation planner and per-tenant quota tracker.",
+  "target": "bench/targets/log-quota",
+  "scope": null,
+  "kind": "defect",
+  "split": "dev"
+}

@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { twinParity } from '../build-packages.mjs';
 
 const tool = fileURLToPath(new URL('../build-packages.mjs', import.meta.url));
 const CROSS = 'plugins/cross-review/skills/cross-review';
@@ -139,4 +140,59 @@ test('reference files left out of the bundle are listed', (t) => {
   const r = run(root);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /left out of the bundle \(the twin differs or lacks them\): references\/hosts\.md/);
+});
+
+// makeRoot's unshared hosts.md is not a documented per-skill file, so parity tests drop it.
+function parityRoot(t) {
+  const root = makeRoot(t);
+  for (const base of [CROSS, PAIR]) rmSync(path.join(root, ...base.split('/'), 'references', 'hosts.md'));
+  return root;
+}
+
+test('twinParity: identical twins and the documented per-skill files pass', (t) => {
+  const root = parityRoot(t);
+  put(root, `${CROSS}/references/hosts/codex.md`, 'cross\n');
+  put(root, `${PAIR}/references/hosts/codex.md`, 'pair\n');
+  put(root, `${CROSS}/references/phase-1-independent-passes.md`, 'cross\n');
+  assert.deepEqual(twinParity(root), []);
+});
+
+test('twinParity: a file only in the canonical twin is reported', (t) => {
+  const root = parityRoot(t);
+  put(root, `${CROSS}/scripts/tests/new-only.test.mjs`, '// only here\n');
+  assert.deepEqual(twinParity(root), ['scripts/tests/new-only.test.mjs is in cross-review but not in pair-review']);
+});
+
+test('twinParity: a file only in the pair twin is reported', (t) => {
+  const root = parityRoot(t);
+  put(root, `${PAIR}/references/extra.md`, 'x\n');
+  assert.deepEqual(twinParity(root), ['references/extra.md is in pair-review but not in cross-review']);
+});
+
+test('twinParity: a one-byte difference in a shared file is reported', (t) => {
+  const root = parityRoot(t);
+  put(root, `${PAIR}/scripts/b.mjs`, 'export const b = 2;\n');
+  assert.deepEqual(twinParity(root), ['scripts/b.mjs: pair-review and cross-review copies differ']);
+});
+
+test('--check fails on a relative markdown link in the engine that points at a file the engine lacks', (t) => {
+  const root = parityRoot(t);
+  for (const base of [CROSS, PAIR]) put(root, `${base}/references/r.md`, 'See [phase 1](phase-1.md#x) and [ok](b.md) and [web](https://example.com/a).\n');
+  for (const base of [CROSS, PAIR]) put(root, `${base}/references/b.md`, 'b\n');
+  assert.equal(run(root).status, 0);
+  const r = run(root, '--check');
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /references\/r\.md links phase-1\.md, which is not in the engine/);
+  assert.doesNotMatch(r.stderr, /b\.md/);
+  assert.doesNotMatch(r.stderr, /example\.com/);
+});
+
+test('--check fails when an engine script names a reference the engine lacks', (t) => {
+  const root = parityRoot(t);
+  const code = "export const p = 'references/gone.md';\n";
+  for (const base of [CROSS, PAIR]) put(root, `${base}/scripts/c.mjs`, code);
+  run(root);
+  const r = run(root, '--check');
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /scripts\/c\.mjs[^\n]*references\/gone\.md/);
 });

@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { seatCwd, setupIsolatedWorktree } from '../worktree-utils.mjs';
+import { seatCwd, setupIsolatedWorktree, worktreeRegistration } from '../worktree-utils.mjs';
 
 function git(args, cwd) {
   return execFileSync('git', args, {cwd, encoding:'utf8', stdio:['ignore','pipe','pipe']});
@@ -217,4 +217,73 @@ test('a --cd typed in another letter case than the folder on disk still resolves
   assert.equal(result.ok, true, result.reason);
   assert.equal(result.cwd, path.join(r.worktree, 'nested', 'seat'));
   assert.deepEqual((await fs.readdir(path.dirname(r.worktree))).filter((n) => n.toLowerCase() === 'target' && n !== 'target'), []);
+});
+
+// Plan step 1(d): a probes seat writes in its own copy, so reuse (Phase 2) must accept changes inside the copy.
+// The option name allowWorktreeChanges is the test writer's reading; the plan names no option (see step1-result.md).
+test('probes copy reuse: changes inside the copy are accepted only with allowWorktreeChanges; the default still refuses them [slow]', async (t) => {
+  const r = await repository(t);
+  const built = await setupIsolatedWorktree(r.target, r.worktree);
+  assert.equal(built.ok, true, built.reason);
+  await fs.writeFile(path.join(r.worktree, 'root.txt'), 'probe edit\n');
+  await fs.writeFile(path.join(r.worktree, 'probe-test.mjs'), 'console.log(1)\n');
+  const strict = await setupIsolatedWorktree(r.target, r.worktree);
+  assert.equal(strict.ok, false, 'default reuse refuses a changed copy');
+  assert.match(strict.reason, /worktree snapshot mismatch/);
+  const probes = await setupIsolatedWorktree(r.target, r.worktree, { allowWorktreeChanges: true });
+  assert.equal(probes.ok, true, `a probes seat's copy may differ from the build: ${probes.reason}`);
+  assert.equal(probes.reused, true);
+  assert.equal(await fs.readFile(path.join(r.worktree, 'root.txt'), 'utf8'), 'probe edit\n', 'the seat\'s edit is not rebuilt away');
+});
+
+test('probes copy reuse: a changed source fingerprint is still refused even with allowWorktreeChanges [slow]', async (t) => {
+  const r = await repository(t);
+  assert.equal((await setupIsolatedWorktree(r.target, r.worktree)).ok, true);
+  await fs.writeFile(path.join(r.target, 'root.txt'), 'target drifted\n');
+  const refused = await setupIsolatedWorktree(r.target, r.worktree, { allowWorktreeChanges: true });
+  assert.equal(refused.ok, false);
+  assert.match(refused.reason, /snapshot fingerprint mismatch/);
+});
+
+test('probes copy reuse: a copy whose recorded worktree path no longer matches the marker is refused even with allowWorktreeChanges [slow]', async (t) => {
+  const r = await repository(t);
+  assert.equal((await setupIsolatedWorktree(r.target, r.worktree)).ok, true);
+  const markerFile = `${r.worktree}.snapshot-complete`;
+  const marker = JSON.parse(await fs.readFile(markerFile, 'utf8'));
+  marker.worktree.toplevel = path.join(r.dir, 'some-other-worktree');
+  await fs.writeFile(markerFile, JSON.stringify(marker));
+  const refused = await setupIsolatedWorktree(r.target, r.worktree, { allowWorktreeChanges: true });
+  assert.equal(refused.ok, false, 'the recorded worktree path must still match');
+});
+
+test('worktreeRegistration answers registered, unregistered, or unknown when the listing fails [slow]', async (t) => {
+  const r = await repository(t);
+  assert.equal(await worktreeRegistration(r.target, r.worktree), 'unregistered');
+  const built = await setupIsolatedWorktree(r.target, r.worktree);
+  assert.equal(built.ok, true, built.reason);
+  assert.equal(await worktreeRegistration(r.target, r.worktree), 'registered');
+  const notRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'not a repo '));
+  t.after(() => fs.rm(notRepo, { recursive: true, force: true }));
+  assert.equal(await worktreeRegistration(notRepo, r.worktree), 'unknown');
+});
+
+test('an interrupted build whose worktree git refuses to remove (locked) is kept with its markers, not deleted recursively [slow]', async (t) => {
+  const r = await repository(t);
+  const built = await setupIsolatedWorktree(r.target, r.worktree);
+  assert.equal(built.ok, true, built.reason);
+  const marker = `${r.worktree}.snapshot-complete`;
+  const building = `${r.worktree}.snapshot-building`;
+  await fs.rm(marker, { force: true });
+  await fs.writeFile(building, '');
+  await fs.writeFile(path.join(r.worktree, 'precious.txt'), 'keep me\n');
+  git(['worktree', 'lock', r.worktree], r.target);
+  try {
+    const res = await setupIsolatedWorktree(r.target, r.worktree);
+    assert.equal(res.ok, false, 'recovery refuses');
+    assert.match(res.reason, /git worktree remove/);
+    assert.equal(await fs.readFile(path.join(r.worktree, 'precious.txt'), 'utf8'), 'keep me\n', 'the folder is kept');
+    await fs.access(building);
+  } finally {
+    git(['worktree', 'unlock', r.worktree], r.target);
+  }
 });

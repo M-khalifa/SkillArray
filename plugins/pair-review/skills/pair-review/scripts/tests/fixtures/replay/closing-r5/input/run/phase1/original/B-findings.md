@@ -5,6 +5,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: On Windows, a No findings file contains an earlier strict `Blocked: none`, then a blocked declaration behind multiple list labels. Deployment frequency unknown; holds independently of platform.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 plugins/pair-review/skills/pair-review/scripts/review-run.mjs:777
@@ -51,6 +52,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: A packet, rule or finding quotes a folder-led relative traversal immediately after `>`, without a space. This is valid Markdown blockquote syntax. Windows reproduction; deployment frequency unknown.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```text
 plugins/pair-review/skills/pair-review/scripts/build-brief.mjs:250

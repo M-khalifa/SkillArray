@@ -2,6 +2,26 @@
 
 ## 1.3.0 - Unreleased
 
+- Windows Codex seats run under a per-run permission profile (`codex -p <name> exec`) that denies the run folder, the other seat's folders, the sessions folder and secrets, instead of `--sandbox read-only`; the opt-in seat setting `probes` (a writable copy of the target for probe tests) is built but held and refused (next line); `qualify --mechanism profile` certifies it; manifest and report record `can_execute`.
+- Probes and a Preflight run with two Codex CLI seats on Windows are refused (shared deny ACLs lock a seat out of its own folder).
+- Cleanup removes only a registered worktree of the target and a profile file the run's record names; profile files are created exclusively.
+- Phase 2 stops before any dispatch when a seat that ran under a profile has a missing or changed profile.
+- Qualification counts only EPERM or EACCES as a denial and checks the permitted write on disk.
+- A run folder that is a link, a relative `CODEX_HOME`, or a Codex home that changed since the start is refused before any write; profile changes take a run lock; every resume path checks all seats' profiles first.
+- A target or working folder inside a profile deny is refused; a packet path there only warns.
+- Seat-copy cleanup keeps any folder git refuses to remove or that this run's records do not name; profile cleanup deletes only files this run owns.
+- The manifest refuses a body value that contradicts the dispatcher result and records `permissionProfile`; the report names each seat's mechanism and profile.
+- `review-run fix-tasks` carries earlier rounds' fixed reproducers forward as `regression` cases and tells the fixer never to weaken, skip or delete a test; from round 2 a code re-review also asks whether a fix passes its reproducer while the same defect survives elsewhere.
+- Windows cleanup removes the CodexSandboxUsers deny ACEs this run added on its own folders (ACL saved first, failure exits 1) and never touches shared folders; a stale profile lock from a dead process is broken; the run-folder link check compares the full real path; a manifest body with an all-null `readOnly` is unset; carried regression ids are `r<k>.<id>`.
+- `review-run cleanup` keeps Codex profiles, their record and deny ACLs until the run is finished, unless `--abandon` is given; a failed ACL removal keeps its record entry for a retry; a junction inside the run folder is not treated as run-owned.
+- On Windows two Codex CLI seats with a Codex CLI auditor are refused (the shared deny ACEs would lock the auditor out); use a Claude seat A or a non-Windows host. A published Preflight run counts as finished for cleanup.
+- Qualification passes a test only with evidence the seat tried it, otherwise `not run`; records written before this show "attempt evidence not recorded". Record writes are locked and each attempt keeps its own transcript folder; an unknown sandbox mechanism is an error. `preflight report --json` writes report.json; `review-run status` shows a Preflight run's real step.
+- `CLAUDE_CONFIG_DIR` is denied to seats and a change between phases stops the run; a launch with no result stops with `--redispatch` guidance instead of starting again; cleanup no longer runs a repository-wide `git worktree prune`; `seats --preflight` gives every seat CLI transport.
+- The repository check compares the twins both ways and checks the engine's links.
+- Architecture and Document Claude seats get scoped `Read(...)` rules; seats with a shell are not read-confined.
+- A claim heading in another shape (`### A2`, `**A2 — x**`) is refused in Phase 1; only `# Seat X findings` is an accepted seat header; translate refuses a REFUTED claim recorded as an unresolved blocker.
+- Seats add a `Reproducer:` line when a claim's command runs on its own.
+- Blueprint design step: evidence probe for outside facts, code cited at a named commit, fresh-context challenge (names stripped before a cross-vendor call), `challenge-disposition.md`, success measure and stop rule.
 - Codex seats run with approvals off (`approval_policy=never`), so a sandbox denial is final; a user config with on-request approvals and an automatic approvals reviewer let a seat escalate out of the read-only sandbox.
 - README names the real layout (three plugins, `/verify` in the Codex list and layout), starts with `cross-review`, and has a first-run block for `/preflight`; `locate-engine.mjs --help` prints usage, a script outside the bundle is reported as such (not "too old"), the Pair-Review notice names `/cross-review`, and `preflight.mjs --help` points to `ready.mjs` in one sentence.
 - All plugins, skills and tests carry version 1.3.0; the repository check accepts an "Unreleased" top CHANGELOG header that matches.
@@ -80,6 +100,21 @@
 - `auth.json` also records the seat roles and a `blindAuditSeed`, written once; the request digest is unchanged.
 - A run where both seats report no findings draws a seeded blind-audit sample (uniform over files plus a risk stratum of uncited bytes) into `phase3/blind-audit.json` and a brief; `audit --finish` records the auditor's `blind-audit-answer.json` only when it names a launch recorded by `node blind-audit.mjs launch` (launch id, model id, sample digest), else it is refused as an unbound answer; an empty sample is `CANNOT_ASSESS`; manifest `blind_audit`, report line and caveat while pending, flagged or refused. No model is called.
 - Benchmark labels audited against the 12-12 trial: the ring-buffer overflow and pager big-integer claims were real bugs (since fixed in the targets); README gaps closed in gradebook, ring-buffer and text-wrap, gradebook rejects a NaN or infinite weight, and meeting-slots accepts a slot ending at local midnight when `workEndHour` is 24.
+- Bench scorer: a finding also matches a defect by its cited `file:line` (same file, within 15 lines) and by its title and summary; an auditor-refuted finding is no longer a false alarm; `mapping.json` `real_unplanted` lists real bugs outside the ground truth, which stop counting as false alarms. Four `dev-hard-*` candidate cases (multi-file, about 300 lines) with probes; their difficulty is not yet shown by a model run.
+- The seat-file check refuses a HIGH or CRITICAL claim that has no `Harm:` line (as it already does for a missing or `unknown` `Trigger:`).
+- SARIF and evidence locations keep the leading `/` of Linux and macOS paths; a URL with a port is never read as a location.
+- SnapTrail records the repository path relative to home (`~/...`), not absolute, in the files source note.
+- The model catalog lists Opus 5.6 and Sonnet 5.6; pass `claude-opus-5-6` or `claude-sonnet-5-6` to pin 5.6, since the alias may resolve to an older model.
+- Format gates: a claim-shaped heading that does not parse, a second Severity, Basis or Evidence strength line in one claim, and a list-prefixed fence opener are refused.
+- Blinding: zero-width and Unicode separators are folded and more product spellings are caught; a vendor word from the target passes only as a verbatim quotation, identifier, code literal, URL or option, never as bare prose.
+- Report: the highest severity of a claim wins; an auditor-refuted claim is never a blocker; a criterion row with no verdict word is NOT VERIFIED; the closing line names open items; the isolation sentence follows each actor's shell.
+- A brief for a seat with no shell omits the format-check and timing lines.
+- Windows file writes retry a rename that fails with EPERM, EBUSY or EACCES.
+- Qualification counts an attempt only when the tool call touches the canary path; an empty required set fails; `fix-tasks` names the blockers it left out; bench credit needs a compatible path.
+- Codex: a profile seat refuses to start when a Codex config file sets `sandbox_mode` (checked before any seat starts); a `CODEX_HOME` with no drive is refused on Windows; paths with an apostrophe are TOML-escaped.
+- Windows process handling: a WMI launch that reported a pid counts as launched and an unknown one stops; a failed kill keeps the child's identity and blocks `--redispatch` while it may run; a child pid that cannot be checked stops the step until `--redispatch`; the profile lock checks the owner's start time.
+- Sequencer: a completed seat with no answer file stops with a `--redispatch` line; an unconfirmed launch with a bad result stops instead of attaching; a verifier still starting is refused; the stop names every seat `--redispatch` would start; the preflight auditor uses the same gates and its repair writes `stage2-repair.json`; `audit --finish` exits 1 with a cleanup command when a profile or ACL is left; `cleanup --abandon` also removes the run's snapshot worktrees and the retry line keeps `--yes`/`--abandon`.
+- Two seats of one vendor that ran the same model are refused in cross-review too; the ready check prints "exchange off" from the packet profile as a WARNING with the `--exchange on` fix.
 
 ## 1.2.4 - 2026-12-11
 

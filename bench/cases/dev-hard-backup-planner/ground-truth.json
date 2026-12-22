@@ -1,0 +1,56 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "An absent or \"none\" maxAge is normalised to 0 instead of null, so retention (which treats null as no limit) sees a zero age limit and drops every daily keep.",
+      "severity": "HIGH",
+      "matches": [
+        "returns 0",
+        "no age limit",
+        "sentinel",
+        "null vs 0"
+      ],
+      "file": "config.mjs",
+      "line": 30
+    },
+    {
+      "id": "D2",
+      "description": "A daily keep is dropped when its age is greater than or equal to maxAgeMs; the spec says strictly greater, so a backup exactly maxAge old is pruned.",
+      "severity": "MEDIUM",
+      "matches": [
+        "maxage boundary",
+        ">= policy.maxagems",
+        "exactly max age",
+        "strictly greater"
+      ],
+      "file": "retention.mjs",
+      "line": 42
+    },
+    {
+      "id": "D3",
+      "description": "The quota loop can prune the newest ok backup; the spec says the newest ok backup is never pruned for quota, even when it alone exceeds the quota.",
+      "severity": "CRITICAL",
+      "matches": [
+        "newest backup",
+        "quota prune",
+        "last backup deleted",
+        "never pruned"
+      ],
+      "file": "planner.mjs",
+      "line": 35
+    },
+    {
+      "id": "D4",
+      "description": "retryDelay uses 2 ** failures instead of 2 ** (failures - 1), so the first retry waits twice retryDelayMs and every later wait is doubled too.",
+      "severity": "LOW",
+      "matches": [
+        "2 ** failures",
+        "retry delay",
+        "backoff exponent",
+        "off by one"
+      ],
+      "file": "planner.mjs",
+      "line": 10
+    }
+  ]
+}

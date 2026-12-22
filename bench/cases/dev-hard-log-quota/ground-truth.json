@@ -1,0 +1,56 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "parse_size rounds a fractional byte count instead of truncating it, so \"1.0006KB\" gives 1001 instead of 1000.",
+      "severity": "LOW",
+      "matches": [
+        "round(",
+        "rounding",
+        "truncate",
+        "fraction of a byte"
+      ],
+      "file": "sizes.py",
+      "line": 24
+    },
+    {
+      "id": "D2",
+      "description": "Surviving rotated files are renamed lowest index first, so .1 is moved onto .2 before .2 has moved away and the old .2 is overwritten.",
+      "severity": "CRITICAL",
+      "matches": [
+        "rename order",
+        "clobber",
+        "overwrites",
+        "highest index first"
+      ],
+      "file": "rotation.py",
+      "line": 72
+    },
+    {
+      "id": "D3",
+      "description": "charge_many charges one size at a time and returns False on the first rejection without undoing earlier charges, so a rejected batch still changes usage.",
+      "severity": "HIGH",
+      "matches": [
+        "charge_many",
+        "not atomic",
+        "all or nothing",
+        "partial charge"
+      ],
+      "file": "quota.py",
+      "line": 47
+    },
+    {
+      "id": "D4",
+      "description": "The report text helper divides by 1024 while parse_size and format_size use decimal units, so used_text and limit_text are wrong (1500000 bytes shows as 1.4MB).",
+      "severity": "MEDIUM",
+      "matches": [
+        "1024",
+        "unit mismatch",
+        "_human",
+        "decimal"
+      ],
+      "file": "quota.py",
+      "line": 5
+    }
+  ]
+}

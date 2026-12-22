@@ -44,7 +44,7 @@ the peer view built from seat A's file, `--forbid-seats B` on the one built from
 real letter (for example "my A4") inside its Evidence block survives relabel, and only the
 `--forbid-seats` check catches it. A validate failure or a scan hit names the seat to send back,
 and no brief is built. A self-identification hit or a `--forbid-seats` hit is a hard stop: return
-it to that seat for redaction (one redaction round, then stop and report), ask only for the
+it to that seat for redaction (rounds per file: SKILL.md, rule 6), ask only for the
 corrected block, and put it back with `review-run splice` (Redaction scope, below), never by hand.
 Even with both seats on Claude, this keeps a reviewer from tailoring its rebuttal to which specific
 model it believes wrote a claim. The prepare step refuses once the exchange has started.
@@ -103,12 +103,13 @@ branch name, never `node_modules/`). `scan` distinguishes three tiers:
    a vendor/model token or seat letter, third person included — e.g. "the
    Codex reviewer found this", "reviewer A found the issue". Third-person
    identity prose is as real a leak as first-person self-identification.
-3. **Target-derived mention (exempt).** A finding's `Evidence` citing this
-   repo's own source (file paths like `codex-dispatch.mjs`, or catalog
-   model IDs like a placeholder such as `gpt-6-astra`), OR a seat-letter
-   mention when the reviewed target's own docs use seat vocabulary because
-   the target IS a review protocol like this one. Expected and reported for
-   the orchestrator's own review, never a stop.
+3. **Target-derived mention (exempt).** A token inside a verbatim quotation
+   of target text (bullet, quote and `file:line` wrappers stripped), a
+   compound identifier the target contains verbatim (`codex-dispatch.mjs`,
+   `CODEX_HOME`), a backticked target literal with no model ID, a URL, or an
+   `--option value`; OR a seat-letter mention when the reviewed target's own
+   docs use seat vocabulary because the target IS a review protocol like this
+   one. A bare vendor word in prose still stops, even when the target uses it.
 
 Tiers 1 and 2 behave identically: return the file to the reviewer's own
 context for redaction. Never silently forward or hand-edit prose on the
@@ -179,7 +180,7 @@ target text. The bare name in a reviewer's own words ("the GPT-5.4 reviewer
 found") still hard-stops, and first-person self-identification ("as GPT-5.4 I
 checked") always does.
 
-This check is necessary but not sufficient. Five residual limitations:
+This check is necessary but not sufficient. Residual limitations of the scan and of the run's isolation:
 
 - A real leak whose exact chunk, or whose whole 20+ character line, also
   appears in the target (or in any `--source-dir`) passes as target-derived.
@@ -192,10 +193,11 @@ This check is necessary but not sufficient. Five residual limitations:
 
 - Writing style, file layout conventions, or phrasing can still hint at
   identity.
-- The target-derived exemption (tier 3) is token-global: a token found
-  anywhere in the target grants blanket exemption everywhere in the scanned
-  text, not just where it's genuinely citing the target. It does not check
-  each occurrence's actual context.
+- The target-derived exemption (tier 3) checks the form of each occurrence
+  (quotation, identifier, literal), not its meaning: a backticked target
+  literal such as a vendor word inside a code span passes even when it is
+  used to name a seat.
+- On a target that names seats, prose seat mentions ("seat A raised this") are not scanned; only seat-lettered header lines (`# Seat A findings`) are, and a header other than the relabeled `# Seat X findings` is a hard stop unless quoted from the target.
 - `relabel` matches inline code spans within a single line only, unlike
   CommonMark's real grammar, which permits a span to cross a line ending. An
   opening backtick run with no matching close on the same line is treated as
@@ -211,8 +213,13 @@ This check is necessary but not sufficient. Five residual limitations:
   needs span matching bounded to a single block (CommonMark inlines never
   cross a blank line or a block-interrupting line), deferred to a later
   release.
+- For a native seat or auditor, and a Claude CLI seat with a shell (a Code review), isolation from the run folder is by
+  instruction only: it can derive the folder from staging paths such as `<run>-audit-input` and read it.
+- A file-writing seat's brief names the skill's install path (`seat-file.mjs --check`), and what a seat reports as
+  blocked can hint at its runtime.
+- On Windows, when the job object is refused, processes a killed seat started may outlive it.
 
-Document all five as residual limitations rather than claiming perfect
+Document all of them as residual limitations rather than claiming perfect
 blinding.
 
 **Redaction scope.** A redaction round sends the reviewer only the flagged

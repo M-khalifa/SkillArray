@@ -645,6 +645,46 @@ test('field northwind-1a and round 4: a seat that writes a findings file gets it
   assert.match(text, /You have no scratch folder: create, change or delete no file anywhere/);
 });
 
+// Plan step 1(f) / R3. Option spelling (--probes, --worktree <copy>; build args probes, worktree) is the test writer's reading.
+const NO_WRITE = 'You have no scratch folder: create, change or delete no file anywhere; run only commands that write nothing.';
+
+test('probes brief: a default final-message seat keeps the no-write sentence, with or without an explicit probes: false (characterization)', async (t) => {
+  const dir = await tmp(t);
+  const packet = path.join(dir, 'task-packet.md');
+  await fs.writeFile(packet, 'Profile: Code. Target: x.\n');
+  const plain = await build({ mode: 'phase1', packet, seat: 'B', out: path.join(dir, 'b1.txt'), outputPath: null, channel: 'final-message' });
+  const off = await build({ mode: 'phase1', packet, seat: 'B', out: path.join(dir, 'b2.txt'), outputPath: null, channel: 'final-message', probes: false });
+  assert.ok(plain.includes(NO_WRITE));
+  assert.ok(off.includes(NO_WRITE));
+  assert.equal(off, plain, 'probes off changes nothing');
+});
+
+test('probes brief: the no-write sentence is absent; the copy is named as the scratch folder, probe tests are allowed there, EXECUTED command and output are required, and files are cited by repo-relative name', async (t) => {
+  const dir = await tmp(t);
+  const packet = path.join(dir, 'task-packet.md');
+  await fs.writeFile(packet, 'Profile: Code. Target: x.\n');
+  const copy = path.join(dir, 'run-worktrees', 'B');
+  const text = await build({ mode: 'phase1', packet, seat: 'B', out: path.join(dir, 'b.txt'), outputPath: null, channel: 'final-message', probes: true, worktree: copy });
+  assert.equal(text.includes(NO_WRITE), false, 'the no-write sentence must not contradict the probes branch');
+  assert.ok(text.includes(copy), 'the copy path is named');
+  assert.match(text, /scratch folder/i);
+  assert.match(text, /probe test/i);
+  assert.match(text, /EXECUTED/);
+  assert.match(text, /command and (its )?output/i);
+  assert.match(text, /repo-relative|relative to the repository/i);
+  assert.match(text, /never by the copy path|not by the copy path|never the copy path/i);
+  assert.match(text, /# Seat B findings/, 'the rest of the brief is intact');
+});
+
+test('probes brief: parseArgs takes --probes with --worktree for a phase1 seat and refuses --probes without a copy path or in another mode', () => {
+  const base = ['--mode', 'phase1', '--out', 'x', '--packet', 'p', '--seat', 'B'];
+  const parsed = parseArgs([...base, '--probes', '--worktree', 'C:\\copy']);
+  assert.equal(parsed.probes, true);
+  assert.equal(parsed.worktree, 'C:\\copy');
+  assert.throws(() => parseArgs([...base, '--probes']), /--probes requires --worktree/);
+  assert.throws(() => parseArgs(['--mode', 'delta', '--out', 'x', '--peer-view', 'v', '--probes', '--worktree', 'C:\\copy']), /--probes is only accepted by --mode phase1/);
+});
+
 test('Run-folder guard matrix: every spelling of a file in the run folder, direct or through a junction, with and without a space, is refused in the phase1 and auditor packet and rules; siblings and the parent are not', async (t) => {
   const home = await fs.realpath(await tmp(t));
   const reviews = path.join(home, 'reviews');
@@ -978,4 +1018,34 @@ test('build auditor: the intro says no rebuttal exchange ran when run.json has m
   assert.match(none, /independently; no rebuttal exchange ran\./);
   assert.doesNotMatch(none, /rebutted each other/);
   for (const mode of ['adversarial', null]) assert.match(await briefFor(mode), /and then rebutted each other/);
+});
+
+test('build phase1: a seat with no shell gets no seat-file check line and no shell time advice', async (t) => {
+  const dir = await tmp(t);
+  const run = path.join(dir, 'run');
+  await fs.mkdir(run);
+  const seat = (runtime, transport) => ({ runtime, transport });
+  await fs.writeFile(path.join(run, 'run.json'), JSON.stringify({ seatA: seat('claude', 'cli'), seatB: seat('codex', 'cli') }));
+  const brief = async (packetText, role, limit = '600') => {
+    const packet = path.join(dir, `packet-${role}.md`);
+    await fs.writeFile(packet, packetText);
+    const out = path.join(dir, `brief-${role}.txt`);
+    await build(parseArgs(['--mode', 'phase1', '--packet', packet, '--seat', role, '--out', out, '--run-dir', run, '--target-dir', dir, '--output-path', path.join(dir, 'out', `${role}.md`), '--time-limit-s', limit, '--no-record']));
+    return fs.readFile(out, 'utf8');
+  };
+  for (const header of ['Profile: Document\n', 'no profile line\n', 'Review type: preflight\nPlan type: design\n']) {
+    const text = await brief(header, 'A');
+    assert.doesNotMatch(text, /seat-file\.mjs" --check/, header);
+    assert.doesNotMatch(text, /read them with a shell command/, header);
+    assert.match(text, /after 600 seconds/, header);
+  }
+  assert.doesNotMatch(await brief('Profile: Document\n', 'A', '0'), /running a command or test that settles/);
+  for (const [header, role] of [['Profile: Code\n', 'A'], ['Profile: Document\n', 'B']]) {
+    const text = await brief(header, role);
+    assert.match(text, /seat-file\.mjs" --check/);
+    assert.match(text, /read them with a shell command/);
+  }
+  const resumed = continueBrief({ status: 'error', role: 'A', outputPath: path.join(dir, 'a.md'), timeLimitS: 600, shell: false });
+  assert.doesNotMatch(resumed, /--check|shell command/);
+  assert.match(resumed, /after 600 seconds/);
 });

@@ -27,10 +27,13 @@ import {
   answerGraceMs,
   atomicWriteJson,
   readCliVersion,
+  hasExited,
 } from './spawn-utils.mjs';
+import { ProfileError, codexHomeFor, legacySandboxProblem } from './codex-profile.mjs';
 import { runCli, installSignalForwarding as installSignalForwardingShared } from './cli-run.mjs';
 import { GateError, gateHandLaunch, ungatedRoleRefusal } from './dispatch-gate.mjs';
 import { RunDescriptorError } from './run-descriptor.mjs';
+import { setupIsolatedWorktree } from './worktree-utils.mjs';
 
 const DEFAULT_TIMEOUT_S = 3600;
 
@@ -96,6 +99,14 @@ Optional:
   --sandbox <mode>       Sandbox policy passed to "codex exec -s/--sandbox". One of:
                          read-only, workspace-write, danger-full-access.
                          Default: read-only. Ignored when --session is given.
+  --permission-profile <name>  Start the seat under the Codex permission profile <name> ("codex -p <name> exec ...",
+                         also on "exec resume") and pass no --sandbox; refused together with --sandbox.
+                         The profile file is written by the sequencer (codex-profile.mjs).
+  --probes               With a profile: the seat may write and run probe tests in its own copy of the target.
+                         Needs --worktree; the target must be the root of a git repository.
+  --worktree <path>      The probes copy: built (or reused) here from --cd, passed as -C on a fresh call and
+                         used as the child's working folder on a fresh and a resumed call. --cd stays the real
+                         target, whose before/after write check still runs. Recorded as worktreePath.
   --skip-git-repo-check  Pass through to codex exec as --skip-git-repo-check. Note:
                          codex-dispatch.mjs also auto-detects whether --cd is a git repo on
                          its own (for touchedFiles tracking), and forwards
@@ -239,7 +250,9 @@ Output:
     isolated       false        Always false: Codex's read-only guarantee is its own
                                  --sandbox flag, not a worktree. Present so this shares a
                                  schema with claude-dispatch.mjs's result.json.
-    worktreePath   null         Always null, same reason as isolated.
+    worktreePath   string|null The probes copy (--worktree) of a probes seat, else null.
+    mechanism      "profile"|"sandbox"  How the seat was confined: --permission-profile, else --sandbox.
+    permissionProfile string|null  The profile name, else null.
     isolationNote  null         Always null, same reason as isolated.
     webAccess      boolean      true when --web was passed (codex was launched with the
                                  global --search flag ahead of "exec"), false otherwise.
@@ -304,6 +317,10 @@ function parseArgs(argv) {
     model: null,
     effort: null,
     sandbox: 'read-only',
+    sandboxExplicit: false,
+    permissionProfile: null,
+    probes: false,
+    worktree: null,
     skipGitRepoCheck: false,
     timeout: null,
     envMode: 'filtered',
@@ -351,6 +368,16 @@ function parseArgs(argv) {
         break;
       case '--sandbox':
         args.sandbox = takeValue();
+        args.sandboxExplicit = true;
+        break;
+      case '--permission-profile':
+        args.permissionProfile = takeValue();
+        break;
+      case '--probes':
+        args.probes = true;
+        break;
+      case '--worktree':
+        args.worktree = takeValue();
         break;
       case '--timeout':
         args.timeout = takeValue();
@@ -394,11 +421,18 @@ function parseArgs(argv) {
   if (!args.brief) throw new RelayError('--brief <path> is required');
   if (!args.cd) throw new RelayError('--cd <path> is required');
   const validSandboxModes = ['read-only', 'workspace-write', 'danger-full-access'];
-  if (!validSandboxModes.includes(args.sandbox)) {
+  if (args.permissionProfile !== null) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(args.permissionProfile)) throw new RelayError('--permission-profile must be a profile name (letters, digits, _, . and -)');
+    if (args.sandboxExplicit) throw new RelayError('--permission-profile cannot be combined with --sandbox: the profile is the sandbox');
+    args.sandbox = null;
+  } else if (!validSandboxModes.includes(args.sandbox)) {
     throw new RelayError(
       `--sandbox must be one of ${validSandboxModes.join(', ')}, got "${args.sandbox}"`
     );
   }
+  if (args.probes && args.permissionProfile === null) throw new RelayError('--probes needs --permission-profile');
+  if (args.probes && !args.worktree) throw new RelayError('--probes needs --worktree <path> for the seat\'s own copy of the target');
+  if (args.worktree && !args.probes) throw new RelayError('--worktree is only for a --probes seat');
   if (args.model !== null && !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(args.model)) {
     throw new RelayError('--model must be a model ID, not a shell expression');
   }
@@ -433,9 +467,9 @@ function log(msg) {
 }
 
 // For the small git probes below; the codex exec run itself streams via spawnCli too (see runCodex).
-function runCapture(cmd, args, cwd, env = process.env, timeoutMs = Number(process.env.REVIEW_PROBE_TIMEOUT_MS) || 120000) {
+function runCapture(cmd, args, cwd, env = process.env, timeoutMs = Number(process.env.REVIEW_PROBE_TIMEOUT_MS) || 120000, { start = spawnCli, kill = killTreeShared } = {}) {
   return new Promise((resolve) => {
-    const child = spawnCli(cmd, args, { cwd, env });
+    const child = start(cmd, args, { cwd, env });
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -444,7 +478,7 @@ function runCapture(cmd, args, cwd, env = process.env, timeoutMs = Number(proces
     // A probe that never answers (a hung "codex mcp list") would keep this process, and a detached worker, alive forever.
     const timer = setTimeout(() => {
       timedOut = true;
-      Promise.resolve(killTreeShared(child)).finally(() => done({ code: -1, stdout, stderr: `${stderr}${cmd} ${args.slice(-3).join(' ')} did not finish in ${Math.round(timeoutMs / 1000)} s; it was stopped`, timedOut: true }));
+      Promise.resolve(hasExited(child) ? null : kill(child)).finally(() => done({ code: -1, stdout, stderr: `${stderr}${cmd} ${args.slice(-3).join(' ')} did not finish in ${Math.round(timeoutMs / 1000)} s; it was stopped`, timedOut: true }));
     }, timeoutMs);
     child.stdout.on('data', (d) => (stdout += d.toString('utf8')));
     child.stderr.on('data', (d) => (stderr += d.toString('utf8')));
@@ -603,14 +637,17 @@ async function listMcpOverrides(cd) {
   return mcpOffOverrides(r.stdout);
 }
 
-function buildCodexArgs({ cd, session, sandbox, skipGitRepoCheck, forceSkipGitCheck, model, effort, web, userExtensions = false, mcpOverrides = [] }) {
+function buildCodexArgs({ cd, session, sandbox, permissionProfile = null, skipGitRepoCheck, forceSkipGitCheck, model, effort, web, userExtensions = false, mcpOverrides = [] }) {
   const args = [];
+  // -p is a top-level option, so it precedes exec (and "exec resume"); a profile seat passes no -s.
+  if (permissionProfile) args.push('-p', permissionProfile);
   if (web) args.push('--search');
   args.push('exec');
   if (session) {
     args.push('resume', session);
   } else {
-    args.push('-C', cd, '-s', sandbox);
+    args.push('-C', cd);
+    if (!permissionProfile) args.push('-s', sandbox);
   }
   if (model) args.push('--model', model);
   if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
@@ -795,7 +832,17 @@ function checkSessionIdentity({ session, observedThreadId }) {
 // buildUsageField() above and docs/design/structured-artifacts.md.
 // Codex enforces its own sandbox, so a read-only run is read-only for file tools and the shell alike.
 function codexReadOnly(args) {
-  return args.sandbox === 'read-only' ? { fileTools: 'enforced', shell: 'enforced', cwd: 'target' } : null;
+  const readOnly = args.permissionProfile ? !args.probes : args.sandbox === 'read-only';
+  return readOnly ? { fileTools: 'enforced', shell: 'enforced', cwd: 'target' } : null;
+}
+
+// The fields every result file carries about how the seat was confined and where its probes copy is.
+function confinementFields(args) {
+  return {
+    worktreePath: args.probes && args.worktree ? path.resolve(args.worktree) : null,
+    mechanism: args.permissionProfile ? 'profile' : 'sandbox',
+    permissionProfile: args.permissionProfile ?? null,
+  };
 }
 
 const RESULT_REQUIRED_KEYS = [
@@ -816,7 +863,7 @@ function runningRecord(args, { startedAt, threadId = null, worker = null, child 
     modelRequested: args.model, effortRequested: args.effort,
     modelResolved: null, effortResolved: null,
     selectionNote: 'Requested flags are recorded; the JSON event stream does not verify effective model or effort.',
-    isolated: false, worktreePath: null, isolationNote: null,
+    isolated: false, isolationNote: null, ...confinementFields(args),
     webAccess: args.web,
     host: null, transport: 'cli', readOnly: codexReadOnly(args),
     status: 'running',
@@ -850,6 +897,23 @@ async function main() {
   return dispatch(argv);
 }
 
+// Why a seat must not start for its Codex configuration, or null. A probes seat's own copy is checked too: it can write there.
+async function seatConfigProblem(args) {
+  if (process.platform !== 'win32' && args.permissionProfile === null) return null;
+  try {
+    codexHomeFor({ env: process.env });
+    if (args.permissionProfile === null) return null;
+    for (const cwd of [args.cd, args.worktree].filter(Boolean)) {
+      const problem = await legacySandboxProblem({ env: process.env, cwd });
+      if (problem) return problem;
+    }
+  } catch (err) {
+    if (!(err instanceof ProfileError)) throw err;
+    return err.message;
+  }
+  return null;
+}
+
 async function dispatch(argv, { worker = null } = {}) {
   const startedAt = new Date().toISOString();
   const startedAtMs = Date.now();
@@ -865,6 +929,16 @@ async function dispatch(argv, { worker = null } = {}) {
       process.exit(2);
     }
     throw err;
+  }
+  const configProblem = await seatConfigProblem(args);
+  if (configProblem) {
+    log(configProblem);
+    if (worker) {
+      await atomicWriteJson(path.join(path.dirname(path.resolve(args.brief)), 'result.json'), {
+        ...runningRecord(args, { startedAt, worker, dispatch: { state: 'not-spawned' } }), status: 'error', error: configProblem, finishedAt: new Date().toISOString(),
+      });
+    }
+    process.exit(2);
   }
   if (!args.runDir && !worker) {
     const refusal = await ungatedRoleRefusal(args.brief);
@@ -941,7 +1015,7 @@ async function dispatch(argv, { worker = null } = {}) {
         modelRequested: args.model, effortRequested: args.effort,
         modelResolved: null, effortResolved: null,
         selectionNote: 'Requested flags are recorded; the JSON event stream does not verify effective model or effort.',
-        isolated: false, worktreePath: null, isolationNote: null,
+        isolated: false, isolationNote: null, ...confinementFields(args),
         webAccess: args.web,
         host: null, transport: 'cli', readOnly: codexReadOnly(args),
         ...(worker ?? {}),
@@ -981,6 +1055,22 @@ async function dispatch(argv, { worker = null } = {}) {
     await writeErrorResult(err.message);
     process.exit(1);
   }
+  // A probes seat works in its own copy of the target; the real target stays --cd, so the write check below still watches it.
+  let seatCwd = cdAbs;
+  if (args.probes) {
+    const copy = path.resolve(args.worktree);
+    const refusal = !gitTracked
+      ? `--probes needs a git repository at --cd "${cdAbs}"; a seat never runs probes in the real target`
+      : null;
+    const setup = refusal ? { ok: false, reason: refusal } : await setupIsolatedWorktree(cdAbs, copy, { allowWorktreeChanges: true });
+    if (!setup.ok) {
+      const msg = `probes copy refused: ${setup.reason}`;
+      log(msg);
+      await writeErrorResult(msg);
+      process.exit(1);
+    }
+    seatCwd = copy;
+  }
   try {
     try {
       // Content hashes see a write to a file that was already dirty, to a new file inside an untracked folder and to an
@@ -1006,6 +1096,7 @@ async function dispatch(argv, { worker = null } = {}) {
   let runningWrite = Promise.resolve();
   // A detached worker records the codex child's pid, so a worker killed with SIGKILL does not leave the seat running unseen.
   let child = null;
+  let spawnedChild = null;
   let lastThreadId = null;
   const writeRunningResult = (threadId) => {
     lastThreadId = threadId;
@@ -1036,17 +1127,19 @@ async function dispatch(argv, { worker = null } = {}) {
       onSpawn: (spawned) => {
         // A spawn that failed leaves no pid; its error arrives next and the dispatch stays at intent.
         if (Number.isInteger(spawned.pid)) dispatchState = { ...dispatchState, state: 'spawned', childPid: spawned.pid, at: new Date().toISOString() };
+        spawnedChild = { childPid: spawned.pid, childStartToken: processStartToken(spawned.pid), childStartedAt: new Date().toISOString(), ...(spawned.reviewRunId ? { childRunId: spawned.reviewRunId } : {}) };
         if (!worker) return;
-        child = { childPid: spawned.pid, childStartToken: processStartToken(spawned.pid), childStartedAt: new Date().toISOString(), ...(spawned.reviewRunId ? { childRunId: spawned.reviewRunId } : {}) };
+        child = spawnedChild;
         writeRunningResult(lastThreadId);
       },
       liveStderrPath: path.join(briefDir, 'result.stderr.live.log'),
       briefText,
-      cd: cdAbs,
+      cd: seatCwd,
       session: args.session,
       model: args.model,
       effort: args.effort,
       sandbox: args.sandbox,
+      permissionProfile: args.permissionProfile,
       skipGitRepoCheck: args.skipGitRepoCheck,
       forceSkipGitCheck: !gitTracked, // --cd already known not to be a git repo
       web: args.web,
@@ -1099,9 +1192,8 @@ async function dispatch(argv, { worker = null } = {}) {
     modelRequested: args.model, effortRequested: args.effort,
     modelResolved: null, effortResolved: null,
     selectionNote: 'modelResolved and effortResolved come from the thread rollout (turn_context), null when it is missing.',
-    // Codex's read-only guarantee is its own --sandbox flag, not a worktree;
-    // these stay constant so both dispatchers' result.json feed the same manifest fields.
-    isolated: false, worktreePath: null, isolationNote: null,
+    // Codex's read-only guarantee is its own sandbox or profile, not a worktree; only a probes seat has a copy.
+    isolated: false, isolationNote: null, ...confinementFields(args),
     webAccess: args.web,
     host: null, transport: 'cli', readOnly: codexReadOnly(args),
     ...(worker ?? {}),
@@ -1149,6 +1241,8 @@ async function dispatch(argv, { worker = null } = {}) {
   // The Windows job object: what the CLI left running and was stopped, or why no job could be used.
   if (codexResult.leftoversStopped) baseFields.leftoversStopped = codexResult.leftoversStopped;
   if (codexResult.jobRefused !== undefined) baseFields.jobRefused = codexResult.jobRefused;
+  // A CLI that may still run keeps its identity in the record, so a later step can find it.
+  if (codexResult.killFailed) Object.assign(baseFields, spawnedChild, { killFailed: true, stopIncomplete: true });
   if (codexResult.exitedOutputOpen) {
     baseFields.stopIncomplete = true;
     log('WARNING: codex exec exited without an answer, but its output stayed open: a process it started may still be running; check the process list');
@@ -1293,6 +1387,7 @@ if (isDirectRun) {
 }
 
 export {
+  runCapture,
   buildCodexArgs,
   SEAT_CONFIG_OVERRIDES,
   findChildThreads,

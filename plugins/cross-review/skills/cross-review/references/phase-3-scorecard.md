@@ -29,8 +29,8 @@ b. **Staged auditor folder.** `audit --prepare` then builds a new, empty folder 
    each file carries both real letters), scans each result for vendor/model tokens, both real seat
    letters (`--forbid-seats A,B`, fenced Evidence included) and leftover peer `P` labels, and only
    if everything is clean writes `X-findings.md`, `Y-findings.md`, a byte-exact `task-packet.md`
-   and review-protocol.md into the folder. A hit is a hard stop, one redaction round, then stop and
-   report — same as Phase 2's scan. It refuses, writing nothing, when a seat had peer claims but its
+   and review-protocol.md into the folder. A hit is a hard stop; redaction
+   rounds per file as in SKILL.md, rule 6. It refuses, writing nothing, when a seat had peer claims but its
    rebuttal section is missing from the peer's findings file (for example after the Phase 2 append
    step refused and restored both files), unless that step recorded the seat as incomplete in
    `phase2/exchange-result.json`. It refuses a folder that is not empty: never copy files into it by
@@ -205,9 +205,10 @@ Every actor that ran in a worktree is cleaned up: each seat, the auditor and eac
 auditor's and each verifier's dispatch folder) and from `run.json`. Remove each one from the target
 repository, not from the worktree: `git -C "<target-dir>" worktree remove --force "<worktreePath>"`,
 and delete the sibling marker file `<worktreePath>.snapshot-complete`. Do this after the report is
-written. Then run `git -C "<target-dir>" worktree prune` once; it also clears the stale entry left
-in `.git/worktrees/` when a run directory holding a worktree was deleted before the cleanup ran.
-`review-run.mjs audit --finish` does this as its last step and prints how many it removed.
+written. `review-run.mjs audit --finish` does this as its last step and prints how many it removed;
+it never runs `git worktree prune`, which acts on every worktree of the repository. Only if a run directory
+holding a worktree was deleted before the cleanup ran, run `git -C "<target-dir>" worktree prune` by hand
+to clear the stale entry left in `.git/worktrees/`.
 
 ## Manifest
 
@@ -386,9 +387,9 @@ checks, say what they prove: that the tests notice a change in the code, not
 that the behavior is right.
 
 **Read-only statement for CLI Claude seats.** For every CLI Claude seat, the auditor and each
-verifier, the report says: file tools are enforced (`fileTools: enforced`) and the shell is
-prompt-only (`shell: prompt-only`), so a shell can still read peer files and write by absolute
-path. `touchedFiles` in each `result.json`, checked against the real target after every actor,
+verifier, the report says: file tools are enforced (`fileTools: enforced`); a seat or verifier on a Code review
+has a prompt-only shell (`shell: prompt-only`), which can still read peer files and write by absolute
+path; otherwise, and for the CLI auditor, `shell` is `none`. `touchedFiles` in each `result.json`, checked against the real target after every actor,
 is the check. `review-run audit --finish` reads every verifier's `result.json` and attempt files and stops on a recorded write; a result that says `node_modules` was not inventoried (`touchedFilesNote`) is reported in the run line. The manifest records `readOnly` per actor, with `cwd` as `worktree` or `target`.
 
 ## Fix pass
@@ -404,7 +405,9 @@ the fix. It is not a loop that runs until clean.
    auditor's check, the suggested fix, the same-shape places and how to confirm. A finding whose evidence has a line
    ``Reproducer: `<command>` `` (optionally followed by `expect exit <n>`; the command must run without a shell) also becomes a case
    of `verify-spec.json` (schema `verify-spec/1`), so `/verify run` can check before and after; no other command is ever guessed. It
-   makes no model call and never writes inside the run folder or the target.
+   makes no model call and never writes inside the run folder or the target. When the run folder has a `previous-run.json` (written
+   by `recheck`), the earlier runs in its chain (at most 10) add a `regression` case for each finding the author marked `fixed`
+   whose evidence has a reproducer, with the id `<earlier-run-folder>.<finding id>`; duplicate commands are skipped.
 3. Keep the state before the fix: the run's kept target copy (`ready.mjs --keep-target-copy`), or copy the target to a
    folder outside it now. The re-review diffs against it.
 4. Give one fresh agent the picked findings' entries from `report.json`. Its brief: fix only these findings, including
@@ -441,7 +444,8 @@ It reads `<old-run-dir>/task-packet.md` and `<old-run-dir>/phase3/findings.json`
   CONFIRMED if it is still present, REFUTED if the change removed it. Hypotheses of the old packet are
   dropped, because their numbers would clash. After them one more hypothesis, not a previous finding
   (for a packet whose Profile includes Code, or has no Profile line): a
-  field the changed code reads is handled wrongly when null, missing, empty, zero or negative;
+  field the changed code reads is handled wrongly when null, missing, empty, zero or negative; and one on the cheapest passing
+  fix (a fix passes its own reproducer while the defect survives on another input or call site of the same shape);
 - "Known deviations": gets a FILL line only if the old packet has this section; a new section is
   added only when a finding is decided (see below);
 - "Evidence both seats may cite" is reset to FILL, because the old snapshot hash and test counts

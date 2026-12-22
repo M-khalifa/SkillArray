@@ -58,6 +58,25 @@ When the baseline found 95% or more of the defects in the compared trials, or bo
 every compared trial, the report adds a WARNING line (JSON: `headroom_warning`, `ceiling_warning`,
 `baseline_recall`): the test set is too easy to show a gain.
 
+## How the scorer matches findings
+
+Order: your explicit `mapping.json` entries, then keyword hints (`matches`) over a finding's id, title, summary
+and evidence, then location. A defect with `file` and `line` matches an unmatched finding that names a compatible
+path (one path is the tail of the other, folder by folder, any case) within 15 lines, read from `location` and from
+any `name.ext:N` or `name.ext:N-M` in the title, summary or evidence. The closest pairs are assigned first, and each
+finding and defect is used once. `match_method` in the JSON says `explicit`, `hint`, `location` or `null` for each
+defect. Location-only matches are listed for a hand check (`location_only_defects`); the same file name in another
+folder is listed but never counted (`path_mismatch_candidates`).
+
+Findings the auditor refuted (`settled-refuted`) are not surfaced, like `dropped-speculative` ones: they are not
+false positives and do not count for precision or recall. The pool of non-surfaced findings now holds both; a
+defect matched only there counts as lost (`false_dropped_speculative`, key name kept for compatibility).
+
+If a human judges a surfaced finding to be a real bug that the ground truth lacks, list its id in
+`mapping.json` as `"real_unplanted": ["F7"]`. It is then not a false positive and counts for precision, not
+recall. The id must exist and must not also be an explicit mapping value. `aggregate.mjs` totals these per arm
+(`real_unplanted`, column "unplanted real").
+
 ## Isolation
 
 Each arm run reviews a fresh copy of the case target (no `.git`, symlinks skipped) made under the OS temp

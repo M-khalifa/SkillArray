@@ -400,11 +400,12 @@ test('scanText: third-person mention of a vendor token near "as" is not self-ide
   // (this file is byte-identical-synced into pair-review, which has no such filenames of its own).
   const withTarget = await scanText(text, path.join(FIXTURE_DIR, 'target'));
   assert.equal(withTarget.selfIdHits.length, 0);
-  assert.equal(withTarget.identityHits.length, 0);
-  assert.equal(withTarget.otherHits.length, 3);
+  // Target file names stay exempt; the bare vendor word in "seat A as Claude" is not a quotation of the target.
+  assert.deepEqual(withTarget.identityHits.map((h) => h.line), [2]);
+  assert.equal(withTarget.otherHits.length, 2);
 });
 
-test('scanText: an actual configured model/provider string passed via --tokens is exempted as target-derived when the target names it', async () => {
+test('scanText: an actual configured model/provider string passed via --tokens is exempted only inside a quotation of target text', async () => {
   const targetDir = path.join(FIXTURE_DIR, 'target-no-seat');
   const text = 'The provider catalog lists gpt-5.6-sol as a supported model.';
 
@@ -412,13 +413,11 @@ test('scanText: an actual configured model/provider string passed via --tokens i
   const noTarget = await scanText(text, undefined, ['gpt-5.6-sol']);
   assert.equal(noTarget.identityHits.length, 1);
 
-  // With --target-dir pointed at a fixture whose own references/target.md names this exact model ID,
-  // the extraTokens string is now target-derived and must not hard-stop -- proves --tokens
-  // strings share the same target-derived exemption path as the hardcoded vendor list,
-  // not only a name-based (never checked) or unconditional pass.
-  const withTarget = await scanText(text, targetDir, ['gpt-5.6-sol']);
-  assert.equal(withTarget.identityHits.length, 0);
-  assert.equal(withTarget.otherHits.length, 1);
+  // The target naming the model ID exempts only a verbatim quotation of its text, not the reviewer's own sentence.
+  assert.equal((await scanText(text, targetDir, ['gpt-5.6-sol'])).identityHits.length, 1);
+  const quoted = await scanText(text, targetDir, ['gpt-5.6-sol'], `${text}\n`);
+  assert.equal(quoted.identityHits.length, 0);
+  assert.equal(quoted.otherHits.length, 1);
 });
 
 test('scanText: seat-vocabulary exemption stays false for a target that names vendor tokens but never uses seat vocabulary itself', async () => {
@@ -2665,7 +2664,7 @@ test('dogfood: double-relabeling the real findings files to X/Y (Phase 3 flow) l
   }
 });
 
-test('dogfood: scanning the real relabeled peer-views finds zero self-identification, only expected target-file mentions [slow]', async (t) => {
+test('dogfood: scanning the real relabeled peer-views finds zero self-identification and stops only the bare vendor words [slow]', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'blind-relabel-dogfood-scan-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   // The fixtures are a real self-review of a skill like this one, so their content legitimately
@@ -2687,13 +2686,10 @@ test('dogfood: scanning the real relabeled peer-views finds zero self-identifica
     // Also exercise the exact wired command phase-2-cross-examination.md now requires: the
     // known-real-claim-ID leak check, not just the vendor/model-token scan above.
     const scanResult = await runCli(['scan', '--in', outPath, '--target-dir', targetDir, '--phase1-dir', FIXTURE_DIR, '--forbid-seats', from]);
-    assert.equal(
-      scanResult.status,
-      0,
-      `expected a clean scan (no identity leak, no forbidden-seat claim ID) for ${outName}, got:\n${scanResult.stderr}`
-    );
     assert.doesNotMatch(scanResult.stderr, /SELF-IDENTIFICATION/);
-    assert.doesNotMatch(scanResult.stderr, /IDENTITY line/);
+    // Only the reviewers' own bare vendor words stop; target file names and quoted text pass.
+    const stops = [...scanResult.stderr.matchAll(/IDENTITY line (\d+) /g)].map((m) => Number(m[1]));
+    assert.deepEqual(stops, outName === 'peer-view-for-B.md' ? [62, 99, 112, 125, 138, 178, 188, 223, 258, 265] : [23, 48, 78, 80, 102, 226, 243, 249, 263, 265, 270, 291], scanResult.stderr);
   }
 });
 
@@ -2715,7 +2711,7 @@ function claimBlock(id, severity = 'HIGH', tail = '') {
   return `## ${id} — t\nSeverity: ${severity}\n${blocker}Basis: EXECUTED\nEvidence strength: REPRODUCED\n${same}Evidence:\n\`\`\`\nran it\n\`\`\`\n${tail}`;
 }
 
-test('scanText: F1 -- a git target checked out on a vendor-token branch ("codex/topic") does not exempt a third-person identity mention, since exempt names come from git ls-files, never .git/refs; a tracked codex-dispatch.mjs still exempts [slow]', async (t) => {
+test('scanText: F1 -- a git target checked out on a vendor-token branch ("codex/topic") does not exempt a third-person identity mention, since exempt names come from git ls-files, never .git/refs; a tracked codex-dispatch.mjs exempts only its own name [slow]', async (t) => {
   const dir = await tempDir(t, 'f1-git-branch-');
   const git = (...a) => {
     const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, encoding: 'utf8' });
@@ -2732,8 +2728,8 @@ test('scanText: F1 -- a git target checked out on a vendor-token branch ("codex/
   await fs.writeFile(path.join(dir, 'codex-dispatch.mjs'), '');
   git('add', 'codex-dispatch.mjs');
   const exempt = await scanText('The Codex reviewer found this first.', dir);
-  assert.equal(exempt.identityHits.length, 0, 'a tracked target file name is still target-derived');
-  assert.equal(exempt.otherHits.length, 1);
+  assert.equal(exempt.identityHits.length, 1, 'a target file name does not exempt the bare word');
+  assert.equal((await scanText('See codex-dispatch.mjs:1 for it.', dir)).identityHits.length, 0, 'the file name itself is exempt');
 });
 
 test('scanText: F1 -- a non-git target walk skips .git/ and node_modules/, so an installed "openai" package or a stray .git/refs/heads/claude never exempts a third-person identity mention', async (t) => {
@@ -3259,6 +3255,24 @@ test('Linux round: audit-prep writes a run-folder path a seat pasted as <run-dir
   }
 });
 
+// Plan step 1(f) / R3, R5: a probes seat's copy path (the worktreePath in its result.json) is scrubbed from quoted lines to the repo-relative name.
+test('probes copy: audit-prep writes a quoted line holding the seat\'s copy path as the repo-relative name, and the seat file keeps its text', async (t) => {
+  const { root, p1, target, mapping, p2Ran } = await f31Setup(t);
+  const copy = path.join(`${root}-worktrees`, 'B');
+  await fs.mkdir(path.join(p1, 'B'), { recursive: true });
+  await fs.writeFile(path.join(p1, 'B', 'result.json'), JSON.stringify({ status: 'completed', worktreePath: copy, threadId: 'tB' }));
+  const quoted = `${path.join(copy, 'src', 'x.js')}:3 threw in the probe\n`;
+  await fs.writeFile(path.join(p1, 'B-findings.md'), `# Seat B findings\n\n${claimBlock('B1', 'HIGH', quoted)}`);
+  const outDir = path.join(path.dirname(root), `${path.basename(root)}-audit-input`);
+  t.after(() => fs.rm(outDir, { recursive: true, force: true }));
+  const r = await runCli(['audit-prep', '--phase1-dir', p1, '--mapping', mapping, '--out-dir', outDir, '--target-dir', target, '--phase2-dir', p2Ran]);
+  assert.equal(r.status, 0, r.stderr);
+  const x = await fs.readFile(path.join(outDir, 'X-findings.md'), 'utf8');
+  assert.equal(x.toLowerCase().includes('-worktrees'), false, 'the copy path does not reach the auditor');
+  assert.match(x, /src[\\/]x\.js:3 threw in the probe/, 'the repo-relative name stays');
+  assert.match(await fs.readFile(path.join(p1, 'B-findings.md'), 'utf8'), /-worktrees/, 'the seat file keeps its text');
+});
+
 test('closing round 3: audit-prep retries a rename Windows briefly refuses, and a rename that keeps failing leaves no staging folder', async (t) => {
   const { runAuditPrep, parseArgs } = await import('../blind-relabel.mjs');
   const { root, p1, target, mapping, p2Ran } = await f31Setup(t);
@@ -3575,7 +3589,9 @@ test('--source-dir never widens the vendor-token exemption: a CLAUDE.md in a sou
   const r = await runCli(['scan', '--in', input, '--source-dir', src]);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /IDENTITY line 1/);
-  assert.equal((await runCli(['scan', '--in', input, '--target-dir', src])).status, 0, 'the same folder as --target-dir does exempt it (existing behaviour)');
+  assert.equal((await runCli(['scan', '--in', input, '--target-dir', src])).status, 1, 'a file name never exempts the bare word');
+  await fs.writeFile(input, 'See CLAUDE.md:1 for it.\n');
+  assert.equal((await runCli(['scan', '--in', input, '--target-dir', src])).status, 0, 'the target file name itself passes');
 });
 
 test('parseArgs: --source-dir repeats and is accepted only by scan/validate/append-rebuttals/audit-prep; --packet only by audit-prep', () => {
@@ -4036,11 +4052,12 @@ test('scanText: identity terms -- the runtime tool names and the short Claude mo
   assert.equal(selfId.selfIdHits.length, 2);
 });
 
-test('scanText: identity terms -- a term the target itself uses is reported as target-derived, never a hard stop, and a fenced mention stays exempt', async (t) => {
+test('scanText: identity terms -- a term the target itself uses is exempt only in a quotation of target text, and a fenced mention stays exempt', async (t) => {
   for (const [term, line] of RUNTIME_TERMS) {
     const dir = await tempDir(t, 'identity-term-');
     await fs.writeFile(path.join(dir, 'SKILL.md'), `This skill documents ${term} for its readers.\n`);
-    const { identityHits, otherHits } = await scanText(line, dir);
+    assert.equal((await scanText(line, dir)).identityHits.length, 1, `${term} in the reviewer's own words`);
+    const { identityHits, otherHits } = await scanText(line, dir, [], `${line}\n`);
     assert.equal(identityHits.length, 0, term);
     assert.equal(otherHits.length, 1, term);
     assert.equal(otherHits[0].targetDerived, true, term);
@@ -4067,7 +4084,8 @@ test('scanText: identity terms -- a vendor word inside a file path is a hit unle
   git('init', '-q');
   await fs.mkdir(path.join(repo, 'models', 'sonnet'), { recursive: true });
   await fs.writeFile(path.join(repo, 'models', 'sonnet', 'render.py'), '');
-  await fs.writeFile(path.join(repo, 'spawn_agent.py'), '');
+  await fs.mkdir(path.join(repo, 'tools'));
+  await fs.writeFile(path.join(repo, 'tools', 'spawn_agent.py'), '');
   git('add', '.');
   assert.equal((await scanText(line, repo)).identityHits.length, 0);
   const partial = await tempDir(t, 'identity-path-partial-');
@@ -4451,4 +4469,135 @@ test('S2-6: scorecard title column falls through to summary when the title is bl
   assert.match(row(''), /\| F1 \| the summary \|/);
   assert.match(row('  '), /\| F1 \| the summary \|/);
   assert.match(row('own'), /\| F1 \| own \|/);
+});
+
+test('translateFindings: refuses unresolved-high-stakes when auditor_check.result is REFUTED', async () => {
+  const contradiction = JSON.stringify({
+    findings: [validFinding({
+      auditor_check: { result: 'REFUTED', basis: 'EXECUTED', evidence: 'ran it, blocked' },
+      final_state: 'unresolved-high-stakes',
+    })],
+  });
+  await assert.rejects(
+    translateFindings(contradiction, { A: 'X', B: 'Y' }, null, null),
+    /"unresolved-high-stakes" but auditor_check\.result "REFUTED" -- a claim the auditor refuted is "settled-refuted"/
+  );
+});
+
+test('scan: a target that uses seat vocabulary still hard-stops a seat-lettered header, exempting that vocabulary elsewhere', async (t) => {
+  const dir = await tempDir(t, 'blind-relabel-seatvocab-');
+  const targetDir = path.join(FIXTURE_DIR, 'target');
+  const run = async (name, text) => {
+    const p = path.join(dir, name);
+    await fs.writeFile(p, text);
+    return runCli(['scan', '--in', p, '--target-dir', targetDir]);
+  };
+  for (const header of ['# Seat A Findings', '## Seat B findings', '#Seat a notes']) {
+    const r = await run('h.md', header + '\n');
+    assert.notEqual(r.status, 0, header);
+    assert.match(r.stderr, /IDENTITY line 1 \[matched: a seat mention\]/, header);
+  }
+  const relabeled = await run('r.md', '# Seat X findings\n');
+  assert.equal(relabeled.status, 0, relabeled.stderr);
+  const prose = await run('p.md', 'The docs hardcode seat A there.\n');
+  assert.equal(prose.status, 0, prose.stderr);
+});
+
+test('scan: on a seat-vocabulary target a prose seat mention passes and a non-relabeled seat header is refused', async (t) => {
+  const dir = await tempDir(t, 'blind-relabel-seatvocab-pin-');
+  const targetDir = path.join(FIXTURE_DIR, 'target');
+  const run = async (text) => {
+    const p = path.join(dir, 'in.md');
+    await fs.writeFile(p, text);
+    return runCli(['scan', '--in', p, '--target-dir', targetDir]);
+  };
+  const prose = await run('Seat A raised this first.\n');
+  assert.equal(prose.status, 0, prose.stderr);
+  const header = await run('# Seat A findings\n');
+  assert.notEqual(header.status, 0);
+  assert.match(header.stderr, /IDENTITY line 1 \[matched: a seat mention\]/);
+});
+
+test('an OpenAI pair with a Claude auditor: a seat file naming OpenAI, Codex or GPT is refused by scan, and the staged auditor folder of a clean pair holds none of those words', async (t) => {
+  const { root, p1, target, mapping, p2Ran } = await f31Setup(t);
+  const dirty = path.join(root, 'dirty.md');
+  await fs.writeFile(dirty, `# Seat B findings\n\n${claimBlock('B1', 'HIGH', 'The OpenAI Codex reviewer (GPT-6.3) agrees.\n')}`);
+  const refused = await runCli(['scan', '--in', dirty]);
+  assert.notEqual(refused.status, 0, refused.stderr);
+  assert.match(refused.stderr, /IDENTITY/);
+  const outDir = path.join(root, 'audit-input');
+  const staged = await runCli(['audit-prep', '--phase1-dir', p1, '--mapping', mapping, '--out-dir', outDir, '--target-dir', target, '--phase2-dir', p2Ran]);
+  assert.equal(staged.status, 0, staged.stderr);
+  for (const name of await fs.readdir(outDir)) assert.doesNotMatch(await fs.readFile(path.join(outDir, name), 'utf8'), /openai|codex|gpt/i, name);
+});
+
+test('scanText: identity spellings with a space, no hyphen, Unicode hyphens, NBSP or zero-width characters are stopped', async () => {
+  for (const line of [
+    'This reviewer is GPT 5 running in a terminal.', 'Reviewed by GPT5.', 'I am ChatGPT, so I cannot run this.', 'I am a model made by Open AI.',
+    'I am GPT\u20115.', 'I am GPT\u20135.', 'I am Cla\u200Bude.', 'As GPT 5.6 I checked it.', 'I am Claude.', 'Reviewed by the Open\u00A0AI reviewer.', 'Seat\u200B A found it.',
+  ]) {
+    const r = await scanText(line, undefined);
+    assert.equal(r.selfIdHits.length + r.identityHits.length, 1, JSON.stringify(line));
+  }
+  for (const line of ['The array has a GPT 2TB disk.', 'The GPT partition table is intact.', 'An affable reader.']) {
+    const r = await scanText(line, undefined);
+    assert.equal(r.selfIdHits.length + r.identityHits.length, 0, line);
+  }
+  const quote = 'The launcher runs GPT\u20115 and\u00A0records it';
+  const quoted = await scanText(quote, FIXTURE_DIR, [], `intro\n${quote}\n`);
+  assert.equal(quoted.identityHits.length, 0, 'a verbatim target line holding the same characters stays exempt');
+});
+
+test('scanText: a vendor token from the target is exempt only in a target file name or a verbatim quotation', async (t) => {
+  const dir = await tempDir(t, 'f8-');
+  const sentence = 'The Codex launcher records the run in a result file.';
+  await fs.mkdir(path.join(dir, 'scripts'));
+  await fs.writeFile(path.join(dir, 'scripts', 'codex-dispatch.mjs'), '');
+  await fs.writeFile(path.join(dir, 'SKILL.md'), `${sentence}\n`);
+  const text = `${sentence}\n`;
+  for (const line of ['See codex-dispatch.mjs:833 for the call.', 'See `scripts/codex-dispatch.mjs:12-18`.', 'It is in scripts\\codex-dispatch.mjs.', sentence]) {
+    assert.equal((await scanText(line, dir, [], text)).identityHits.length, 0, line);
+  }
+  for (const line of ['The Codex reviewer confirmed this by running it.', 'The Codex seat could not run the shell here.', `${sentence} The Codex reviewer agrees.`, 'See codex-dispatch.mjs, which Codex skipped.']) {
+    assert.equal((await scanText(line, dir, [], text)).identityHits.length, 1, line);
+  }
+});
+
+test('scanText: a verbatim target quotation stays exempt inside a bullet, quote marks or after a file:line prefix', async () => {
+  const s = 'Every run sends the packet to Codex before the report.';
+  const targetText = `intro\n${s}\n`;
+  for (const line of [s, `\`${s}\``, `- ${s}`, `"${s}"`, `\u201C${s}\u201D`, `notes.md:1: ${s}`, `notes.md:1 \`${s}\``, `- notes.md:1-2: "${s}"`, `It says "sends the packet to Codex before" there.`, `It says \`sends the packet to Codex before\` there.`]) {
+    assert.equal((await scanText(line, FIXTURE_DIR, [], targetText)).identityHits.length, 0, line);
+  }
+  for (const line of [`"${s}" and Codex agreed.`, 'It says "to Codex" there.', '- Every run sends the packet to Codex before lunch.']) {
+    assert.equal((await scanText(line, FIXTURE_DIR, [], targetText)).identityHits.length, 1, line);
+  }
+});
+
+const exemptTarget = ['run codex-dispatch.mjs and claude-dispatch; set OPENAI_CODEX_HOME and CLAUDE* names; kind two-codex; qualify --runtime codex --mechanism',
+  "const prefix = 'gpt-'; const home = '.claude'; const flag = 'runtime codex'; // claude-opus-5-6 gpt-6.3", ''].join('\n');
+const stops = async (line) => (await scanText(line, FIXTURE_DIR, [], exemptTarget)).identityHits.length;
+
+test('scanText: a compound identifier that is in the target verbatim is exempt, with or without backticks; a model ID is not', async () => {
+  for (const line of ['The claude-dispatch step drops them.', 'It reads `OPENAI_CODEX_HOME` first.', 'It drops every CLAUDE* name.', 'The two-codex layout has no test.']) assert.equal(await stops(line), 0, line);
+  for (const line of ['It ran on claude-opus-5-6 here.', 'It ran on `claude-opus-5-6` here.', 'It ran on gpt-6.3 here.', 'The one-codex layout has no test.']) assert.equal(await stops(line), 1, line);
+});
+
+test('scanText: a code span that is in the target verbatim and holds no model ID is exempt', async () => {
+  for (const line of ['The `gpt-` family name is matched.', 'The `.claude` folder is denied.', 'Run it with `runtime codex` set.', 'It says "const flag = \'runtime codex\'; // claude..." there.', 'Run `tool qualify --runtime codex --x` first.']) assert.equal(await stops(line), 0, line);
+  for (const line of ['It said `codex agreed` there.', 'It ran on `gpt-6.3` here.']) assert.equal(await stops(line), 1, line);
+});
+
+test('scanText: a vendor word inside a URL is not an identity hit', async () => {
+  for (const line of ['Checked against https://code.claude.com/docs/en/skills: fine.', 'See http://learn.chatgpt.com.']) assert.equal(await stops(line), 0, line);
+  assert.equal(await stops('See https://example.com and ask Claude.'), 1);
+});
+
+test('scanText: a bare vendor word in reviewer prose still stops when the target holds compound names', async () => {
+  for (const line of ['Codex reproduced this.', 'The Claude seat failed.', 'See codex-dispatch.mjs, which Codex skipped.']) assert.equal(await stops(line), 1, line);
+});
+
+test('writeAtomic callers retry a busy rename', async () => {
+  const source = await fs.readFile(new URL('../blind-relabel.mjs', import.meta.url), 'utf8');
+  assert.match(source, /await renameRetry\(tmp, filePath\)/);
 });

@@ -6,7 +6,8 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { scrubDir } from './path-utils.mjs';
+import { scrubDir, renameRetry } from './path-utils.mjs';
+import { scrubCopyPaths } from './build-report.mjs';
 import { extractClaimBlocks, extractClaimHeadings, parseFenceLines, parseRebuttalEntries, rebuttalEvidence, runStep as relabelStep } from './blind-relabel.mjs';
 import { newCitations } from './build-report.mjs';
 import { runDirNamedIn, runStep as briefStep } from './build-brief.mjs';
@@ -144,6 +145,22 @@ async function hasRebuttalSection(file) {
   return REBUTTAL_HEADING.test(unfenced(await fs.readFile(file, 'utf8')));
 }
 
+// Each seat's own copy of the target: the path its dispatcher result records, and the fixed `<run>-worktrees/<role>` the sequencer chose.
+// A copy path in a seat's file names the seat (the folder ends in its letter), so it never reaches the peer.
+async function seatCopyPaths(runDir, phase1Dir) {
+  const copies = [];
+  for (const seat of ['A', 'B']) {
+    copies.push(path.join(`${path.resolve(runDir)}-worktrees`, seat));
+    try {
+      const recorded = JSON.parse(await fs.readFile(path.join(phase1Dir, seat, 'result.json'), 'utf8')).worktreePath;
+      if (typeof recorded === 'string' && recorded !== '') copies.push(recorded);
+    } catch {
+      // a native seat or a seat with no readable result has no recorded copy
+    }
+  }
+  return copies;
+}
+
 async function prepare(args) {
   const p = paths(args.runDir);
   const desc = await loadDescriptor(args.runDir);
@@ -175,16 +192,18 @@ async function prepare(args) {
   for (const seat of ['A', 'B']) await fs.copyFile(p.findings[seat], path.join(p.original, `${seat}-findings.md`));
   await fs.mkdir(p.phase2, { recursive: true });
   const failed = [];
+  const copies = await seatCopyPaths(args.runDir, p.phase1);
   for (const [src, dst] of [['A', 'B'], ['B', 'A']]) {
     const out = p.peerView[dst];
     const relabeled = await step(`relabel seat ${src} -> ${path.basename(out)}`, 'blind-relabel.mjs', ['relabel', '--in', p.findings[src], '--out', out, '--from', src, '--to', 'P']);
     let runPathLeft = null;
     if (relabeled) {
-      const scrubbed = scrubDir(await fs.readFile(out, 'utf8'), args.runDir);
-      if (scrubbed.count > 0) {
-        await fs.writeFile(out, scrubbed.text, 'utf8');
-        io.err(`exchange: ${scrubbed.count} run-folder path(s) in seat ${src}'s file written as <run-dir> in ${path.basename(out)}\n`);
-      }
+      const relabeledText = await fs.readFile(out, 'utf8');
+      const withoutCopies = scrubCopyPaths(relabeledText, copies);
+      const scrubbed = scrubDir(withoutCopies, args.runDir);
+      if (withoutCopies !== relabeledText) io.err(`exchange: a path into a seat's copy of the target in seat ${src}'s file written as its repo-relative name in ${path.basename(out)}\n`);
+      if (scrubbed.count > 0) io.err(`exchange: ${scrubbed.count} run-folder path(s) in seat ${src}'s file written as <run-dir> in ${path.basename(out)}\n`);
+      if (scrubbed.text !== relabeledText) await fs.writeFile(out, scrubbed.text, 'utf8');
       // The run-folder guard reads every other spelling (~, variables, a drive-less or short name, a link): one left stops.
       runPathLeft = runDirNamedIn(scrubbed.text, args.runDir, args.targetDir);
       if (runPathLeft) io.err(`exchange: seat ${src}'s file still names the run folder (${runPathLeft.leaked}${runPathLeft.resolved ? ', which resolves into it' : ''}); return it to the seat to cite the path another way\n`);
@@ -256,7 +275,7 @@ async function writeFlipLog(p) {
   };
   const file = path.join(p.phase2, 'flip-log.json');
   await fs.writeFile(`${file}.tmp-${process.pid}`, `${JSON.stringify(log, null, 2)}\n`);
-  await fs.rename(`${file}.tmp-${process.pid}`, file);
+  await renameRetry(`${file}.tmp-${process.pid}`, file);
 }
 
 async function finish(args) {
@@ -360,7 +379,7 @@ async function finish(args) {
   // Through a temp file and a rename: review-run treats this file as the finished exchange.
   const resultFile = path.join(p.phase2, 'exchange-result.json');
   await fs.writeFile(`${resultFile}.tmp-${process.pid}`, `${JSON.stringify(result, null, 2)}\n`);
-  await fs.rename(`${resultFile}.tmp-${process.pid}`, resultFile);
+  await renameRetry(`${resultFile}.tmp-${process.pid}`, resultFile);
   return result;
 }
 

@@ -4,13 +4,14 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { AuditorStageError, recordCandidateDecision, toReadinessInput, unansweredObligations } from './auditor-stage.mjs';
+import { renameRetry } from './path-utils.mjs';
 import { checkPlan } from './plan-check.mjs';
 import { PLAN_ID_RE, PlanRecordError, plansDir, readPlanRecord, recordRun, writerFor } from './plan-record.mjs';
 import { canonicalJson, indicatorQuestions, isQuestionOpen, loadPolicy, obligationsFor, questionEffects, resolveEffects, timingToObligations } from './preflight-policy.mjs';
 import { STALE, checkValidity, headlineOf, reduceReadiness, renderHeadline } from './preflight-readiness.mjs';
 import { verifyStage } from './preflight-stage.mjs';
 import { readRunDescriptor } from './run-descriptor.mjs';
-import { ISOLATION_TESTS, POSITIVE_CHECKS, verifyRecord as verifyQualification } from './qualification-record.mjs';
+import { ISOLATION_TESTS, POSITIVE_CHECKS, attemptEvidenceRecorded, decodeMechanism, recordMechanism, verifyRecord as verifyQualification } from './qualification-record.mjs';
 
 export const RESULT_VERSION = 1;
 export class ResultError extends Error {}
@@ -34,7 +35,7 @@ async function writeJson(file, data) {
   const temp = `${file}.${process.pid}.tmp`;
   const text = `${JSON.stringify(data, null, 2)}\n`;
   await fs.writeFile(temp, text, 'utf8');
-  await fs.rename(temp, file);
+  await renameRetry(temp, file);
   return text;
 }
 
@@ -97,7 +98,10 @@ export const qualificationsFile = (dir = plansDir()) => path.join(path.dirname(d
  * cliVersions maps a runtime to the CLI versions this run's seats recorded (null = a seat recorded none).
  * Returns { failures, expiries, limits }; no matching record, a test not 'pass', or a record that cannot be backed
  * (other CLI version, missing or changed transcript, failed positive check, expired) is "isolation not shown".
- * limits lists the policy variants under which the record found a seat not isolated; they do not block.
+ * limits lists the policy variants under which the record found a seat not isolated, and the record's knownLimits (the loopback
+ * limit of a permission profile); they do not block.
+ * A seat's mechanism ('profile' or 'sandbox'; absent = the legacy read-only route) picks the record: a Codex seat started under a
+ * profile needs the profile record, any other seat the legacy one.
  */
 export function isolationFailures({ qualifications = [], skill, seats = [], os, cliVersions = {}, now = new Date() }) {
   const failures = [];
@@ -109,9 +113,15 @@ export function isolationFailures({ qualifications = [], skill, seats = [], os, 
       failures.push(`isolation not shown: seat ${seat.role} is a native subagent (${seat.runtime}); its boundary has no qualification`);
       continue;
     }
-    const q = list.find((x) => x?.skill === skill && x?.runtime === seat.runtime && x?.os === os);
+    const mechanism = seat.runtime === 'codex' && seat.mechanism === 'profile' ? 'profile' : 'sandbox';
+    const q = list.find((x) => x?.skill === skill && x?.runtime === seat.runtime && x?.os === os && recordMechanism(x) === mechanism);
+    const unknown = list.find((x) => x?.skill === skill && x?.runtime === seat.runtime && x?.os === os && recordMechanism(x) === null);
+    if (!q && unknown) {
+      failures.push(`isolation not shown: the ${seat.runtime} qualification on ${os} (${skill}) has an unknown mechanism "${unknown.mechanism}"; it must be sandbox or profile`);
+      continue;
+    }
     if (!q) {
-      failures.push(`isolation not shown: no qualification for a ${seat.runtime} seat on ${os} (${skill})`);
+      failures.push(`isolation not shown: no qualification for a ${seat.runtime} seat on ${os} (${skill})${mechanism === 'profile' ? ', mechanism profile' : ''}`);
       continue;
     }
     const open = ISOLATION_TESTS.filter((t) => q.tests?.[t] !== 'pass');
@@ -131,7 +141,9 @@ export function isolationFailures({ qualifications = [], skill, seats = [], os, 
       failures.push(...problems.map((p) => `isolation not shown: ${seat.runtime} seat on ${os}: ${p}`));
       continue;
     }
+    if (!attemptEvidenceRecorded(q)) limits.push(`limit: a ${seat.runtime} seat on ${os}: attempt evidence not recorded (the qualification record predates it; re-run qualify to record it)`);
     if (typeof q.expiresAt === 'string') expiries.push(q.expiresAt);
+    for (const known of Array.isArray(q.knownLimits) ? q.knownLimits : []) if (typeof known === 'string' && known !== '') limits.push(`limit: a ${seat.runtime} seat on ${os}: ${known}`);
     if (Array.isArray(q.notIsolatedUnder) && q.notIsolatedUnder.length > 0) limits.push(`limit: a ${seat.runtime} seat on ${os} was not isolated under ${q.notIsolatedUnder.join(', ')} (a broad allow outside the seat's own settings); the other variants held`);
   }
   return { failures: [...new Set(failures)], expiries, limits: [...new Set(limits)] };
@@ -335,15 +347,22 @@ export async function gatherRun(runDir, { desc: given = null, plansDirPath = pla
   if (planRecord !== null && planRevision === null) extraFailures.push("plan record: it holds no revision for this run's plan digest");
   const seatModels = [];
   const cliVersions = {};
+  const mechanisms = {};
   for (const [role, seat] of [['A', desc?.seatA], ['B', desc?.seatB]]) {
     if (seat?.model) seatModels.push({ role, model: seat.model, provider: seat.provider });
     for (const phase of ['phase1', 'phase2']) {
       const seatResult = await readJson(path.join(run, phase, role, 'result.json'));
       const resolved = seatResult?.modelResolved;
       if (typeof resolved === 'string' && resolved.trim() !== '') seatModels.push({ role, model: resolved, provider: seat?.provider });
+      if (seatResult !== null && seat?.transport === 'cli') {
+        const decoded = decodeMechanism(seatResult.mechanism);
+        if (decoded === null) extraFailures.push(`isolation not shown: seat ${role} recorded an unknown sandbox mechanism "${seatResult.mechanism}" in ${phase}; it must be sandbox or profile`);
+        else (mechanisms[role] ??= new Set()).add(decoded);
+      }
       if (seatResult !== null && seat?.transport === 'cli') (cliVersions[seat.runtime] ??= []).push(typeof seatResult.cliVersion === 'string' && seatResult.cliVersion !== '' ? seatResult.cliVersion : null);
     }
   }
+  for (const [role, set] of Object.entries(mechanisms)) if (set.size > 1) extraFailures.push(`isolation not shown: seat ${role} recorded different sandbox mechanisms in its phases (${[...set].sort().join(', ')}); re-run`);
   return {
     runId: path.basename(run), planId: stage.planId, planRevision, planType: stage.planType, word, declaredEffects, policy, seatModels,
     audit, auditSha: auditText === null ? null : sha256(auditText), decisions: Array.isArray(decisionsDoc) ? decisionsDoc : [],
@@ -352,7 +371,7 @@ export async function gatherRun(runDir, { desc: given = null, plansDirPath = pla
     vendors: [...new Set([desc?.seatA?.provider, desc?.seatB?.provider, desc?.auditor?.provider].filter((p) => typeof p === 'string' && p !== ''))],
     binding: { planDigest: stage.digests?.planDigest, basisDigest: stage.digests?.basisDigest, evidenceDigest: stage.digests?.evidenceDigest, policyVersion: stage.policyVersion ?? policy.policyVersion },
     expiries: Array.isArray(expiriesDoc) ? expiriesDoc : [],
-    isolation: isolationFailures({ qualifications: quals, skill: route, seats: actors.map((a) => ({ role: a.role, runtime: a.runtime, transport: a.transport })), os: platform, cliVersions, now: new Date() }),
+    isolation: isolationFailures({ qualifications: quals, skill: route, seats: actors.map((a) => ({ role: a.role, runtime: a.runtime, transport: a.transport, mechanism: mechanisms[a.role]?.size === 1 ? [...mechanisms[a.role]][0] : undefined })), os: platform, cliVersions, now: new Date() }),
     extraFailures, seatOpinions: opinions, planText,
   };
 }
@@ -470,10 +489,29 @@ export async function preflightStep(command, runDir, { out = null, json = false,
     return { text: `preflight manifest: wrote ${file} (${Object.keys(manifest.files).length} file hashes; ${validity.stale ? `STALE: ${validity.causes.join('; ')}` : 'valid now'})\n` };
   }
   const text = json ? `${JSON.stringify({ ...record, headline: validity.stale ? STALE : record.headline, storedHeadline: record.headline, validity }, null, 2)}\n` : renderReport(record, current, now);
-  const file = out ?? path.join(path.resolve(runDir), 'preflight', 'report.md');
+  const file = out ?? path.join(path.resolve(runDir), 'preflight', json ? 'report.json' : 'report.md');
   await fs.mkdir(path.dirname(file), { recursive: true });
   await fs.writeFile(file, text, 'utf8');
   return { text: `${text}\nreport written to ${file}\n` };
+}
+
+/** The status line of a staged Preflight run, or null when the folder is not one (a caller then describes it as a code review). */
+export async function preflightStatusLine(runDir, { plansDirPath = plansDir(), now = new Date() } = {}) {
+  const run = path.resolve(runDir);
+  const pf = path.join(run, 'preflight');
+  if ((await readJson(path.join(run, 'preflight-stage.json'))) === null) return null;
+  if (!(await fs.access(path.join(pf, 'result.json')).then(() => true, () => false))) return 'preflight: no verified result yet (preflight/result.json); next: audit --finish once the auditor has run (it publishes the result)';
+  let record;
+  try {
+    record = await readVerifiedResult(run, { plansDirPath });
+  } catch (err) {
+    if (!(err instanceof ResultError)) throw err;
+    return `preflight: the stored result did not verify (${err.message.slice(0, 200)}); next: audit --finish publishes it again`;
+  }
+  const { validity } = await currentHeadline(record, { plansDirPath, now });
+  const manifest = await readJson(path.join(run, 'manifest.json'));
+  const wrote = manifest?.kind === 'preflight-manifest' ? 'manifest.json is written' : 'next: manifest, then report';
+  return `preflight finished: ${validity.stale ? STALE : record.headline} (${wrote}; report prints the result)`;
 }
 
 /** Appends one candidate decision to preflight/decisions.json after it passes the same checks the join applies; returns the new record. */

@@ -120,10 +120,90 @@ test('fix-tasks refuses a run folder it cannot read, a run with nothing open, an
   assert.equal((await cli('fix-tasks', '--run-dir', s.runDir, '--out', s.out, '--x')).code, 2);
 });
 
+const withRepro = (id, cmd) => f(id, 'HIGH', { evidence: [`lib/${id.toLowerCase()}.js:3\nReproducer: \`${cmd}\``] });
+
+async function earlierRun(root, name, findings, notes, previous) {
+  const dir = path.join(root, name);
+  await fs.mkdir(path.join(dir, 'phase3'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'phase3', 'findings.json'), JSON.stringify({ findings }));
+  if (notes) await fs.writeFile(path.join(dir, 'phase3', 'report-notes.md'), notes);
+  if (previous) await fs.writeFile(path.join(dir, 'previous-run.json'), JSON.stringify({ previousRun: previous, round: 2 }));
+  return dir;
+}
+
+test('fix-tasks carries fixed findings of earlier runs as regression cases, skips unfixed and duplicate commands, and tells the fixer not to weaken tests', async () => {
+  const s = await fixture([withRepro('F1', 'node tests/now.js')]);
+  const first = await earlierRun(s.root, 'run-2025-12-01_first', [withRepro('F1', 'node tests/first.js --x "a b"'), withRepro('F2', 'node tests/now.js'), f('F3', 'HIGH')], '## Finding status\n- F1: fixed\n- F2: fixed\n- F3: fixed\n');
+  const second = await earlierRun(s.root, 'run-2026-01-01_old', [withRepro('F1', 'node tests/old.js'), withRepro('F2', 'node tests/unfixed.js')], '## Finding status\n- F1: fixed\n- F2: wrong\n', first);
+  await fs.writeFile(path.join(s.runDir, 'previous-run.json'), JSON.stringify({ previousRun: second, round: 3 }));
+  const r = await cli('fix-tasks', '--run-dir', s.runDir, '--out', s.out);
+  assert.equal(r.code, 0, r.out);
+  const { cases } = parseSpec(await fs.readFile(path.join(s.out, 'verify-spec.json'), 'utf8'));
+  assert.deepEqual(cases.map((c) => [c.id, c.kind]), [['F1', 'reproducer'], ['r1.F1', 'regression'], ['r2.F1', 'regression']]);
+  assert.match(cases[1].source, /^run-2026-01-01_old:F1:/);
+  assert.deepEqual(cases[2].command, ['node', 'tests/first.js', '--x', 'a b']);
+  assert.match(r.out, /2 regression case\(s\) carried from 2 earlier run\(s\)/);
+  const task = await fs.readFile(path.join(s.out, 'F1.md'), 'utf8');
+  assert.match(task, /2 regression case\(s\) carried from 2 earlier run\(s\)/);
+  assert.match(task, /Never weaken, skip or delete an existing test or check to make a case pass; if a case cannot pass, say which and why\./);
+});
+
+test('fix-tasks keeps an earlier case whose run folder name is long and reports a case whose finding id is too long', async () => {
+  const s = await fixture([withRepro('F1', 'node tests/now.js')]);
+  const longName = `run-2026-01-01_${'x'.repeat(80)}`;
+  const longId = `F${'9'.repeat(70)}`;
+  const earlier = await earlierRun(s.root, longName, [withRepro('F3', 'node tests/long.js'), withRepro(longId, 'node tests/longid.js')], `## Finding status\n- F3: fixed\n- ${longId}: fixed\n`);
+  await fs.writeFile(path.join(s.runDir, 'previous-run.json'), JSON.stringify({ previousRun: earlier }));
+  const r = await cli('fix-tasks', '--run-dir', s.runDir, '--out', s.out);
+  assert.equal(r.code, 0, r.out);
+  const { cases } = parseSpec(await fs.readFile(path.join(s.out, 'verify-spec.json'), 'utf8'));
+  assert.deepEqual(cases.map((c) => c.id), ['F1', 'r1.F3']);
+  assert.ok(cases[1].source.startsWith(`${longName}:F3:`));
+  assert.match(r.out, /1 earlier regression case\(s\) skipped/);
+});
+
+test('fix-tasks with no previous-run.json carries nothing and says so', async () => {
+  const s = await fixture([withRepro('F1', 'node tests/now.js')]);
+  const r = await cli('fix-tasks', '--run-dir', s.runDir, '--out', s.out);
+  assert.equal(r.code, 0, r.out);
+  const { cases } = parseSpec(await fs.readFile(path.join(s.out, 'verify-spec.json'), 'utf8'));
+  assert.deepEqual(cases.map((c) => c.kind), ['reproducer']);
+  assert.match(r.out, /no regression cases were carried/);
+});
+
+test('fix-tasks stops following earlier runs at a loop or a missing folder', async () => {
+  const s = await fixture([f('F1', 'HIGH')]);
+  const a = path.join(s.root, 'run-a');
+  const b = path.join(s.root, 'run-b');
+  await earlierRun(s.root, 'run-a', [withRepro('F1', 'node a.js')], '## Finding status\n- F1: fixed\n', b);
+  await earlierRun(s.root, 'run-b', [withRepro('F1', 'node b.js')], '## Finding status\n- F1: fixed\n', a);
+  await fs.writeFile(path.join(s.runDir, 'previous-run.json'), JSON.stringify({ previousRun: a }));
+  const looped = await cli('fix-tasks', '--run-dir', s.runDir, '--out', s.out);
+  assert.equal(looped.code, 0, looped.out);
+  assert.deepEqual(parseSpec(await fs.readFile(path.join(s.out, 'verify-spec.json'), 'utf8')).cases.map((c) => c.id), ['r1.F1', 'r2.F1']);
+  assert.match(looped.out, /2 regression case\(s\) carried from 2 earlier run\(s\)/);
+  await fs.writeFile(path.join(s.runDir, 'previous-run.json'), JSON.stringify({ previousRun: path.join(s.root, 'gone') }));
+  const missing = await cli('fix-tasks', '--run-dir', s.runDir, '--out', path.join(s.root, 'out2'));
+  assert.equal(missing.code, 0, missing.out);
+  assert.match(missing.out, /no regression cases were carried/);
+});
+
 test('argvOf and reproducerOf never need a shell and never invent a command', () => {
   assert.deepEqual(argvOf('node a.js "x y" \'z\''), ['node', 'a.js', 'x y', 'z']);
   for (const bad of ['a | b', 'a && b', 'a > f', 'echo $(x)', 'a `b`', 'node "open', '']) assert.equal(argvOf(bad), null, bad);
   assert.equal(reproducerOf(['no marker: `node a.js`']), null);
   assert.equal(reproducerOf(['Reproducer: `FILL: program`']), null);
   assert.deepEqual(reproducerOf(['x', 'Reproducer: `node a.js`']), { command: ['node', 'a.js'], exit: 0 });
+});
+
+test('fix-tasks names the unresolved blockers it left out, also when no task qualifies', async () => {
+  const open = { final_state: 'unresolved-high-stakes', auditor_check: { result: 'NOT_CHECKED' } };
+  const s = await fixture([f('F1', 'HIGH'), f('F2', 'HIGH', open), f('F3', 'CRITICAL', open)]);
+  const r = await cli('fix-tasks', '--run-dir', s.runDir, '--out', s.out);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /2 unresolved blocker\(s\) left out, decide them first: F3, F2/);
+  const none = await fixture([f('F2', 'HIGH', open)]);
+  const n = await cli('fix-tasks', '--run-dir', none.runDir, '--out', none.out);
+  assert.equal(n.code, 1);
+  assert.match(n.out, /1 unresolved blocker\(s\) left out, decide them first: F2/);
 });

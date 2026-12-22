@@ -24,6 +24,7 @@ import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rolloutUsage, rolloutModel, rolloutCommands, findThreadRollout } from './rollout-utils.mjs';
@@ -292,6 +293,7 @@ export async function initBody(descriptor, runDir) {
     source_write: null,
     falsification: { requested: descriptor.flags.falsification === true, verifiers_run: verifications.length },
     topology: descriptor.seatA.provider !== descriptor.seatB.provider ? 'cross-vendor' : 'same-vendor',
+    ...(Array.isArray(descriptor.recipients) ? { recipients: [...descriptor.recipients] } : {}),
     mode: descriptor.flags.mode,
     status: finished && incompleteSeats.length === 0 && missingSeatFiles.length === 0 && blockedNoFindings.length === 0 && !formatRefused ? 'completed' : 'incomplete',
     ...(missingSeatFiles.length > 0 ? { missing_seat_files: missingSeatFiles } : {}),
@@ -320,6 +322,7 @@ export async function initBody(descriptor, runDir) {
           .some((text) => /^## Rebuttals \(from [A-Z]\) of [A-Z] claims\s*$/m.test(text)),
       ...(mapping ? { seat_to_audit_label: mapping } : {}),
       auditor_model_family: family,
+      ...(family === 'other' ? { auditor_provider: descriptor.auditor.provider } : {}),
       auditor: (await readJsonIfPresent(path.join(phase3, 'findings.audit.json'))) !== null || (finished && findingsDoc.zero_claims !== true) ? 'fresh-context' : 'none',
       audit_depth: descriptor.flags.auditDepth,
       ...(incompleteSeats.length > 0 ? { incomplete_seats: incompleteSeats, reason: `the exchange finished without seat ${incompleteSeats.join(', ')}` } : {}),
@@ -458,7 +461,7 @@ const REVIEWER_FIELDS = [
   ['host', 'host'], ['transport', 'transport'], ['readOnly', 'readOnly'],
   ['effortRequested', 'effort_requested'], ['effortResolved', 'effort_resolved'],
   ['selectionNote', 'verification_note'], ['isolated', 'isolated'], ['worktreePath', 'worktreePath'],
-  ['isolationNote', 'isolationNote'], ['webAccess', 'webAccess'], ['usage', 'usage'], ['durationMs', 'duration_ms'],
+  ['mechanism', 'mechanism'], ['permissionProfile', 'permissionProfile'], ['isolationNote', 'isolationNote'], ['webAccess', 'webAccess'], ['usage', 'usage'], ['durationMs', 'duration_ms'],
 ];
 
 // Exactly the placeholder strings older copies of the protocol's manifest example used; a real value
@@ -468,6 +471,7 @@ const LEGACY_PLACEHOLDERS = new Set(['USER_SELECTED_OPENAI_MODEL', '/abs/path/to
 function isUnset(entry, key) {
   if (!Object.hasOwn(entry, key)) return true;
   const v = entry[key];
+  if (key === 'readOnly' && v !== null && typeof v === 'object' && !Array.isArray(v)) return Object.values(v).every((x) => x === null);
   return v === null || (typeof v === 'string' && LEGACY_PLACEHOLDERS.has(v));
 }
 
@@ -476,7 +480,19 @@ function sameEffort(field, value) {
   return (field === 'effort_requested' || field === 'effort_resolved') && (value === 'default' || value === undefined) ? null : value;
 }
 
-const IDENTITY_FIELDS = ['modelRequested', 'modelResolved', 'effortRequested', 'effortResolved', 'isolated', 'worktreePath', 'host', 'transport', 'readOnly'];
+// Whether the actor could run a command in a copy of the target, from what its dispatch recorded and not from its setting:
+// a Claude CLI seat with a shell, or a Codex seat dispatched under its profile with a copy and no read-only record.
+function canExecute(collection, entry) {
+  if (collection !== 'reviewers' || entry.transport !== 'cli') return false;
+  const shell = entry.readOnly?.shell;
+  if (typeof shell === 'string') return shell === 'prompt-only';
+  return entry.mechanism === 'profile' && typeof entry.worktreePath === 'string' && entry.worktreePath !== '';
+}
+
+// What the dispatcher recorded decides these; a body value that differs is refused.
+const DISPATCH_OWNED = new Set(['mechanism', 'permissionProfile', 'readOnly', 'worktreePath', 'transport', 'isolated', 'host']);
+
+const IDENTITY_FIELDS = ['modelRequested', 'modelResolved', 'effortRequested', 'effortResolved', 'isolated', 'worktreePath', 'host', 'transport', 'readOnly', 'mechanism', 'permissionProfile'];
 
 // The calls that report numbers are summed; a call with none (a rate-limited or failed call) is not counted as zero but
 // named: the sum is then a lower bound (calls_without_usage). A field some reporting call lacks stays unknown (null).
@@ -599,7 +615,8 @@ async function fillReviewers(manifest, reviewerResults, warnings = [], collectio
       if (result.usageSemantics !== undefined && !['cumulative', 'per-call'].includes(result.usageSemantics)) {
         throw new RelayError(`--reviewer-result ${role}: "${file}" has invalid usageSemantics; expected cumulative or per-call`);
       }
-      results.push(result);
+      // A Codex CLI result from before the dispatcher stamped a mechanism ran under the sandbox route (a Claude result never has one).
+      results.push(result.transport === 'cli' && typeof result.sessionId !== 'string' && result.mechanism == null ?{ ...result, mechanism: 'sandbox', permissionProfile: result.permissionProfile ?? null } : result);
     }
     // Every call of one seat must be the same model, effort and isolation; a mis-dispatched call
     // must not disappear into a merged entry. Each auditor or verifier dispatch gets its own temporary worktree.
@@ -623,13 +640,23 @@ async function fillReviewers(manifest, reviewerResults, warnings = [], collectio
     }
     if (results.every((r) => typeof r.durationMs === 'number')) merged.durationMs = results.reduce((s, r) => s + r.durationMs, 0);
     for (const [from, to] of REVIEWER_FIELDS) {
-      if (!Object.hasOwn(merged, from)) continue;
+      if (!Object.hasOwn(merged, from)) {
+        if (DISPATCH_OWNED.has(from) && !isUnset(entry, to)) {
+          throw new RelayError(`${collection}[${role}].${to} is ${JSON.stringify(entry[to])} in the body but ${files[0]} does not report it; delete the ${to} field from the body (the dispatcher value is used)`);
+        }
+        continue;
+      }
       if (isUnset(entry, to)) {
         entry[to] = merged[from];
+      } else if (DISPATCH_OWNED.has(from)) {
+        if (!isDeepStrictEqual(entry[to], merged[from])) {
+          throw new RelayError(`${collection}[${role}].${to} is ${JSON.stringify(entry[to])} in the body but ${JSON.stringify(merged[from])} in ${files[0]}; it contradicts the dispatcher result, so delete the ${to} field from the body (the dispatcher value is used)`);
+        }
       } else if (to !== 'usage' && to !== 'duration_ms' && JSON.stringify(sameEffort(to, entry[to])) !== JSON.stringify(sameEffort(to, merged[from]))) {
         warnings.push(`${collection}[${role}].${to} is ${JSON.stringify(entry[to])} in the body but ${JSON.stringify(merged[from])} in ${files[0]}; kept the body's value`);
       }
     }
+    entry.can_execute = canExecute(collection, merged);
     if (results.length > 1 && isUnset(entry, 'usage_per_call')) {
       entry.usage_per_call = results.map((r) => (r.usageSemantics === 'per-call' ? r.usage : r.usage_delta ?? r.usage) ?? null);
     }
@@ -1148,6 +1175,9 @@ async function run(args) {
   }
   if (Object.keys(seats).length > 0) manifest.reviewers = await fillReviewers(manifest, seats, warnings);
   if (Object.keys(actors).length > 0) manifest.actors = await fillReviewers(manifest, actors, warnings, 'actors');
+  for (const [collection, withResult] of [['reviewers', seats], ['actors', actors]]) {
+    if (Array.isArray(manifest[collection])) manifest[collection] = manifest[collection].map((r) => (r && typeof r === 'object' ? { ...r, can_execute: Object.hasOwn(withResult, r.role) ? r.can_execute : canExecute(collection, r) } : r));
+  }
   if (args.falsification) manifest.falsification = await fillFalsification(manifest.falsification, args.falsification, warnings);
   // A deep-verify pass that was asked for and ran fewer verifiers than claims qualified (audit --accept-missing-verifiers) is not complete.
   // The measured count from audit-prep's breakdown wins over a value typed into the body.

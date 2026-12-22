@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   expandTagRange, parseArgs, isBlocker, shortTitle, compactTokens, seatCostRow, perCallNewInput, costTableLines, packetCriteria, criteriaGroup, buildCriteria, notesSections,
   parseOutcome, packetTicketMap, noteKinds, findingStatus, costNote, parseVerdict, buildTickets, groupFindings, renderChat, buildReport, renderText, renderMarkdown, renderHtml, loadRun, headingTags, outcomeOf, diffHunks, whereInChange,
-  exchangeText, notCheckedLine, unopenedWebConcedes, selectOpenFindings, renderSarif, citations, newCitations,
+  exchangeText, notCheckedLine, unopenedWebConcedes, selectOpenFindings, renderSarif, citations, newCitations, evidenceLocations,
 } from '../build-report.mjs';
 
 // The step in-process, as the script was run: env holds the variables set (or, undefined, removed) for the call.
@@ -39,7 +39,7 @@ const PACKET = lines(
 );
 const SEAT_A = lines(
   '# Seat A findings', '', '## A1 [AC-6040-1] Blank type becomes Unknown', 'Severity: LOW', '',
-  '## Checks performed', '- [AC-6040-2]: ran the synthetic payload, no issue.', '', '## Rebuttals (from B) of A claims', 'x',
+  '## Checks performed', '- [AC-6040-2]: ran the synthetic payload, no issue. MET', '', '## Rebuttals (from B) of A claims', 'x',
 );
 const SEAT_B = lines('# Seat B findings', '', '## No findings', '', '- H1: confirmed by static read.', 'Blocked: none');
 
@@ -316,6 +316,47 @@ test('buildReport: refused tool calls of a seat or the auditor are named with th
   assert.equal(buildReport({ ...base, manifest: MANIFEST }).caveats.length, 0, 'no field, no line');
 });
 
+// Plan step 1(f) / R5. The wording "<Seat|The auditor> ...: can_execute: true|false" is the test writer's reading (see step1-result.md).
+test('buildReport: each seat and the auditor that carries can_execute is reported with its value; a manifest without the field adds no line (characterization)', () => {
+  const base = { findingsDoc: { findings: [] } };
+  const reviewers = [{ role: 'A', provider: 'anthropic', transport: 'cli', can_execute: true }, { role: 'B', provider: 'openai', transport: 'cli', can_execute: false }];
+  const actors = [{ role: 'auditor', can_execute: false }];
+  const lines = buildReport({ ...base, manifest: { ...MANIFEST, reviewers, actors } }).caveats.filter((c) => /can_execute/.test(c));
+  assert.ok(lines.some((c) => /Seat A\b.*can_execute: true/.test(c)), lines.join('\n'));
+  assert.ok(lines.some((c) => /Seat B\b.*can_execute: false/.test(c)), lines.join('\n'));
+  assert.ok(lines.some((c) => /auditor.*can_execute: false/i.test(c)), lines.join('\n'));
+  assert.equal(buildReport({ ...base, manifest: MANIFEST }).caveats.filter((c) => /can_execute/.test(c)).length, 0, 'no field, no line');
+});
+
+test('evidenceLocations keeps the leading slash of a POSIX path and finds no location in a URL', () => {
+  assert.deepEqual(evidenceLocations(['/tmp/x/src/b.js:7']), ['/tmp/x/src/b.js:7']);
+  assert.deepEqual(evidenceLocations(['see ~/proj/a.js:3 and src/c.js:4']), ['~/proj/a.js:3', 'src/c.js:4']);
+  const url = evidenceLocations(['https://api.example.com:9443/x.js:5']);
+  assert.ok(url.every((l) => !l.startsWith('api.')), url.join(','));
+  assert.deepEqual(url, []);
+});
+
+test('buildReport and SARIF: a quoted evidence location holding a probes copy path comes out as the repo-relative name', { skip: process.platform !== 'win32' && 'Windows paths' }, () => {
+  const copy = 'C:\\reviews\\run1-worktrees\\B';
+  const findingsDoc = { findings: [finding({ id: 'F1', origins: ['B1'], severity: 'HIGH', evidence: [`${copy}\\src\\a.py:10: AssertionError in the probe`], title: 'Boundary off by one' })] };
+  const manifest = { ...MANIFEST, reviewers: [{ role: 'A', provider: 'anthropic', transport: 'native' }, { role: 'B', provider: 'openai', transport: 'cli', worktreePath: copy, can_execute: true }] };
+  const report = buildReport({ findingsDoc, manifest, packetText: '', seatTexts: {} });
+  const sarif = JSON.stringify(renderSarif({ report, findingsDoc, targetDir: 'C:\\repo' }));
+  assert.equal(sarif.toLowerCase().includes('run1-worktrees'), false, 'the copy path must not reach the report output');
+  assert.match(sarif, /src[\\/]+a\.py:10|src\/a\.py/, 'the repo-relative name stays');
+});
+
+test('buildReport: the can_execute line of a seat names its mechanism and permission profile when recorded, and is unchanged without them', () => {
+  const base = { findingsDoc: { findings: [] } };
+  const reviewers = [{ role: 'A', can_execute: false, mechanism: 'profile', permissionProfile: 'skillarray-x-A' }, { role: 'B', can_execute: true, mechanism: 'sandbox' }, { role: 'C', can_execute: false }];
+  const lines = buildReport({ ...base, manifest: { ...MANIFEST, reviewers } }).caveats.filter((c) => /can_execute/.test(c));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /Seat A can_execute: false \(mechanism profile, permission profile skillarray-x-A\)/);
+  assert.match(lines[0], /Seat B can_execute: true \(mechanism sandbox\)/);
+  assert.match(lines[0], /Seat C can_execute: false(;|\s\()/);
+  assert.doesNotMatch(lines[0], /Seat C can_execute: false \(mech/);
+});
+
 test('buildReport: a requested effort the CLI did not report is named; a resolved or default one adds no line', () => {
   const base = { findingsDoc: { findings: [] } };
   const reviewers = [{ role: 'A', effort_requested: 'high', effort_resolved: null }, { role: 'B', effort_requested: 'xhigh', effort_resolved: 'xhigh' }];
@@ -467,7 +508,7 @@ test('CLI: a run with no manifest says status and cost are unknown; a missing fi
 test('zero-claim run: with no findings.json and no claim in either seat file the report still prints the criteria; a claim without findings.json gives the Phase 1 report', async (t) => {
   const dir = await makeRun(t);
   await fs.rm(path.join(dir, 'phase3', 'findings.json'));
-  await fs.writeFile(path.join(dir, 'phase1', 'A-findings.md'), lines('# Seat A findings', '', '## No findings', '', '- [AC-6040-1]: ran it, no issue.', '- [AC-6040-2]: ran it, no issue.', '- [AC-6040-3]: ran it, no issue.'));
+  await fs.writeFile(path.join(dir, 'phase1', 'A-findings.md'), lines('# Seat A findings', '', '## No findings', '', '- [AC-6040-1]: ran it, no issue. MET', '- [AC-6040-2]: ran it, no issue. MET', '- [AC-6040-3]: ran it, no issue. MET'));
   const report = await loadRun(dir);
   assert.equal(report.total, 0);
   assert.equal(report.criteria.criteriaCount, 3);
@@ -507,7 +548,7 @@ test('zero-claim run: with no findings.json and no claim in either seat file the
   assert.equal((await loadRun(dir)).findings.length, 1, 'win-r5 B3: a quoted Blocked: line is no rule');
   await fs.writeFile(path.join(dir, 'phase1', 'brief-A.txt'), 'End with `Blocked: none` (nothing after it). `Same shape elsewhere:` is required in every claim.\n');
   // Field feedback S8: a run stopped after Phase 1 reports each seat's own claims, marked as neither cross-examined nor audited.
-  const finishedA =lines('# Seat A findings', '', '## A1 [AC-6040-1] Blank type becomes Unknown', 'Severity: LOW', 'Same shape elsewhere: none found', '', '## Checks performed', '- [AC-6040-2]: ran the synthetic payload, no issue.', 'Blocked: none');
+  const finishedA =lines('# Seat A findings', '', '## A1 [AC-6040-1] Blank type becomes Unknown', 'Severity: LOW', 'Same shape elsewhere: none found', '', '## Checks performed', '- [AC-6040-2]: ran the synthetic payload, no issue. MET', 'Blocked: none');
   await fs.writeFile(path.join(dir, 'phase1', 'A-findings.md'), finishedA);
   await fs.writeFile(path.join(dir, 'phase1', 'B-findings.md'), lines('# Seat B findings', '', '## No findings', '', '- [AC-6040-1]: ran it, no issue.', 'Blocked: none'));
   const stopped = await loadRun(dir);
@@ -665,7 +706,7 @@ test('hypotheses: the outcome each seat wrote is shown, a refuted one is called 
 
 test('tag matching uses word boundaries: AC-6040-1 is not found inside AC-6040-10', () => {
   const packet = lines('- [AC-6040-1] One.', '- [AC-6040-10] Ten.');
-  const report = buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, packetText: packet, seatTexts: { A: lines('## Checks performed', '- [AC-6040-10]: ran it, no issue.'), B: '' } });
+  const report = buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, packetText: packet, seatTexts: { A: lines('## Checks performed', '- [AC-6040-10]: ran it, no issue. MET'), B: '' } });
   const by = Object.fromEntries(report.criteria.rows.map((r) => [r.tag, r.status]));
   assert.deepEqual(by, { 'AC-6040-1': 'not-verified', 'AC-6040-10': 'clean' });
 });
@@ -727,9 +768,9 @@ test('a tag shared by several tickets prints under each ticket, counts once, and
 });
 
 test('review fixes: whole-tag matching stops at dots, negations are not outcomes, "not fixed" is not a fix', () => {
-  const dotted = buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, packetText: lines('- [AC-X] a', '- [AC-X.1] b'), seatTexts: { A: lines('## Checks performed', '- AC-X.1 looked fine.'), B: '' } });
+  const dotted = buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, packetText: lines('- [AC-X] a', '- [AC-X.1] b'), seatTexts: { A: lines('## Checks performed', '- AC-X.1 looked fine. MET'), B: '' } });
   assert.deepEqual(Object.fromEntries(dotted.criteria.rows.map((r) => [r.tag, r.status])), { 'AC-X': 'not-verified', 'AC-X.1': 'clean' });
-  const endOfSentence = buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, packetText: lines('- [AC-X] a'), seatTexts: { A: lines('## Checks performed', '- Checked AC-X. Fine.'), B: '' } });
+  const endOfSentence = buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, packetText: lines('- [AC-X] a'), seatTexts: { A: lines('## Checks performed', '- Checked AC-X. Fine. MET'), B: '' } });
   assert.equal(endOfSentence.criteria.rows[0].status, 'clean', 'a full stop after a tag still matches it');
   for (const text of ['H1: not confirmed', 'H1: could not be confirmed', 'H1: not supported by the code', "H1: isn't confirmed", 'H1: unable to confirm, not refuted']) {
     assert.equal(parseOutcome(text), null, text);
@@ -762,7 +803,7 @@ test('review fixes: a changed severity shows on every finding line, other severi
 
 test('review fixes: a seat that named no tag is called out, and a check a seat called incomplete is flagged', () => {
   const packet = lines('- [AC-1] One.', '- [AC-2] Two.');
-  const seatA = lines('## Checks performed', '- [AC-1]: ran it, no issue.', '- [AC-2]: ran the capture; the real capture is not available, so this is unverified.');
+  const seatA = lines('## Checks performed', '- [AC-1]: ran it, no issue. MET', '- [AC-2]: ran the synthetic payload. MET; NOT CHECKED: the real capture is not available.');
   const seatB = lines('## Checks performed', '- Read all the diffs and ran the tests.');
   const report = buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, packetText: packet, seatTexts: { A: seatA, B: seatB } });
   assert.deepEqual(report.criteria.silentSeats, ['B']);
@@ -784,7 +825,7 @@ test('review fixes: markdown escapes finding text, unknown coverage says unknown
     findingsDoc: { findings: [finding({ summary: 'Bad <script>alert(1)</script> | pipe *bold* ok.' })] },
     manifest: { status: 'completed', reviewers: [{ role: 'A' }] },
     packetText: lines('- [AC-1] One.', '- [H1] Hyp.'),
-    seatTexts: { A: lines('## Checks performed', '- [AC-1]: fine.', '- H1: disproved.'), B: '' },
+    seatTexts: { A: lines('## Checks performed', '- [AC-1]: fine. MET', '- H1: disproved.'), B: '' },
   });
   const md = renderMarkdown(report);
   assert.match(md, /Bad \\<script\\>alert\(1\)\\<\/script\\> \\\| pipe \\\*bold\\\* ok\./);
@@ -904,7 +945,7 @@ test('chat: the exact layout for a small run (a drift check)', () => {
     '+ VERIFIED     all 4 findings are confirmed by the auditor',
     '- CRITERION    AC-6040-1  findings F1',
     '- NOT VERIFIED 1 of 3 criteria',
-    '  VERDICTS     0 met, 1 partial, 0 not met, 1 no issue found; 1 with findings',
+    '  VERDICTS     1 met, 1 partial, 0 not met; 1 with findings',
     '- CONFIRMED    H1',
     '```',
   ];
@@ -1217,7 +1258,7 @@ test('review fixes: NO-GO is not GO, a negated or future status is not "fixed", 
   assert.deepEqual([...status], [['F1', 'fixed'], ['F2', 'needs decision'], ['F3', 'pre-existing'], ['F4', 'pre-existing']]);
 });
 
-test('review fixes: a Claude CLI seat keeps input, cache read and cache write apart; the COVERED line counts criteria without a verdict; the CHECKED line stays within 100 characters', () => {
+test('review fixes: a Claude CLI seat keeps input, cache read and cache write apart; a line without a verdict is not verified; the CHECKED line stays within 100 characters', () => {
   assert.deepEqual(
     seatCostRow('seat A', { input_tokens: 50, cached_input_tokens: 800000, cache_write_input_tokens: 90000, output_tokens: 4000 }, { anthropic: true }),
     { seat: 'seat A', newInput: 90050, cacheWrite: 90000, cacheRead: 800000, output: 4000, calls: null },
@@ -1226,7 +1267,7 @@ test('review fixes: a Claude CLI seat keeps input, cache read and cache write ap
   const packet = lines('# P', '## Acceptance criteria', '- [AC-1] one', '- [AC-2] two', '- [AC-3] three');
   const seat = lines('# A', '', '## No findings', '', '- AC-1 MET: x', '- AC-2: looked, no verdict word', '- AC-3: looked too');
   const out = chatAll(buildReport({ findingsDoc: { zero_claims: true, findings: [] }, manifest: MANIFEST, packetText: packet, seatTexts: { A: seat, B: SEAT_B } }));
-  assert.match(out, /^ {2}COVERED {6}3 of 3 criteria checked by a seat\n {2}VERDICTS {5}1 met, 0 partial, 0 not met, 2 no issue found$/m);
+  assert.match(out, /^- NOT VERIFIED 2 of 3 criteria\n {2}VERDICTS {5}1 met, 0 partial, 0 not met$/m);
   const many = [
     ...Array.from({ length: 12 }, (_, i) => finding({ id: 'F' + (i + 1), severity: 'MEDIUM' })),
     ...Array.from({ length: 3 }, (_, i) => finding({ id: 'F' + (i + 13), severity: 'LOW', final_state: 'unresolved-low-stakes' })),
@@ -1402,7 +1443,7 @@ test('self-review fixes: failure words on a line with a verdict are not a failin
   assert.match(renderMarkdown(noVerdict), /failing check reported, no finding tagged \(A\)/);
   assert.match(renderHtml(noVerdict), /<span class="chip high">failing check reported, no finding tagged<\/span>/);
   const four = buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, packetText: lines('- [AC-1] a', '- [AC-2] b', '- [AC-3] c', '- [AC-4] d'), seatTexts: { A: lines('## Checks performed', '- AC-1: the parser fails on CRLF.', '- AC-2: verified. MET', '- AC-3: could not run the suite.', '- AC-4: MET'), B: '' } });
-  assert.match(chatAll(four), /VERDICTS {5}2 met, 0 partial, 0 not met, 1 no issue found$/m, 'a failing-check row is not also counted as no issue found');
+  assert.match(chatAll(four), /VERDICTS {5}2 met, 0 partial, 0 not met$/m, 'neither a failing-check row nor a row without a verdict is counted as no issue found');
 });
 
 test('self-review fixes: every format counts a NOT MET or PARTIAL criterion with no finding apart from "no issue found"; one caveat; chat lines within 100', () => {
@@ -2129,7 +2170,7 @@ test('certainty review fixes: anchors in other forms, a backticked tag with a co
   assert.deepEqual(report.criteria.passes.A, { passes: 9, bare: 1 }, 'eight MET lines and the refuted hypothesis; only the backticked tag is bare');
   assert.deepEqual(['AC-5', 'AC-6', 'AC-7'].map((t) => by[t].doubt), [[], [], []], 'words about the code are not a gap');
   assert.deepEqual(by['AC-8'].doubt, [], 'a sentence-case "Not checked" gap is not one of the two markers');
-  assert.deepEqual([by['AC-9'].status, by['AC-9'].seats], ['clean', ['A']], 'a lowercase "not checked" table cell is prose, so it names AC-9');
+  assert.deepEqual([by['AC-9'].status, by['AC-9'].seats], ['not-verified', ['A']], 'a lowercase "not checked" table cell is prose: it names AC-9 and states no verdict');
   assert.ok(report.caveats.includes('Checks not done — seat A: AC-9 (no box)'), report.caveats.join('\n'));
   assert.ok(report.caveats.includes('H1: seat A said its check was incomplete'), report.caveats.join('\n'));
 });
@@ -2453,15 +2494,15 @@ test('r2 F1, F2: a backticked NOT CHECKED after the tag, a line with its own ver
   assert.deepEqual([counts.met, counts.notVerified], [1, 1], 'AC-1 MET; only the untouched AC-2 is not verified');
   for (const l of ['- AC-1: `NOT CHECKED` (x.mjs:4) is displayed', '- not checked: AC-1 on Linux', '- Not checked: AC-1 on Linux']) {
     assert.equal(notCheckedLine(l), false, l);
-    assert.equal(r1Row(l).row.status, 'clean', l);
+    assert.equal(r1Row(l).row.status, 'not-verified', l);
   }
 });
 
-test('r2 F10, by design: a sentence-case tag-first "Not checked" and a parenthesised tag are not skips; the line counts as a check with no verdict', () => {
+test('r2 F10, by design: a sentence-case tag-first "Not checked" and a parenthesised tag are not skips; the line states no verdict, so the row is not verified', () => {
   for (const l of ['- AC-1: Not checked (no box)', '- AC-1 — Not checked.', '- (AC-1) NOT CHECKED: no box']) {
     const { row, report } = r1Row(l);
     assert.equal(notCheckedLine(l), false, l);
-    assert.deepEqual([row.status, row.met, row.doubt, row.seats], ['clean', null, [], ['A']], l);
+    assert.deepEqual([row.status, row.met, row.doubt, row.seats], ['not-verified', null, [], ['A']], l);
     assert.equal(skipCaveat(report), null, l);
   }
 });
@@ -3133,4 +3174,121 @@ test('sarif: a line 0 is not a location', () => {
   const [r] = sarifOf([finding({ id: 'F1', evidence: ['a.js:0'] })]).runs[0].results;
   assert.equal(Object.hasOwn(r, 'locations'), false);
   assert.deepEqual(r.properties.evidenceLocations, ['a.js:0']);
+});
+
+test('an OpenAI pair with a Claude auditor: the topology line names the auditor\'s vendor and the recipients, the auditor cost row carries its vendor, a same-vendor auditor changes nothing', () => {
+  const same = { ...MANIFEST, topology: 'same-vendor', recipients: ['openai'], exchange: { ...MANIFEST.exchange, auditor_model_family: 'same-as-reviewer-A' } };
+  const other = { ...same, recipients: ['anthropic', 'openai'], exchange: { ...MANIFEST.exchange, auditor_model_family: 'other', auditor_provider: 'anthropic' } };
+  const make = (manifest) => buildReport({ findingsDoc: { zero_claims: true, findings: [] }, manifest, packetText: '', seatTexts: {} });
+  assert.match(renderText(make(same)), /same vendor, two distinct models( \||\n)/);
+  assert.doesNotMatch(renderText(make(same)), /auditor: another vendor/);
+  for (const render of [renderText, renderMarkdown, renderHtml]) {
+    const out = render(make(other));
+    assert.match(out, /auditor \(anthropic\)/, render.name);
+  }
+  assert.match(renderText(make(other)), /same vendor, two distinct models; auditor: another vendor \(anthropic; recipients: anthropic, openai\)/);
+  assert.ok(!make(same).cost.some((r) => r.vendor));
+});
+
+const one = (over, packetText = '') => buildReport({ findingsDoc: { findings: [finding({ severity: 'HIGH', ...over })] }, manifest: MANIFEST, packetText, seatTexts: {} });
+
+test('a claim the auditor or a verifier refuted is no blocker in an unresolved state', () => {
+  for (const final_state of ['unresolved-low-stakes', 'unresolved-high-stakes']) {
+    const cases = [
+      { auditor_check: { result: 'REFUTED' } },
+      { auditor_check: { result: 'INCONCLUSIVE' }, verifications: [{ verdict: 'REFUTED' }] },
+    ];
+    for (const over of cases) {
+      const report = one({ final_state, ...over });
+      assert.deepEqual(report.blockers, [], `${final_state} ${JSON.stringify(over)}`);
+      const g = groupFindings(report);
+      assert.deepEqual([g.decide.length, g.fixNow.length, g.fixNext.length, g.canWait.length], [0, 0, 0, 1], final_state);
+      assert.ok(report.caveats.some((c) => /^Unresolved but refuted by the auditor or a verifier, so not a blocker: F1\./.test(c)), 'the report says why it is no blocker');
+    }
+    for (const over of [{ auditor_check: { result: 'CONFIRMED' }, verifications: [{ verdict: 'REFUTED' }] }, { auditor_check: { result: 'NOT_CHECKED' }, verifications: [{ verdict: 'REFUTED' }, { verdict: 'CONFIRMED' }] }]) {
+      assert.deepEqual(one({ final_state, ...over }).blockers, ['F1'], 'contrary evidence keeps it a blocker');
+    }
+  }
+});
+
+const critRun = (seatLines, { findings = [], seatClaim = [], notesText = '' } = {}) => {
+  const seatA = lines(...(seatClaim.length ? [...seatClaim, '## Checks performed'] : ['## No findings']), ...seatLines, 'Blocked: none');
+  return buildReport({ findingsDoc: { findings }, manifest: MANIFEST, packetText: lines('- [AC-1] One.'), seatTexts: { A: seatA, B: '' }, notesText });
+};
+
+test('a criterion line with no verdict word is NOT VERIFIED in every format', () => {
+  for (const said of ['not checked (needs a live system)', 'did not look at this.', 'n/a for this target.', 'skipped, out of time.', 'not verified.']) {
+    const report = critRun([`- AC-1: ${said}`]);
+    assert.equal(report.criteria.rows[0].status, 'not-verified', said);
+    assert.match(renderMarkdown(report), /\*\*NOT VERIFIED\*\* \(no MET, PARTIAL or NOT MET verdict from A\)/);
+    assert.match(renderText(report), /NOT VERIFIED \(no MET, PARTIAL or NOT MET verdict from A\)/);
+    assert.match(renderHtml(report), /<span class="chip nv">Not verified<\/span>/);
+    assert.match(chatAll(report), /NOT VERIFIED 1 of 1 criteria/);
+    assert.doesNotMatch(chatAll(report), /COVERED/);
+  }
+  assert.match(renderChat(critRun(['- AC-1: did not look'])), /1 requirement was not checked by any reviewer\./);
+  assert.equal(critRun(['- AC-1: MET']).criteria.rows[0].status, 'clean');
+  const two = buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, packetText: lines('- [AC-1] One.'), seatTexts: { A: lines('## Checks performed', '- AC-1: MET'), B: lines('## Checks performed', '- AC-1: could not run it here.') } });
+  assert.deepEqual([two.criteria.rows[0].status, two.criteria.rows[0].doubt], ['clean', ['B']], 'another seat\'s verdict keeps the row; the incomplete check is named');
+  assert.equal(critRun(['- AC-1: the test fails']).criteria.rows[0].status, 'clean', 'a reported failure stays an unmet row');
+});
+
+test('the default chat closing line says open items exist', () => {
+  const report = one({}, '');
+  assert.doesNotMatch(renderChat(report), /open items/);
+  const noted = buildReport({ findingsDoc: { findings: [] }, manifest: MANIFEST, notesText: lines('## Open items', '- check the box') });
+  assert.match(renderChat(noted), /_Ask for the full report .*it also lists open items \(not findings\)\._/);
+});
+
+test('a criterion whose tagged claim was refuted or marked wrong is not worded "no finding tagged"', () => {
+  const claim = ['## A1 [AC-1] Claim', 'Severity: HIGH'];
+  for (const [over, notesText] of [[{ final_state: 'settled-refuted', auditor_check: { result: 'REFUTED' } }, ''], [{}, lines('## Finding status', '- F1: wrong: never reached')]]) {
+    for (const word of ['NOT MET', 'PARTIAL']) {
+      const report = critRun([`- AC-1: ran it. ${word} (claim A1).`], { findings: [finding({ severity: 'HIGH', ...over })], seatClaim: claim, notesText });
+      const outputs = [renderText(report), renderMarkdown(report), renderHtml(report), renderChat(report), chatAll(report)];
+      for (const out of outputs) assert.doesNotMatch(out, /no finding\b|Put the criterion tag/);
+      assert.match(renderChat(report), /1 not met or partial, no standing finding \(AC-1\)/);
+      assert.match(renderMarkdown(report), new RegExp(`${word}, tagged claim not upheld`));
+      assert.ok(report.caveats.some((c) => /AC-1 \(seat A\).*tagged to it was refuted, dropped or marked wrong/.test(c)) || word === 'PARTIAL');
+    }
+  }
+  const untagged = critRun(['- AC-1: NOT MET']);
+  assert.ok(untagged.caveats.some((c) => /Put the criterion tag/.test(c)));
+});
+
+test('the CLI shell note follows each actor\'s recorded readOnly.shell', () => {
+  const cli = (role, shell) => ({ role, provider: 'anthropic', transport: 'cli', ...(shell ? { readOnly: { fileTools: 'enforced', shell } } : {}) });
+  const note = (reviewers, actors = []) => buildReport({ findingsDoc: { findings: [] }, manifest: { ...MANIFEST, reviewers, actors } }).caveats.find((c) => c.startsWith('Claude CLI'));
+  assert.match(note([cli('A', 'prompt-only'), cli('B', 'prompt-only')]), /shell: prompt-only/);
+  const none = note([cli('A', 'none'), cli('B', 'none')]);
+  assert.match(none, /no shell \(shell: none\)/);
+  assert.doesNotMatch(none, /prompt-only/);
+  const mixed = note([cli('A', 'prompt-only'), cli('B', 'none')], [cli('auditor', 'none')]);
+  assert.match(mixed, /Prompt-only shell \(shell: prompt-only\): seat A,/);
+  assert.match(mixed, /No shell \(shell: none\): seat B, the auditor\./);
+});
+
+test('a run stopped after Phase 1 takes the highest severity of the lines a claim holds, fenced lines aside', async (t) => {
+  for (const second of ['severity: CRITICAL', '  Severity: CRITICAL']) {
+    for (const [extra, expected] of [[[second], 'CRITICAL'], [['```', second, '```'], 'LOW'], [[], 'LOW']]) {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'br-'));
+      t.after(() => fs.rm(dir, { recursive: true, force: true }));
+      await fs.mkdir(path.join(dir, 'phase1'));
+      await fs.writeFile(path.join(dir, 'phase1', 'A-findings.md'), lines('## A1 — first', 'Severity: LOW', ...extra, '## Checks performed', 'Blocked: none'));
+      await fs.writeFile(path.join(dir, 'phase1', 'B-findings.md'), lines('## No findings', 'Blocked: none'));
+      const report = await loadRun(dir);
+      assert.deepEqual(report.findings.map((f) => f.severity), [expected], `${second} ${extra.length}`);
+    }
+  }
+});
+
+test('a run stopped after Phase 1 with two Severity lines or a claim-shaped heading is refused, not read', async (t) => {
+  for (const extra of [['Severity: CRITICAL'], ['### A2 — second', 'Severity: HIGH']]) {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'br-'));
+    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    await fs.mkdir(path.join(dir, 'phase1'));
+    await fs.writeFile(path.join(dir, 'phase1', 'A-findings.md'), lines('## A1 — first', 'Severity: LOW', ...extra, '## Checks performed', 'Blocked: none'));
+    await fs.writeFile(path.join(dir, 'phase1', 'B-findings.md'), lines('## No findings', 'Blocked: none'));
+    await assert.rejects(loadRun(dir), /findings/);
+  }
 });

@@ -28,12 +28,15 @@ reviewed against.
    review-skill directory.
 3. Run `claude plugin validate .` and validate each plugin directory when the
    plugin or marketplace layout changes.
-4. Update the documentation and add a line to each changed skill's `CHANGELOG.md`
-   when behavior changes. Leave the version alone: the maintainer bumps it at release.
+4. Update the documentation and, when behavior changes, add one line to the root `CHANGELOG.md` and copy that
+   file over each skill's `CHANGELOG.md` copy (`cross-review`, `pair-review`, `logtop`). Leave the version alone: the
+   maintainer bumps it at release.
 
-Shared configuration, capability, and protocol files bundled in `pair-review`
-and `cross-review` must remain identical. Apply changes to both packages in the
-same pull request.
+`cross-review` is the source copy. Scripts, tests and shared references bundled in
+`pair-review` must remain identical: edit `cross-review` first, copy to
+`pair-review` in the same pull request, then run `node scripts/build-packages.mjs`
+to rebuild the engine under `plugins/skillarray`. The two `SKILL.md` files, the
+host files and the phase 1 and 2 references differ by skill: edit each by hand.
 
 Do not commit credentials, review transcripts, generated findings, result
 files, or local model preferences.

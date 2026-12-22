@@ -3,6 +3,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { hashInventory } from './snapshot-utils.mjs';
+import { renameRetry } from './path-utils.mjs';
 
 export const COVERAGE_FILE = 'coverage.json';
 export const QUOTE_MAX = 200;
@@ -267,7 +268,7 @@ export async function writeCoverage(desc, { auth = null, snapshotOk = null } = {
   await fs.mkdir(path.dirname(file), { recursive: true });
   const temp = `${file}.tmp-${process.pid}`;
   await fs.writeFile(temp, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
-  await fs.rename(temp, file);
+  await renameRetry(temp, file);
   return doc;
 }
 

@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { twinParity } from "./build-packages.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -155,8 +156,8 @@ async function main() {
       );
     }
     assert(
-      /worktree prune/.test(scorecard),
-      "phase-3-scorecard.md: Isolation cleanup must cover 'git worktree prune' for a scratchpad wiped before cleanup ran",
+      /never runs `git worktree prune`/.test(scorecard) && /prune`? by hand/.test(scorecard),
+      "phase-3-scorecard.md: Isolation cleanup must say review-run never runs 'git worktree prune' and keep it as a manual note for a scratchpad wiped before cleanup ran",
     );
     assert(
       /-C\s+"?<target-dir>"?\s+worktree remove/.test(scorecard),
@@ -172,8 +173,8 @@ async function main() {
       )
     ).toString("utf8");
     assert(
-      /worktree prune/.test(scorecard),
-      "pair-review phase-3-scorecard.md: Isolation cleanup must cover 'git worktree prune'",
+      /never runs `git worktree prune`/.test(scorecard) && /prune`? by hand/.test(scorecard),
+      "pair-review phase-3-scorecard.md: Isolation cleanup must say review-run never runs 'git worktree prune' and keep it as a manual note",
     );
     assert(
       /-C\s+"?<target-dir>"?\s+worktree remove/.test(scorecard),
@@ -278,100 +279,9 @@ async function main() {
     }
   }
 
-  // SKILL.md's Maintenance section names these as shared; parity is enforced, not assumed.
-  for (const file of [
-    "scripts/review-config.mjs",
-    "scripts/provider-catalog.mjs",
-    "scripts/tests/review-config.test.mjs",
-    "scripts/validate-package.mjs",
-    "scripts/blind-relabel.mjs",
-    "scripts/tests/blind-relabel.test.mjs",
-    "scripts/build-manifest.mjs",
-    "scripts/tests/build-manifest.test.mjs",
-    "scripts/exchange.mjs",
-    "scripts/tests/exchange.test.mjs",
-    "scripts/detach-utils.mjs",
-    "scripts/claude-dispatch.mjs",
-    "scripts/codex-dispatch.mjs",
-    "scripts/host-support.mjs",
-    "scripts/native-agent.mjs",
-    "scripts/tests/native-agent.test.mjs",
-    "scripts/tests/host-support.test.mjs",
-    "scripts/tests/codex-dispatch.test.mjs",
-    "scripts/tests/claude-dispatch.test.mjs",
-    "scripts/worktree-utils.mjs",
-    "scripts/rollout-utils.mjs",
-    "scripts/tests/detach-utils.test.mjs",
-    "scripts/tests/worktree-utils.test.mjs",
-    "scripts/tests/rollout-utils.test.mjs",
-    "scripts/run-descriptor.mjs",
-    "scripts/tests/run-descriptor.test.mjs",
-    "scripts/tests/validate-package.test.mjs",
-    "scripts/env-filter.mjs",
-    "scripts/tests/env-filter.test.mjs",
-    "scripts/spawn-utils.mjs",
-    "scripts/tests/spawn-utils.test.mjs",
-    "scripts/ready.mjs",
-    "scripts/tests/ready.test.mjs",
-    "scripts/tests/ready-host.test.mjs",
-    "scripts/build-report.mjs",
-    "scripts/build-recheck-packet.mjs",
-    "scripts/tests/build-recheck-packet.test.mjs",
-    "scripts/tests/build-report.test.mjs",
-    "scripts/review-run.mjs",
-    "scripts/tests/review-run.test.mjs",
-    "scripts/context-builder.mjs",
-    "scripts/tests/context-builder.test.mjs",
-    "scripts/build-brief.mjs",
-    "scripts/tests/build-brief.test.mjs",
-    "scripts/snapshot-utils.mjs",
-    "scripts/tests/snapshot-utils.test.mjs",
-    "scripts/verify.mjs",
-    "scripts/tests/verify.test.mjs",
-    "references/review-protocol.md",
-    "references/task-packet-template.md",
-    "references/change-plan-template.md",
-    "references/review-profiles.md",
-    "references/configuration.md",
-    "references/model-capabilities.md",
-    "references/preflight.md",
-    "references/blueprint.md",
-    "references/preflight-policy.json",
-    "references/plan-templates/implementation.md",
-    "references/plan-templates/change.md",
-    "references/plan-templates/recovery.md",
-    "CHANGELOG.md",
-  ]) {
-    const pair = await readFile(
-      await requireFile(path.join("plugins/pair-review/skills/pair-review", file)),
-    );
-    const cross = await readFile(
-      await requireFile(path.join("plugins/cross-review/skills/cross-review", file)),
-    );
-    assert(pair.equals(cross), `${file}: pair-review and cross-review copies differ`);
-  }
-
-  // Every pair-review script also ships in cross-review, byte for byte, so a new shared module needs no list entry.
-  const scriptFiles = async (skill) => {
-    const base = path.join(root, "plugins", skill, "skills", skill, "scripts");
-    const found = [];
-    const walk = async (dir) => {
-      for (const entry of await readdir(dir, { withFileTypes: true })) {
-        if (entry.isDirectory()) await walk(path.join(dir, entry.name));
-        else found.push(path.relative(base, path.join(dir, entry.name)).split(path.sep).join("/"));
-      }
-    };
-    await walk(base);
-    return { base, found: found.sort() };
-  };
-  const crossScripts = await scriptFiles("cross-review");
-  const pairScripts = await scriptFiles("pair-review");
-  for (const file of pairScripts.found) {
-    assert(crossScripts.found.includes(file), `scripts/${file} is in pair-review but not in cross-review`);
-    const pair = await readFile(path.join(pairScripts.base, file));
-    const cross = await readFile(path.join(crossScripts.base, file));
-    assert(pair.equals(cross), `scripts/${file}: pair-review and cross-review copies differ`);
-  }
+  // Every file the twins share is present in both and byte-identical; only the documented per-skill files may differ.
+  const parity = twinParity(root);
+  assert(parity.length === 0, `pair-review and cross-review shared files drifted:\n  ${parity.join("\n  ")}`);
 
   // The two skills' test fixtures: the same files, byte for byte.
   const fixtureFiles = async (skill) => {

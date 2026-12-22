@@ -495,19 +495,32 @@ export function posixKillTree(child, { kill = realKill, escalateMs = 5000, waitF
 // the POSIX branch can inject a recording fake `kill` instead of sending a
 // real signal to an arbitrary pid, which would otherwise reach a real
 // process group on a Linux/macOS CI runner if one happened to match.
-export function killTree(child, { log = () => {}, platform = process.platform, kill, escalateMs, waitForGroup } = {}) {
+export function killTree(child, { log = () => {}, platform = process.platform, kill, escalateMs, waitForGroup, spawnFn = spawn, exitWaitMs = 5000 } = {}) {
   if (platform === 'win32') {
     // Absolute path, not "taskkill": a caller may have narrowed PATH down to
     // just the CLI it wants dispatched, and taskkill.exe would not resolve.
     const taskkillPath = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
     return new Promise((resolvePromise) => {
-      const killer = spawn(taskkillPath, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+      const killer = spawnFn(taskkillPath, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
       let settled = false;
+      let exitWait = null;
       // taskkill is not detached, so it dies when this process exits: wait for it (a loaded host can take over 5 s).
-      const cap = setTimeout(() => finish(), 30000);
-      const finish = () => { if (!settled) { settled = true; clearTimeout(cap); resolvePromise(); } };
-      killer.on('error', (err) => { log(`taskkill failed: ${err.message}`); finish(); });
-      killer.on('close', finish);
+      const cap = setTimeout(() => finish(false), 30000);
+      // gone is true only when the kill worked and the child is seen to have exited.
+      const finish = (gone) => { if (!settled) { settled = true; clearTimeout(cap); clearTimeout(exitWait); resolvePromise({ gone }); } };
+      killer.on('error', (err) => { log(`taskkill failed: ${err.message}`); finish(false); });
+      killer.on('close', (code) => {
+        // 128: no such process; Node may not have delivered the child's exit yet.
+        if (code !== 0 && code !== 128) {
+          log(`taskkill failed: exit ${code} for pid ${child.pid}`);
+          finish(false);
+        } else if (hasExited(child)) {
+          finish(true);
+        } else {
+          child.once('exit', () => finish(true));
+          exitWait = setTimeout(() => finish(hasExited(child)), exitWaitMs);
+        }
+      });
     });
   }
   return posixKillTree(child, { kill, escalateMs, waitForGroup });
@@ -581,7 +594,7 @@ export function parseCliVersion(text) {
 }
 
 /** Version of an installed CLI (`<cmd> --version`); null when it cannot be read in time. Starts no model call. */
-export function readCliVersion(cmd, { args = ['--version'], cwd = process.cwd(), env = process.env, timeoutMs = 15000 } = {}) {
+export function readCliVersion(cmd, { args = ['--version'], cwd = process.cwd(), env = process.env, timeoutMs = 15000, start = spawnCli, kill = killTree } = {}) {
   return new Promise((resolve) => {
     let out = '';
     let done = false;
@@ -593,11 +606,11 @@ export function readCliVersion(cmd, { args = ['--version'], cwd = process.cwd(),
       resolve(value);
     };
     const timer = setTimeout(() => {
-      try { if (child) killTree(child); } catch { /* the child may already be gone */ }
+      try { if (child && !hasExited(child)) kill(child); } catch { /* the child may already be gone */ }
       finish(null);
     }, timeoutMs);
     try {
-      child = spawnCli(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
+      child = start(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
     } catch {
       finish(null);
       return;

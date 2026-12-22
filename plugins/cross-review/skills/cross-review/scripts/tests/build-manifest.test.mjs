@@ -126,7 +126,7 @@ test('run: adds run_id (a real UUID) and hashes to the manifest, preserving ever
 
   assert.equal(result.protocol, skeleton.protocol);
   assert.equal(result.topology, skeleton.topology);
-  assert.deepEqual(result.reviewers, skeleton.reviewers);
+  assert.deepEqual(result.reviewers, [{ ...skeleton.reviewers[0], can_execute: false }]);
   assert.match(result.run_id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   assert.deepEqual(result.hashes, { task_packet: sha256(Buffer.from('content')) });
 
@@ -287,7 +287,7 @@ test('--reviewer-result: fills a reviewers[] entry from a dispatcher result.json
   assert.equal(b.duration_ms, 237000);
   assert.deepEqual(b.usage, { source: 'provider', input_tokens: 412000 });
   assert.ok(!('finalMessage' in b), 'only the mapped fields are copied');
-  assert.deepEqual(out.reviewers.find((r) => r.role === 'A'), { role: 'A', provider: 'anthropic' });
+  assert.deepEqual(out.reviewers.find((r) => r.role === 'A'), { role: 'A', provider: 'anthropic', can_execute: false });
   await fs.writeFile(inPath, JSON.stringify({ protocol: 'x' }));
   assert.equal((await run({ ...base, reviewerResults: { B: resultPath } })).reviewers[0].model_requested, 'gpt-6-sol');
   await fs.writeFile(path.join(dir, 'bad.json'), '{"findings":[]}');
@@ -747,6 +747,125 @@ test('--reviewer-result: per-call Phase 1 and Phase 2 usage is summed even with 
     [calls[0].host, calls[0].transport, calls[0].readOnly]);
 });
 
+// Plan step 1(f) / R5: can_execute per actor kind, computed from what was dispatched (the result.json), not from the setting.
+// The result fields read here (readOnly, mechanism, worktreePath) are the dispatcher fields the plan names; see step1-result.md.
+const CODEX_READ_ONLY = { fileTools: 'enforced', shell: 'enforced', cwd: 'target' };
+async function canExecute(t, entries) {
+  const dir = await tmpDir(t);
+  const input = path.join(dir, 'body.json');
+  const reviewers = entries.filter((e) => e.collection !== 'actors').map((e) => e.body ?? { role: e.role });
+  const actors = entries.filter((e) => e.collection === 'actors').map((e) => e.body ?? { role: e.role });
+  await fs.writeFile(input, JSON.stringify({ reviewers, actors }));
+  const flags = ['--in', input, '--out', path.join(dir, 'manifest.json')];
+  for (const e of entries) {
+    if (!e.result) continue;
+    const file = path.join(dir, `${e.role}-${e.collection ?? 'reviewers'}-result.json`);
+    await fs.writeFile(file, JSON.stringify({ status: 'completed', modelRequested: 'm', usage: { source: 'unavailable' }, ...e.result }));
+    flags.push('--reviewer-result', `${e.role}=${file}`);
+  }
+  const out = await run(parseArgs(flags));
+  const pick = (list, role) => (list ?? []).find((r) => r.role === role);
+  return { out, reviewer: (role) => pick(out.reviewers, role), actor: (role) => pick(out.actors, role) };
+}
+
+test('can_execute: a Codex seat under the profile without probes is false; with probes dispatched (no read-only record, a copy) it is true', async (t) => {
+  const m = await canExecute(t, [
+    { role: 'A', result: { transport: 'cli', host: null, readOnly: CODEX_READ_ONLY, mechanism: 'profile', permissionProfile: 'skillarray-x-A', worktreePath: null, threadId: 'tA' } },
+    { role: 'B', result: { transport: 'cli', host: null, readOnly: null, mechanism: 'profile', permissionProfile: 'skillarray-x-B', worktreePath: 'C:\\run-worktrees\\B', threadId: 'tB' } },
+  ]);
+  assert.equal(m.reviewer('A').can_execute, false, 'default Codex seat');
+  assert.equal(m.reviewer('B').can_execute, true, 'Codex seat with probes');
+  assert.deepEqual([m.reviewer('A').mechanism, m.reviewer('A').permissionProfile], ['profile', 'skillarray-x-A'], 'the dispatcher keys reach the manifest');
+});
+
+test('--reviewer-result: calls of one seat that disagree on mechanism or permissionProfile are refused', async (t) => {
+  const dir = await tmpDir(t);
+  const input = path.join(dir, 'body.json');
+  await fs.writeFile(input, JSON.stringify({ reviewers: [{ role: 'B' }] }));
+  const common = { status: 'completed', modelRequested: 'm', usage: { source: 'unavailable' }, transport: 'cli', mechanism: 'profile', permissionProfile: 'p1' };
+  const one = path.join(dir, 'one.json');
+  await fs.writeFile(one, JSON.stringify(common));
+  const base = ['--in', input, '--out', path.join(dir, 'manifest.json'), '--reviewer-result', 'B=' + one];
+  for (const [key, other] of [['mechanism', 'sandbox'], ['permissionProfile', 'p2']]) {
+    const two = path.join(dir, key + '.json');
+    await fs.writeFile(two, JSON.stringify({ ...common, [key]: other }));
+    await assert.rejects(run(parseArgs([...base, '--reviewer-result', 'B=' + two])), new RegExp('disagree on ' + key));
+  }
+});
+
+test('--reviewer-result: a CLI result without a mechanism reads as sandbox, so it merges with a sandbox result and is still refused against a profile result', async (t) => {
+  const dir = await tmpDir(t);
+  const input = path.join(dir, 'body.json');
+  await fs.writeFile(input, JSON.stringify({ reviewers: [{ role: 'B' }] }));
+  const common = { status: 'completed', modelRequested: 'm', usage: { source: 'unavailable' }, transport: 'cli', threadId: 't1' };
+  const files = {};
+  for (const [name, extra] of [['bare', {}], ['sandbox', { mechanism: 'sandbox', permissionProfile: null }], ['profile', { mechanism: 'profile', permissionProfile: 'p1' }]]) {
+    files[name] = path.join(dir, `${name}.json`);
+    await fs.writeFile(files[name], JSON.stringify({ ...common, ...extra }));
+  }
+  const base = ['--in', input, '--out', path.join(dir, 'manifest.json')];
+  const out = await run(parseArgs([...base, '--reviewer-result', `B=${files.bare}`, '--reviewer-result', `B=${files.sandbox}`]));
+  assert.deepEqual([out.reviewers[0].mechanism, out.reviewers[0].permissionProfile], ['sandbox', null]);
+  await assert.rejects(run(parseArgs([...base, '--reviewer-result', `B=${files.bare}`, '--reviewer-result', `B=${files.profile}`])), /disagree on mechanism/);
+});
+
+test('--reviewer-result: a body value for mechanism, permissionProfile, readOnly or worktreePath that contradicts the dispatcher result is refused; can_execute comes from the result', async (t) => {
+  const result = { transport: 'cli', readOnly: CODEX_READ_ONLY, mechanism: 'sandbox', permissionProfile: null, worktreePath: null, threadId: 'tB' };
+  for (const [key, bodyValue] of [['mechanism', 'profile'], ['permissionProfile', 'p9'], ['readOnly', { fileTools: 'none', shell: 'prompt-only', cwd: 'worktree' }], ['worktreePath', 'C:\\somewhere']]) {
+    await assert.rejects(canExecute(t, [{ role: 'B', body: { role: 'B', [key]: bodyValue }, result }]), new RegExp(`reviewers\\[B\\]\\.${key} .*contradicts`), key);
+  }
+  const m = await canExecute(t, [{ role: 'B', body: { role: 'B', can_execute: true, mechanism: 'sandbox' }, result }]);
+  assert.equal(m.reviewer('B').can_execute, false, 'derived from the result, not the body');
+});
+
+test('xr3 F5: a body transport, isolated or host that contradicts the dispatcher result is refused, also when the result lacks the key; other body fields still warn', async (t) => {
+  const result = { transport: 'cli', host: null, isolated: true, threadId: 'tB' };
+  for (const [key, bodyValue] of [['transport', 'native'], ['isolated', false], ['host', 'codex']]) {
+    await assert.rejects(canExecute(t, [{ role: 'B', body: { role: 'B', [key]: bodyValue }, result }]), new RegExp(`reviewers\\[B\\]\\.${key} .*contradicts`), key);
+  }
+  const { isolated, ...noIsolated } = result;
+  await assert.rejects(canExecute(t, [{ role: 'B', body: { role: 'B', isolated: true }, result: noIsolated }]), /reviewers\[B\]\.isolated .*(contradicts|does not report)/, 'result lacks the key');
+  const ok = await canExecute(t, [{ role: 'B', body: { role: 'B', isolated: true, transport: 'cli', model_requested: 'other' }, result }]);
+  assert.equal(ok.reviewer('B').isolated, true);
+  assert.match(ok.out.warnings.join('\n'), /reviewers\[B\]\.model_requested/);
+});
+
+test('an all-null readOnly object in the body (the protocol example) is unset and takes the dispatcher value; a real contradiction names the field and says to delete it', async (t) => {
+  const result = { transport: 'cli', readOnly: CODEX_READ_ONLY, mechanism: 'sandbox', permissionProfile: null, worktreePath: null, threadId: 'tB' };
+  const unset = { fileTools: null, shell: null, cwd: null };
+  const m = await canExecute(t, [{ role: 'B', body: { role: 'B', readOnly: unset }, result }]);
+  assert.deepEqual(m.reviewer('B').readOnly, CODEX_READ_ONLY);
+  await assert.rejects(canExecute(t, [{ role: 'B', body: { role: 'B', readOnly: { fileTools: 'none', shell: 'prompt-only', cwd: 'worktree' } }, result }]), /reviewers\[B\]\.readOnly is .*"fileTools":"none".* in the body but .* in .*; it contradicts the dispatcher result, so delete the readOnly field from the body \(the dispatcher value is used\)/);
+  await assert.rejects(canExecute(t, [{ role: 'B', body: { role: 'B', isolated: false }, result: { transport: 'cli', threadId: 'tB' } }]), /reviewers\[B\]\.isolated is false in the body but .* does not report it; delete the isolated field from the body \(the dispatcher value is used\)/);
+});
+
+test('can_execute: a legacy --sandbox read-only Codex seat is false', async (t) => {
+  const m = await canExecute(t, [{ role: 'B', result: { transport: 'cli', readOnly: CODEX_READ_ONLY, worktreePath: null, threadId: 'tB' } }]);
+  assert.equal(m.reviewer('B').can_execute, false);
+});
+
+test('can_execute: probes configured but suppressed (the seat was dispatched read-only) shows false, because it is computed from the dispatch', async (t) => {
+  const m = await canExecute(t, [{ role: 'B', body: { role: 'B', probes: true }, result: { transport: 'cli', readOnly: CODEX_READ_ONLY, mechanism: 'sandbox', worktreePath: null, threadId: 'tB' } }]);
+  assert.equal(m.reviewer('B').can_execute, false);
+});
+
+test('can_execute: a Claude seat with a full shell is true; an evidence-only seat and a no-shell seat are false', async (t) => {
+  const claude = (shell) => ({ transport: 'cli', sessionId: 's1', readOnly: { fileTools: 'enforced', shell, cwd: 'worktree' }, worktreePath: 'C:\\run-worktrees\\A' });
+  const full = await canExecute(t, [{ role: 'A', result: claude('prompt-only') }]);
+  assert.equal(full.reviewer('A').can_execute, true, 'full shell');
+  const none = await canExecute(t, [{ role: 'A', result: claude('none') }]);
+  assert.equal(none.reviewer('A').can_execute, false, 'evidence-only and no-shell record shell: none');
+});
+
+test('can_execute: a native seat is false, and so is the auditor even when its result shows a shell', async (t) => {
+  const m = await canExecute(t, [
+    { role: 'A', body: { role: 'A', provider: 'anthropic', transport: 'native' } },
+    { role: 'auditor', collection: 'actors', result: { transport: 'cli', sessionId: 's2', readOnly: { fileTools: 'enforced', shell: 'prompt-only', cwd: 'worktree' }, worktreePath: 'C:\\audit-wt' } },
+  ]);
+  assert.equal(m.reviewer('A').can_execute, false, 'native seat');
+  assert.equal(m.actor('auditor').can_execute, false, 'auditor');
+});
+
 test('--reviewer-result: auditor and repeated verifier roles populate actors and do not warn as unlisted', async (t) => {
   const dir = await tmpDir(t);
   const files = [];
@@ -758,19 +877,20 @@ test('--reviewer-result: auditor and repeated verifier roles populate actors and
   }
   const input = path.join(dir, 'body.json');
   const authored = { role: 'A', host: 'claude-code', transport: 'native', readOnly: { shell: 'prompt-only' } };
-  await fs.writeFile(input, JSON.stringify({ reviewers: [authored], actors: [{ role: 'auditor', host: 'claude-code' }] }));
+  await fs.writeFile(input, JSON.stringify({ reviewers: [authored], actors: [{ role: 'auditor' }] }));
   const flags = ['--in', input, '--out', path.join(dir, 'manifest.json'),
     ...['auditor', 'verifier-1', 'verifier-2'].flatMap((role) => files.flatMap((file) => ['--reviewer-result', role + '=' + file]))];
   const out = await run(parseArgs(flags));
-  assert.deepEqual(out.reviewers, [authored]);
+  assert.deepEqual(out.reviewers, [{ ...authored, can_execute: false }]);
   assert.deepEqual(out.actors.map((actor) => actor.role), ['auditor', 'verifier-1', 'verifier-2']);
   for (const actor of out.actors) {
     assert.equal(actor.usage.input_tokens, 17);
     assert.equal(actor.duration_ms, 3000);
     assert.equal(actor.transport, 'cli');
   }
-  assert.equal(out.actors[0].host, 'claude-code');
-  assert.match(out.warnings.join('\n'), /actors\[auditor\]\.host/);
+  assert.equal(out.actors[0].host, null, 'host comes from the dispatcher result');
+  await fs.writeFile(input, JSON.stringify({ reviewers: [authored], actors: [{ role: 'auditor', host: 'claude-code' }] }));
+  await assert.rejects(run(parseArgs(flags)), /actors\[auditor\]\.host .*contradicts/);
   assert.ok(!out.warnings.some((warning) => /not passed to --reviewer-result/.test(warning)));
   for (const role of ['verifier', 'verifier-x', 'orchestrator', 'C']) {
     assert.throws(() => parseArgs(['--in', 'i', '--out', 'o', '--reviewer-result', role + '=x']), /must look like/);
@@ -813,12 +933,14 @@ test('--reviewer-result: provenance is preserved in body with warnings and misma
   const file = path.join(dir, 'result.json');
   await fs.writeFile(file, JSON.stringify(first));
   const body = { role: 'A', host: 'claude-code', transport: 'native', readOnly: { shell: 'prompt-only', cwd: 'target' } };
-  await fs.writeFile(input, JSON.stringify({ reviewers: [body] }));
+  await fs.writeFile(input, JSON.stringify({ reviewers: [{ role: 'A' }] }));
   const base = ['--in', input, '--out', path.join(dir, 'manifest.json'), '--reviewer-result', 'A=' + file];
   const out = await run(parseArgs(base));
+  assert.deepEqual([out.reviewers[0].host, out.reviewers[0].transport], [first.host, first.transport]);
+  const strict = path.join(dir, 'strict.json');
   for (const key of ['host', 'transport', 'readOnly']) {
-    assert.deepEqual(out.reviewers[0][key], body[key]);
-    assert.ok(out.warnings.some((warning) => warning.includes('reviewers[A].' + key)));
+    await fs.writeFile(strict, JSON.stringify({ reviewers: [{ role: 'A', [key]: body[key] }] }));
+    await assert.rejects(run(parseArgs(['--in', strict, ...base.slice(2)])), new RegExp(`reviewers\\[A\\]\\.${key} .*contradicts`), key);
     const second = path.join(dir, key + '.json');
     await fs.writeFile(second, JSON.stringify({ ...first, [key]: body[key] }));
     await assert.rejects(run(parseArgs([...base, '--reviewer-result', 'A=' + second])), new RegExp('disagree on ' + key));

@@ -767,13 +767,16 @@ test('--drop-tag with a hypothesis tag is refused (H1..Hn are the previous findi
   }
   const built = buildRecheckPacket({ oldPacket, findingsDoc, skip: ['F2'], dropTags: ['AC-1'] });
   assert.deepEqual(built.counts, { total: 3, carried: 2, decided: 1 });
-  assert.match(built.text, /^The previous review had 3 finding\(s\): 2 are the hypotheses below, 1 were decided and are listed under Known deviations\. The last hypothesis is a check on input edge values, not a previous finding\.$/m);
+  assert.match(built.text, /^The previous review had 3 finding\(s\): 2 are the hypotheses below, 1 were decided and are listed under Known deviations\. The last two hypotheses are checks on input edge values and on the cheapest passing fix, not previous findings\.$/m);
+  assert.match(built.text, /- \[H3\] Not a previous finding: some field.*\n- \[H4\] Not a previous finding: a fix passes its own reproducer while the same defect survives on another input or another call site of the same shape \(the cheapest passing fix\)\. CONFIRMED names the fix, the input or call site and the result; REFUTED means each fix covers the defect class, not only the reported input\.$/m);
   assert.match(built.text, /- \[H1\] Previous finding F1/);
   assert.match(built.text, /- \[H2\] Previous finding F3/);
   // From round 2, one falsifiable hypothesis on the edge values of every field the change reads, after the previous findings.
   assert.match(built.text, /- \[H2\] Previous finding F3.*\n- \[H3\] Not a previous finding: some field the changed code reads is handled wrongly when it is null, missing, empty, zero or negative, or an invariant .*CONFIRMED names the field and value that break it, REFUTED means all of them hold\.$/m);
   const roundOne = buildRecheckPacket({ oldPacket, findingsDoc, round: 1 });
-  assert.doesNotMatch(roundOne.text, /\[H4\]|Not a previous finding|input edge values/);
+  assert.doesNotMatch(roundOne.text, /\[H4\]|Not a previous finding|input edge values|cheapest passing fix/);
+  const doc = buildRecheckPacket({ oldPacket: oldPacket.replace('# Task packet: X', '# Task packet: X\n\nProfile: Document. Target: x.md'), findingsDoc, round: 2 });
+  assert.doesNotMatch(doc.text, /Not a previous finding|cheapest passing fix/);
   assert.doesNotMatch(built.text, /\[AC-1\]/);
 });
 

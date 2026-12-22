@@ -16,16 +16,16 @@ This file is longer than one Read returns. Read it in two parts: up to the
 - line 75: Three label layers
 - line 93: Model identity
 - line 116: Evidence and findings: reviewer-authored fields
-- line 216: Standard seat instructions
-- line 326: Web verification
-- line 396: Blind exchange
-- line 405: Interaction modes
-- line 435: Synthesis: adjudication-added fields
-- line 481: Falsification pass
-- line 598: Canonical findings
-- line 670: findings.json
-- line 862: Fresh-context auditor
-- line 1057: Manifest and final output
+- line 221: Standard seat instructions
+- line 331: Web verification
+- line 401: Blind exchange
+- line 410: Interaction modes
+- line 440: Synthesis: adjudication-added fields
+- line 486: Falsification pass
+- line 603: Canonical findings
+- line 675: findings.json
+- line 867: Fresh-context auditor
+- line 1062: Manifest and final output
 <!-- /section-index -->
 
 ## Scope and independence
@@ -52,8 +52,8 @@ gated on a fingerprint of the target (HEAD, dirty diff, untracked files) AND a
 separate fingerprint of the worktree's own content taken right after it was
 built, not merely on the worktree's own existence: either fingerprint
 mismatching (a different or drifted source target, or the worktree itself
-mutated directly since creation, since a Claude CLI seat has no enforced read-only
-shell) is refused rather than silently served stale or rebuilt, since either
+mutated directly since creation, since a Claude CLI seat's shell, when it has one, is not
+read-only) is refused rather than silently served stale or rebuilt, since either
 would violate this section's own same-source-state requirement. Both
 fingerprints exclude gitignored files and untracked nested git repositories by
 design (matching normal `git status` semantics), so "the exact Phase 1 target
@@ -206,6 +206,11 @@ this), SUPPORTED (strong but not exhaustive evidence), PLAUSIBLE (a reasonable
 read that could be wrong), SPECULATIVE (a hunch). These are two axes, not one
 tier — a LOW-severity claim can be REPRODUCED, and a CRITICAL claim can be
 merely PLAUSIBLE.
+
+When a claim's command runs on its own from the target folder (no pipes or
+redirects), add one Evidence line ``Reproducer: `<command>` expect exit <n>``,
+where `<n>` is the exit code once the defect is fixed; fix tasks turn it into
+a test case that later rounds keep.
 
 Keep claim IDs stable when exchanging findings. Append rebuttals in a separate
 section; preserve original claims and evidence. Never fabricate output or
@@ -1084,6 +1089,7 @@ rules are in each skill's phase-3-scorecard.md, "Manifest" and "Report".
       "isolated": false,
       "worktreePath": null,
       "isolationNote": null,
+      "can_execute": false,
       "webAccess": true,
       "usage": {
         "source": "summed-per-call",
@@ -1236,6 +1242,7 @@ rules are in each skill's phase-3-scorecard.md, "Manifest" and "Report".
       "isolated": true,
       "worktreePath": "/fixture/worktree",
       "isolationNote": "snapshot worktree",
+      "can_execute": false,
       "webAccess": false,
       "usage": {
         "source": "summed-per-call",
@@ -1347,14 +1354,14 @@ rules are in each skill's phase-3-scorecard.md, "Manifest" and "Report".
 }
 ```
 
-This is a schema example, not a configured pair. `run_id` and `hashes` are
+This is a schema example, not a configured pair. For a CLI seat, leave the dispatcher fields (host, transport, readOnly, isolated, worktreePath, mechanism, permissionProfile) out of the body; the manifest takes them from result.json. `run_id` and `hashes` are
 stamped by `review-run manifest`, never authored by hand (phase-3-scorecard.md, Manifest). Unknown
 resolved fields stay null. Transport and readOnly come from the dispatcher result or, for native seats, the
 orchestrator. No dispatcher stamps the host, so host is null for CLI actors unless
 the manifest body sets it; missing values stay null. The actors array records auditor
 and verifier roles with the same fields as reviewers. CLI Claude records
-readOnly as {fileTools: "enforced", shell: "prompt-only", cwd: "worktree" | "target"}:
-the shell can still write by absolute path, so worktree isolation does not enforce shell read-only.
+readOnly as {fileTools: "enforced", shell: "prompt-only" | "none", cwd: "worktree" | "target"}:
+a prompt-only shell can still write by absolute path, so worktree isolation does not enforce shell read-only.
 Usage semantics: when every call has a usable usage_delta (Codex results), the deltas are summed, so
 a thread that had usage before the review counts only this review. Otherwise cumulative results take
 each thread's last total and add the threads, and per-call results are summed (Claude

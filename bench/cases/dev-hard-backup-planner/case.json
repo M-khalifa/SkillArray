@@ -1,0 +1,8 @@
+{
+  "id": "dev-hard-backup-planner",
+  "description": "Backup scheduler with retention, quota pruning and retry backoff.",
+  "target": "bench/targets/backup-planner",
+  "scope": null,
+  "kind": "defect",
+  "split": "dev"
+}

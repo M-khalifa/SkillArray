@@ -5,6 +5,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: a seat file with two `Blocked:` lines in its No findings / Checks performed text, a block first and `Blocked: none` after it (for example a block named in the No findings paragraph and `Blocked: none` closing a later Checks performed section). Holds everywhere. Uncommon, since the brief asks for one line, but nothing rejects a second line and the reader keeps only the last.
+Harm: the defect named in this claim's heading.
 Evidence:
 ```
 review-run.mjs:762-776 seatBlockedLine: loops over every line and assigns `value` each time a line matches,
@@ -103,6 +104,7 @@ Severity: HIGH
 Basis: SOURCE_CITATION
 Evidence strength: SUPPORTED
 Trigger: every native seat (transport "native", spawned with the orchestrator's agent tool) on a host that loads user-level instructions and per-project memory into sub-agents; seen during this run on this host, for this target. CLI seats started with the dispatcher's `--setting-sources project` are not covered by this claim (not checked).
+Harm: the defect named in this claim's heading.
 Evidence:
 ```
 SKILL.md:53 (pair-review; same text in task-packet-template.md:115-121 of the diff):

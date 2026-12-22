@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { PROVIDERS, RUNTIMES, isSupportedPair } from './provider-catalog.mjs';
 import { validateConfig, HISTORICAL_SKILLS } from './review-config.mjs';
 import { validateSupport } from './host-support.mjs';
-import { isInsidePath } from './path-utils.mjs';
+import { isInsidePath, renameRetry } from './path-utils.mjs';
 
 class RunDescriptorError extends Error {}
 
@@ -69,6 +69,15 @@ function validateActor(actor, label, expectedRole) {
     throw new RunDescriptorError(`run descriptor: actor "${label}" "grantDirs" must be an array of absolute paths`);
   }
   if (present(actor.env)) validateEnv(actor.env, label, actor);
+  if (present(actor.probes)) validateProbes(actor, label, expectedRole);
+}
+
+// probes: a seat's own writable copy of the target for probe tests. Codex CLI seats A and B only; the auditor stays evidence-only.
+function validateProbes(actor, label, expectedRole) {
+  const where = `run descriptor: actor "${label}" probes`;
+  if (typeof actor.probes !== 'boolean') throw new RunDescriptorError(`${where} must be true or false`);
+  if (expectedRole !== 'A' && expectedRole !== 'B') throw new RunDescriptorError(`${where} is for seat A or B only; the auditor and verifiers never carry probes`);
+  if (actor.probes === true && (actor.runtime !== 'codex' || actor.transport !== 'cli')) throw new RunDescriptorError(`${where} applies to a Codex CLI seat only`);
 }
 
 const ENV_KEYS = ['mode', 'pass', 'apiKey'];
@@ -255,7 +264,7 @@ async function rewriteRunDescriptor(runDir, descriptor) {
   const temp = `${file}.${process.pid}.tmp`;
   try {
     await fs.writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-    await fs.rename(temp, file);
+    await renameRetry(temp, file);
   } catch (err) {
     const rmErr = await fs.rm(temp, { force: true }).then(() => null, (e) => e);
     throw new RunDescriptorError(`could not write ${file}: ${err.code ?? err.message}${rmErr ? `; temp file ${temp} not removed: ${rmErr.code ?? rmErr.message}` : ''}`);

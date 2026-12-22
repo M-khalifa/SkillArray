@@ -364,7 +364,7 @@ export async function buildSnapTrail(args, warn) {
     try {
       head = git(repoDir, ['rev-parse', 'HEAD']);
       if (base) baseCommit = git(repoDir, ['rev-parse', '--verify', `${base}^{commit}`]);
-      if (baseCommit) { files = changedFiles(repoDir, baseCommit, outDir); filesVia = `git diff --numstat -z ${baseCommit} (base to working tree) and git ls-files --others --exclude-standard in ${repoDir}`; }
+      if (baseCommit) { files = changedFiles(repoDir, baseCommit, outDir); filesVia = `git diff --numstat -z ${baseCommit} (base to working tree) and git ls-files --others --exclude-standard in ${homeRel(repoDir)}`; }
     } catch (err) {
       warn(`git failed in ${repoDir}: ${flat(err.stderr || err.message)}`);
     }

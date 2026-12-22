@@ -1,7 +1,7 @@
 # Host: Codex
 
 This is pair-review's Codex host file. The two skills' host files differ where their transports
-differ, so host files are not parity files. Read it with SKILL.md and the current phase file.
+differ, so host files are not parity files. Read it with SKILL.md; open a phase file only in the cases SKILL.md lists under "What to read".
 
 Support is decided per actor (`scripts/host-support.mjs`), not per host. On a Codex host:
 
@@ -94,7 +94,8 @@ agent's file plus `--native-done`. You do the spawning with the Codex agent tool
    `review-run phase1 --run-dir "<run-dir>" --wait --native-done A,B`. Or pass each agent's thread id or rollout file as
    `--native-agent A=<thread id> --native-agent B=<thread id>`: the sequencer then waits on the rollout (done at
    `task_complete`) instead of trusting your word.
-4. `phase2 --start`, then `followup_task` on the same task name with the delta brief path; never replace
+4. Skipped when the run has no exchange (mode `none`, or an Architecture or Document profile without `--exchange on`).
+   `phase2 --start`, then `followup_task` on the same task name with the delta brief path; never replace
    a seat after the exchange began. Then `phase2 --wait --native-done A,B`.
 5. `audit --prepare`; spawn the auditor with a new `spawn_agent`, `fork_turns: none`, only the anonymous
    audit inputs; then `audit --finish --native-done auditor`.

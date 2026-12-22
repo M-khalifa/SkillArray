@@ -196,6 +196,27 @@ test('gateHandLaunch refuses a verifier whose dispatcher vendor is not allowed a
   assert.equal(await ungatedRoleRefusal(path.join(f.runDir, 'phase1', 'A', 'brief.txt')), null, 'only a verifier folder is a hand launch');
 });
 
+test('gateHandLaunch refuses a second launch while the recorded verifier is still starting (no worker pid yet)', async (t) => {
+  const f = await folder(t);
+  const rd = await import('../run-descriptor.mjs');
+  const actor = (role, model) => ({ role, provider: 'anthropic', runtime: 'claude', model, effort: null, transport: 'cli', sessionId: null, resultPath: null, worktreePath: null, outputDir: path.join(f.runDir, role) });
+  await rd.writeRunDescriptor(f.runDir, { skill: 'cross-review', skillDir: f.base, targetDir: f.base, host: 'claude-code', flags: { falsification: false, mode: 'adversarial' }, fingerprint: null, dispatchProtocol: 2,
+    seatA: actor('A', 'opus'), seatB: actor('B', 'sonnet'), auditor: actor('auditor', 'opus'), verifiers: [], recipients: ['anthropic'] });
+  await writeAuthorization(await rd.readRunDescriptor(f.runDir), {});
+  const vdir = path.join(f.runDir, 'phase3', 'verifier-1');
+  await fs.mkdir(vdir, { recursive: true });
+  await fs.writeFile(path.join(vdir, 'brief.txt'), 'verify');
+  const launch = (extra = {}) => gateHandLaunch({ runDir: f.runDir, brief: path.join(vdir, 'brief.txt'), model: 'sonnet', provider: 'anthropic', ...extra });
+  await launch();
+  await assert.rejects(launch(), /still starting/, 'a recorded attempt with no result.json yet');
+  const result = path.join(vdir, 'result.json');
+  await fs.writeFile(result, JSON.stringify({ status: 'running', workerPid: null, startedAt: new Date().toISOString() }));
+  await assert.rejects(launch(), /still starting/, 'a running record with no worker pid');
+  assert.equal((await launch({ redispatch: true })).attached, false, '--redispatch opens a new generation');
+  await fs.writeFile(result, JSON.stringify({ status: 'error', error: 'refused to start', startedAt: new Date().toISOString() }));
+  assert.equal((await launch()).attached, false, 'an attempt recorded as failed before the CLI may be launched again');
+});
+
 test('two launches racing for the last call cannot both pass the call limit', async (t) => {
   for (let round = 0; round < 8; round += 1) {
     const f = await folder(t);

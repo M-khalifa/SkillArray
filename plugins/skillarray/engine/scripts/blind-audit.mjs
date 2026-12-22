@@ -11,7 +11,7 @@ import { beginLaunch, endLaunch, readAttempts } from './dispatch-gate.mjs';
 import { readRunDescriptor } from './run-descriptor.mjs';
 import { inferProvider } from './review-config.mjs';
 import { inferProviderByPrefix } from './model-identity.mjs';
-import { isMainModule } from './path-utils.mjs';
+import { isMainModule, renameRetry } from './path-utils.mjs';
 
 export const BLIND_FILE = 'blind-audit.json';
 export const BLIND_BRIEF = 'blind-audit-brief.md';
@@ -174,7 +174,7 @@ async function writeIfChanged(file, doc, stored) {
   if (stored !== null && text === `${JSON.stringify(stored, null, 2)}\n`) return;
   const temp = `${file}.tmp-${process.pid}`;
   await fs.writeFile(temp, text, 'utf8');
-  await fs.rename(temp, file);
+  await renameRetry(temp, file);
 }
 
 // Draws the sample once (kept as drawn on later calls), writes the brief, and applies the auditor's answer file when there is one.

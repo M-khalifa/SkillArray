@@ -1,0 +1,8 @@
+{
+  "id": "dev-hard-csv-report",
+  "description": "CSV parser, per-group money aggregation and text report.",
+  "target": "bench/targets/csv-report",
+  "scope": null,
+  "kind": "defect",
+  "split": "dev"
+}

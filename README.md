@@ -15,8 +15,8 @@ missed 28% of them, an OpenAI reviewer alone 43%. One Claude model ran every fin
 
 SkillArray is three Claude Code and Codex plugins. Two of them (`cross-review` and `pair-review`) review your code, design
 documents or other documents with two AI models instead of one; the third (`skillarray`) adds `/blueprint`, `/preflight`,
-`/snaptrail`, `/verify`, `/logtop` and `/reader-fit` around those reviews. Each model reviews on its own. Then each one sees the other's findings, with names removed, and has
-to accept them or prove them wrong with evidence. A fresh session that never saw who wrote what makes the final call.
+`/snaptrail`, `/verify`, `/logtop` and `/reader-fit` around those reviews. Each model reviews on its own. Then, by default for code, each one sees the other's findings, with names removed, and has
+to accept them or prove them wrong with evidence (for a design or document, ask for an adversarial review). A fresh session that never saw who wrote what makes the final call.
 
 <p align="center">
   <img src="docs/assets/skillarray-demo.svg" alt="Animation of one review: one model alone agrees with itself; two models review alone, cross-check each other blind, a fresh auditor confirms or refutes each finding, and you get a ranked report" width="432">
@@ -35,7 +35,7 @@ each with a Claude reviewer and an OpenAI reviewer.
 
 | Plugin | What it is | Reviewers | Modes |
 |---|---|---|---|
-| `cross-review` | `/cross-review` | Two vendors: a Claude reviewer and a Codex reviewer | Adversarial (default), or lite per run (no exchange) |
+| `cross-review` | `/cross-review` | Two vendors (a Claude and a Codex reviewer, the default), or two distinct models of one vendor | Adversarial (default), or lite per run (no exchange) |
 | `pair-review` | `/pair-review` (deprecated, still works) | Two models of one vendor: two Claude models, or two OpenAI models through Codex | Collaborate (default), adversarial, or none (no exchange) |
 | `skillarray` | `/blueprint`, `/preflight`, `/snaptrail`, `/verify`, `/logtop`, `/reader-fit` | None of its own; `/preflight` uses the reviewers of `cross-review` or `pair-review` | n/a |
 
@@ -45,8 +45,8 @@ models of one vendor can share a blind spot.
 ## Quick start (Claude Code)
 
 You need Node.js 22 or newer. Start with `cross-review`: it pairs a Claude reviewer with an OpenAI reviewer, so it needs the
-[Codex CLI](https://github.com/openai/codex), installed and signed in. `pair-review` is deprecated but still works and needs
-nothing but Claude Code; install it only if you have no Codex CLI.
+[Codex CLI](https://github.com/openai/codex), installed and signed in. Without it, pick two different Claude models in `/cross-review setup`;
+the deprecated `pair-review` also still works and needs nothing but Claude Code.
 
 1. Add the marketplace and install `cross-review` (and `pair-review` if you have no Codex CLI):
 
@@ -138,7 +138,7 @@ If it catches something for you, a star on this repository helps others find it.
 | `pair-review` | `/pair-review`: two models from one vendor | No | `/plugin install pair-review@skillarray` | `codex plugin add pair-review@skillarray` |
 
 - `skillarray` works from its own install. `/preflight` also needs reviewer seats set up and qualified (`/cross-review setup`
-  or `/pair-review setup`) before it can run the two-reviewer review; the other four skills need no reviewer.
+  or `/pair-review setup`) before it can run the two-reviewer review; the other skills need no reviewer.
 - Plugin install versus copying skill folders: a plugin install brings the whole plugin folder, including the bundled engine
   and the locator script that the skillarray skills call. Copying a skill folder by hand (the Codex section below) works for
   `cross-review` and `pair-review`, which are self-contained skills. Do not copy a skillarray skill folder alone: it would
@@ -182,10 +182,11 @@ work) and [multi_mcp](https://github.com/religa/multi_mcp) (an MCP server for mu
 What SkillArray does, whichever you pick:
 
 - Both reviewers work alone first, on the same frozen snapshot, so neither copies the other.
-- The cross-examination is blind: each reviewer sees the other's findings without model names.
+- The cross-examination is blind: each reviewer sees the other's findings without model names. It runs by default when the
+  review includes code; for a design or document, ask for an adversarial review (`review-config seats --exchange on`).
 - A reviewer can only reject a finding with evidence: a command and its output, or the exact lines.
 - A fresh auditor re-checks every finding, including the ones both reviewers agreed on.
-- Two models of one vendor (`pair-review`) or two vendors (`cross-review`), with the same report and `findings.json`.
+- Two vendors, or two models of one vendor (`cross-review`; the deprecated `pair-review` does one vendor only), with the same report and `findings.json`.
 
 ## How it has been used so far
 

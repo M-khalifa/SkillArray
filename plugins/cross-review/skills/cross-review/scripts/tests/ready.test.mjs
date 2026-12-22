@@ -1073,7 +1073,7 @@ test('round 5: the job report gives the leftover pids; without a usable job the 
   assert.equal(logged.length, 0);
   await writeFile(report, 'nojob AssignProcessToJobObject failed: 5');
   assert.equal(jobLeftovers(report, { log }), null);
-  assert.match(logged.at(-1), /could not run in a job object \(AssignProcessToJobObject failed: 5\); scanning/);
+  assert.match(logged.at(-1), /could not run in a job object \(AssignProcessToJobObject failed: 5\); scanning .*child processes may outlive a kill/);
   assert.equal(jobLeftovers(path.join(dir, 'missing.txt'), { log }), null);
   assert.match(logged.at(-1), /could not be read \(ENOENT\)/);
   // The scan: a child and grandchild of the shell created after it started are stopped through the child; an older

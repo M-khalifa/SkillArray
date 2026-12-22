@@ -42,8 +42,8 @@ export function timeEnv(nowMs, timeoutS) {
 
 // onLine(line) is the runtime's adapter: it returns true for the line that completes a successful final answer.
 // exit(code) ends the process after a stop signal (the dispatcher's own exit). Resolves with the run's outcome:
-// { code, timedOut, stoppedAfterAnswer, stoppedAtTimeout, exitedBeforeStop, stopIncomplete, exitedOutputOpen, stderr, leftoversStopped, jobRefused }.
-export function runCli({ command, args, cwd, env, input, timeoutS = 0, onLine, onSpawn = () => {}, onStderr = () => {}, log = () => {}, exit, start = spawnCli, job = seatJob() }) {
+// { code, timedOut, stoppedAfterAnswer, stoppedAtTimeout, exitedBeforeStop, stopIncomplete, exitedOutputOpen, stderr, leftoversStopped, jobRefused, killFailed }.
+export function runCli({ command, args, cwd, env, input, timeoutS = 0, onLine, onSpawn = () => {}, onStderr = () => {}, log = () => {}, exit, start = spawnCli, job = seatJob(), kill = killTree }) {
   return new Promise((resolve, reject) => {
     let child;
     // Every process the CLI starts inherits this id, so on Linux and macOS what it leaves running is found also outside its groups.
@@ -79,7 +79,12 @@ export function runCli({ command, args, cwd, env, input, timeoutS = 0, onLine, o
       }
       try { rmSync(child.jobDir, { recursive: true, force: true, maxRetries: 5 }); } catch (error) { log(`could not remove the job report folder ${child.jobDir}: ${error.message}`); }
     };
-    const killChild = (target, options = {}) => killTree(target, { log, ...options });
+    const killChild = (target, options = {}) => kill(target, { log, ...options }).then((result) => {
+      if (result?.gone !== false) return;
+      out.killFailed = true;
+      out.stopIncomplete = true;
+      log(`WARNING: ${command} (pid ${target.pid}) could not be stopped; it and its child processes may still be running`);
+    });
     let stopping = false;
     const uninstall = installSignalForwarding(child, { killTreeFn: killChild, exit: (code) => { stopLeftGroups(); removeJobDir(); exit(code); }, log, onSignal: () => { stopping = true; } });
     onSpawn(child);

@@ -170,9 +170,69 @@ test('a malformed stage 2 file that the repair fixes passes', async (t) => {
   const fin = await s.rr('audit', '--run-dir', s.run, '--finish');
   assert.equal(fin.code, 0, fin.out + fin.err);
   assert.equal(auditorCalls(s).length, 3);
-  assert.deepEqual(auditorCalls(s).map((c) => s.flag(c, '--seat-file')), ['stage1.md', 'stage2.json', 'stage2.json'], 'the repair call writes the same single file');
+  assert.deepEqual(auditorCalls(s).map((c) => s.flag(c, '--seat-file')), ['stage1.md', 'stage2.json', 'stage2-repair.json'], 'the repair call writes its own file');
+  assert.equal(await fs.readFile(path.join(s.auditInput, 'stage2', 'out', 'stage2.json'), 'utf8'), '{ not json', 'the first answer is never overwritten');
   assert.equal((await s.json('preflight/audit-result.json')).complete, true);
 });
+
+test('a failed Preflight auditor call is dispatched again once, then needs --redispatch or --limit-passed', async (t) => {
+  const s = await preflightRun(t);
+  await toAudit(s);
+  await s.rr('audit', '--run-dir', s.run, '--prepare');
+  const dir = path.join(`${s.run}-audit-dispatch`, 'stage1');
+  const plant = async (record) => {
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ startedAt: new Date().toISOString(), touchedFiles: [], ...record }));
+  };
+  const finish = (...extra) => s.rr('audit', '--run-dir', s.run, '--finish', ...extra);
+  await plant({ status: 'timed-out' });
+  const slow = await finish();
+  assert.notEqual(slow.code, 0);
+  assert.match(slow.out, /--redispatch/);
+  await plant({ status: 'rate-limited', retryAfter: null, finishedAt: new Date().toISOString() });
+  const limited = await finish();
+  assert.notEqual(limited.code, 0);
+  assert.match(limited.out, /--limit-passed/);
+  assert.equal(auditorCalls(s).length, 0);
+  await plant({ status: 'error', error: 'not logged in', dispatch: { state: 'not-spawned' } });
+  const again = await finish();
+  assert.equal(again.code, 0, again.out + again.err);
+  assert.equal(auditorCalls(s).length, 2);
+});
+
+test('a dispatched Preflight auditor call that failed is started again only with --redispatch', async (t) => {
+  const s = await preflightRun(t);
+  await toAudit(s);
+  await s.rr('audit', '--run-dir', s.run, '--prepare');
+  s.ctl.auditorResult = () => ({ status: 'error', error: 'boom' });
+  const first = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.notEqual(first.code, 0);
+  delete s.ctl.auditorResult;
+  const plain = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.notEqual(plain.code, 0);
+  assert.match(plain.out, /--redispatch/);
+  assert.equal(auditorCalls(s).length, 1, 'nothing is started without the flag');
+  const again = await s.rr('audit', '--run-dir', s.run, '--finish', '--redispatch');
+  assert.equal(again.code, 0, again.out + again.err);
+  assert.equal(auditorCalls(s).length, 3);
+});
+
+for (const [name, record, flag] of [
+  ['timed-out', { status: 'timed-out' }, '--redispatch'],
+  ['usage-limited', { status: 'rate-limited', retryAfter: null }, '--limit-passed'],
+]) {
+  test(`the ${flag} a ${name} Preflight auditor call asks for starts it again`, async (t) => {
+    const s = await preflightRun(t);
+    await toAudit(s);
+    await s.rr('audit', '--run-dir', s.run, '--prepare');
+    const dir = path.join(`${s.run}-audit-dispatch`, 'stage1');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), touchedFiles: [], ...record }));
+    const r = await s.rr('audit', '--run-dir', s.run, '--finish', flag);
+    assert.equal(r.code, 0, r.out + r.err);
+    assert.equal(auditorCalls(s).length, 2);
+  });
+}
 
 test('two calls in one session do not count as two: INCOMPLETE', async (t) => {
   const s = await preflightRun(t);

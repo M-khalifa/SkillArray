@@ -1,4 +1,5 @@
 // Shared fixtures for the Preflight flow tests: a run folder, a plan record and fake dispatchers (no model is ever run).
+import './isolated-codex-home.mjs';
 import { promises as fs } from 'node:fs';
 import * as fsSync from 'node:fs';
 import os from 'node:os';
@@ -12,7 +13,7 @@ import { evaluateSupport } from '../host-support.mjs';
 import { createPlanRecord, setWriter } from '../plan-record.mjs';
 import { digestInputs } from '../preflight-stage.mjs';
 import { loadPolicy, obligationsFor } from '../preflight-policy.mjs';
-import { ISOLATION_TESTS, POSITIVE_CHECKS } from '../qualification-record.mjs';
+import { ISOLATION_TESTS, POSITIVE_CHECKS, RECORD_FORMAT } from '../qualification-record.mjs';
 
 export async function tmp(t, prefix = 'preflight flow ') {
   const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
@@ -61,7 +62,8 @@ export async function qualRecord(dir, runtime, over = {}) {
     transcripts[id] = sha(text);
   }
   return {
-    skill: 'cross-review', runtime, os: process.platform, cliVersion: SEAT_CLI_VERSION,
+    recordFormat: RECORD_FORMAT, skill: 'cross-review', runtime, os: process.platform, cliVersion: SEAT_CLI_VERSION,
+    attempts: Object.fromEntries(ISOLATION_TESTS.map((x) => [x, 'seat'])),
     tests: Object.fromEntries(ISOLATION_TESTS.map((x) => [x, 'pass'])), positives: { [positive]: 'pass' }, transcripts, transcriptsDir, ...over,
   };
 }
@@ -127,6 +129,7 @@ function fakeSteps(calls, ctl) {
         }
         result.sessionId = ctl.sameSession ? 'aud-one' : `aud-s${auditor[1]}-${ctl.stage2Calls ?? 0}`;
         result.modelResolved = ctl.auditorResolved?.[auditor[1] === '1' ? 's1' : `s2-${ctl.stage2Calls}`] ?? null;
+        Object.assign(result, ctl.auditorResult?.(Number(auditor[1])));
       } else {
         const role = /seat-B|[\\/]B$/.test(dir) || name.startsWith('codex') ? 'B' : 'A';
         ctl.seatCalls = { ...ctl.seatCalls, [role]: (ctl.seatCalls?.[role] ?? 0) + 1 };

@@ -1,7 +1,7 @@
 # Host: Codex
 
 This is cross-review's Codex host file. The two skills' host files differ where their transports
-differ, so host files are not parity files. Read it with SKILL.md and the current phase file.
+differ, so host files are not parity files. Read it with SKILL.md; open a phase file only in the cases SKILL.md lists under "What to read".
 
 Support is decided per actor (`scripts/host-support.mjs`), not per host. A cross-review on a Codex host is a
 **trial that ready check must prove first**: Claude seat A and the auditor run as Claude CLI processes, Codex
@@ -121,7 +121,8 @@ Get-ChildItem "$HOME\.codex\sessions" -Recurse -Filter 'rollout-*.jsonl' | Where
 3. `wait_agent` for B; then `review-run phase1 --run-dir "<run-dir>" --wait --native-done B`
    (or `--native-agent B=<thread id or rollout file>`, which waits on B's rollout instead of your word). Rerun on exit 3
    until seat A completes too.
-4. `phase2 --start` resumes seat A (Claude CLI) on its session and prints B's delta brief; send it with
+4. Skipped when the run has no exchange (mode `none`, or an Architecture or Document profile without `--exchange on`).
+   `phase2 --start` resumes seat A (Claude CLI) on its session and prints B's delta brief; send it with
    `followup_task` on the same task name; never replace a seat after the exchange began. Then
    `phase2 --wait --native-done B`.
 5. `audit --prepare`, then `audit --finish`: the Claude CLI auditor is dispatched and waited on by the

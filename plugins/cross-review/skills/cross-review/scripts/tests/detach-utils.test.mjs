@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { retryDeadline, DEFAULT_MAX_WAIT_S, processStartMs, processStartToken, startTokenFromProcStat, workerIsLive, START_TOLERANCE_MS, stopRecordedChild, stopRecordedWorker, stateFromProcStat, processExists } from '../detach-utils.mjs';
+import { retryDeadline, DEFAULT_MAX_WAIT_S, processStartMs, processStartToken, startTokenFromProcStat, workerIsLive, START_TOLERANCE_MS, stopRecordedChild, stopRecordedWorker, stateFromProcStat, processExists, psQuote, dispatchOutcome } from '../detach-utils.mjs';
 
 async function harness(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'detach utils '));
@@ -25,6 +25,8 @@ async function harness(t) {
     "import { spawnSync } from 'node:child_process';",
     "import path from 'node:path';",
     'class RelayError extends Error {}',
+    // Node cannot start under a broken SystemRoot, so the script breaks its own copy after it has started.
+    'if (process.env.FAKE_SYSTEMROOT) process.env.SystemRoot = process.env.FAKE_SYSTEMROOT;',
     "const log = msg => process.stderr.write('relay: ' + msg + '\\n');",
     "const atomicWriteJson = (file, data) => fs.writeFile(file, JSON.stringify(data));",
     "Object.assign(process.env, {CLAUDECODE:'fixture', CODEX_THREAD_ID:'fixture', ANTHROPIC_API_KEY:'fixture', AWS_SECRET_ACCESS_KEY:'fixture', CUSTOM_TOKEN:'fixture'});",
@@ -43,7 +45,8 @@ async function harness(t) {
     "  log('done');",
     '}',
     "const runningRecord = (args, fields) => ({status:'running', ...fields, ...fields.worker});",
-    'const handlers = createDetachHandlers({scriptPath:' + JSON.stringify(script) + ', dispatch, runningRecord, atomicWriteJson, RelayError, log});',
+    'const runRelay = process.env.FAKE_RELAY ? () => JSON.parse(process.env.FAKE_RELAY) : undefined;',
+    'const handlers = createDetachHandlers({scriptPath:' + JSON.stringify(script) + ', dispatch, runningRecord, atomicWriteJson, RelayError, log, runRelay});',
     'const argv = process.argv.slice(2);',
     'try {',
     "  if (argv[0] === '--job') await handlers.runJob(argv[1]);",
@@ -583,4 +586,88 @@ test('D7 F11: a refusal text counts only as the CLI wrote it; a bare 401 or Unau
     assert.equal(dispatchOutcome({ status: 'error', error: text, threadId: 't-1', dispatch: { state: 'spawned', childPid: 5, at } }), 'unknown', 'a thread id means the call ran');
   }
   assert.equal(dispatchOutcome({ status: 'error', error: 'claude -p exited with code 1\nconnect ECONNREFUSED 127.0.0.1:401', dispatch: { state: 'spawned', childPid: 5, at } }), 'unknown');
+});
+
+async function relayLaunch(t, relay) {
+  const h = await harness(t);
+  const brief = path.join(h.dir, 'brief.txt');
+  await fs.writeFile(brief, 'fake brief');
+  const start = h.run(['--detach', '--brief', brief], { ...process.env, REVIEW_DETACH_MODE: '', FAKE_RELAY: JSON.stringify(relay), CODEX_HOME: path.join(h.dir, 'login') });
+  return { h, start, record: await fs.readFile(h.result, 'utf8').then(JSON.parse) };
+}
+
+for (const [name, relay] of [
+  ['timed out', { status: null, error: { code: 'ETIMEDOUT' }, stdout: '0 4242\r\n' }],
+  ['exited non-zero', { status: 1, stdout: '0 4242\r\n', stderr: 'boom' }],
+]) {
+  test(`a WMI relay that ${name} after reporting the worker pid is a launch: no second worker`, { skip: process.platform !== 'win32' }, async (t) => {
+    const { start } = await relayLaunch(t, relay);
+    assert.equal(start.status, 0, start.stderr);
+    assert.match(start.stdout, /detached worker pid 4242 started/);
+    assert.doesNotMatch(start.stderr, /plain detached process/);
+  });
+}
+
+for (const [name, relay] of [
+  ['timed out with no answer', { status: null, error: { code: 'ETIMEDOUT' }, stdout: '' }],
+  ['ended with no answer', { status: 1, stdout: '', stderr: 'crashed' }],
+]) {
+  test(`a WMI relay that ${name} leaves the launch unknown: no fallback, and the record reads unknown`, { skip: process.platform !== 'win32' }, async (t) => {
+    const { start, record } = await relayLaunch(t, relay);
+    assert.equal(start.status, 2, start.stderr);
+    assert.match(start.stderr, /could not tell whether WMI started/);
+    assert.doesNotMatch(start.stderr, /plain detached process instead/);
+    assert.equal(dispatchOutcome(record), 'unknown', JSON.stringify(record));
+  });
+}
+
+for (const [name, relay] of [
+  ['refuses the creation', { status: 0, stdout: '2 0\r\n' }],
+  ['reports the call threw', { status: 0, stdout: 'failed Access denied\r\n' }],
+  ['never started', { status: null, error: { code: 'ENOENT' }, stdout: '' }],
+]) {
+  test(`a WMI relay that ${name} created nothing: the plain detached start is used`, { skip: process.platform !== 'win32' }, async (t) => {
+    const { h, start } = await relayLaunch(t, relay);
+    assert.equal(start.status, 0, start.stderr);
+    assert.match(start.stderr, /plain detached process instead/);
+    assert.equal(h.run(['--wait', h.result, '--max-wait', '12']).status, 0);
+  });
+}
+
+const QUOTED = "a'b\u2018c\u2019d\u201Ae\u201Bf";
+
+test('psQuote doubles every character PowerShell reads as a single quote', () => {
+  assert.equal(psQuote(QUOTED), "a''b\u2018\u2018c\u2019\u2019d\u201A\u201Ae\u201B\u201Bf");
+});
+
+test('a psQuote value round-trips through a real PowerShell single-quoted string [slow]', { skip: process.platform !== 'win32' }, () => {
+  const script = `[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('${psQuote(QUOTED)}')))`;
+  const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 60000 });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(Buffer.from(res.stdout, 'base64').toString('utf8'), QUOTED);
+});
+
+test('stopRecordedChild: a live child whose start time cannot be read is not killed and is reported unknown', () => {
+  const at = '2026-10-15T12:00:00.000Z';
+  const killTree = () => assert.fail('an unverified pid must not be killed');
+  const win = {};
+  assert.equal(stopRecordedChild({ childPid: 50, childStartedAt: at }, { platform: 'win32', exists: () => true, readStart: () => null, killTree, outcome: win }), false);
+  assert.deepEqual(win, { unknown: true });
+  const posix = {};
+  assert.equal(stopRecordedChild({ childPid: 50, childStartToken: 't' }, { platform: 'linux', exists: () => true, readToken: () => null, kill: () => assert.fail('not signalled'), markedStop: () => [], outcome: posix }), false);
+  assert.deepEqual(posix, { unknown: true });
+});
+
+test('wait says a child it cannot verify may still be running, and does not say to dispatch again [slow]', { skip: process.platform !== 'win32' }, async (t) => {
+  const h = await harness(t);
+  const live = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  const gone = spawnSync(process.execPath, ['-e', '']).pid;
+  t.after(() => live.kill());
+  const at = new Date().toISOString();
+  await fs.writeFile(h.result, JSON.stringify({ status: 'running', workerPid: gone, startedAt: at, childPid: live.pid, childStartedAt: at }));
+  const wait = h.run(['--wait', h.result, '--max-wait', '5'], { ...process.env, FAKE_SYSTEMROOT: path.join(h.dir, 'no-windows') });
+  assert.equal(wait.status, 1, wait.stdout);
+  assert.match(wait.stderr, new RegExp(`process ${live.pid}\\) could not be verified`));
+  assert.doesNotMatch(wait.stderr, /dispatch again/);
+  assert.equal(live.exitCode, null);
 });

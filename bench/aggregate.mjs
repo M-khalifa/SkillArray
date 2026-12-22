@@ -222,12 +222,14 @@ const weightOf = (d) => SEVERITY_WEIGHT[d.severity] ?? 0;
 function armMetrics(runs) {
   const m = { runs: runs.length, completed: 0, failed: 0, timed_out: 0, malformed: 0, rate_limited: 0, score_errors: 0 };
   let found = 0, total = 0, foundW = 0, totalW = 0, missedDefectRuns = 0;
-  let cleanRuns = 0, falseAlarms = 0, cost = 0, costRuns = 0, foundWithCost = 0;
+  let cleanRuns = 0, falseAlarms = 0, realUnplanted = 0, cost = 0, costRuns = 0, foundWithCost = 0;
   for (const r of runs) {
     if (r.score_error) m.score_errors += 1;
     else m[r.status] += 1;
     if (r.cost_usd !== null) { cost += r.cost_usd; costRuns += 1; }
     if (!r.score) continue;
+    realUnplanted += r.score.counts.real_unplanted ?? 0;
+    // False alarms exclude real unplanted bugs and refuted findings (scoreRun does not count either).
     if (r.kind === 'clean') {
       cleanRuns += 1;
       falseAlarms += r.score.counts.false_positives;
@@ -244,7 +246,7 @@ function armMetrics(runs) {
     defects: total, found, recall: total > 0 ? found / total : null,
     recall_failures_as_misses: total + missedDefectRuns > 0 ? found / (total + missedDefectRuns) : null,
     severity_weighted_recall: totalW > 0 ? foundW / totalW : null,
-    clean_runs: cleanRuns, false_alarms: falseAlarms, false_alarms_per_clean_case: cleanRuns > 0 ? falseAlarms / cleanRuns : null,
+    clean_runs: cleanRuns, false_alarms: falseAlarms, false_alarms_per_clean_case: cleanRuns > 0 ? falseAlarms / cleanRuns : null, real_unplanted: realUnplanted,
     cost_usd: costRuns > 0 ? cost : null, cost_metered_runs: costRuns,
     cost_per_found_defect: costRuns > 0 && foundWithCost > 0 ? cost / foundWithCost : null,
   };
@@ -338,9 +340,9 @@ const pts = (x) => (x === null ? 'n/a' : `${x >= 0 ? '+' : ''}${(x * 100).toFixe
 const usd = (x) => (x === null ? 'n/a' : `$${x.toFixed(2)}`);
 
 export function renderText(r) {
-  const head = ['arm', 'recall', 'sev-wtd', 'false alarms/clean', 'cost', 'cost/found', 'ok', 'failed', 'rate-limited', 'timed_out', 'malformed'];
+  const head = ['arm', 'recall', 'sev-wtd', 'false alarms/clean', 'unplanted real', 'cost', 'cost/found', 'ok', 'failed', 'rate-limited', 'timed_out', 'malformed'];
   const rows = Object.entries(r.arms).map(([arm, a]) => [arm, pct(a.recall), pct(a.severity_weighted_recall),
-    a.false_alarms_per_clean_case === null ? 'n/a' : a.false_alarms_per_clean_case.toFixed(2), usd(a.cost_usd), usd(a.cost_per_found_defect),
+    a.false_alarms_per_clean_case === null ? 'n/a' : a.false_alarms_per_clean_case.toFixed(2), a.real_unplanted, usd(a.cost_usd), usd(a.cost_per_found_defect),
     a.completed, a.failed, a.rate_limited, a.timed_out, a.malformed].map(String));
   const widths = head.map((h, i) => Math.max(h.length, ...rows.map((x) => x[i].length)));
   const p = r.paired;

@@ -219,7 +219,7 @@ function buildClaudeArgs({ model, effort, session, cwd = null, outDir, sourceDir
   for (const dir of outSpellings) args.push('--add-dir', dir);
   for (const dir of sourceDirs) args.push('--add-dir', dir);
   // A Preflight seat reads only its own folder, the source folders and the out folder (Read(path) also governs Grep and Glob).
-  const reads = evidenceOnly
+  const reads = evidenceOnly || noShell
     ? [...new Set([cwd, ...sourceDirs, outDir].filter(Boolean).flatMap((dir) => pathSpellingsOf(dir)).filter((dir) => !/^(?:\\\\|\/\/)/.test(dir)))].map((dir) => `Read(${permissionPath(dir)}/**)`)
     : ['Read', 'Grep', 'Glob'];
   const editTarget = evidenceOnly && seatFile ? seatFile : '**';
@@ -341,7 +341,13 @@ async function dispatch(argv, { worker = null } = {}) {
       process.exit(error instanceof GateError ? 2 : 1);
     }
   }
-  if (args.detach && !worker) return runDetach(args, argv);
+  if (args.detach && !worker) {
+    return runDetach(args, argv).catch(error => {
+      if (!(error instanceof RelayError)) throw error;
+      log(error.message);
+      process.exit(1);
+    });
+  }
   const briefDir = path.dirname(path.resolve(args.brief));
   const resultPath = path.join(briefDir, 'result.json');
   if (!worker) {
@@ -355,13 +361,17 @@ async function dispatch(argv, { worker = null } = {}) {
   let isolation = { isolated: false, worktreePath: null, isolationNote: null };
   let record = runningRecord(args, { startedAt, worker, isolation });
   let runningWrite = Promise.resolve();
+  let spawnedChild = null;
   const finish = async (status, error = null) => {
     await runningWrite;
     record.status = status;
-    delete record.childPid;
-    delete record.childStartToken;
-    delete record.childStartedAt;
-    delete record.childRunId;
+    // A CLI that may still run keeps its identity in the record, so a later step can find it.
+    if (!record.killFailed) {
+      delete record.childPid;
+      delete record.childStartToken;
+      delete record.childStartedAt;
+      delete record.childRunId;
+    }
     record.finishedAt = new Date().toISOString();
     record.durationMs = Date.now() - startedAtMs;
     if (error) { record.error = error; log(error); }
@@ -436,11 +446,9 @@ async function dispatch(argv, { worker = null } = {}) {
       onSpawn: child => {
         // A spawn that failed leaves no pid; its error arrives next and the dispatch stays at intent.
         if (Number.isInteger(child.pid)) record.dispatch = { ...record.dispatch, state: 'spawned', childPid: child.pid, at: new Date().toISOString() };
+        spawnedChild = { childPid: child.pid, childStartToken: processStartToken(child.pid), childStartedAt: new Date().toISOString(), ...(child.reviewRunId ? { childRunId: child.reviewRunId } : {}) };
         if (!worker) return;
-        record.childPid = child.pid;
-        record.childStartToken = processStartToken(child.pid);
-        record.childStartedAt = new Date().toISOString();
-        if (child.reviewRunId) record.childRunId = child.reviewRunId;
+        Object.assign(record, spawnedChild);
         runningWrite = runningWrite.then(() => atomicWriteJson(resultPath, { ...record }))
           .catch(error => log(`could not write the in-progress result.json: ${error.message}`));
       },
@@ -472,6 +480,7 @@ async function dispatch(argv, { worker = null } = {}) {
   // The Windows job object: what the CLI left running and was stopped, or why no job could be used.
   if (stream.leftoversStopped) record.leftoversStopped = stream.leftoversStopped;
   if (stream.jobRefused !== undefined) record.jobRefused = stream.jobRefused;
+  if (stream.killFailed) Object.assign(record, spawnedChild, { killFailed: true, stopIncomplete: true });
   if (stream.exitedOutputOpen) {
     record.stopIncomplete = true;
     log('WARNING: claude -p exited without a successful answer, but its output stayed open: a process it started may still be running; check the process list');

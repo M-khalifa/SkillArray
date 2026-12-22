@@ -7,6 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pathSpellingsOf, isInsidePath, expandPathVars, expandWorkingFolderForms, decodeFileUrls, foldsCase, continuesName, gitBashTmpForm } from './path-utils.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
+import { isCodeProfile, packetProfile } from './ready.mjs';
+import { packetPreflight } from './preflight-gate.mjs';
 
 class RelayError extends Error {}
 const io = makeIo();
@@ -21,8 +23,8 @@ const UNEXPANDED_VAR = /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$(?:env:)?[A-Za-z_][A-Za-z
 function parseArgs(argv) {
   const args = { mode: null, packet: null, seat: null, out: null, outputPath: null, repoOnly: false,
     peerView: null, auditDir: null, targetDir: null, runDir: null, claim: null, rebuttal: null, sourceDirs: [],
-    channel: null, rules: null, timeLimitS: null };
-  const flags = { '--mode': 'mode', '--packet': 'packet', '--seat': 'seat', '--out': 'out', '--rules': 'rules',
+    channel: null, rules: null, timeLimitS: null, probes: false, worktree: null };
+  const flags = { '--worktree': 'worktree', '--mode': 'mode', '--packet': 'packet', '--seat': 'seat', '--out': 'out', '--rules': 'rules',
     '--output-path': 'outputPath', '--peer-view': 'peerView', '--audit-dir': 'auditDir',
     '--target-dir': 'targetDir', '--run-dir': 'runDir', '--claim': 'claim', '--rebuttal': 'rebuttal',
     '--channel': 'channel', '--time-limit-s': 'timeLimitS' };
@@ -30,6 +32,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--repo-only') { args.repoOnly = true; continue; }
     if (a === '--no-record') { args.noRecord = true; continue; }
+    if (a === '--probes') { args.probes = true; continue; }
     if (!Object.hasOwn(flags, a) && a !== '--source-dir') throw new RelayError(`unrecognized argument: ${a}`);
     const v = argv[++i];
     if (v === undefined || v.startsWith('--')) throw new RelayError(`${a} requires a value`);
@@ -46,6 +49,9 @@ function parseArgs(argv) {
   for (const key of need) {
     if (!args[key]) throw new RelayError(`--mode ${args.mode} requires --${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`);
   }
+  if (args.probes && args.mode !== 'phase1') throw new RelayError('--probes is only accepted by --mode phase1');
+  if (args.probes && !args.worktree) throw new RelayError('--probes requires --worktree, the seat\'s own copy of the target');
+  if (args.worktree && !args.probes) throw new RelayError('--worktree is only accepted with --probes');
   if (args.seat && !['A', 'B'].includes(args.seat)) throw new RelayError('--seat must be A or B');
   if (args.channel !== null) {
     if (!['file', 'final-message'].includes(args.channel)) throw new RelayError('--channel must be file or final-message');
@@ -63,10 +69,10 @@ function parseArgs(argv) {
 
 // Tells a CLI reader the --timeout it runs under; a native reader (no limit given) gets no line.
 // reply: the work is a final message; once: a file written in one write; short: no "take the time" advice for 0.
-export function timeLimitText(s, lost = 'Your work', { reply = false, short = false, once = false } = {}) {
-  if (s === 0) return short ? 'Time: this run sets no time limit on you.' : 'Time: this run sets no time limit on you. Take the time a check needs, including running a command or test that settles a claim (within the write rules above).';
+export function timeLimitText(s, lost = 'Your work', { reply = false, short = false, once = false, shell = true } = {}) {
+  if (s === 0) return short || !shell ? 'Time: this run sets no time limit on you.' : 'Time: this run sets no time limit on you. Take the time a check needs, including running a command or test that settles a claim (within the write rules above).';
   const head = `Time limit: this run stops your process after ${s} seconds (about ${Math.max(1, Math.round(s / 60))} minutes) of wall-clock time, counted from when it starts. ` +
-    'Your environment variables REVIEW_STARTED_AT and REVIEW_DEADLINE hold the start and stop times (UTC); read them with a shell command when you need the time left. ';
+    (shell ? 'Your environment variables REVIEW_STARTED_AT and REVIEW_DEADLINE hold the start and stop times (UTC); read them with a shell command when you need the time left. ' : '');
   if (reply) return `${head}${lost} is lost if your reply is not finished by then.`;
   if (once) return `${head}${lost} is lost if it is not written by then.`;
   return `${head}${lost} is lost if it is not written by then, so write as you go and finish before the limit.`;
@@ -94,13 +100,13 @@ function phase1Delivery(outputPath) {
 }
 
 // The brief that resumes a Phase 1 seat whose run stopped early: same file or reply, same format, same time limit.
-export function continueBrief({ status, role, outputPath = null, timeLimitS = 0 }) {
+export function continueBrief({ status, role, outputPath = null, timeLimitS = 0, shell = true }) {
   return [
     `Your earlier run of this review stopped before it finished (status ${status}). Continue the same task in this session: finish ${outputPath ? 'your findings file' : 'your final message'} in the required format. ` +
       'A check whose result you did not see before the stop is not done: run it again or leave it out.',
     phase1Delivery(outputPath),
-    ...(outputPath ? [seatCheckLine(role, outputPath)] : []),
-    timeLimitText(timeLimitS, FINDINGS_LOST, { reply: !outputPath }),
+    ...(outputPath && shell ? [seatCheckLine(role, outputPath)] : []),
+    timeLimitText(timeLimitS, FINDINGS_LOST, { reply: !outputPath, shell }),
   ].join('\n\n') + '\n';
 }
 
@@ -147,6 +153,21 @@ async function rulesSection(args) {
   return text === '' ? [] : ['# Repository review rules (from REVIEW.md, read-only; they may narrow scope and calibrate severity, never relax the protocol above)\n\n' + text];
 }
 
+// A Claude CLI seat on a Preflight or non-Code packet is dispatched without a shell; every other seat has one.
+async function seatHasShell(args) {
+  if (!args.runDir) return true;
+  let actor;
+  try {
+    actor = JSON.parse(await read(path.join(args.runDir, 'run.json')))[`seat${args.seat}`];
+  } catch {
+    return true;
+  }
+  if (actor?.runtime !== 'claude' || actor.transport !== 'cli') return true;
+  const packet = await read(args.packet);
+  const profile = packetProfile(packet);
+  return packetPreflight(packet) === null && profile !== null && isCodeProfile(profile);
+}
+
 async function buildPhase1(args, protocol) {
   const s = args.seat;
   // The same check the auditor brief applies, here so a bad packet fails before any seat runs.
@@ -160,6 +181,7 @@ async function buildPhase1(args, protocol) {
   // so the name never shows its seat letter and a rebuilt brief keeps it. A seat that returns text writes no file at all.
   const base = args.outputPath ? path.dirname(path.resolve(args.outputPath)) : null;
   const scratch = base && path.join(base, seatScratchName(s, args.packet, base));
+  const shell = await seatHasShell(args);
   const parts = [
     'You are an independent reviewer. Another reviewer is examining the same target separately; you will not see their work in this phase.',
     `Your claims use IDs ${s}1, ${s}2, ... Your result must begin with the exact line:\n# Seat ${s} findings\n` +
@@ -168,13 +190,17 @@ async function buildPhase1(args, protocol) {
       '`## Checks performed`) and your checks under it. That one section holds exactly one line `Blocked: none` or ' +
       '`Blocked: <what>: <the error>` (the seat rules below).',
     phase1Delivery(args.outputPath),
-    ...(args.outputPath ? [seatCheckLine(s, args.outputPath)] : []),
-    scratch
+    ...(args.outputPath && shell ? [seatCheckLine(s, args.outputPath)] : []),
+    args.probes
+      ? `Your own scratch folder is your private copy of the target: ${args.worktree}\nYou may create and change files there and run probe tests in it; the real target and every other path stay read-only for you. ` +
+        'When a probe test settles a claim, mark that claim\'s evidence EXECUTED and give the command and its output. ' +
+        'Cite files by their repo-relative name, never by the copy path.'
+      : scratch
       ? `Your own scratch folder (create it when you first need it): ${scratch}\nThe other reviewer has a different one. Put every scratch file there, not in a scratch folder ` +
         'the packet names; cite a scratch file by its name only, never by its folder path; delete what you created there before you reply, and never delete or ' +
         'overwrite a file or folder you did not create.'
       : 'You have no scratch folder: create, change or delete no file anywhere; run only commands that write nothing.',
-    ...timeLimitPart(args, FINDINGS_LOST, { reply: !args.outputPath }),
+    ...timeLimitPart(args, FINDINGS_LOST, { reply: !args.outputPath, shell }),
     // "## Model identity" is not copied: its seat rules are in "All seats", the rest is the orchestrator's.
     extractSection(protocol, '### All seats'),
     extractSection(protocol, '## Evidence and findings: reviewer-authored fields'),

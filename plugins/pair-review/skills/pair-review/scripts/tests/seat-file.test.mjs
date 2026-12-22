@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseSeatFile, hasPassContent } from '../seat-file.mjs';
+import { validateProblems } from '../blind-relabel.mjs';
 
 const nl = String.fromCharCode(10);
 const file = (...lines) => ['# Seat B findings', '', ...lines, ''].join(nl);
@@ -183,4 +184,74 @@ test('stripCtl drops C0, DEL and C1 characters but keeps tab and newline', async
   const { stripCtl } = await import('../seat-file.mjs');
   const C = String.fromCharCode;
   assert.equal(stripCtl(`a${C(0x1b)}b${C(7)}c${C(0x9b)}d${C(0)}e${C(0x7f)}f\t\n`), 'abcdef\t\n');
+});
+
+test('a claim heading at another level or in bold or italic is refused with the exact heading form, never read as part of the previous claim', () => {
+  const tail = ['', '## Checks performed', '- AC-1: ok. MET', 'Blocked: none'];
+  const one = ['## B1 — first', 'Severity: LOW', 'Same shape elsewhere: none found'];
+  for (const bad of ['### B2 — second', '**B2 — second**', '__B2 — second__', '## **B2 — second**', '#### B2 — second', '*B2* — second']) {
+    const p = parseSeatFile(file(...one, '', bad, 'Severity: HIGH', ...tail), 'B').problems.join(' ');
+    assert.match(p, /is not a claim heading; write each claim as exactly "## B<n> — <title>"/, bad);
+    assert.match(p, new RegExp('line 7: '), bad);
+  }
+  assert.deepEqual(parseSeatFile(file(...one, ...tail), 'B').problems, []);
+});
+
+test('a real seat file with rebuttal sub-headings "### A<n>" under "## Rebuttals" stays valid', async () => {
+  const real = await fs.readFile(fileURLToPath(new URL('./fixtures/seat-file/real-rebuttal-A.md', import.meta.url)), 'utf8');
+  assert.match(real, /^### A1$/m);
+  const p = parseSeatFile(real, 'A');
+  assert.deepEqual(p.problems, []);
+  assert.deepEqual(p.claims.map((c) => c.id), ['A1', 'A2', 'A3']);
+});
+
+const good = (id, severity = 'LOW') => [`## ${id} — t`, `Severity: ${severity}`, 'Basis: EXECUTED', 'Evidence strength: REPRODUCED', 'Same shape elsewhere: none found', 'Evidence:', '```', 'x.js:1', '```', ''];
+const tail = ['## Checks performed', '- AC-1: ok. MET', 'Blocked: none'];
+const bothGates = (...lines) => {
+  const text = file(...lines);
+  let validate;
+  try {
+    validate = validateProblems({ B: text }, null, ['B']).map((p) => p.text);
+  } catch (error) {
+    validate = [error.message];
+  }
+  return { check: parseSeatFile(text, 'B').problems, validate };
+};
+const refusedByBoth = (label, lines, pattern) => {
+  const r = bothGates(...lines);
+  assert.match(r.check.join(' | '), pattern, `check: ${label}`);
+  assert.match(r.validate.join(' | '), pattern, `validate: ${label}`);
+};
+
+test('both gates refuse a claim-like heading that does not parse beside a good claim', () => {
+  const fields = good('B2', 'HIGH').slice(1);
+  for (const heading of ['## Finding B2', '## Claim B2:', '### Finding B2', '## [B2]', '## B2a — second', '## B-2 — second', '##\u00A0B2 — second', '##B2 — second', '### 2.', '### b2', '- **B2**', '> ## B2', '<h2>B2 — second</h2>', '## 2. B2 — second']) {
+    refusedByBoth(heading, [...good('B1'), heading, ...fields, ...tail], /claim heading|attempted claim ID|not inside a claim|second "Severity:" line/);
+  }
+  for (const heading of ['## Finding B2', '### B2 again', '## [B2]', '## B2a']) refusedByBoth(`no fields: ${heading}`, [...good('B1'), heading, 'text', '', ...tail], /claim heading|attempted claim ID/);
+  const ordinary = bothGates(...good('B1'), '### Notes on the reader', 'text', '', '## Checks performed', '### 1. Read the files', '- B1: reran the probe', 'Blocked: none');
+  assert.deepEqual(ordinary, { check: [], validate: [] });
+});
+
+test('both gates refuse a second unfenced Severity, Basis or Evidence strength line in one claim', () => {
+  const base = good('B1');
+  for (const line of ['Severity: HIGH', 'Basis: INFERENCE', 'Evidence strength: PLAUSIBLE']) {
+    const pattern = new RegExp(`second "${line.split(':')[0]}:" line`);
+    refusedByBoth(`before Evidence: ${line}`, [...base.slice(0, 4), line, ...base.slice(4), ...tail], pattern);
+    refusedByBoth(`after a fenced Evidence: ${line}`, [...base, line, '', ...tail], pattern);
+    refusedByBoth(`after an unfenced Evidence: ${line}`, [...base.slice(0, 5), 'Evidence: read x.js:1', '**Second problem**', line, '', ...tail], pattern);
+  }
+  assert.deepEqual(bothGates(...base, '```', 'Severity: HIGH', '```', '', ...tail).check, []);
+  const rebutted = file(...base, ...tail, '', '## Rebuttals (from A) of B claims', '### B1', 'Basis: EXECUTED', 'Evidence strength: REPRODUCED');
+  assert.deepEqual(validateProblems({ B: rebutted }, null, ['B']), []);
+});
+
+test('both gates refuse a code fence opened on a list-item line', () => {
+  const listed = ['## B1 — t', 'Severity: LOW', 'Basis: EXECUTED', 'Evidence strength: REPRODUCED', 'Same shape elsewhere: none found', 'Evidence:', '1. ```', '   x.js:1', '   ```', ''];
+  const hidden = good('B2', 'HIGH');
+  const third = ['## B3 — t', ...listed.slice(1)];
+  refusedByBoth('two list fences', [...listed, ...hidden, ...third, ...tail], /opens on a list-item line/);
+  for (const opener of ['- ```', '* ~~~text', '2) ```']) refusedByBoth(opener, [...good('B1'), opener, 'x', `  ${opener.slice(opener.indexOf(' ') + 1, opener.indexOf(' ') + 4)}`, '', ...tail], /opens on a list-item line/);
+  const quoted = bothGates(...good('B1'), '````', '1. ```', '````', '- ```inline``` code', '', ...tail);
+  assert.deepEqual(quoted, { check: [], validate: [] });
 });

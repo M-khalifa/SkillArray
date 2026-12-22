@@ -24,7 +24,7 @@ Architecture, or Document — inferred from the target, not asked of the user
 unless genuinely ambiguous) and give both seats the same choice.
 
 Create a unique run directory under the harness scratchpad or OS temporary
-directory; for a run that may last more than a day, put it and any source
+directory (on a Codex host: inside the folder Codex was started in, see the host file); for a run that may last more than a day, put it and any source
 snapshot outside the temporary directory, since a temp cleaner such as
 Windows Storage Sense can delete files older than a day. Assign `<run-dir>/phase1/A-findings.md` and
 `<run-dir>/phase1/B-findings.md`; keep artifacts outside the reviewed
@@ -207,9 +207,10 @@ ready check wrote `<run-dir>/review-rules.md`), and tells the seat to write its 
 file and reply only with counts; the orchestrator never retypes a seat's findings from a reply.
 The brief step refuses a packet that points into the run folder. Tell each seat to read its brief
 from the file. In Phase 1, neither seat may read the peer's file. Review only; no source edits or
-commits. Do not set a time or token limit on a seat: a seat stopped part-way is a failed pass
-that has to be rerun, which costs more than letting it finish. Apply a limit only when the user
-asks for one, and then treat an exceeded limit as an incomplete review for that seat, never as a
+commits. A CLI seat runs under `run.json` `flags.timeoutS` (absent = 3600 s, 0 = no limit; a seat
+stopped by it writes `status: "timed-out"`). Set no other time or token limit unless the user asks: a
+seat stopped part-way is a failed pass that has to be rerun, which costs more than letting it finish.
+When a limit applies, treat an exceeded limit as an incomplete review for that seat, never as a
 completed one.
 
 `phase1 --start` prints nothing about a forecast and writes no `estimate.json` unless asked with `--forecast`; `--max-tokens` or `--runs-root` alone also asks for it. With it, `--start` first prints one `forecast:` line and writes `<run-dir>/estimate.json` (never `manifest.json`): the median and range of new input plus output tokens of seats A, B and the auditor over the newest 5 finished runs of this repository whose seat A and B models equal this run's, read from the manifests under `--runs-root <dir>` (default: the folder that holds the run folder; when it has no match, one folder up, as in runs/<topic>/run, but never a drive root, the home folder or the temp folder). Cache reads, verifiers (deep verify), the orchestrator and re-review rounds are not counted; a run with a seat that has no input figure, or a file that cannot be read, is skipped; native agents record no output, so the forecast is then a lower bound. It is a forecast, not a measurement, and shows no dollar figure. `--max-tokens <n>` is a start gate only: `--start` starts nothing and exits 1 when the forecast is above n or when there is no earlier run to forecast from; it does not stop a review that is running. A repeated `--start` with every CLI seat already started prints and checks nothing.
@@ -269,7 +270,7 @@ indefinitely for a peer that has not been released by the orchestrator.
 Missing files may be recovered verbatim from a valid final response.
 
 In a Claude pair both seats are Claude subagents with file-writing tools, so no sandbox
-stops a source edit. In an OpenAI pair both seats run in Codex's `read-only` sandbox, which is enforced, and `touchedFiles` is still checked. For a Claude CLI seat `fileTools` are enforced and `shell` is prompt-only: a shell can
+stops a source edit. In an OpenAI pair both seats run in Codex's `read-only` sandbox, which is enforced, and `touchedFiles` is still checked. For a Claude CLI seat `fileTools` are enforced and `shell` is prompt-only on a Code review (`none` otherwise): a prompt-only shell can
 still read the peer's files and write by absolute path, so the report says so and `touchedFiles` in
 each `result.json` is the check. After each phase (Phase 1, the exchange, and the
 auditor), `review-run` checks the target against its Phase 1 fingerprint; to check it yourself, run
@@ -328,8 +329,8 @@ Run one `review-run` command at a time per run folder. Rules:
 - Seat letters never change, because claim IDs carry them. A pair-review OpenAI
   pair whose seat B moves to Claude is refused by both skills.
 - Run the command with the `review-run.mjs` of the skill that will run the
-  review after the switch (two models of one vendor: pair-review; two vendors:
-  cross-review). It is the only command that accepts a run made by the other
+  review after the switch (two vendors: cross-review; two models of one vendor:
+  cross-review or pair-review). It is the only command that accepts a run made by the other
   skill, and it then rewrites `skill` and `skillDir` in `run.json`. If the new
   pairing fits only the other skill, it refuses and names that skill. Moving to
   cross-review keeps mode `none` and sets any other mode to `adversarial`.
