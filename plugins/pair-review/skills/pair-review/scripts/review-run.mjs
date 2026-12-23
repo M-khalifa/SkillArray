@@ -29,7 +29,7 @@ import { START_WINDOW_MS, dispatchOutcome, rateLimitedStarted, processExists, pr
 import { findAgentTranscripts, findSessionTranscripts, agentState, agentLastReply, agentStats } from './native-agent.mjs';
 import { findThreadRollout } from './rollout-utils.mjs';
 import { comparablePath, foldsCase, isInsidePath, isMainModule, renameRetry, setFoldsCase } from './path-utils.mjs';
-import { PROBES_HELD, ProfileError, assertPlainRunDir, codexHomeFor, denyConflicts, legacySandboxProblem, profileHomeProblem, profileName, profileProblem, removeProfiles, seatLayoutProblem, writeProfiles } from './codex-profile.mjs';
+import { ProfileError, assertPlainRunDir, codexHomeFor, denyConflicts, legacySandboxProblem, profileHomeProblem, profileName, profileProblem, removeProfiles, seatLayoutProblem, writeProfiles } from './codex-profile.mjs';
 import { isCachePath } from './snapshot-utils.mjs';
 import { preserveEarlierResult } from './spawn-utils.mjs';
 import { PreflightError, auditorCallProblem, auditorDrift, checkSwitch, packetPreflight, preflightContext, preflightGate } from './preflight-gate.mjs';
@@ -63,8 +63,6 @@ let platformName = process.platform;
 let stopChildImpl = stopRecordedChild;
 // io.icacls stands in for the system icacls when the run's deny ACLs are removed (tests); unset means the real one.
 let icaclsImpl;
-// io.allowProbes lifts the probes hold for a test of the held code paths; nothing else sets it.
-let allowHeldProbes = false;
 let allowHeldLayout = false;
 const MAX_LINES = 10;
 // One --wait call spends at most this many seconds in total across both seats (and an agent); it stays under a 10-minute tool limit with the work around it.
@@ -73,6 +71,7 @@ const POLL_MS = 500;
 // A path in a printed command: bare when it holds only safe characters, else quoted.
 const cmdPath = (p) => (/^[A-Za-z0-9_./:\\-]+$/.test(p) ? p : /["$`]/.test(p) ? `'${p.replace(/'/g, "'\\''")}'` : `"${p}"`);
 const SEATS = ['A', 'B'];
+const ADOPT_REMOVED = '--adopt was removed: it no longer does anything; run the same command without it';
 const MIN_PACKET_CHARS = 20;
 const HALVES = { phase1: ['--start', '--wait'], phase2: ['--start', '--wait'], audit: ['--prepare', '--finish'] };
 // Commands that hand their arguments to one step: the manifest, the report and the re-review packet.
@@ -96,7 +95,7 @@ Usage:
   node review-run.mjs recheck  --from-run <old-run-dir> --out <new-run-dir>/task-packet.md [--since-diff <diff> | --since-dirs <old> <new>... | --since-commit <commit>] [--ready <evidence ready.json>] [--since-only <path>]... [--target <dir>] [--repo-target <old>=<new>]... [--title <text>] [--skip F7,F8] [--drop-tag <tag>]... [--notes <file>] [--round N]
   node review-run.mjs splice   --file <seat file> (--match-heading "## A3" | --match-line <line> | --match-line-file <file>) (--with <reply file> | --with-result <result.json>)
   node review-run.mjs scan     --in <file> [--target-dir <dir>] [--phase1-dir <dir> --forbid-seats A|B|A,B] [--phase2-dir <dir>] [--tokens <a>,<b>] [--target-urls <file>] [--source-dir <dir>]... [--checklist <NAME>]...
-  node review-run.mjs outcome  --run-dir <dir> <ID>=<fixed|wrong|intentional|not-worth-it|pre-existing|decided>[:<reason>]...
+  node review-run.mjs outcome  --run-dir <dir> <ID>=<fixed|wrong|intentional|not-worth-it|pre-existing|decided>[:<reason>]... [--by owner|agent]
   node review-run.mjs rules-suggest --runs-root <dir> --repo <target dir> [--min-severity CRITICAL|HIGH|MEDIUM|LOW] [--json]
   node review-run.mjs stats    --runs-root <dir> [--repo <target dir>] [--json]
   node review-run.mjs fix-tasks --run-dir <dir> --out <folder> [--all]
@@ -110,7 +109,7 @@ each native seat. With --forecast it first prints a token forecast from earlier 
 (default: the folder holding the run folder); --runs-root alone also turns it on; --max-tokens <n> (which turns the forecast on) sets a forecast ceiling: it refuses to start when the forecast is above n or cannot be made (it does not limit later calls).
 phase1 --start writes the request record auth.json (this command writes it, a person does not confirm it): the vendors that may see the target and, with --max-calls <n>, a call limit.
 The call limit counts one attempt per CLI launch and one per native prompt file (written when phase1, phase2 or audit prints a native agent's prompt); a failed launch is only freed when it is proven that no CLI ran.
-Only a launch checks the record; a run started before request records existed gets one written, with a note, at its first launch. --adopt is kept for compatibility: a run belongs to its skill, and a changed engine path only prints a warning.
+Only a launch checks the record; a run started before request records existed gets one written, with a note, at its first launch. A run belongs to its skill; a changed engine path only prints a warning.
 --wait waits for every seat, publishes file-channel seat output, checks that a
 pair-review's seats are distinct, and runs blind-relabel validate.
 phase2 --start runs exchange prepare and resumes every CLI seat on its Phase 1 session.
@@ -132,7 +131,7 @@ splice puts a seat's corrected block back into its file during a redaction round
 phase-2 file's "Redaction scope"). verifier-brief builds one falsification verifier's brief (phase-3 file, falsification).
 status prints one line per run folder (its step, and each seat's progress during a phase) and runs nothing; use it for
 several runs at once. outcome records the author's outcome per finding in phase3/report-notes.md (reason required for wrong,
-intentional, not-worth-it and decided). rules-suggest reads past runs of one repository and lists their confirmed findings
+intentional, not-worth-it and decided; --by records who decided). rules-suggest reads past runs of one repository and lists their confirmed findings
 (it writes nothing). stats reads the finished runs under --runs-root (those of --repo only, when given) and prints, per skill and per
 seat model, the findings, the auditor's confirmed and refuted counts, the author's outcomes, precision, fix rate, tokens per confirmed and per
 fixed finding, and whether the exchange ran and what it changed; counts and ids only, no finding text; it writes nothing and says when the
@@ -185,10 +184,15 @@ function parseArgs(argv) {
     return args;
   }
   if (command === 'outcome') {
-    const args = { command, runDir: null, specs: [] };
+    const args = { command, runDir: null, specs: [], by: null };
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === '--run-dir' && rest[i + 1] !== undefined && !rest[i + 1].startsWith('--')) {
         args.runDir = rest[++i];
+        continue;
+      }
+      if (rest[i] === '--by') {
+        if (args.by !== null || !['owner', 'agent'].includes(rest[i + 1])) throw new UsageError('outcome takes --by owner or --by agent, once');
+        args.by = rest[++i];
         continue;
       }
       const m = /^(F\d+)=([^:]*)(?::([\s\S]*))?$/.exec(rest[i]);
@@ -200,7 +204,7 @@ function parseArgs(argv) {
       if (args.specs.some((s) => s.id === m[1])) throw new UsageError(`${m[1]} is given twice`);
       args.specs.push({ id: m[1], word, reason });
     }
-    if (!args.runDir || args.specs.length === 0) throw new UsageError('outcome takes --run-dir <dir> and one or more <ID>=<word>[:<reason>]');
+    if (!args.runDir || args.specs.length === 0) throw new UsageError('outcome takes --run-dir <dir>, one or more <ID>=<word>[:<reason>] and optionally --by owner|agent');
     return args;
   }
   if (command === 'rules-suggest') {
@@ -264,10 +268,11 @@ function parseArgs(argv) {
     const keys = { '--run-dir': 'runDir', '--seat': 'seat', '--model': 'model', '--provider': 'provider', '--runtime': 'runtime', '--effort': 'effort', '--transport': 'transport', '--reason': 'reason' };
     const args = { command, runDir: null, seat: null, model: null, provider: null, runtime: null, effort: null, transport: null, reason: null };
     for (let i = 0; i < rest.length; i++) {
-      if (rest[i] === '--redispatch' || rest[i] === '--adopt') {
-        args[rest[i].slice(2)] = true;
+      if (rest[i] === '--redispatch') {
+        args.redispatch = true;
         continue;
       }
+      if (rest[i] === '--adopt') throw new UsageError(ADOPT_REMOVED);
       if (rest[i] === '--skill') {
         if (!REVIEW_SKILL_NAMES.includes(rest[i + 1])) throw new UsageError(`--skill takes ${REVIEW_SKILL_NAMES.join(' or ')}`);
         args.skill = rest[++i];
@@ -329,7 +334,7 @@ function parseArgs(argv) {
       if (command !== 'phase1') throw new UsageError('--forecast is only accepted by phase1 --start');
       args.forecast = true;
     } else if (a === '--adopt') {
-      args.adopt = true;
+      throw new UsageError(ADOPT_REMOVED);
     } else if (a === '--skill') {
       const v = rest[++i];
       if (!REVIEW_SKILL_NAMES.includes(v)) throw new UsageError(`--skill takes ${REVIEW_SKILL_NAMES.join(' or ')}`);
@@ -1018,52 +1023,20 @@ async function previousSession(desc, role, phase, resume = phase !== 'phase1', p
 }
 
 const PROFILE_RECORD = 'profile-record.json';
-const MAX_COPY_PATH = 100;
 const copyPathOf = (desc, role) => path.join(`${desc.runDir}-worktrees`, role);
 const codexCliSeat = (actor) => actor.runtime === 'codex' && isCli(actor);
 
-// Probes is on for a Codex CLI seat only in a Code review (a packet with no Profile line is not enough) outside Preflight.
-async function probesOn(desc, role) {
-  const actor = desc[`seat${role}`];
-  if (actor.probes !== true || !codexCliSeat(actor) || preflightContext(desc) !== null) return false;
-  const profile = packetProfile(await fs.readFile(path.join(desc.runDir, 'task-packet.md'), 'utf8').catch(() => ''));
-  return profile !== null && isCodeProfile(profile);
-}
-
-function refuseProbes(role, why, next) {
-  return Object.assign(new StepError('probes', `probes for seat ${role}: ${why}; no seat was started`), { next });
-}
-
-// Refusals before any paid call: a probes seat needs Windows, a git target that is the repository root and a short copy path.
-async function assertProbes(desc, report) {
-  for (const role of SEATS) {
-    const actor = desc[`seat${role}`];
-    if (actor.probes !== true || !codexCliSeat(actor) || preflightContext(desc) !== null) continue;
-    if (platformName !== 'win32') throw refuseProbes(role, 'needs Windows (the Codex permission profile is generated there only; on this platform a Codex seat keeps --sandbox read-only)', 'remove probes for this seat from the seats file, or run on Windows');
-    if (!(await probesOn(desc, role))) {
-      report.lines.push(`warning: seat ${role} has probes set, but the packet's Profile does not name Code, so probes is off for it`);
-      continue;
-    }
-    const copy = copyPathOf(desc, role);
-    if (!(await isGitRepo(desc.targetDir).catch(() => false))) throw refuseProbes(role, `needs a git target; ${desc.targetDir} is not a git repository`, 'review a git repository at its root, or remove probes for this seat');
-    const top = spawnSync('git', ['-C', desc.targetDir, 'rev-parse', '--show-toplevel'], { windowsHide: true, encoding: 'utf8' });
-    if (top.status !== 0 || comparablePath(top.stdout.trim()) !== comparablePath(desc.targetDir)) throw refuseProbes(role, `needs the target to be the repository root; ${desc.targetDir} is not (a copy would snapshot the whole repository)`, 'point the review at the repository root, or remove probes for this seat');
-    if (copy.length > MAX_COPY_PATH) throw refuseProbes(role, `its copy path ${copy} is ${copy.length} characters, over the ${MAX_COPY_PATH} limit`, 'start the run from a shorter run folder path');
-  }
-}
-
-// The held layouts (probes; two Codex CLI seats in a Preflight run on Windows), refused at start, at launch and by switch-seat through one test.
+// The refused layout (two Codex CLI seats on Windows), checked at start, at launch and by switch-seat through one test.
 function assertSeatLayout(desc) {
-  const problem = seatLayoutProblem({ platform: platformName, seats: { A: desc.seatA, B: desc.seatB, auditor: desc.auditor }, preflight: preflightContext(desc) !== null, allowProbes: allowHeldProbes, allowLayout: allowHeldLayout });
+  const problem = seatLayoutProblem({ platform: platformName, seats: { A: desc.seatA, B: desc.seatB, auditor: desc.auditor }, preflight: preflightContext(desc) !== null, allowLayout: allowHeldLayout });
   if (problem === null) return;
-  if (problem.kind === 'probes') throw refuseProbes(problem.role, PROBES_HELD, problem.next);
   throw Object.assign(new StepError('preflight', `${problem.message}; no seat was started`), { next: problem.next });
 }
 
 // Before Phase 2 starts any seat: a Codex seat whose Phase 1 ran under a profile resumes under that same profile or the run stops.
 // A Phase 1 result without the profile mechanism keeps the legacy resume; a missing profile is never regenerated here.
 async function assertSeatProfile(desc, role) {
-  const problem = await profileProblem({ runDir: desc.runDir, role, probes: await probesOn(desc, role), preflight: preflightContext(desc) !== null });
+  const problem = await profileProblem({ runDir: desc.runDir, role, preflight: preflightContext(desc) !== null });
   if (problem !== null) {
     throw Object.assign(new StepError('resume profile', `seat ${role} ran under its Codex permission profile, but its profile cannot be used to resume: ${problem}; no seat was started`), { next: 'do not resume without the profile: start the review again (a new run folder, phase1 --start), or restore the profile and its record' });
   }
@@ -1088,13 +1061,13 @@ const asStepError = (err) => (err instanceof ProfileError ? Object.assign(new St
 async function writeCodexProfiles(desc, roles) {
   if (platformName !== 'win32' || roles.length === 0) return;
   try {
-    await writeProfiles({ runDir: desc.runDir, platform: platformName, preflight: preflightContext(desc) !== null, seats: await Promise.all(roles.map(async (role) => ({ role, probes: await probesOn(desc, role) }))) });
+    await writeProfiles({ runDir: desc.runDir, platform: platformName, preflight: preflightContext(desc) !== null, seats: roles.map((role) => ({ role })) });
   } catch (err) {
     throw asStepError(err);
   }
 }
 
-// The Codex seat's confinement argv: its profile on Windows (with the copy for a probes seat), else today's read-only sandbox for a fresh seat.
+// The Codex seat's confinement argv: its profile on Windows, else today's read-only sandbox for a fresh seat.
 async function codexConfinement(desc, role, resume, previous = null) {
   if (platformName !== 'win32') return resume ? [] : ['--sandbox', 'read-only'];
   // The seat is launched with the Codex home now in effect, so it must be the one the run's profiles were written for.
@@ -1107,8 +1080,7 @@ async function codexConfinement(desc, role, resume, previous = null) {
   if (resume && !recorded) return [];
   // A fresh dispatch goes through the writer every time: it reuses an identical file and refuses a changed one.
   if (!resume) await writeCodexProfiles(desc, [role]);
-  const probes = await probesOn(desc, role);
-  return ['--permission-profile', profileName(desc.runDir, role), ...(probes ? ['--probes', '--worktree', copyPathOf(desc, role)] : [])];
+  return ['--permission-profile', profileName(desc.runDir, role)];
 }
 
 async function startSeat(desc, role, phase, brief, { resume = phase !== 'phase1', previousResult = null } = {}) {
@@ -1511,11 +1483,10 @@ const storedBrief = (desc, role) => (isCli(desc[`seat${role}`]) ? path.join(disp
 
 async function phase1BriefArgs(desc, role, brief, extra = []) {
   const actor = desc[`seat${role}`];
-  const probes = await probesOn(desc, role) && platformName === 'win32' ? ['--probes', '--worktree', copyPathOf(desc, role)] : [];
   const channel = channelFor(actor, desc.host);
   const output = channel !== 'file' ? [] : ['--output-path', isCli(actor) ? privateOutputPath(desc, 'phase1', role) : canonicalPath(desc, 'phase1', role)];
   return ['--mode', 'phase1', '--packet', path.join(desc.runDir, 'task-packet.md'), '--seat', role, '--out', brief, '--channel', channel, '--run-dir', desc.runDir, '--target-dir', seatCwd(desc, role), ...output,
-    ...(desc.flags.repoOnly === true ? ['--repo-only'] : []), ...rulesFlags(desc), ...timeLimitFlags(desc, actor), ...probes, ...extra];
+    ...(desc.flags.repoOnly === true ? ['--repo-only'] : []), ...rulesFlags(desc), ...timeLimitFlags(desc, actor), ...extra];
 }
 
 // The --timeout a CLI reader runs under (0 = none), stated in its brief; a native reader's budget is the host's, so none.
@@ -1598,7 +1569,6 @@ async function phase1Start(desc, args, report) {
   const packetChars = (await fs.readFile(task, 'utf8')).trim().length;
   if (packetChars < MIN_PACKET_CHARS) throw Object.assign(new StepError('phase1 briefs', `the task packet ${task} is empty or nearly empty (${packetChars} characters); no seat was started`), { next: `write the review request into ${task} (what to review, the scope, the evidence), then rerun phase1 --start` });
   assertSeatLayout(desc);
-  await assertProbes(desc, report);
   if (platformName === 'win32' && SEATS.some((role) => codexCliSeat(desc[`seat${role}`]))) await assertPlainRunDir(desc.runDir).catch((err) => { throw asStepError(err); });
   // A sandbox_mode setting that overrides the profile stops the step before the other seat is paid for.
   for (const role of platformName === 'win32' ? SEATS.filter((r) => codexCliSeat(desc[`seat${r}`])) : []) {
@@ -2007,9 +1977,6 @@ async function moveLeftoverScratch(desc, report) {
   }
 }
 
-// A probes seat's copy (registration, folder, both snapshot markers), even a half-built one no result file names.
-// A folder is removed only when it is a registered worktree of the target and git itself removes it; anything else stays.
-// Returns null when the copy is gone, else the reason it was left.
 function registeredWorktree(desc, copy) {
   const listed = spawnSync('git', ['-C', desc.targetDir, 'worktree', 'list', '--porcelain'], { windowsHide: true, encoding: 'utf8' });
   if (listed.status !== 0) return false;
@@ -2039,20 +2006,7 @@ async function seatCopyProblem(desc, wt, recorded = null) {
   return null;
 }
 
-async function removeCopy(desc, role) {
-  const copy = copyPathOf(desc, role);
-  if (await exists(copy)) {
-    const own = await seatCopyProblem(desc, copy);
-    if (own !== null) return own;
-    const removed = spawnSync('git', ['-C', desc.targetDir, 'worktree', 'remove', '--force', copy], { windowsHide: true, encoding: 'utf8' });
-    if (removed.status !== 0) return `git worktree remove refused: ${tail(removed.stderr)}`;
-    if (await exists(copy)) return 'the folder is still there after git worktree remove';
-  }
-  for (const marker of ['.snapshot-building', '.snapshot-complete']) await fs.rm(`${copy}${marker}`, { force: true });
-  return null;
-}
-
-// The run's Codex permission profiles (found through profile-record.json, so a killed run is cleaned by running this again) and probes copies.
+// The run's Codex permission profiles (found through profile-record.json, so a killed run is cleaned by running this again).
 async function cleanupCodexParts(desc, yes, abandon = false) {
   const lines = [];
   let aclFailed = false;
@@ -2075,14 +2029,6 @@ async function cleanupCodexParts(desc, yes, abandon = false) {
       throw new StepError('cleanup', `cannot remove the Codex profile(s) ${names}: ${err instanceof ProfileError ? err.message : err.code ?? err.message}`);
     }
     lines.push(`${yes ? 'removed' : 'would remove'} the Codex permission profile(s) ${names || '(none named)'} in ${record.codexHome}${aclFailed ? `; ${PROFILE_RECORD} is kept for the deny ACL(s) that failed` : ` and ${PROFILE_RECORD}`}`, ...aclLines);
-  }
-  for (const role of SEATS) {
-    if (desc[`seat${role}`].probes !== true || !codexCliSeat(desc[`seat${role}`])) continue;
-    const copy = copyPathOf(desc, role);
-    if (!(await exists(copy)) && !(await exists(`${copy}.snapshot-building`)) && !(await exists(`${copy}.snapshot-complete`))) continue;
-    const left = yes ? await removeCopy(desc, role) : null;
-    if (left !== null) lines.push(`warning: seat ${role}'s probes copy ${copy} was left in place (${left}); if it is yours, remove it by hand`);
-    else lines.push(`${yes ? 'removed' : 'would remove'} seat ${role}'s probes copy ${copy}`);
   }
   return { lines, aclFailed, kept };
 }
@@ -2526,10 +2472,9 @@ async function dispatchAuditor(desc, args, report, briefPath, outputExists) {
 // cleanup --abandon: the recorded snapshot worktrees, listed or (with yes) removed under the same ownership checks.
 async function abandonedWorktrees(desc, yes) {
   const { worktrees, recorded } = await runWorktrees(desc);
-  const probesCopies = SEATS.filter((r) => desc[`seat${r}`].probes === true && codexCliSeat(desc[`seat${r}`])).map((r) => comparablePath(copyPathOf(desc, r)));
   const lines = [];
   for (const wt of worktrees) {
-    if (probesCopies.includes(comparablePath(wt)) || !(await exists(wt))) continue;
+    if (!(await exists(wt))) continue;
     const unmarked = [];
     const problem = await seatCopyProblem(desc, wt, recorded);
     if (problem !== null) unmarked.reasons = new Map([[wt, problem]]);
@@ -3392,7 +3337,7 @@ function tableHeader(lines, i) {
 }
 
 // Writes the author's outcomes into <run-dir>/phase3/report-notes.md ("## Finding status"); every other line stays as it was.
-async function recordOutcomes(runDir, specs) {
+async function recordOutcomes(runDir, specs, by = null) {
   const findingsFile = path.join(path.resolve(runDir), 'phase3', 'findings.json');
   let doc;
   try {
@@ -3439,7 +3384,7 @@ async function recordOutcomes(runDir, specs) {
   const report = [];
   for (const s of specs) {
     const sections = statusSections();
-    const status = s.reason ? `${s.word}: ${s.reason}` : s.word;
+    const status = `${s.reason ? `${s.word}: ${s.reason}` : s.word}${by ? ` (by ${by})` : ''}`;
     const gone = [];
     let old = null;
     let placed = false;
@@ -3969,6 +3914,7 @@ async function switchSeat(args, report, io) {
   setFoldsCase(desc.flags.foldsCase);
   if (skillName === null) throw refusal('this engine folder is not named cross-review or pair-review, so switch-seat cannot tell which skill the run moves to', 'rerun the same command with --skill cross-review or --skill pair-review');
   const me = currentOwner(skillName, engineDir);
+  let takeover = false;
   try {
     const { warning } = await checkOwner(desc, me);
     if (warning) {
@@ -3978,8 +3924,8 @@ async function switchSeat(args, report, io) {
   } catch (err) {
     if (!(err instanceof GateError)) throw err;
     // Moving a run to the other skill is the one command that already names the new owner.
-    if (args.adopt !== true && desc.skill === skillName) throw refusal(err.message, err.next);
-    await adoptRun(desc, me);
+    if (desc.skill === skillName) throw refusal(err.message, err.next);
+    takeover = true;
   }
   const key = `seat${role}`;
   const who = `seat ${role}`;
@@ -4104,7 +4050,7 @@ async function switchSeat(args, report, io) {
   if (moved !== null && !moved.ok) {
     throw refusal(`${who} cannot move to ${next[key].model}: ${moved.refusal}`, `pick a model that is none of the writer's, seat ${role === 'A' ? 'B' : 'A'}'s or the auditor's (${next.seatA.model}, ${next.seatB.model}, ${next.auditor.model}); nothing was changed`);
   }
-  const layout = seatLayoutProblem({ platform: platformName, seats: { A: next.seatA, B: next.seatB, auditor: next.auditor }, preflight: moved !== null, allowProbes: allowHeldProbes, allowLayout: allowHeldLayout });
+  const layout = seatLayoutProblem({ platform: platformName, seats: { A: next.seatA, B: next.seatB, auditor: next.auditor }, preflight: moved !== null, allowLayout: allowHeldLayout });
   if (layout !== null) throw refusal(`${who} on ${routeText(actor)} would leave the run with a layout that is refused: ${layout.message}; nothing was changed`, layout.next);
   const inRepo = await runFolderInRepo(desc.targetDir, desc.runDir, next,(await readJson(path.join(desc.runDir, 'target-copy.json')).catch(() => null))?.copied === true);
   if (inRepo) throw refusal(`"${inRepo}" is inside the git repository that holds the target and is not git-ignored; a Claude CLI actor snapshots that whole repository, so the run's own files would be copied into its snapshot`, 'start a new run with the run folder (and the evidence and work folders) outside the repository, or in a folder the repository ignores');
@@ -4133,6 +4079,8 @@ async function switchSeat(args, report, io) {
   const movedTo = path.join(desc.runDir, 'replaced', `${Math.max(0, ...taken) + 1}-${role}`);
   const worktrees = await recordedWorktrees(dispatchDir(desc, 'phase1', role), old);
   const entry = { at: new Date().toISOString(), role, reason: args.reason, from: routeOf(old), to: routeOf(actor), skillFrom: desc.skill, skillTo: skillName, movedTo, worktreePath: [...worktrees][0] ?? null };
+  // Only a switch that passed every check takes the run over, so a refused one leaves it with its skill.
+  if (takeover) await adoptRun(desc, me);
   // The pending record goes first, with the worktree list and the run.json to write, so a rerun can finish a switch that stopped anywhere after it.
   const history = Array.isArray(earlierSwitches) ? earlierSwitches : [];
   const pendingEntry = { ...entry, pending: true, worktrees: [...worktrees], recorded: [...worktrees.records], descriptor: next };
@@ -4162,7 +4110,6 @@ async function run(argv, io = {}) {
   platformName = io.platform ?? process.platform;
   stopChildImpl = io.stopChild ?? stopRecordedChild;
   icaclsImpl = io.icacls;
-  allowHeldProbes = io.allowProbes === true;
   allowHeldLayout = io.allowLayout === true;
   activeReport = null;
   let args;
@@ -4237,7 +4184,7 @@ async function run(argv, io = {}) {
     return r.code;
   }
   if (args.command === 'outcome') {
-    const r = await recordOutcomes(args.runDir, args.specs);
+    const r = await recordOutcomes(args.runDir, args.specs, args.by);
     out.write(`${r.lines.join(String.fromCharCode(10))}${String.fromCharCode(10)}`);
     return r.code;
   }
@@ -4326,14 +4273,10 @@ async function run(argv, io = {}) {
       if (warning) {
         if (args.half !== 'wait') await adoptRun(desc, me);
         report.lines.push(warning);
-      } else if (args.adopt === true) {
-        report.lines.push('note: --adopt is no longer needed; a run belongs to its skill, and a changed engine path only prints a warning');
       }
     } catch (err) {
       if (!(err instanceof GateError)) throw err;
-      if (args.adopt !== true) throw Object.assign(new StepError('run owner', err.message), { next: err.next });
-      await adoptRun(desc, me);
-      report.lines.push(`adopted this run folder for ${me.skill}, engine ${me.engine}`);
+      throw Object.assign(new StepError('run owner', err.message), { next: err.next });
     }
     // The request record is checked where paid work is admitted (every launch and every native prompt), never on a read-only step.
     // A step that starts or prepares work, or waits on Phase 1, does not run over an unfinished switch-seat.

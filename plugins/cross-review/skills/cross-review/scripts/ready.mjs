@@ -2148,6 +2148,17 @@ export async function readRegularFile(file) {
   return info !== null && info.isFile() ? readFile(file).catch(() => null) : null;
 }
 
+// True when a REVIEW.md exists in a folder or a parent up to its repository root (the folders the rules reader uses).
+export async function hasReviewRules(dirs) {
+  for (const dir of dirs) {
+    for (let d = path.resolve(dir); ; d = path.dirname(d)) {
+      if (await readRegularFile(path.join(d, 'REVIEW.md'))) return true;
+      if (existsSync(path.join(d, '.git')) || path.dirname(d) === d) break;
+    }
+  }
+  return false;
+}
+
 // Each repository's REVIEW.md. head: the copy at the merge-base with origin/HEAD (so a branch cannot rewrite its own rules), or
 // HEAD when no default branch resolves (baseUnknown); worktree: the file on disk; plain folders from disk. A file is "changed"
 // when the branch (since the merge-base) or the working tree changed it; a file only the change added is not used in head mode.
@@ -2332,8 +2343,9 @@ async function hostReady(args) {
   const nl = String.fromCharCode(10);
   const profile = packetProfile(packetText);
   const skipRules = !isCodeProfile(profile);
-  if (skipRules) process.stderr.write(`ready: REVIEW.md not read: the packet's profile is ${profile}; REVIEW.md rules are for code reviews${nl}`);
-  else if (packetText && profile === null) process.stderr.write(`ready: WARNING: the task packet has no Profile line, so REVIEW.md was read as for a code review and Claude CLI seats will run without Bash; add a "Profile: Code" line to the packet if they need the shell${nl}`);
+  if (skipRules) {
+    if (await hasReviewRules([cdAbs, ...(args.repos ?? [])])) process.stderr.write(`ready: REVIEW.md not read: the packet's profile is ${profile}; REVIEW.md rules are for code reviews${nl}`);
+  } else if (packetText && profile === null) process.stderr.write(`ready: WARNING: the task packet has no Profile line, so REVIEW.md was read as for a code review and Claude CLI seats will run without Bash; add a "Profile: Code" line to the packet if they need the shell${nl}`);
   if (skipRules) {
     const vendorWarning = await targetVendorWarning(cdAbs);
     if (vendorWarning) process.stderr.write(`ready: WARNING: ${vendorWarning}${nl}`);

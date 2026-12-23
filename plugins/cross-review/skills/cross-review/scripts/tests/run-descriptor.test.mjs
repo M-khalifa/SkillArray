@@ -174,24 +174,14 @@ test('an actor env setting holds names only: mode, pass and apiKey, for a CLI ac
   }
 });
 
-// Plan step 1(f) / R1, R4: the actor setting `probes` (boolean) is valid on a Codex CLI seat only, never on the auditor.
-test('an actor probes setting is a boolean on a Codex CLI seat; a descriptor without it reads as before', async (t) => {
+test('a saved probes: false still loads; probes set to anything else is refused as a removed setting', async (t) => {
   const s = await setup(t);
   const write = (patch) => fs.writeFile(path.join(s.root, 'run.json'), JSON.stringify({ ...s.data, ...patch }));
-  assert.equal(Object.hasOwn((await readRunDescriptor(s.root)).seatB, 'probes'), false, 'characterization: no setting, no field');
-  await write({ seatB: { ...s.data.seatB, probes: true } });
-  assert.equal((await readRunDescriptor(s.root)).seatB.probes, true);
-  await write({ seatB: { ...s.data.seatB, probes: false } });
+  await write({ seatB: { ...s.data.seatB, probes: false }, auditor: { ...s.data.auditor, probes: false } });
   assert.equal((await readRunDescriptor(s.root)).seatB.probes, false);
-  const refused = [
-    [{ seatB: { ...s.data.seatB, probes: 'yes' } }, /probes must be true or false/],
-    [{ seatA: { ...s.data.seatA, probes: true } }, /probes.*Codex CLI seat/i],
-    [{ seatB: { ...s.data.seatB, transport: 'native', probes: true } }, /probes.*Codex CLI seat/i],
-    [{ auditor: { ...s.data.auditor, runtime: 'codex', provider: 'openai', model: 'model-three', transport: 'cli', probes: true } }, /probes.*auditor|auditor.*probes/i],
-  ];
-  for (const [patch, message] of refused) {
+  for (const patch of [{ seatB: { ...s.data.seatB, probes: true } }, { seatA: { ...s.data.seatA, probes: 'yes' } }]) {
     await write(patch);
-    await assert.rejects(readRunDescriptor(s.root), (e) => e instanceof RunDescriptorError && message.test(e.message), String(message));
+    await assert.rejects(readRunDescriptor(s.root), (e) => e instanceof RunDescriptorError && /probes: the setting was removed/.test(e.message));
   }
 });
 

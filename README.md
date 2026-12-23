@@ -9,9 +9,10 @@
   <img alt="hosts: Claude Code and Codex" src="https://img.shields.io/badge/hosts-Claude%20Code%20%7C%20Codex-0d7c86">
 </p>
 
-**One AI reviewer misses things and sounds sure anyway. Two reviewers that check each other catch them.** In 160 reviews
-of my own work (counted on 31 October 2026), the final check confirmed 2,135 findings: a Claude reviewer alone would have
-missed 28% of them, an OpenAI reviewer alone 43%. One Claude model ran every final check, so it may favour Claude's findings.
+**One AI reviewer misses things and sounds sure anyway. Two independent reviewers each raise findings the other does not.** In 160 reviews
+of my own work (counted on 31 October 2026), the final check confirmed 2,135 findings. Of those, 28% were raised only by the
+OpenAI reviewer and 43% only by the Claude reviewer. One Claude model ran every final check, so it may favour Claude's findings.
+Whether the exchange and the final check add value beyond two independent reviews has not been measured yet.
 
 SkillArray is three Claude Code and Codex plugins. Two of them (`cross-review` and `pair-review`) review your code, design
 documents or other documents with two AI models instead of one; the third (`skillarray`) adds `/blueprint`, `/preflight`,

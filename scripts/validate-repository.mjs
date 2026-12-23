@@ -283,6 +283,22 @@ async function main() {
   const parity = twinParity(root);
   assert(parity.length === 0, `pair-review and cross-review shared files drifted:\n  ${parity.join("\n  ")}`);
 
+  // Release ceilings: raise one only on purpose.
+  const SKILL_MD_MAX_BYTES = { "cross-review": 41000, "pair-review": 38000 };
+  const SCRIPT_MAX_LINES = 31500;
+  for (const [skill, max] of Object.entries(SKILL_MD_MAX_BYTES)) {
+    const size = (await readFile(await requireFile(`plugins/${skill}/skills/${skill}/SKILL.md`))).length;
+    assert(size <= max, `${skill} SKILL.md is ${size} bytes; the release ceiling is ${max}`);
+  }
+  {
+    const dir = path.join(root, "plugins/cross-review/skills/cross-review/scripts");
+    let lines = 0;
+    for (const name of await readdir(dir)) {
+      if (name.endsWith(".mjs")) lines += (await readFile(path.join(dir, name), "utf8")).split("\n").length - 1;
+    }
+    assert(lines <= SCRIPT_MAX_LINES, `cross-review scripts are ${lines} lines; the release ceiling is ${SCRIPT_MAX_LINES}`);
+  }
+
   // The two skills' test fixtures: the same files, byte for byte.
   const fixtureFiles = async (skill) => {
     const base = path.join(root, "plugins", skill, "skills", skill, "scripts/tests/fixtures");

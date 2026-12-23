@@ -20,6 +20,16 @@ records the models it used (`usage.models` for Claude arms, the manifest for sea
 runs is a change in the experiment. Tool parity between the two solo arms is close, not exact (Codex has its
 read-only sandbox, Claude has a tool allowlist).
 
+In the paid rounds so far no arm separated from another, and the corpus is too easy to show a difference. The 3 times
+above counts tokens, both vendors included. Dollar cost is a different measure: it counts only the first vendor's
+(Claude) process, and even so the full protocol costs at least about 4 times one Claude reviewer alone.
+
+## Cases from review runs
+
+`case-from-run.mjs` turns a run's own confirmed findings into ground truth, so a person must confirm every defect it
+writes (it marks each one `"person_confirmed": false`). Build real-miss cases by hand: a defect confirmed later (by a later round, a commit or production), paired
+with the earlier snapshot the review saw. Always report `union` and `union-verify` beside the full protocol.
+
 ## Tokens
 
 One definition for every arm: new tokens = input that was not read from a cache + cache write + output.

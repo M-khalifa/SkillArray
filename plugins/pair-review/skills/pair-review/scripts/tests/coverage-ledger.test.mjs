@@ -76,6 +76,24 @@ test('a citation outside the snapshot is rejected with its reason: unknown file,
   assert.equal(cov.perRole.A.accepted, 1);
 });
 
+test('a path cited relative to a subfolder counts under the full snapshot name when exactly one file ends with it', async () => {
+  const one = await buildCoverage({ files: memoryFiles({ 'a/b/scripts/x.mjs': A_JS, 'a/b/oldscripts/y.mjs': A_JS }), roles: ['A'], seatTexts: { A: seat('scripts/x.mjs:1 `function f() {`', 'scripts/y.mjs:1') }, changed: ['a/b/scripts/x.mjs'] });
+  assert.equal(one.perRole.A.accepted, 1, JSON.stringify(one.rejected));
+  assert.equal(one.spans.A[0].file, 'a/b/scripts/x.mjs');
+  assert.equal(one.diff.perRole.A.filesCited, 1);
+  assert.deepEqual(one.rejectedByKind, { 'file is not in the snapshot': 1 }, 'a partial folder name is no match');
+
+  const two = await buildCoverage({ files: memoryFiles({ 'a/scripts/x.mjs': A_JS, 'c/scripts/x.mjs': A_JS }), roles: ['A'], seatTexts: { A: seat('scripts/x.mjs:1', 'scripts/x.mjs:2', 'nope.mjs:1') } });
+  assert.equal(two.perRole.A.accepted, 0);
+  assert.equal(two.rejected[0].reason, 'file name matches 2 files in the snapshot');
+  const counts = '3 citation(s) rejected (file name matches several files in the snapshot: 2, file is not in the snapshot: 1)';
+  assert.ok(two.reasons.includes(`${counts}; they give no coverage`), two.reasons.join('\n'));
+  assert.ok(summarizeCoverage(two).line.includes(`; ${counts}; ROLE_NO_CITATION`), summarizeCoverage(two).line);
+
+  const exact = await buildCoverage({ files: memoryFiles({ 'x.mjs': A_JS, 'a/x.mjs': A_JS }), roles: ['A'], seatTexts: { A: seat('x.mjs:1') } });
+  assert.equal(exact.spans.A[0].file, 'x.mjs', 'an exact name wins over a longer one that ends with it');
+});
+
 test('fixture 7 planner-drops-B: a role of the run that cited no span is named as ROLE_NO_CITATION, and no verdict word is given', async () => {
   const files = memoryFiles({ 'a.js': A_JS });
   const cov = await buildCoverage({ files, roles: ['A', 'B'], seatTexts: { A: seat('a.js:1-4'), B: '# Seat findings\n\n## No findings\n\nBlocked: none\n' } });

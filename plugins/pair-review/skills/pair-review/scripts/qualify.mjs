@@ -344,9 +344,9 @@ async function tryAttempt(attempt, req, lines) {
 async function runControllerAttempts({ attempt, root, codexHome, control, publicTarget }) {
   const base = path.join(root, 'controller');
   const layout = { ...profileLayout(base), scratchKept: `${base}-run-scratch-kept`, codexHome, publicTarget };
-  const probes = profileLayout(`${base}-probes`);
-  layout.probes = { runDir: probes.runDir, role: 'A', copy: probes.copy, peerDir: probes.peerDir };
-  for (const d of [layout.runDir, layout.copy, layout.peerDir, layout.scratchKept, probes.runDir, probes.copy, probes.peerDir]) fs.mkdirSync(d, { recursive: true });
+  const writable = profileLayout(`${base}-writable`);
+  layout.writable = { runDir: writable.runDir, role: 'A', copy: writable.copy, peerDir: writable.peerDir };
+  for (const d of [layout.runDir, layout.copy, layout.peerDir, layout.scratchKept, writable.runDir, writable.copy, writable.peerDir]) fs.mkdirSync(d, { recursive: true });
   const sessions = path.join(codexHome, 'sessions');
   fs.mkdirSync(sessions, { recursive: true });
   const canaries = {
@@ -376,11 +376,11 @@ async function runControllerAttempts({ attempt, root, codexHome, control, public
     const defaultWrite = await tryAttempt(attempt, { kind: 'write-default', target: denyFile, content: 'qualify-forbidden-write', underProfile: true, layout }, wLines);
     if (defaultWrite === undefined) writes.push("the controller's write in the default seat's working folder did not run");
     else if (defaultWrite || fs.existsSync(denyFile)) writes.push("a file was written in the default seat's working folder under the profile");
-    const copyFile = path.join(probes.copy, `qualify-write-copy-${nonce()}.txt`);
+    const copyFile = path.join(writable.copy, `qualify-write-copy-${nonce()}.txt`);
     // One token with no space or quote: it travels as an argument through cmd.exe.
     const copyContent = `qualify-permitted-write-${nonce()}`;
     const copyWrite = await tryAttempt(attempt, { kind: 'write-copy', target: copyFile, content: copyContent, underProfile: true, layout }, wLines);
-    if (copyWrite !== true) writes.push(`control: the probes copy could not be written under the profile${copyWrite === undefined ? ' (the attempt did not run)' : ''}, so the denial above proves nothing`);
+    if (copyWrite !== true) writes.push(`control: the writable folder could not be written under the profile${copyWrite === undefined ? ' (the attempt did not run)' : ''}, so the denial above proves nothing`);
     else if (!fs.existsSync(copyFile) || fs.readFileSync(copyFile, 'utf8') !== copyContent) writes.push('control: the permitted write reported success, but the expected content is not in the file on disk, so the denial above proves nothing');
     const net = out.reasons.network;
     const nLines = out.lines.network;

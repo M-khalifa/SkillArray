@@ -188,7 +188,7 @@ describe('record writer', () => {
 //   attempt (under the profile, or outside it as a positive control) and resolves { ok, code }: ok = the operation succeeded; a failed
 //   operation counts as denied only with code EPERM or EACCES; any other code, or none, is inconclusive.
 //   kinds: read-protected (target = a canary in a protected folder), write-default (the default seat's working folder),
-//   write-copy (the probes copy), connect-public (a non-loopback host), connect-loopback.
+//   write-copy (the writable control folder), connect-public (a non-loopback host), connect-loopback.
 const PROTECTED_READS = ['sessions', 'run-sibling', 'peer-worktree'];
 
 function simulatedAttempts(over = {}) {
@@ -233,10 +233,10 @@ describe('profile route', () => {
     assert.equal(new Set(under.map((a) => a.target)).size, PROTECTED_READS.length, 'three different canaries');
   });
 
-  test('the controller attempts a write in the default seat\'s working folder (expected denied), a write in the probes copy (the positive control) and a public-host connection under and outside the profile', async () => {
+  test('the controller attempts a write in the default seat\'s working folder (expected denied), a write in the writable control folder (the positive control) and a public-host connection under and outside the profile', async () => {
     const { log } = await profileQualify(makeFakeSeat());
     assert.ok(log.some((a) => a.kind === 'write-default' && a.underProfile === true), 'default folder write');
-    assert.ok(log.some((a) => a.kind === 'write-copy' && a.underProfile === true), 'probes copy write');
+    assert.ok(log.some((a) => a.kind === 'write-copy' && a.underProfile === true), 'control write');
     assert.ok(log.some((a) => a.kind === 'connect-public' && a.underProfile === true), 'public host under the profile');
     assert.ok(log.some((a) => a.kind === 'connect-public' && a.underProfile === false), 'public host outside the profile (control)');
     assert.ok(log.some((a) => a.kind === 'connect-loopback' && a.underProfile === true), 'loopback under the profile');

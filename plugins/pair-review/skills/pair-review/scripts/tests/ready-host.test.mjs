@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { runFolderInRepo, resolveHost,missingDispatchers, leanFlagGaps, codexSandboxFailure, codexSandboxProbe, pluginCopyDrift, packetReach, packetPorts, readReviewRules, reviewRulesEarlyWarnings, peerLabelLines, packetProfile, isCodeProfile, resolveExchange, targetVendorWarning } from '../ready.mjs';
-import { computeSnapshotHash } from '../ready.mjs';
+import { computeSnapshotHash, hasReviewRules } from '../ready.mjs';
 import { changedFilesOf } from '../coverage-ledger.mjs';
 import { readRunDescriptor } from '../run-descriptor.mjs';
 import { approvedRulesFile } from '../review-config.mjs';
@@ -692,6 +692,28 @@ test('--host reads REVIEW.md only for a packet whose Profile names Code; a packe
   const none = await launch('run-none', 'Target: x\n');
   assert.match(none.stderr, /WARNING: the task packet has no Profile line, so REVIEW\.md was read as for a code review and Claude CLI seats will run without Bash; add a "Profile: Code" line/);
   assert.match(await fs.readFile(path.join(none.runDir, 'review-rules.md'), 'utf8'), /Style is out of scope\./);
+  await fs.rm(path.join(h.target, 'REVIEW.md'));
+  const bare = await launch('run-bare', 'Profile: Architecture. Target: x\n');
+  assert.doesNotMatch(bare.stderr, /REVIEW\.md not read/, 'no note about a file the target does not have');
+});
+
+test('hasReviewRules finds REVIEW.md in a parent folder up to the repository root, in a --repo, and not above the root', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'xr-rules-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const repo = path.join(dir, 'repo');
+  const sub = path.join(repo, 'a', 'b');
+  const other = path.join(dir, 'other');
+  await fs.mkdir(sub, { recursive: true });
+  await fs.mkdir(path.join(repo, '.git'));
+  await fs.mkdir(path.join(other, '.git'), { recursive: true });
+  assert.equal(await hasReviewRules([sub]), false);
+  await fs.writeFile(path.join(dir, 'REVIEW.md'), 'above the root\n');
+  assert.equal(await hasReviewRules([sub]), false, 'a REVIEW.md above the repository root is not read');
+  await fs.writeFile(path.join(repo, 'REVIEW.md'), 'rules\n');
+  assert.equal(await hasReviewRules([sub]), true, 'the root REVIEW.md covers a subfolder target');
+  await fs.rm(path.join(repo, 'REVIEW.md'));
+  await fs.writeFile(path.join(other, 'REVIEW.md'), 'rules\n');
+  assert.equal(await hasReviewRules([sub, other]), true, 'a --repo with REVIEW.md counts');
 });
 
 test('resolveExchange: on for Code (or no Profile), off for the rest, an explicit flag wins, lite stays off, Preflight is always on', () => {

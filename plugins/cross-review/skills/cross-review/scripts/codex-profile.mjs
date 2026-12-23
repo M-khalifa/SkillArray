@@ -16,20 +16,15 @@ const PROFILE_FILE = /^skillarray-[0-9a-f]{12}-[A-Za-z0-9_-]+\.config\.toml$/;
 
 export class ProfileError extends Error {}
 
-// Probes and two Codex CLI seats (with the Codex CLI auditor that follows seat A) on Windows are held: the Windows sandbox leaves each deny as a shared ACL.
+// Two Codex CLI seats (with the Codex CLI auditor that follows seat A) are refused on Windows: the sandbox leaves each deny as a shared ACL.
 export const SHARED_DENY_ACL = 'the Codex Windows sandbox leaves each profile deny behind as a deny ACL on the folder, shared by every Codex seat, so one seat denying its peer\'s folder locks the peer out of its own folder';
-export const PROBES_HELD = `probes is held: ${SHARED_DENY_ACL}; probes stays held until each seat can have its own sandbox identity`;
 const TWO_CODEX_NEXT = 'give the auditor to Claude with --auditor opus (any Claude model: review-config seats --auditor <claude model>; for Preflight pick a Claude model other than the writer, for example fable or sonnet); this adds anthropic to the recipients, the vendors that may receive any part of the target. Or make seat A a Claude seat (review-config setup), or run on a non-Windows host where Codex seats keep --sandbox read-only';
 const codexCli = (seat) => seat?.runtime === 'codex' && seat?.transport === 'cli';
 
-// Why a seat layout cannot run, or null: probes are held, and on Windows two Codex CLI seats lock a Codex CLI auditor out.
-// seats is { A, B, auditor } of { runtime, transport, probes }; a missing auditor follows seat A. allowLayout is a test seam, never set by the CLI.
+// Why a seat layout cannot run, or null: on Windows two Codex CLI seats lock a Codex CLI auditor out.
+// seats is { A, B, auditor } of { runtime, transport }; a missing auditor follows seat A. allowLayout is a test seam, never set by the CLI.
 // the same test serves route selection, seat building, start, switch-seat and launch.
-export function seatLayoutProblem({ platform = process.platform, seats, preflight = false, allowProbes = false, allowLayout = false } = {}) {
-  if (!allowProbes) {
-    const role = ['A', 'B'].find((r) => seats?.[r]?.probes === true && codexCli(seats[r]));
-    if (role) return { kind: 'probes', role, message: `probes for seat ${role}: ${PROBES_HELD}`, next: 'remove probes for this seat from the seats file; the seat then runs read-only under its profile' };
-  }
+export function seatLayoutProblem({ platform = process.platform, seats, preflight = false, allowLayout = false } = {}) {
   if (platform === 'win32' && codexCli(seats?.A) && codexCli(seats?.B) && codexCli(seats?.auditor ?? seats?.A) && (preflight || !allowLayout)) {
     const what = preflight ? 'a Preflight run with two Codex CLI seats' : 'a review with two Codex CLI seats and a Codex CLI auditor';
     return { kind: 'two-codex', message: `${what} is refused on Windows: ${SHARED_DENY_ACL}, so the shared CodexSandboxUsers deny ACEs lock the auditor out of the run's audit folders`, next: TWO_CODEX_NEXT };
@@ -157,7 +152,8 @@ export function denyConflicts({ runDir, role, preflight = false, env = process.e
   return out;
 }
 
-function profileText({ name, runDir, role, probes, preflight, codexHome, homeDir, claudeConfigDir = null }) {
+// writableWorkspace is only for qualification's positive control; a review seat never gets it.
+function profileText({ name, runDir, role, writableWorkspace = false, preflight, codexHome, homeDir, claudeConfigDir = null }) {
   const run = realPath(runDir);
   const denies = denyPaths({ runDir, role, preflight, codexHome, homeDir, claudeConfigDir });
   return [
@@ -166,7 +162,7 @@ function profileText({ name, runDir, role, probes, preflight, codexHome, homeDir
     '',
     `[permissions.${name}.filesystem]`,
     '":root" = "read"',
-    ...(probes ? ['":workspace_roots" = "write"'] : []),
+    ...(writableWorkspace ? ['":workspace_roots" = "write"'] : []),
     ...denies.map((d) => `${tomlKey(d)} = "deny"`),
     '',
     `[permissions.${name}.network]`,
@@ -346,12 +342,12 @@ async function denyAclStates({ runDir, role, preflight, codexHome, homeDir, clau
 // what would be written now; any other existing file is not ours and is refused untouched.
 // The record is written before the file: a kill between the two leaves a record that cleanup follows (removal tolerates a
 // missing file), never a profile file no record names. `created` tells the caller whether this call made the file.
-async function writeOne({ runDir, role, probes = false, preflight = false, platform = process.platform, env = process.env, homeDir = os.homedir(), writeFile = fs.writeFile, icacls = systemIcacls } = {}) {
+async function writeOne({ runDir, role, writableWorkspace = false, preflight = false, platform = process.platform, env = process.env, homeDir = os.homedir(), writeFile = fs.writeFile, icacls = systemIcacls } = {}) {
   if (platform !== 'win32') throw new ProfileError('a Codex permission profile is generated on Windows only; on this platform a Codex seat keeps --sandbox read-only');
   const name = profileName(runDir, role);
   const codexHome = codexHomeFor({ env, homeDir });
   const claudeConfigDir = claudeConfigDirFor({ env });
-  const text = profileText({ name, runDir, role, probes, preflight, codexHome, homeDir, claudeConfigDir });
+  const text = profileText({ name, runDir, role, writableWorkspace, preflight, codexHome, homeDir, claudeConfigDir });
   const file = path.join(codexHome, `${name}.config.toml`);
   await fs.mkdir(codexHome, { recursive: true });
   const rawBefore = await readText(recordPath(runDir));
@@ -436,7 +432,7 @@ export async function profileHomeProblem({ runDir, role = null, env = process.en
 
 // Why a resumed seat cannot run under its profile, or null when the record names it and the file on disk is what would be written now.
 // Read-only: a missing or changed profile is never regenerated for a resume.
-export async function profileProblem({ runDir, role, probes = false, preflight = false, homeDir = os.homedir() } = {}) {
+export async function profileProblem({ runDir, role, preflight = false, homeDir = os.homedir() } = {}) {
   const name = profileName(runDir, role);
   const record = await readRecord(runDir);
   if (record === null) return `${RECORD_FILE} in the run folder is missing or not valid JSON`;
@@ -452,7 +448,7 @@ export async function profileProblem({ runDir, role, probes = false, preflight =
     return `the profile file ${file} cannot be read (${err.code ?? err.message})`;
   }
   if (text === null) return `the profile file ${file} is missing`;
-  if (text !== profileText({ name, runDir, role, probes, preflight, codexHome: entry.codexHome, homeDir, claudeConfigDir: entry.claudeConfigDir })) return `the profile file ${file} is not what this run wrote (it changed)`;
+  if (text !== profileText({ name, runDir, role, preflight, codexHome: entry.codexHome, homeDir, claudeConfigDir: entry.claudeConfigDir })) return `the profile file ${file} is not what this run wrote (it changed)`;
   return null;
 }
 

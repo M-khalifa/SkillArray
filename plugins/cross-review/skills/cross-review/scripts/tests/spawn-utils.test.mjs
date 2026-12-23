@@ -551,6 +551,23 @@ test('the worker record supersedes its detaching launcher record: the launcher r
   assert.ok((await fs.readdir(dir)).includes('result.run-20261217T140000000Z.json'));
 });
 
+test('after a redispatch no result.run file of either attempt stays "running"', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'redispatch sidecar '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'result.json');
+  const log = path.join(dir, 'dispatch-worker.log');
+  for (const [hour, end] of [['10', 'error'], ['11', 'completed']]) {
+    await preserveEarlierResult(file);
+    await atomicWriteJson(file, { status: 'running', startedAt: `2026-12-17T${hour}:00:00.000Z`, workerPid: null, workerLog: log });
+    const worker = { startedAt: `2026-12-17T${hour}:00:03.000Z`, workerPid: 5, workerLog: log };
+    await atomicWriteJson(file, { status: 'running', ...worker });
+    await atomicWriteJson(file, { status: end, ...worker });
+  }
+  const runs = (await fs.readdir(dir)).filter((n) => /^result\.run-/.test(n)).sort();
+  const statuses = await Promise.all(runs.map(async (n) => JSON.parse(await fs.readFile(path.join(dir, n), 'utf8')).status));
+  assert.deepEqual(statuses, ['error', 'completed']);
+});
+
 test('macOS reads ps by its path, so the process checks do not depend on PATH; elsewhere ps is looked up on PATH', () => {
   assert.equal(psBinary('darwin'), '/bin/ps');
   assert.equal(psBinary('linux'), 'ps');

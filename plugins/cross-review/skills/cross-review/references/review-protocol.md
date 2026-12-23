@@ -1065,6 +1065,10 @@ The fields below are what the manifest records. The steps that build it
 (`review-run manifest` options, seat cost and duration, hashing) and the report
 rules are in each skill's phase-3-scorecard.md, "Manifest" and "Report".
 
+Two optional body fields; null or absent means not recorded:
+- `step0`: your own code review before this one, `{"ran": true|false, "findings": <count|null>, "fixed_before_review": <count|null>}`.
+- `interventions`: your retries and by-hand redispatches or workarounds, a count or null.
+
 ```json
 {
   "protocol": "review-protocol-v1.3",

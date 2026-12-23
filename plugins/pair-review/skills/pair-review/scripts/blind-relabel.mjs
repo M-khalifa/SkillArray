@@ -2613,7 +2613,8 @@ async function citationWarnings(texts, dirs, packetText = '') {
         let matches = listed.filter(({ rel }) => rel === cited || rel.endsWith(`/${cited}`));
         const named = packetPaths.filter((p) => p === cited || p.endsWith(`/${cited}`));
         const narrowed = matches.filter(({ rel }) => named.some((p) => rel === p || rel.endsWith(`/${p}`)));
-        if (narrowed.length > 0) matches = narrowed;
+        // A packet path always has a folder, so narrowing must not drop the root-level file a bare name may mean.
+        if (narrowed.length > 0) matches = matches.filter((f) => f.rel === cited || narrowed.includes(f));
         const sizes = [];
         for (const { root, rel } of matches) {
           const n = await countLines(path.join(root, rel));

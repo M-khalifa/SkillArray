@@ -178,3 +178,46 @@ test('stats reports unknown, not a crash, when the auditor or a seat model is mi
   assert.equal(j.auditorSameAs.unknown.runs, 1);
   assert.equal(j.runs, 1);
 });
+
+test('stats splits outcomes by review stage with a fixed precedence, counts deciders, step 0 and interventions', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rstats-stage-'));
+  const disputed = { peer_responses: [{ claim: 'A1', response: 'disputed-with-counter-fact', counter_fact: 'COUNTER-TEXT' }] };
+  const conceded = { peer_responses: [{ claim: 'A1', response: 'conceded' }] };
+  const both = { independently_discovered: true };
+  const findings = [
+    finding('F1', ['A1'], 'REFUTED', { ...disputed, ...both }),
+    finding('F2', ['A2'], 'CONFIRMED', { ...disputed, ...both }),
+    finding('F3', ['A3', 'B1'], 'CONFIRMED', { ...conceded, ...both }),
+    finding('F4', ['B2'], 'CONFIRMED', conceded),
+    finding('F5', ['B3'], 'CONFIRMED'),
+    finding('F6', ['B4'], 'REFUTED', both),
+  ];
+  const dir = await makeRun(root, 'one', { target: path.join(root, 'repo'), findings, notes: '## Finding status\n- F1: wrong: no (by owner)\n- F2: fixed (by agent)\n- F3: fixed\n- F4: decided: keep (by owner)\n| F6 | intentional (by agent) |\n' });
+  const manifest = JSON.parse(await fs.readFile(path.join(dir, 'manifest.json'), 'utf8'));
+  await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify({ ...manifest, step0: { ran: true, findings: 3, fixed_before_review: 2 }, interventions: 2 }));
+  const two = await makeRun(root, 'two', { target: path.join(root, 'repo'), findings: [] });
+  const m2 = JSON.parse(await fs.readFile(path.join(two, 'manifest.json'), 'utf8'));
+  await fs.writeFile(path.join(two, 'manifest.json'), JSON.stringify({ ...m2, step0: { ran: false, findings: null, fixed_before_review: null }, interventions: 1 }));
+  await makeRun(root, 'three', { target: path.join(root, 'repo'), findings: [], manifest: false });
+
+  const j = JSON.parse((await cli('stats', '--runs-root', root, '--json')).out);
+  const s = j.stages;
+  assert.deepEqual(Object.keys(s), ['auditor-refuted', 'peer-disputed', 'both seats', 'one seat only']);
+  assert.deepEqual(Object.values(s).map((v) => v.findings), [2, 1, 1, 2]);
+  const words = (v) => Object.fromEntries(Object.entries(v.outcomes).filter(([, n]) => n > 0));
+  assert.deepEqual(words(s['auditor-refuted']), { wrong: 1, intentional: 1 });
+  assert.deepEqual(words(s['peer-disputed']), { fixed: 1 });
+  assert.deepEqual(words(s['both seats']), { fixed: 1 });
+  assert.deepEqual(words(s['one seat only']), { decided: 1 });
+  assert.deepEqual(j.decidedBy, { owner: 2, agent: 2, unrecorded: 1 });
+  assert.deepEqual(j.step0, { recorded: 2, ran: 1 });
+  assert.deepEqual(j.interventions, { recorded: 2, total: 3 });
+
+  const text = (await cli('stats', '--runs-root', root)).out;
+  assert.match(text, /by review stage .*\(only 5 outcome\(s\): too few to read\):/);
+  assert.match(text, /^ {2}auditor-refuted: 2 finding\(s\); wrong 1, intentional 1$/m);
+  assert.match(text, /^ {2}one seat only: 2 finding\(s\); decided 1$/m);
+  assert.match(text, /^outcomes decided by: owner 2, agent 2, unrecorded 1$/m);
+  assert.match(text, /ran in 1 of 2 run\(s\) that recorded it; manual interventions: 3 in 2 run\(s\)/);
+  assert.doesNotMatch(text, /COUNTER-TEXT/);
+});

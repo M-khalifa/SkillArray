@@ -1,11 +1,11 @@
 # Benchmark harness — design
 
 `bench/score.mjs` is built and tested (39 tests, `node --test
-bench/tests/score.test.mjs`). The 4-arm run orchestration
+bench/tests/score.test.mjs`). The 5-arm run orchestration
 (`bench/run-comparison.mjs`) is also built and tested against a fake
-adapter. What's missing is the actual data: no real benchmark run has
-happened yet. That needs labeled cases, live model access, and a real
-budget.
+adapter. Paid rounds have run, but none has separated one arm from
+another (see "What this isn't"). Showing a difference needs harder
+labeled cases.
 
 ## What the scorer does
 
@@ -31,7 +31,7 @@ heuristic, which is weak and documented as such. A real run should use
 an explicit `--mapping` file instead, produced by a human or an
 independent adjudication pass.
 
-## The four arms
+## The five arms
 
 `bench/run-comparison.mjs` runs:
 
@@ -39,7 +39,9 @@ independent adjudication pass.
 2. Codex alone
 3. Independent union (1+2's findings merged, no cross-examination — the
    baseline SkillArray needs to beat to justify its own cost)
-4. Full SkillArray
+4. Union-verify (the union plus one Claude call that confirms or refutes
+   each finding, with no exchange between reviewers)
+5. Full SkillArray
 
 Further ablations are still just design ideas, not built: running the
 same model twice instead of two different ones, disabling identity
@@ -48,8 +50,8 @@ Falsification pass (`docs/design/ux-modes.md`'s DEEP tier).
 
 ## The budget problem
 
-SkillArray needs to win on more than raw spend. Arm 4 uses more tokens
-than arms 1-3 by construction, so a fair comparison holds total token
+SkillArray needs to win on more than raw spend. The full protocol uses
+more tokens than a solo arm by construction, so a fair comparison holds total token
 spend constant and asks which arm gets the best precision/recall at that
 budget — comparing a single strong model run at 3x effort against
 SkillArray at its normal effort, not against SkillArray at 3x too.
@@ -57,13 +59,12 @@ Dollar cost matters alongside token count too, since pricing differs
 across providers. Any comparative claim needs to state the budget it was
 measured at, or it isn't really a claim.
 
-That comparison isn't fully possible yet: `codex-dispatch.mjs` and
-`opencode-dispatch.mjs` now report token usage from each provider's own
-event stream, but `estimated_cost_usd` is still always null (no price
-table), `pair-review`'s Claude subagents report no usage at all, and
-`bench/adapters/live.mjs`'s `skillarray`/`union` arms only capture the
-outer process's usage, not what a spawned Codex reviewer used inside the
-run.
+That comparison isn't fully possible yet. The `skillarray` arm's token
+count adds the Codex seat's usage (both phases) to the Claude process; if
+a part cannot be read, the run shows no `new_tokens` figure. Dollar cost
+is not complete: `estimated_cost_usd` covers the Claude process only, so
+Codex spend is not counted, and the `codex-alone`, `union` and
+`union-verify` arms have no dollar figure.
 
 ## Getting labeled cases
 
@@ -86,8 +87,7 @@ Every arm's raw artifacts — task packet, Phase 1/2 output, manifest,
 findings, and whatever mapping file scored it — need to be kept under a
 run directory keyed by arm, dataset, and timestamp. That way a reported
 number can be recomputed from `bench/score.mjs` alone, without re-running
-expensive, non-deterministic model calls. This is the plan; no run has
-happened yet to actually store anything under it.
+expensive, non-deterministic model calls.
 
 ## Counting false positives on a known-clean target
 
@@ -161,6 +161,11 @@ The decision rule is a paired statistical rule, fixed before the run. It replace
 
 ## What this isn't
 
-This document is design, not a result. No arm has actually run yet, so
-nothing here supports a claim about SkillArray's review quality relative
-to a single model or an undebated union.
+This document is design, not a result. Paid rounds have run, and no arm
+separated from another: every arm reached the same recall (in one round
+100% for all arms, in another 72.7% for both the full protocol and one
+reviewer alone). The corpus is too easy to show a difference. The cost
+figures count only the first vendor's process (the second vendor's spend
+is not counted), so in dollars the full protocol costs at least about 4
+times one Claude reviewer alone. Nothing here supports a claim that SkillArray reviews
+better than a single model or an undebated union.

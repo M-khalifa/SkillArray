@@ -1292,7 +1292,7 @@ test('field northwind-1a: a usage window that starts after the first brief was w
   // No orchestrator transcript at all: one warning names the flag, its start the first brief time.
   await fs.rm(path.join(runDir, 'manifest.json'), { force: true });
   const none = await run(parseArgs(['--run-dir', runDir]));
-  assert.deepEqual(none.warnings.filter((w) => w.includes('orchestrator')), [`seat_usage.orchestrator is not counted: no --seat-transcript orchestrator was given; to count this session's own cost, rerun review-run manifest with --seat-transcript orchestrator=auto@${at(0)} (the first brief time; or the session .jsonl path with that @start)`]);
+  assert.deepEqual(none.warnings.filter((w) => w.includes('orchestrator')), [`seat_usage.orchestrator is not counted: no --seat-transcript orchestrator was given; to count this session's own cost, rerun review-run manifest with --seat-transcript orchestrator=auto@${at(0)} (the first brief time; or the session .jsonl path with that @start; an orchestrator running as a subagent gives its own subagents/agent-<id>.jsonl path, because auto finds the parent session)`]);
   // A body orchestrator entry silences the warning only when it holds a number; an empty placeholder does not.
   const bodyPath = path.join(runDir, 'phase3', 'manifest-body.json');
   const body = JSON.parse(await fs.readFile(bodyPath, 'utf8'));
@@ -2340,4 +2340,25 @@ test('D7 F16: the unknown-outcome attempt of a seat replaced by switch-seat stay
     { actor: 'B (replaced)', file: 'replaced/1-B/B/result.json', status: 'error', session_id: 'sess-7' },
   ]);
   assert.ok(manifest.warnings.some((w) => /^UNKNOWN_OUTCOME: .*B \(replaced\) \(replaced\/1-B\/B\/result\.json\)/.test(w)), manifest.warnings.join('\n'));
+});
+
+test('step0 and interventions: a hand-filled --init body keeps them in manifest.json, and wrong types are refused', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  assert.equal(await run(parseArgs(['--init', '--run-dir', runDir])), null);
+  const bodyPath = path.join(runDir, 'phase3', 'manifest-body.json');
+  const body = JSON.parse(await fs.readFile(bodyPath, 'utf8'));
+  assert.ok(!('step0' in body) && !('interventions' in body), 'only the orchestrator adds them');
+  const step0 = { ran: true, findings: 4, fixed_before_review: null };
+  const build = async (extra) => {
+    await fs.writeFile(bodyPath, JSON.stringify({ ...body, ...extra }));
+    await fs.rm(path.join(runDir, 'manifest.json'), { force: true });
+    return run(parseArgs(['--run-dir', runDir]));
+  };
+  await build({ step0, interventions: 0 });
+  const written = JSON.parse(await fs.readFile(path.join(runDir, 'manifest.json'), 'utf8'));
+  assert.deepEqual([written.step0, written.interventions], [step0, 0]);
+  for (const bad of [true, [], { ran: 'yes', findings: null, fixed_before_review: null }, { ran: true, findings: -1, fixed_before_review: null }, { ran: true, findings: 1, fixed_before_review: 1.5 }]) {
+    await assert.rejects(build({ step0: bad }), /has a "step0" that is not/, JSON.stringify(bad));
+  }
+  for (const bad of ['2', -1, 1.5]) await assert.rejects(build({ interventions: bad }), /has an "interventions" that is not a whole number/, String(bad));
 });

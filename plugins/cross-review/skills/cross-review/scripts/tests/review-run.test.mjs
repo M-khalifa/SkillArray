@@ -188,7 +188,7 @@ async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = 
     await authorizeNow();
     let out = '';
     let err = '';
-    const io = { stdout: { write: (chunk) => { out += chunk; } }, stderr: { write: (chunk) => { err += chunk; } }, steps: inProcessRunner(hook), skill: state.runAs, activeRunsDir: path.join(base, 'active'), allowProbes: state.holdProbes !== true, allowLayout: state.holdLayout !== true, ...(state.stopChild ? { stopChild: state.stopChild } : {}), icacls: state.icacls ?? (async () => ({ code: 0, stdout: '', stderr: '' })),...(platform ? { platform } : {}), ...(state.engineDir ? { engineDir: state.engineDir } : {}) };
+    const io = { stdout: { write: (chunk) => { out += chunk; } }, stderr: { write: (chunk) => { err += chunk; } }, steps: inProcessRunner(hook), skill: state.runAs, activeRunsDir: path.join(base, 'active'), allowLayout: state.holdLayout !== true, ...(state.stopChild ? { stopChild: state.stopChild } : {}), icacls: state.icacls ?? (async () => ({ code: 0, stdout: '', stderr: '' })),...(platform ? { platform } : {}), ...(state.engineDir ? { engineDir: state.engineDir } : {}) };
     return runInProcess(args, io).then((code) => ({ code, out, err }));
   };
   const rr = async (...args) => {
@@ -5105,6 +5105,17 @@ test('switch-seat removes the replaced seat\'s git worktree and records its path
 const switchAs = (s, seat, ...rest) => s.rr('switch-seat', '--run-dir', s.run, '--seat', seat, '--reason', 'x', ...rest);
 const openai = (model) => ({ provider: 'openai', runtime: 'codex', model });
 
+test('a switch-seat from the other skill that is refused leaves the run with its own skill', async (t) => {
+  const s = await limitedB(t);
+  const done = path.join(s.run, 'phase1-done.json');
+  await fs.writeFile(done, '{}');
+  s.state.runAs = 'pair-review';
+  const r = await switchAs(s, 'B', '--model', 'gpt-6.2-sol');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out, /cannot be switched/);
+  assert.doesNotMatch(await fs.readFile(path.join(s.run, 'attempts.jsonl'), 'utf8'), /"adopt"/);
+});
+
 test('switch-seat is refused once Phase 1 is validated (phase1-done.json exists), in cross-review and in every pair-review mode', async (t) => {
   const make = (skill, mode) => setup(t, { skill, seatA: skill === 'pair-review' ? openai('gpt-6.2-astra') : {}, seatB: openai('gpt-6.2-sol'), auditor: skill === 'pair-review' ? openai('gpt-6.2-astra') : {}, flags: { mode } });
   for (const [skill, mode] of [['cross-review', 'adversarial'], ['pair-review', 'none'], ['pair-review', 'collaborate'], ['pair-review', 'adversarial']]) {
@@ -6565,7 +6576,7 @@ test('M2 switch-seat after an unknown outcome needs --redispatch; with it the sw
   assert.equal((await runJson(s)).seatB.model, 'gpt-6.2-sol');
 });
 
-test('M2 two-installs-two-dirs: a changed engine path of the same skill is a printed warning, not a refusal; --adopt is a no-op with a note; another skill is still refused', async (t) => {
+test('M2 two-installs-two-dirs: a changed engine path of the same skill is a printed warning, not a refusal; --adopt is refused as removed; another skill is still refused', async (t) => {
   const one = path.join(os.tmpdir(), 'engine-one');
   const two = path.join(os.tmpdir(), 'engine-two');
   const s = await setup(t, { owner: currentOwner('cross-review', one) });
@@ -6580,9 +6591,21 @@ test('M2 two-installs-two-dirs: a changed engine path of the same skill is a pri
   assert.equal((await launches(s)).length, 2, 'the same request from the second install did not launch again');
   const quiet = await s.rr('phase1', '--run-dir', s.run, '--start');
   assert.doesNotMatch(quiet.out, /warning: this run was last used/, 'the warning is printed once per move');
-  const adopt = await s.rr('phase1', '--run-dir', s.run, '--start', '--adopt');
-  assert.equal(adopt.code, 0, adopt.out + adopt.err);
-  assert.match(adopt.out, /--adopt is no longer needed/);
+  const removed = /--adopt was removed: it no longer does anything; run the same command without it/;
+  for (const argv of [['phase1', '--run-dir', s.run, '--start', '--adopt'], ['switch-seat', '--run-dir', s.run, '--seat', 'B', '--adopt']]) {
+    const r = await s.rr(...argv);
+    assert.equal(r.code, 2, r.out + r.err);
+    assert.match(r.out + r.err, removed);
+  }
+  const attempts = path.join(s.run, 'attempts.jsonl');
+  const ledger = await fs.readFile(attempts, 'utf8');
+  await fs.appendFile(attempts, `${JSON.stringify({ event: 'adopt', owner: currentOwner('pair-review', two) })}\n`);
+  const refused = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.notEqual(refused.code, 0, refused.out);
+  assert.match(refused.out, /this run folder belongs to pair-review; this is cross-review, so nothing was dispatched/);
+  assert.match(refused.out, /run switch-seat again from pair-review's review-run/);
+  assert.equal((await launches(s)).length, 2);
+  await fs.writeFile(attempts, ledger);
   s.state.engineDir = one;
   const back = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
   assert.match(back.out, /warning: this run was last used by another cross-review installation/);
@@ -6776,114 +6799,6 @@ test('phase1 --start on Windows: a fresh Codex seat gets --permission-profile sk
   assert.equal(prep.code, 0, prep.out + prep.err);
 });
 
-test('phase1 --start on Windows with probes: the seat gets --probes and --worktree <run>-worktrees/<role>; the other seat gets neither [slow]', { skip: WIN_ONLY }, async (t) => {
-  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
-  await codeProfilePacket(s);
-  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
-  assert.equal(r.code, 0, r.out + r.err);
-  const [a, b] = (await s.starts()).sort((x, y) => s.flag(x, '--permission-profile').localeCompare(s.flag(y, '--permission-profile')));
-  assert.equal(a.argv.includes('--probes'), false);
-  assert.equal(a.argv.includes('--worktree'), false);
-  assert.ok(b.argv.includes('--probes'));
-  assert.equal(s.flag(b, '--worktree'), path.join(`${s.run}-worktrees`, 'B'));
-  assert.equal(s.flag(b, '--cd'), s.target, '--cd stays the real target');
-  const briefs = (await s.calls()).filter((c) => c.script === 'build-brief.mjs');
-  const briefB = briefs.find((c) => s.flag(c, '--role') === 'B' || c.argv.includes('B'));
-  assert.ok(briefB && briefB.argv.includes('--probes'), 'the brief builder is told about probes');
-  assert.equal(s.flag(briefB, '--worktree'), path.join(`${s.run}-worktrees`, 'B'));
-});
-
-test('phase1 --start on Windows: probes is refused before any seat starts when the target is not a git repository or is a subdirectory of the repository', { skip: WIN_ONLY }, async (t) => {
-  for (const [name, opts, expected] of [
-    ['non-git target', { ...OPENAI_PAIR, seatB: { ...OPENAI_PAIR.seatB, probes: true } }, /probes.*git|git.*probes/i],
-    ['subdirectory target', { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true }, subdir: true }, /probes.*repository root|repository root.*probes/i],
-  ]) {
-    const s = await profileWorld(t, opts);
-    await codeProfilePacket(s);
-    if (opts.subdir) {
-      await fs.mkdir(path.join(s.target, 'sub'));
-      await fs.writeFile(path.join(s.target, 'sub', 'f.txt'), 'x');
-      const desc = JSON.parse(await fs.readFile(path.join(s.run, 'run.json'), 'utf8'));
-      desc.targetDir = path.join(s.target, 'sub');
-      await fs.writeFile(path.join(s.run, 'run.json'), JSON.stringify(desc));
-    }
-    const r = await s.rr('phase1', '--run-dir', s.run, '--start');
-    assert.notEqual(r.code, 0, name + r.out);
-    assert.match(r.out + r.err, expected, name);
-    assert.deepEqual(await s.starts(), [], `${name}: no seat started`);
-  }
-});
-
-test('phase1 --start on Windows: probes is refused before any seat starts when <run>-worktrees/<role> is over 100 characters', { skip: WIN_ONLY }, async (t) => {
-  const long = await fs.mkdtemp(path.join(os.tmpdir(), `long ${'x'.repeat(70)} `));
-  t.after(() => fs.rm(long, { recursive: true, force: true }));
-  const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP };
-  process.env.TEMP = long;
-  process.env.TMP = long;
-  let s;
-  try {
-    s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
-  } finally {
-    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
-  }
-  assert.ok(path.join(`${s.run}-worktrees`, 'B').length > 100, 'the copy path is long enough for this test');
-  await codeProfilePacket(s);
-  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
-  assert.notEqual(r.code, 0, r.out);
-  assert.match(r.out + r.err, /probes.*over the 100|over the 100.*probes/i);
-  assert.deepEqual(await s.starts(), []);
-});
-
-test('probes is held: a seats file with probes on a Codex CLI seat is refused on any platform before any seat starts, naming the shared deny ACLs', async (t) => {
-  for (const platform of ['win32', 'linux']) {
-    const s = await setup(t, { ...OPENAI_PAIR, platform, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
-    s.state.holdProbes = true;
-    await codeProfilePacket(s);
-    const r = await s.rr('phase1', '--run-dir', s.run, '--start');
-    assert.notEqual(r.code, 0, platform + r.out);
-    assert.match(r.out + r.err, /probes for seat B: .*held.*deny ACL/is, platform);
-    assert.match(r.out + r.err, /remove probes/i, platform);
-    assert.deepEqual((await s.calls()).filter((c) => c.script === 'codex-dispatch.mjs'), [], `${platform}: no seat started`);
-  }
-});
-
-test('probes is refused on a platform without the profile generator (Linux/macOS keep read-only)', async (t) => {
-  const s = await setup(t, { ...OPENAI_PAIR, platform: 'linux', git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
-  await codeProfilePacket(s);
-  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
-  assert.notEqual(r.code, 0, r.out);
-  assert.match(r.out + r.err, /probes.*Windows|Windows.*probes/i);
-  assert.deepEqual((await s.calls()).filter((c) => c.script === 'codex-dispatch.mjs'), []);
-});
-
-test('probes without a Profile: Code line in the packet, and probes in a Preflight run, never gets --probes (characterization of the packet gate)', { skip: WIN_ONLY }, async (t) => {
-  for (const packet of ['# packet\n\nReview the target for defects.\n', '# packet\n\nProfile: Document. Review the text.\n']) {
-    const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
-    await fs.writeFile(path.join(s.run, 'task-packet.md'), packet);
-    const r = await s.rr('phase1', '--run-dir', s.run, '--start');
-    const codex = await s.starts();
-    if (r.code === 0) for (const c of codex) assert.equal(c.argv.includes('--probes'), false, 'no probes outside a Code profile');
-    else assert.match(r.out + r.err, /probes.*Code|Code.*probes/i);
-  }
-});
-
-test('phase2 --start on Windows resumes without a profile switch: --cd is the real target, --worktree is the recorded copy, no --sandbox [slow]', { skip: WIN_ONLY }, async (t) => {
-  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
-  await codeProfilePacket(s);
-  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
-  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
-  const before = (await s.calls()).length;
-  const start = await s.rr('phase2', '--run-dir', s.run, '--start');
-  assert.equal(start.code, 0, start.out + start.err);
-  const resumed = (await s.calls()).slice(before).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
-  const b = resumed.find((c) => s.flag(c, '--session') === 'thread-B');
-  assert.ok(b, 'seat B was resumed on its Phase 1 thread');
-  assert.equal(s.flag(b, '--cd'), s.target);
-  assert.equal(s.flag(b, '--worktree'), path.join(`${s.run}-worktrees`, 'B'));
-  assert.match(s.flag(b, '--permission-profile'), /^skillarray-[0-9a-f]{12}-B$/);
-  assert.equal(b.argv.includes('--sandbox'), false);
-});
-
 // Resume evidence: a Phase 1 result that records the profile mechanism needs its profile intact before Phase 2 starts any seat.
 async function phase1UnderProfiles(t) {
   const s = await profileWorld(t, OPENAI_PAIR);
@@ -6900,7 +6815,11 @@ test('phase2 --start resumes both Codex seats under their profiles when the reco
   assert.equal(start.code, 0, start.out + start.err);
   const resumed = (await s.calls()).slice(before).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
   assert.equal(resumed.length, 2);
-  for (const c of resumed) assert.match(s.flag(c, '--permission-profile'), /^skillarray-[0-9a-f]{12}-[AB]$/);
+  for (const c of resumed) {
+    assert.match(s.flag(c, '--permission-profile'), /^skillarray-[0-9a-f]{12}-[AB]$/);
+    assert.equal(s.flag(c, '--cd'), s.target);
+    assert.equal(c.argv.includes('--sandbox'), false);
+  }
 });
 
 test('phase2 --start stops before any dispatch when a seat that ran under a profile has a damaged profile record or file; it never regenerates one', { skip: WIN_ONLY }, async (t) => {
@@ -7016,50 +6935,25 @@ test('phase1 --start on Windows refuses two Codex CLI seats (and the Codex CLI a
   assert.deepEqual(await s.profileFiles(), [], 'no profile was written');
 });
 
-test('cleanup lists a half-built probes copy (no result file) and --yes removes its worktree registration and .snapshot-building marker [slow]', { skip: WIN_ONLY }, async (t) => {
-  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
+// A seat copy at <run>-worktrees/B that a result file names, for cleanup --abandon.
+async function namedSeatCopy(t, make) {
+  const s = await setup(t, { git: true });
   const copy = path.join(`${s.run}-worktrees`, 'B');
-  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', copy], { cwd: s.target }).status, 0);
-  await fs.writeFile(path.join(copy, '.snapshot-building'), '');
-  await fs.writeFile(`${copy}.snapshot-building`, '');
-  const dry = await s.rr('cleanup', '--run-dir', s.run);
-  assert.match(dry.out, /worktrees[\\/]B/);
-  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
-  assert.equal(done.code, 0, done.out + done.err);
-  await assert.rejects(() => fs.access(path.join(copy, '.snapshot-building')));
-  await assert.rejects(() => fs.access(`${copy}.snapshot-building`), 'the sibling marker is gone');
-  const listed = spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: s.target, encoding: 'utf8' }).stdout;
-  assert.equal(listed.includes(copy.replace(/\\/g, '/')), false, 'the registration is gone');
-  const again = await s.rr('cleanup', '--run-dir', s.run, '--yes');
-  assert.equal(again.code, 0, 'a second cleanup is harmless: ' + again.out + again.err);
-});
+  await fs.mkdir(path.dirname(copy), { recursive: true });
+  await make(s, copy);
+  await fs.mkdir(path.join(s.run, 'phase1', 'B'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'completed', worktreePath: copy }));
+  return { s, copy, done: await s.rr('cleanup', '--run-dir', s.run, '--yes', '--abandon') };
+}
 
-test('cleanup --yes leaves a folder at the copy path that is not a registered worktree of the target, and names it in one recovery line', { skip: WIN_ONLY }, async (t) => {
-  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
-  const copy = path.join(`${s.run}-worktrees`, 'B');
-  await fs.mkdir(copy, { recursive: true });
-  await fs.writeFile(path.join(copy, 'sentinel.txt'), 'mine\n');
-  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
-  assert.equal(done.code, 0, done.out + done.err);
-  assert.equal(await fs.readFile(path.join(copy, 'sentinel.txt'), 'utf8'), 'mine\n', 'the unowned folder and its file survive');
-  const recovery = done.lines.filter((l) => l.includes(copy));
-  assert.equal(recovery.length, 1, done.out);
-  assert.match(recovery[0], /left in place/i);
-  assert.match(recovery[0], /not a registered worktree/i, 'the reason is our own ownership check, not only git\'s refusal');
-  assert.doesNotMatch(done.out, /removed seat B's probes copy/);
-});
-
-test('cleanup --yes leaves a registered copy when git refuses to remove it (a locked worktree), instead of deleting the folder', { skip: WIN_ONLY }, async (t) => {
-  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
-  const copy = path.join(`${s.run}-worktrees`, 'B');
-  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', copy], { cwd: s.target }).status, 0);
-  assert.equal(spawnSync('git', ['worktree', 'lock', copy], { cwd: s.target }).status, 0);
-  await fs.writeFile(path.join(copy, 'sentinel.txt'), 'mine\n');
-  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
-  assert.equal(done.code, 0, done.out + done.err);
-  assert.equal(await fs.readFile(path.join(copy, 'sentinel.txt'), 'utf8'), 'mine\n', 'the folder survives a git refusal');
-  assert.equal(done.lines.filter((l) => l.includes(copy)).length, 1, done.out);
-  spawnSync('git', ['worktree', 'unlock', copy], { cwd: s.target });
+test('cleanup --abandon leaves a marked folder at a seat copy path that is not a registered worktree of the target', async (t) => {
+  const { copy, done } = await namedSeatCopy(t, async (s, at) => {
+    await fs.mkdir(at);
+    await fs.writeFile(path.join(at, 'sentinel.txt'), 'mine\n');
+    await fs.writeFile(`${at}.snapshot-complete`, 'ok');
+  });
+  assert.equal(await fs.readFile(path.join(copy, 'sentinel.txt'), 'utf8'), 'mine\n', done.out);
+  assert.ok(done.lines.some((l) => l.includes(copy) && /not a registered worktree/i.test(l)), done.out);
 });
 
 test('a run on Linux keeps --sandbox read-only for the auditor and for every seat (characterization of the non-Windows path)', async (t) => {
@@ -7146,19 +7040,6 @@ test('F1/F6: a Codex home that differs from the recorded one stops every start a
   await assert.rejects(fs.access(path.join(other, path.basename(s.file('A')))), { code: 'ENOENT' }, 'nothing was written into the other home');
 });
 
-test('F13: a probes setting held after the run started stops a seat dispatched again, before any launch', { skip: WIN_ONLY }, async (t) => {
-  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
-  await codeProfilePacket(s);
-  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
-  await failSeat(s, 'B');
-  s.state.holdProbes = true;
-  const before = (await s.calls()).length;
-  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
-  assert.notEqual(r.code, 0, r.out);
-  assert.match(r.out + r.err, /probes for seat B: .*held/is);
-  assert.deepEqual(await seatLaunchesSince(s, before), []);
-});
-
 test('F16: a target inside a folder the profile denies is refused before any profile is written or seat started', { skip: WIN_ONLY }, async (t) => {
   const s = await profileWorld(t, OPENAI_PAIR);
   const denied = path.join(os.homedir(), '.claude');
@@ -7187,21 +7068,17 @@ test('F16: a packet path inside the run folder or the codex sessions folder only
   assert.notDeepEqual(await seatLaunchesSince(s, 0), []);
 });
 
-test('F9: cleanup --yes leaves a probes copy that is a junction to a registered worktree, and the worktree it points to', { skip: WIN_ONLY }, async (t) => {
-  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
-  const real = path.join(s.base, 'someone elses worktree');
-  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', real], { cwd: s.target }).status, 0);
-  await fs.mkdir(`${s.run}-worktrees`, { recursive: true });
-  const copy = path.join(`${s.run}-worktrees`, 'B');
-  fsSync.symlinkSync(real, copy, 'junction');
-  await fs.writeFile(`${copy}.snapshot-complete`, 'ok');
-  await fs.writeFile(path.join(real, 'sentinel.txt'), 'mine\n');
-  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
-  assert.equal(done.code, 0, done.out + done.err);
-  assert.equal(await fs.readFile(path.join(real, 'sentinel.txt'), 'utf8'), 'mine\n', 'the linked worktree is untouched');
-  assert.equal(done.lines.filter((l) => l.includes(copy)).length, 1, done.out);
-  assert.match(done.out, /left in place|link/i);
-  assert.doesNotMatch(done.out, /removed seat B's probes copy/);
+test('F9: cleanup --abandon leaves a seat copy that is a link to a registered worktree, and the worktree it points to', async (t) => {
+  let real;
+  const { copy, done } = await namedSeatCopy(t, async (s, at) => {
+    real = path.join(s.base, 'someone elses worktree');
+    assert.equal(spawnSync('git', ['worktree', 'add', '--detach', real], { cwd: s.target }).status, 0);
+    await fs.writeFile(path.join(real, 'sentinel.txt'), 'mine\n');
+    await linkDir(real, at);
+    await fs.writeFile(`${at}.snapshot-complete`, 'ok');
+  });
+  assert.equal(await fs.readFile(path.join(real, 'sentinel.txt'), 'utf8'), 'mine\n', done.out);
+  assert.ok(done.lines.some((l) => l.includes(copy) && /is a link/.test(l)), done.out);
 });
 
 test('F9: the automatic cleanup keeps a marked worktree that lives in another run\'s -worktrees folder', async (t) => {
@@ -7478,18 +7355,6 @@ test('switch-seat on Windows refuses to create two Codex CLI seats behind a Code
   assert.equal((await detached(s, before)).length, 0);
 });
 
-test('cleanup --yes keeps a registered worktree at the probes path that carries no dispatcher marker', { skip: WIN_ONLY }, async (t) => {
-  const s = await profileWorld(t, { ...OPENAI_PAIR, git: true, seatB: { ...OPENAI_PAIR.seatB, probes: true } });
-  const copy = path.join(`${s.run}-worktrees`, 'B');
-  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', copy], { cwd: s.target }).status, 0);
-  await fs.writeFile(path.join(copy, 'sentinel.txt'), 'mine\n');
-  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
-  assert.equal(done.code, 0, done.out + done.err);
-  assert.equal(await fs.readFile(path.join(copy, 'sentinel.txt'), 'utf8'), 'mine\n');
-  assert.ok(done.lines.some((l) => l.includes(copy) && /no dispatcher snapshot marker/.test(l)), done.out);
-  assert.ok(spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: s.target, encoding: 'utf8' }).stdout.includes(copy.replace(/\\/g, '/')));
-});
-
 test('phase1 --start stops before any seat when a config sets sandbox_mode over the Codex permission profile', { skip: WIN_ONLY }, async (t) => {
   const s = await profileWorld(t, OPENAI_PAIR);
   await fs.writeFile(path.join(s.codexHome, 'config.toml'), 'sandbox_mode = "workspace-write"\n');
@@ -7517,4 +7382,25 @@ test('audit --finish exits non-zero with a cleanup retry command when a deny ACL
   const retry = await s.rr('cleanup', '--run-dir', s.run, '--yes');
   assert.equal(retry.code, 0, retry.out + retry.err);
   await assert.rejects(fs.access(s.record), { code: 'ENOENT' }, 'the retry line removes what was left');
+});
+
+test('outcome --by records who decided, keeps the reason clean, and refuses another value', async () => {
+  const { notesOutcomes } = await import('../build-recheck-packet.mjs');
+  const { dir, notes } = await outcomeRun();
+  const r = await cliIn('outcome', '--run-dir', dir, '--by', 'owner', 'F1=fixed', 'F2=wrong:cap is never reached');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(await fs.readFile(notes, 'utf8'), '## Finding status\n- F1: fixed (by owner)\n- F2: wrong: cap is never reached (by owner)\n');
+  assert.equal((await cliIn('outcome', '--run-dir', dir, 'F3=pre-existing', '--by', 'agent')).code, 0);
+  const got = notesOutcomes(await fs.readFile(notes, 'utf8'));
+  assert.deepEqual(got.get('F1'), { word: 'fixed', reason: '', by: 'owner' });
+  assert.deepEqual(got.get('F2'), { word: 'wrong', reason: 'cap is never reached', by: 'owner' });
+  assert.equal(got.get('F3').by, 'agent');
+  // A new outcome without --by drops the earlier decider.
+  assert.equal((await cliIn('outcome', '--run-dir', dir, 'F1=fixed')).code, 0);
+  assert.deepEqual(notesOutcomes(await fs.readFile(notes, 'utf8')).get('F1'), { word: 'fixed', reason: '' });
+  for (const argv of [['--by', 'someone'], ['--by'], ['--by', 'owner', '--by', 'agent']]) {
+    const bad = await cliIn('outcome', '--run-dir', dir, 'F1=fixed', ...argv);
+    assert.equal(bad.code, 2, argv.join(' '));
+    assert.match(bad.err, /--by owner or --by agent/);
+  }
 });

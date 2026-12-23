@@ -4017,6 +4017,26 @@ test('CLI validate: warns (exit 0) on a citation past the end of the cited file,
   assert.match(withPacket.stdout, /validate clean/, 'a wrong line number is a warning, not a refusal');
 });
 
+test('CLI validate: a bare name with a root-level file is not narrowed away from it by a packet that names a subfolder file', async (t) => {
+  const dir = await tempDir(t, 'validate-cite-root-');
+  const src = path.join(dir, 'src');
+  await fs.mkdir(path.join(src, 'sub'), { recursive: true });
+  await fs.writeFile(path.join(src, 'README.md'), 'a\n'.repeat(320));
+  await fs.writeFile(path.join(src, 'sub', 'README.md'), 'b\n'.repeat(10));
+  const p1 = path.join(dir, 'phase1');
+  await fs.mkdir(p1);
+  const block = (id, cite) => `## ${id} — claim\nSeverity: LOW\nBasis: STATIC_TRACE\nEvidence strength: DETERMINISTIC\nSame shape elsewhere: none found\nEvidence:\n\`\`\`text\n${cite}  states the value\n\`\`\`\n\n`;
+  await fs.writeFile(path.join(p1, 'A-findings.md'), `# Seat A findings\n\n${block('A1', 'README.md:310')}${block('A2', 'README.md:400')}`);
+  await fs.writeFile(path.join(p1, 'B-findings.md'), `# Seat B findings\n\n${block('B1', 'sub/README.md:5')}`);
+  const packet = path.join(dir, 'task-packet.md');
+  await fs.writeFile(packet, 'Review sub/README.md and the files it describes.\n');
+  const r = await runCli(['validate', '--phase1-dir', p1, '--source-dir', src, '--packet', packet]);
+  assert.equal(r.status, 0, r.stderr);
+  const warnings = r.stderr.split('\n').filter((l) => l.includes('WARNING'));
+  assert.deepEqual(warnings.map((l) => /seat (\w) (\w+) cites (\S+?),/.exec(l).slice(1)), [['A', 'A2', 'README.md:400']]);
+  assert.match(warnings[0], /but README\.md has 320 lines/);
+});
+
 test('step: an argument error is code 2 with the one error line; there is no help text', async () => {
   const r = await runCli(['audit-prep', '--audit-depth', 'full']);
   assert.equal(r.status, 2);

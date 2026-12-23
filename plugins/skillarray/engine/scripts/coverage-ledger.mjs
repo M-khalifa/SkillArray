@@ -71,6 +71,9 @@ export function unionLength(ranges) {
 // The share of a total, as a percentage with one decimal ("0.0%" when the total is 0).
 const pct = (part, total) => `${total > 0 ? ((part / total) * 100).toFixed(1) : '0.0'}%`;
 
+// "kind count" pairs, the most frequent first.
+const kindCounts = (byKind) => Object.entries(byKind).sort((a, b) => b[1] - a[1]).map(([kind, n]) => `${kind}: ${n}`).join(', ');
+
 // files: { name: { size, read() } } (the snapshot), roles: the role set of the run, seatTexts: { role: Phase 1 text }.
 // snapshotOk: true when the bytes read match the Phase 1 snapshot, false when they changed, null when the run recorded no hash (unknown).
 // changed: the changed files of the run (a diff base), or null when the run has none: then the numbers are over the whole target only.
@@ -89,6 +92,7 @@ export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk =
   const spans = {};
   const rejected = [];
   let rejectedTotal = 0;
+  const rejectedByKind = {};
   const covered = new Map(roles.map((role) => [role, new Set()]));
   const byFile = new Map();
   const checkedByFile = new Map();
@@ -102,34 +106,39 @@ export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk =
     spans[role] = [];
     for (const c of parseCitations(seatTexts[role] ?? '')) {
       perRole[role].cited += 1;
-      const reject = (reason) => {
+      const reject = (kind, reason = kind) => {
         perRole[role].rejected += 1;
         rejectedTotal += 1;
+        rejectedByKind[kind] = (rejectedByKind[kind] ?? 0) + 1;
         if (rejected.length < KEEP.rejected) rejected.push({ role, file: c.file, startLine: c.startLine, endLine: c.endLine, reason, ...(c.quote ? { quote: c.quote.slice(0, QUOTE_MAX) } : {}) });
       };
-      if (!Object.hasOwn(files, c.file)) { reject('file is not in the snapshot'); continue; }
+      // A seat may cite a path relative to a subfolder: it counts when exactly one snapshot name ends with it.
+      const matches = Object.hasOwn(files, c.file) ? [c.file] : names.filter((n) => n.endsWith(`/${c.file}`));
+      if (matches.length === 0) { reject('file is not in the snapshot'); continue; }
+      if (matches.length > 1) { reject('file name matches several files in the snapshot', `file name matches ${matches.length} files in the snapshot`); continue; }
+      const [name] = matches;
       if (c.startLine < 1 || c.endLine < c.startLine) { reject('line range is not valid'); continue; }
-      const { buf, starts } = await load(c.file);
-      if (c.endLine > starts.length) { reject(`line range is past the end of the file (${starts.length} lines)`); continue; }
+      const { buf, starts } = await load(name);
+      if (c.endLine > starts.length) { reject('line range is past the end of the file', `line range is past the end of the file (${starts.length} lines)`); continue; }
       const { byteStart, byteEnd } = byteRange(buf, starts, c.startLine, c.endLine);
       let quoteChecked = null;
       if (c.quote !== null && c.quote.length <= QUOTE_MAX) {
-        if (!squash(buf.subarray(byteStart, byteEnd).toString('utf8')).includes(c.quote)) { reject(`quote does not match the bytes at ${c.file}:${c.startLine}${c.endLine === c.startLine ? '' : `-${c.endLine}`}`); continue; }
+        if (!squash(buf.subarray(byteStart, byteEnd).toString('utf8')).includes(c.quote)) { reject('quote does not match', `quote does not match the bytes at ${name}:${c.startLine}${c.endLine === c.startLine ? '' : `-${c.endLine}`}`); continue; }
         quoteChecked = true;
       } else if (c.quote !== null) {
         quoteChecked = false;
         perRole[role].unchecked += 1;
       }
       perRole[role].accepted += 1;
-      covered.get(role).add(c.file);
-      addRange(byFile, c.file, [byteStart, byteEnd]);
-      addRange(roleRanges[role], c.file, [byteStart, byteEnd]);
+      covered.get(role).add(name);
+      addRange(byFile, name, [byteStart, byteEnd]);
+      addRange(roleRanges[role], name, [byteStart, byteEnd]);
       if (quoteChecked === true) {
         perRole[role].quoteChecked += 1;
-        addRange(checkedByFile, c.file, [byteStart, byteEnd]);
-        addRange(roleChecked[role], c.file, [byteStart, byteEnd]);
+        addRange(checkedByFile, name, [byteStart, byteEnd]);
+        addRange(roleChecked[role], name, [byteStart, byteEnd]);
       }
-      if (spans[role].length < KEEP.spans) spans[role].push({ file: c.file, startLine: c.startLine, endLine: c.endLine, byteStart, byteEnd, quoteChecked });
+      if (spans[role].length < KEEP.spans) spans[role].push({ file: name, startLine: c.startLine, endLine: c.endLine, byteStart, byteEnd, quoteChecked });
     }
     perRole[role].files = covered.get(role).size;
   }
@@ -149,7 +158,7 @@ export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk =
   }
   if (snapshotOk === false) reasons.push('the target changed after Phase 1 (accepted with --accept-drift), so the spans were read from changed bytes');
   if (snapshotOk === null) reasons.push('the run recorded no snapshot hash, so it is unknown whether the bytes read are the bytes the seats saw');
-  if (rejectedTotal > 0) reasons.push(`${rejectedTotal} citation(s) rejected (file, range or quote does not match the snapshot); they give no coverage`);
+  if (rejectedTotal > 0) reasons.push(`${rejectedTotal} citation(s) rejected (${kindCounts(rejectedByKind)}); they give no coverage`);
   const bytesOf = (set) => (map) => [...map.entries()].filter(([file]) => set.has(file)).reduce((n, [, ranges]) => n + unionLength(ranges), 0);
   const total = (set) => [...set].reduce((n, name) => n + files[name].size, 0);
   const all = new Set(names);
@@ -175,7 +184,7 @@ export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk =
     scope: diff ? 'changed files and whole target' : 'whole target', diff,
     bytes: whole.bytes, filesCitedByRole: Object.fromEntries(roles.map((role) => [role, whole.perRole[role].filesCited])),
     perRole: Object.fromEntries(roles.map((role) => [role, { ...perRole[role], bytesCited: whole.perRole[role].bytesCited, bytesQuoteChecked: whole.perRole[role].bytesQuoteChecked }])),
-    rolesWithoutCitation, plannerFailure: rolesWithoutCitation, rejected, rejectedTotal, spans, uncovered, snapshotMatches: snapshotOk,
+    rolesWithoutCitation, plannerFailure: rolesWithoutCitation, rejected, rejectedTotal, rejectedByKind, spans, uncovered, snapshotMatches: snapshotOk,
   };
 }
 
@@ -199,7 +208,8 @@ export function summarizeCoverage(doc) {
   const diff = doc.diff && typeof doc.diff === 'object'
     ? `changed files (${doc.diff.files} in snapshot): ${numbersText(roles, doc.diff.files, doc.diff.perRole ?? {}, { total: doc.diff.bytes?.total ?? 0, covered: doc.diff.bytes?.covered ?? 0, quoteChecked: doc.diff.bytes?.quoteChecked ?? 0 })}`
     : 'changed-file scope not available (whole target)';
-  const rejected = doc.rejectedTotal > 0 ? `; ${doc.rejectedTotal} citation(s) rejected` : '';
+  const kinds = doc.rejectedByKind ? ` (${kindCounts(doc.rejectedByKind)})` : '';
+  const rejected = doc.rejectedTotal > 0 ? `; ${doc.rejectedTotal} citation(s) rejected${kinds}` : '';
   const failureText = doc.failure ? `; ${doc.failure}: ${(doc.reasons ?? [])[0] ?? ''}` : '';
   const status = doc.verdict === 'UNKNOWN' ? 'UNKNOWN' : 'NUMBERS';
   return {

@@ -11,6 +11,15 @@ import { stripCtl } from './seat-file.mjs';
 export const MIN_OUTCOMES = 20;
 export const MIN_RUNS = 5;
 const STANDING_GONE = ['settled-refuted', 'dropped-speculative'];
+// Non-overlapping stage categories; a finding counts in the first that applies.
+const STAGES = ['auditor-refuted', 'peer-disputed', 'both seats', 'one seat only'];
+const DECIDERS = ['owner', 'agent', 'unrecorded'];
+
+const stageOf = (f) => (f.final_state === 'settled-refuted' ? 'auditor-refuted'
+  : (Array.isArray(f.peer_responses) ? f.peer_responses : []).some((p) => String(p?.response ?? '').startsWith('disputed')) ? 'peer-disputed'
+    : f.independently_discovered === true ? 'both seats' : 'one seat only');
+
+const countOrNull = (v) => (Number.isInteger(v) && v >= 0 ? v : null);
 
 async function readJsonFile(file) {
   return JSON.parse(await fs.readFile(file, 'utf8'));
@@ -88,6 +97,8 @@ export async function readRunRecord(dir, rel) {
       audit: result === 'CONFIRMED' ? 'confirmed' : result === 'REFUTED' ? 'refuted' : 'other',
       standing: !STANDING_GONE.includes(f.final_state),
       outcome: outcomes.get(f.id)?.word ?? null,
+      stage: stageOf(f),
+      decidedBy: outcomes.get(f.id)?.by ?? 'unrecorded',
     };
   });
   const rows = manifest ? costRowsOf(manifest) : [];
@@ -110,6 +121,8 @@ export async function readRunRecord(dir, rel) {
     tokens: { total, seats: seatTokens, seatLower, lowerBound },
     exchange: exchangeOf(manifest),
     hasManifest: manifest !== null,
+    step0Ran: typeof manifest?.step0?.ran === 'boolean' ? manifest.step0.ran : null,
+    interventions: countOrNull(manifest?.interventions),
   };
 }
 
@@ -151,6 +164,18 @@ function finish(group) {
 
 const AUDITOR_CLASSES = ['A', 'B', 'none', 'unknown'];
 
+function stageTable(records) {
+  const stages = Object.fromEntries(STAGES.map((s) => [s, { findings: 0, outcomes: Object.fromEntries(OUTCOMES.map((w) => [w, 0])) }]));
+  const decidedBy = Object.fromEntries(DECIDERS.map((d) => [d, 0]));
+  for (const f of records.flatMap((r) => r.findings)) {
+    stages[f.stage].findings++;
+    if (!f.outcome) continue;
+    stages[f.stage].outcomes[f.outcome]++;
+    decidedBy[f.decidedBy]++;
+  }
+  return { stages, decidedBy };
+}
+
 export function buildStats(records) {
   const skills = {};
   const models = {};
@@ -190,6 +215,9 @@ export function buildStats(records) {
     skills: done(skills),
     seatModels: done(models),
     auditorSameAs: Object.fromEntries(Object.entries(auditorModel).map(([c, v]) => [c, { runs: v.runs, onlyA: { ...v.onlyA, confirmRate: ratio(v.onlyA.confirmed, v.onlyA.findings) }, onlyB: { ...v.onlyB, confirmRate: ratio(v.onlyB.confirmed, v.onlyB.findings) } }])),
+    ...stageTable(records),
+    step0: { recorded: records.filter((r) => r.step0Ran !== null).length, ran: records.filter((r) => r.step0Ran === true).length },
+    interventions: { recorded: records.filter((r) => r.interventions !== null).length, total: records.reduce((n, r) => n + (r.interventions ?? 0), 0) },
     perRun: records.map((r) => ({
       run: r.run,
       skill: r.skill,
@@ -254,6 +282,14 @@ export function renderStatsText(stats, { root, repo, skipped }) {
   for (const [cls, v] of Object.entries(stats.auditorSameAs)) {
     lines.push(`  auditor same as ${cls === 'none' || cls === 'unknown' ? cls : `seat ${cls}`}: ${v.runs} run(s); only seat A ${only(v.onlyA)}, only seat B ${only(v.onlyB)}`);
   }
+  const outcomesRecorded = stats.sample.outcomesRecorded;
+  lines.push(`by review stage (a finding counts once, in the first that applies)${outcomesRecorded < MIN_OUTCOMES ? ` (only ${outcomesRecorded} outcome(s): too few to read)` : ''}:`);
+  for (const [name, s] of Object.entries(stats.stages)) {
+    const words = OUTCOMES.filter((w) => s.outcomes[w] > 0).map((w) => `${w} ${s.outcomes[w]}`).join(', ') || 'no outcome recorded';
+    lines.push(`  ${name}: ${s.findings} finding(s); ${words}`);
+  }
+  lines.push(`outcomes decided by: ${DECIDERS.map((d) => `${d} ${stats.decidedBy[d]}`).join(', ')}`);
+  lines.push(`step 0 (host code review first): ran in ${stats.step0.ran} of ${stats.step0.recorded} run(s) that recorded it; manual interventions: ${stats.interventions.total} in ${stats.interventions.recorded} run(s) that recorded them`);
   lines.push('per run (exchange = Phase 2):');
   for (const r of stats.perRun) {
     lines.push(`  ${r.run}: ${r.skill}, ${r.findings} finding(s), confirmed ${r.confirmed}, refuted ${r.refuted}, outcomes ${r.outcomesRecorded}; exchange ${r.exchange.text}`);

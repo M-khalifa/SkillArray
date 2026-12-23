@@ -645,44 +645,16 @@ test('field northwind-1a and round 4: a seat that writes a findings file gets it
   assert.match(text, /You have no scratch folder: create, change or delete no file anywhere/);
 });
 
-// Plan step 1(f) / R3. Option spelling (--probes, --worktree <copy>; build args probes, worktree) is the test writer's reading.
 const NO_WRITE = 'You have no scratch folder: create, change or delete no file anywhere; run only commands that write nothing.';
 
-test('probes brief: a default final-message seat keeps the no-write sentence, with or without an explicit probes: false (characterization)', async (t) => {
+test('a final-message seat keeps the no-write sentence; the removed --probes and --worktree options are refused', async (t) => {
   const dir = await tmp(t);
   const packet = path.join(dir, 'task-packet.md');
   await fs.writeFile(packet, 'Profile: Code. Target: x.\n');
-  const plain = await build({ mode: 'phase1', packet, seat: 'B', out: path.join(dir, 'b1.txt'), outputPath: null, channel: 'final-message' });
-  const off = await build({ mode: 'phase1', packet, seat: 'B', out: path.join(dir, 'b2.txt'), outputPath: null, channel: 'final-message', probes: false });
-  assert.ok(plain.includes(NO_WRITE));
-  assert.ok(off.includes(NO_WRITE));
-  assert.equal(off, plain, 'probes off changes nothing');
-});
-
-test('probes brief: the no-write sentence is absent; the copy is named as the scratch folder, probe tests are allowed there, EXECUTED command and output are required, and files are cited by repo-relative name', async (t) => {
-  const dir = await tmp(t);
-  const packet = path.join(dir, 'task-packet.md');
-  await fs.writeFile(packet, 'Profile: Code. Target: x.\n');
-  const copy = path.join(dir, 'run-worktrees', 'B');
-  const text = await build({ mode: 'phase1', packet, seat: 'B', out: path.join(dir, 'b.txt'), outputPath: null, channel: 'final-message', probes: true, worktree: copy });
-  assert.equal(text.includes(NO_WRITE), false, 'the no-write sentence must not contradict the probes branch');
-  assert.ok(text.includes(copy), 'the copy path is named');
-  assert.match(text, /scratch folder/i);
-  assert.match(text, /probe test/i);
-  assert.match(text, /EXECUTED/);
-  assert.match(text, /command and (its )?output/i);
-  assert.match(text, /repo-relative|relative to the repository/i);
-  assert.match(text, /never by the copy path|not by the copy path|never the copy path/i);
-  assert.match(text, /# Seat B findings/, 'the rest of the brief is intact');
-});
-
-test('probes brief: parseArgs takes --probes with --worktree for a phase1 seat and refuses --probes without a copy path or in another mode', () => {
+  const text = await build({ mode: 'phase1', packet, seat: 'B', out: path.join(dir, 'b1.txt'), outputPath: null, channel: 'final-message' });
+  assert.ok(text.includes(NO_WRITE));
   const base = ['--mode', 'phase1', '--out', 'x', '--packet', 'p', '--seat', 'B'];
-  const parsed = parseArgs([...base, '--probes', '--worktree', 'C:\\copy']);
-  assert.equal(parsed.probes, true);
-  assert.equal(parsed.worktree, 'C:\\copy');
-  assert.throws(() => parseArgs([...base, '--probes']), /--probes requires --worktree/);
-  assert.throws(() => parseArgs(['--mode', 'delta', '--out', 'x', '--peer-view', 'v', '--probes', '--worktree', 'C:\\copy']), /--probes is only accepted by --mode phase1/);
+  for (const removed of [['--probes'], ['--worktree', 'C:\\copy']]) assert.throws(() => parseArgs([...base, ...removed]), /unrecognized argument/);
 });
 
 test('Run-folder guard matrix: every spelling of a file in the run folder, direct or through a junction, with and without a space, is refused in the phase1 and auditor packet and rules; siblings and the parent are not', async (t) => {

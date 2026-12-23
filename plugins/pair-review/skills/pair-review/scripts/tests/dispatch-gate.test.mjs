@@ -326,7 +326,7 @@ test('run ownership is the skill name: another engine path is a warning, another
   const moved = await checkOwner(owned, other);
   assert.match(moved.warning, /another cross-review installation/);
   assert.match(moved.warning, /continuing/);
-  await assert.rejects(checkOwner(owned, pair), (e) => e instanceof GateError && /belongs to cross-review/.test(e.message) && /--adopt/.test(e.message));
+  await assert.rejects(checkOwner(owned, pair), (e) => e instanceof GateError && /belongs to cross-review/.test(e.message) && /run the step with cross-review's scripts.*switch-seat/.test(e.next) && !/--adopt/.test(`${e.message} ${e.next}`));
   await writeAuthorization(owned, {});
   await adoptRun(owned, other);
   assert.deepEqual(await checkOwner(owned, other), { warning: null }, 'after the warning the new engine is recorded and the warning stops');

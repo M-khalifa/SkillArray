@@ -1,20 +1,22 @@
 # Security policy
 
-## Reporting a vulnerability
+## Reporting
 
-Report security issues privately through GitHub Security Advisories for this
-repository. Do not open a public issue containing credentials, private source,
-review transcripts, or exploit details.
-
-Include the affected skill and version, impact, reproduction steps, and any
-suggested mitigation. Security reports will be acknowledged and assessed before
-public disclosure.
+This project does not run a reporting channel and does not collect bug or
+security reports. Do not post credentials, private source, review transcripts,
+or exploit details anywhere public. The software is provided as is, under the
+[MIT license](LICENSE).
 
 ## Data boundaries
 
 `cross-review` sends reviewed material to every selected reviewer provider
-(Anthropic and OpenAI). Confirm the resolved provider pair before dispatch and use it only for material authorized for all of them.
-`pair-review` sends reviewed material to Anthropic only. Both skills can
+(Anthropic, OpenAI or both). Confirm the resolved provider pair before dispatch and use it only for material authorized for all of them.
+`pair-review` runs two models of one vendor, and its reviewers send the material
+to that vendor: Anthropic for two Claude models, OpenAI for two OpenAI models
+through the Codex CLI. An auditor chosen from the other vendor (`--auditor`)
+receives it too; two Codex CLI reviewers on Windows need a Claude auditor, so the
+material also goes to Anthropic. The agent that runs the skill also reads and
+verifies the material, so it reaches the host's model provider. Both skills can
 execute commands from the reviewed repository (e.g. running its test suite)
 as part of the review — a separate trust boundary from sending text to a
 model provider; do not run either skill against an untrusted repository
@@ -27,8 +29,9 @@ without reviewing what commands it may execute.
 Neither skill sandboxes beyond what the underlying provider CLI or harness
 guarantees.
 
-- **`cross-review` on codex**: defaults to `--sandbox read-only`, a real
-  CLI-enforced sandbox (`workspace-write`/`danger-full-access` are opt-in).
+- **A Codex CLI seat** (`cross-review`, or an OpenAI pair of `pair-review` on Claude Code): runs in Codex's
+  read-only sandbox, a real CLI-enforced sandbox (on Windows: a per-run permission profile instead of
+  `--sandbox read-only`, which denies the run folder, the other seat's folders and secrets).
 - **A Claude CLI seat**: runs against a disposable git worktree snapshot of the target, which stops writes
   through its file tools from reaching the real target but doesn't block its shell, network access or reads
   outside the worktree; `touchedFiles` in its result.json is the check for the target only. It does not
@@ -36,9 +39,10 @@ guarantees.
 - **Codex host with a Claude CLI seat**: the setup adds `~/.claude/projects` as a writable root of the
   Codex sandbox so the Claude seat can resume. Any command in that sandbox can then change saved Claude
   sessions of every project; allow it only for trusted targets.
-- **`pair-review`**: both seats are Claude Code subagents, not spawned
-  processes — whatever the harness enforces on a subagent applies; this
-  skill adds nothing on top.
+- **A native seat** (for `pair-review`: a Claude pair on Claude Code by default, or an OpenAI pair on a Codex
+  host): a Claude Code subagent or a Codex native agent, not a spawned process. Whatever the harness enforces on
+  that agent applies. No added sandbox stops it from editing the source; the source snapshot is checked at each
+  phase boundary.
 
 ## Environment variable exposure
 
@@ -58,13 +62,16 @@ Use `--env-mode <role>=inherit` only when a provider's auth genuinely needs a
 variable outside the allowlist; prefer `--env <role>=NAME` instead,
 which adds one variable rather than dropping the filter entirely.
 
-`pair-review` has no dispatcher process — its seats inherit whatever
-environment the harness subagent mechanism already provides.
+A native seat has no dispatcher process: it inherits whatever environment the
+harness already provides. In `pair-review` that is a Claude pair on Claude Code
+(unless you pick the CLI transport) and an OpenAI pair on a Codex host. An
+OpenAI pair on Claude Code, and any Claude CLI seat, run through a dispatcher
+and get the filtered environment above.
 
 ## execution_policy
 
 There's no unified `execution_policy: never|ask|allow` setting spanning
-both dispatchers and `pair-review` yet. `--sandbox read-only` and the snapshot worktree
+both dispatchers and native seats yet. `--sandbox read-only` and the snapshot worktree
 approximate `never`; `--sandbox workspace-write`/`danger-full-access` approximate `allow`. There is no
 `ask`-equivalent mid-run confirmation step today.
 

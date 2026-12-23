@@ -216,19 +216,20 @@ test('buildReport: a withdrawn HIGH is counted as withdrawn, not in the HIGH bar
 });
 
 test('M3/M4 the report shows one ledger line and one blind-audit line, and caveats coverage numbers that need care and a blind audit that is open, flagged or unassessable', () => {
-  const ledger = (failure, line, snapshot = 'matches') => ({ verdict: 'NUMBERS', failure, snapshot, rejected: 0, line, reasons: [], file: 'phase3/coverage.json' });
+  const ledger = (failure, line, snapshot = 'matches', reasons = []) => ({ verdict: 'NUMBERS', failure, snapshot, rejected: 0, line, reasons, file: 'phase3/coverage.json' });
   const partial = 'coverage numbers, not a review verdict. Whole target: files cited A 2/3, B 0/3; bytes cited 50 of 300 (16.7%); quote-checked 0 (0.0%); snapshot matches; changed-file scope not available (whole target); ROLE_NO_CITATION: seat B cited no span';
   const build = (extra) => buildReport({ findingsDoc: { findings: [], zero_claims: true }, manifest: { ...MANIFEST, ...extra }, packetText: '', seatTexts: {} });
   const none = build({});
   assert.equal(none.coverage.ledger, null);
   assert.equal(none.coverage.blind, null);
   assert.ok(!renderText(none).includes('Coverage ledger:') && !renderMarkdown(none).includes('Coverage ledger:'));
-  const open = build({ coverage: ledger('ROLE_NO_CITATION', partial), blind_audit: { status: 'PENDING', sampled: 3, flagged: [], problems: [], brief: 'phase3/blind-audit-brief.md', line: 'PENDING: 3 spans sampled (3 uniform, 0 risk) from 3 files; no auditor has checked them yet (brief phase3/blind-audit-brief.md)' } });
+  const open = build({ coverage: ledger('ROLE_NO_CITATION', partial, 'matches', ['seat B cited no span']),blind_audit: { status: 'PENDING', sampled: 3, flagged: [], problems: [], brief: 'phase3/blind-audit-brief.md', line: 'PENDING: 3 spans sampled (3 uniform, 0 risk) from 3 files; no auditor has checked them yet (brief phase3/blind-audit-brief.md)' } });
   assert.ok(renderText(open).includes(`  Coverage ledger: ${partial}`), renderText(open));
   assert.ok(renderText(open).includes('  Blind audit: PENDING: 3 spans sampled'));
   assert.ok(renderMarkdown(open).includes('- Coverage ledger: coverage numbers, not a review verdict. Whole target: files cited A 2/3'));
   assert.ok(renderHtml(open).includes('Coverage ledger: coverage numbers, not a review verdict. Whole target: files cited A 2/3'));
-  assert.ok(open.caveats.some((c) => /^Coverage numbers need care: coverage numbers, not a review verdict\. Whole target: .*ROLE_NO_CITATION: seat B cited no span\. They count what seats cited, not what was reviewed/.test(c)), open.caveats.join('\n'));
+  assert.ok(open.caveats.some((c) => /^Coverage numbers need care: ROLE_NO_CITATION: seat B cited no span\. They count what seats cited, not what was reviewed/.test(c)), open.caveats.join('\n'));
+  for (const text of [renderText(open), renderMarkdown(open), renderHtml(open)]) assert.equal(text.split('Whole target: files cited').length, 2, 'the full ledger line appears once');
   assert.ok(!open.caveats.filter((c) => /^Coverage/.test(c)).concat(open.coverage.ledger.line).join('\n').match(/COMPLETE|PARTIAL/), 'no coverage verdict word reaches the report');
   const unknownSnap = build({ coverage: ledger(null, 'coverage numbers, not a review verdict. Whole target: snapshot unknown', 'unknown') });
   assert.ok(unknownSnap.caveats.some((c) => /^Coverage numbers need care: /.test(c)), 'a missing snapshot hash is unknown, never a match');

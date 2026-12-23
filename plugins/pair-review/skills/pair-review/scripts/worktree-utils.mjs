@@ -149,7 +149,7 @@ async function isDetachedWorktreeOf(targetDir, worktreeDir) {
   return (await worktreeRegistration(targetDir, worktreeDir)) === 'registered';
 }
 
-async function setupRootWorktree(targetDir, worktreeDir, { allowWorktreeChanges = false } = {}) {
+async function setupRootWorktree(targetDir, worktreeDir) {
   const markerPath = snapshotMarkerPath(worktreeDir);
 
   let currentFingerprint;
@@ -222,11 +222,7 @@ async function setupRootWorktree(targetDir, worktreeDir, { allowWorktreeChanges 
     } catch (err) {
       return { ok: false, reason: `worktree snapshot fingerprint failed: ${err.message}` };
     }
-    // A probes seat writes in its own copy: only the recorded worktree path must still match.
-    const worktreeMatches = allowWorktreeChanges
-      ? existingMarker.worktree?.toplevel === currentWorktreeFingerprint.toplevel
-      : fingerprintsMatch(existingMarker.worktree, currentWorktreeFingerprint);
-    if (!worktreeMatches) {
+    if (!fingerprintsMatch(existingMarker.worktree, currentWorktreeFingerprint)) {
       return {
         ok: false,
         reason:
@@ -366,8 +362,8 @@ export function seatCwd(worktreeDir, relative) {
 }
 
 // Opt-in subdirectory seats snapshot the entire root, including drift outside their cwd.
-async function setupIsolatedWorktree(targetDir, worktreeDir, { allowSubdir = false, allowWorktreeChanges = false } = {}) {
-  if (!allowSubdir) return setupRootWorktree(targetDir, worktreeDir, { allowWorktreeChanges });
+async function setupIsolatedWorktree(targetDir, worktreeDir, { allowSubdir = false } = {}) {
+  if (!allowSubdir) return setupRootWorktree(targetDir, worktreeDir);
   let root;
   try {
     root = await runCapture('git', ['rev-parse', '--show-toplevel'], targetDir);
@@ -383,7 +379,7 @@ async function setupIsolatedWorktree(targetDir, worktreeDir, { allowSubdir = fal
   const relative = prefix?.code === 0 ? prefix.stdout.replace(/\r?\n$/, '') : path.relative(realPath(rootDir), realPath(targetDir));
   const cwd = seatCwd(worktreeDir, relative);
   if (!cwd) return { ok: false, reason: `the seat folder "${relative}" would lie outside the snapshot ${worktreeDir}; pass --cd in the folder's on-disk spelling` };
-  const setup = await setupRootWorktree(rootDir, worktreeDir, { allowWorktreeChanges });
+  const setup = await setupRootWorktree(rootDir, worktreeDir);
   if (!setup.ok) return setup;
   try {
     await fs.mkdir(cwd, { recursive: true });

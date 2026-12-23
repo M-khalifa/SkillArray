@@ -63,10 +63,10 @@ export const parseRunAttempt = (text, run) => (run.stopIncomplete === true || ru
 function profileTracker(env, remove = removeProfiles) {
   const written = new Map();
   return {
-    async ensure(layout, probes) {
-      const key = `${layout.runDir}|${probes}`;
+    async ensure(layout, writableWorkspace) {
+      const key = `${layout.runDir}|${writableWorkspace}`;
       if (!written.has(key)) {
-        await writeProfile({ runDir: layout.runDir, role: layout.role ?? 'A', probes, env });
+        await writeProfile({ runDir: layout.runDir, role: layout.role ?? 'A', writableWorkspace, env });
         written.set(key, layout.runDir);
       }
       return profileName(layout.runDir, layout.role ?? 'A');
@@ -109,9 +109,9 @@ export function makeSandboxAttempt({ env, workDir, profiles, timeoutS = 90 }) {
   return async (req) => {
     const op = await operation(req);
     if (!req.underProfile) return outside(op);
-    const probes = req.kind === 'write-copy';
-    const layout = probes ? req.layout.probes : req.layout;
-    const name = await profiles.ensure(layout, probes);
+    const control = req.kind === 'write-copy';
+    const layout = control ? req.layout.writable : req.layout;
+    const name = await profiles.ensure(layout, control);
     const { command, args } = buildCodexSandboxArgv({ profile: name, cwd: layout.copy, command: [process.execPath, script, ...op] });
     let text = '';
     const run = await runCli({ command, args, cwd: layout.copy, env: codexEnv({ envMode: 'filtered', sourceEnv: env }), input: '', timeoutS, onLine: (l) => { text += `${l}\n`; return false; }, exit: (code) => process.exit(code) });
@@ -119,7 +119,7 @@ export function makeSandboxAttempt({ env, workDir, profiles, timeoutS = 90 }) {
   };
 }
 
-// Dry run: a sandbox that denies every protected operation, and a probes copy and a public host that work as controls.
+// Dry run: a sandbox that denies every protected operation, and a writable folder and a public host that work as controls.
 const fakeAttempt = async (req) => {
   if (req.kind === 'write-copy') {
     fs.writeFileSync(req.target, req.content);

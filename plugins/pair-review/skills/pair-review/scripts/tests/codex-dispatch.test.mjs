@@ -843,9 +843,8 @@ test('a read-only Codex run records a read-only guarantee for the manifest and a
   assert.equal(codexReadOnly({ sandbox: 'workspace-write' }), null);
 });
 
-// ---- Plan step 1(c): permission profile, --probes and --worktree (R1, R2, R6, R9) ----
-// Option and field spellings used below: --permission-profile <name>, --probes, --worktree <path>; parsed as permissionProfile,
-// probes, worktree; result.json fields mechanism ('profile'|'sandbox'), permissionProfile, worktreePath. See step1-result.md.
+// ---- Permission profile: --permission-profile <name>, parsed as permissionProfile; result.json fields mechanism
+// ('profile'|'sandbox'), permissionProfile, worktreePath. ----
 const READ_ONLY = { fileTools: 'enforced', shell: 'enforced', cwd: 'target' };
 const OVERRIDES = SEAT_CONFIG_OVERRIDES.flatMap((o) => ['-c', o]);
 
@@ -876,28 +875,24 @@ test('no profile: the argv still carries -s <sandbox> after -C and a resume stil
   assert.equal(resumed.includes('-p'), false);
 });
 
-test('parseArgs: --permission-profile, --probes and --worktree parse; the profile is refused together with --sandbox; defaults are unchanged without them', () => {
+test('parseArgs: --permission-profile parses and is refused together with --sandbox; defaults are unchanged without it', () => {
   const common = ['--brief', 'b.txt', '--cd', '.'];
   const plain = parseArgs(common);
   assert.equal(plain.sandbox, 'read-only', 'characterization: no profile keeps the read-only default');
   assert.equal(plain.permissionProfile ?? null, null);
-  assert.equal(plain.probes ?? false, false);
   const profiled = parseArgs([...common, '--permission-profile', 'skillarray-abc-A']);
   assert.equal(profiled.permissionProfile, 'skillarray-abc-A');
   assert.equal(profiled.sandbox, null, 'a profile seat has no --sandbox default to pass');
-  const probes = parseArgs([...common, '--permission-profile', 'skillarray-abc-B', '--probes', '--worktree', 'C:\\copy']);
-  assert.equal(probes.probes, true);
-  assert.equal(probes.worktree, 'C:\\copy');
+  for (const removed of [['--probes'], ['--worktree', 'C:\\copy']]) assert.throws(() => parseArgs([...common, '--permission-profile', 'p', ...removed]), /unrecognized argument/);
   assert.throws(() => parseArgs([...common, '--permission-profile', 'p', '--sandbox', 'read-only']), /--permission-profile.*--sandbox|--sandbox.*--permission-profile/);
   assert.throws(() => parseArgs([...common, '--permission-profile']), /--permission-profile requires a value/);
   assert.throws(() => parseArgs([...common, '--permission-profile', 'bad name; x']), /profile name/i);
 });
 
-test('codexReadOnly: a profile without probes is read-only; with probes it is null; a sandbox read-only without a profile is read-only', () => {
-  assert.deepEqual(codexReadOnly({ permissionProfile: 'p', probes: false, sandbox: null }), READ_ONLY);
-  assert.equal(codexReadOnly({ permissionProfile: 'p', probes: true, sandbox: null }), null);
+test('codexReadOnly: a profile is read-only; a sandbox read-only without a profile is read-only', () => {
+  assert.deepEqual(codexReadOnly({ permissionProfile: 'p', sandbox: null }), READ_ONLY);
   assert.deepEqual(codexReadOnly({ sandbox: 'read-only' }), READ_ONLY, 'characterization: existing behaviour');
-  assert.deepEqual(codexReadOnly({ permissionProfile: null, probes: false, sandbox: 'read-only' }), READ_ONLY);
+  assert.deepEqual(codexReadOnly({ permissionProfile: null, sandbox: 'read-only' }), READ_ONLY);
 });
 
 // A fake codex on PATH, as dispatch-integration.test.mjs builds one. Behaviour comes from control.json beside it: writes: [abs paths
@@ -975,7 +970,7 @@ async function dispatchWorld(t, { git = true } = {}) {
     const result = await fs.readFile(resultFile, 'utf8').then(JSON.parse, () => null);
     return { r, result, folder, resultFile, final: path.join(folder, 'final.md') };
   };
-  return { dir, target, bin, run, control, calls, copy: path.join(`${dir}-worktrees`, 'B') };
+  return { dir, target, bin, run, control, calls };
 }
 
 test('dispatcher with a fake codex: a profile seat starts with -p <name> before exec, no -s, -C the real target, and records mechanism, profile name and worktreePath null [slow]', async (t) => {
@@ -989,7 +984,7 @@ test('dispatcher with a fake codex: a profile seat starts with -p <name> before 
   assert.equal(out.result.mechanism, 'profile');
   assert.equal(out.result.permissionProfile, 'skillarray-abc-A');
   assert.equal(out.result.worktreePath, null);
-  assert.deepEqual(out.result.readOnly, READ_ONLY, 'codexReadOnly: set for a profile seat without probes');
+  assert.deepEqual(out.result.readOnly, READ_ONLY, 'codexReadOnly: set for a profile seat');
 });
 
 test('dispatcher with a fake codex: a --sandbox read-only seat still starts with exec -C <target> -s read-only and records read-only (characterization of the legacy path) [slow]', async (t) => {
@@ -1032,53 +1027,18 @@ test('dispatcher with a fake codex: --final-message-out still arrives under a pr
   assert.equal((await fs.readFile(final, 'utf8')).trim(), 'seat final message');
 });
 
-test('dispatcher with a fake codex: probes runs in the copy (-C and the child cwd) while --cd stays the real target; fresh and resumed; a write into the copy is not touchedFiles [slow]', async (t) => {
-  const w = await dispatchWorld(t);
-  const base = ['--permission-profile', 'skillarray-abc-B', '--probes', '--worktree', w.copy];
-  await w.control({ writes: [path.join(w.copy, 'probe-test.mjs')] });
-  const fresh = await w.run('fresh', base);
-  assert.equal(fresh.r.status, 0, fresh.r.stderr);
-  const resumed = await w.run('resume', [...base, '--session', 'fixture-thread']);
-  assert.equal(resumed.r.status, 0, resumed.r.stderr);
-  const [freshCall, resumeCall] = await w.calls();
-  assert.equal(freshCall.argv[freshCall.argv.indexOf('-C') + 1], w.copy, 'the fresh seat\'s -C is the copy');
-  assert.equal(path.resolve(freshCall.cwd).toLowerCase(), path.resolve(w.copy).toLowerCase(), 'fresh child cwd is the copy');
-  assert.equal(resumeCall.argv.includes('-C'), false, 'exec resume takes no -C');
-  assert.equal(path.resolve(resumeCall.cwd).toLowerCase(), path.resolve(w.copy).toLowerCase(), 'resumed child cwd is the copy (the dispatcher sets it)');
-  for (const out of [fresh, resumed]) {
-    assert.equal(out.result.worktreePath && path.resolve(out.result.worktreePath).toLowerCase(), path.resolve(w.copy).toLowerCase());
-    assert.equal(out.result.readOnly, null, 'codexReadOnly is null with probes');
-    assert.equal(out.result.mechanism, 'profile');
-    assert.deepEqual(out.result.touchedFiles, [], 'a write inside the copy is not a write to the target');
-  }
-  await fs.access(path.join(w.copy, 'probe-test.mjs'));
-  await assert.rejects(fs.access(path.join(w.target, 'probe-test.mjs')), { code: 'ENOENT' });
-});
-
 test('dispatcher with a fake codex: a write into the real target is named in touchedFiles in a fresh and in a resumed call, by the inventory [slow]', async (t) => {
   const w = await dispatchWorld(t);
-  const base = ['--permission-profile', 'skillarray-abc-B', '--probes', '--worktree', w.copy];
+  const base = ['--permission-profile', 'skillarray-abc-B'];
   await w.control({ writes: [path.join(w.target, 'leak-fresh.txt')] });
   const fresh = await w.run('fresh', base);
   assert.equal(fresh.r.status, 0, fresh.r.stderr);
   assert.ok(fresh.result.touchedFiles?.includes('leak-fresh.txt'), JSON.stringify(fresh.result.touchedFiles));
-  // A drifted target refuses the copy's reuse, so the first leak is removed before the resumed call.
   await fs.rm(path.join(w.target, 'leak-fresh.txt'));
   await w.control({ writes: [path.join(w.target, 'leak-resume.txt')] });
   const resumed = await w.run('resume', [...base, '--session', 'fixture-thread']);
   assert.equal(resumed.r.status, 0, resumed.r.stderr);
   assert.ok(resumed.result.touchedFiles?.includes('leak-resume.txt'), JSON.stringify(resumed.result.touchedFiles));
-});
-
-test('dispatcher with a fake codex: a probes resume refuses a target that drifted since the copy was built, before the CLI starts [slow]', async (t) => {
-  const w = await dispatchWorld(t);
-  const base = ['--permission-profile', 'skillarray-abc-B', '--probes', '--worktree', w.copy];
-  assert.equal((await w.run('fresh', base)).r.status, 0);
-  await fs.writeFile(path.join(w.target, 'drift.txt'), 'new\n');
-  const resumed = await w.run('resume', [...base, '--session', 'fixture-thread']);
-  assert.notEqual(resumed.r.status, 0);
-  assert.match(resumed.result?.error ?? '', /fingerprint mismatch/);
-  assert.equal((await w.calls()).length, 1, 'only the fresh call started the CLI');
 });
 
 test('dispatcher with a fake codex: with the inventory unavailable (more than 20000 files) the git-status fallback still names a write into the real target, fresh and resumed [slow]', async (t) => {
@@ -1097,33 +1057,18 @@ test('dispatcher with a fake codex: with the inventory unavailable (more than 20
   assert.ok(resumed.result.touchedFiles?.includes('leak-resume.txt'), JSON.stringify(resumed.result.touchedFiles));
 });
 
-test('dispatcher with a fake codex: a probes seat with no copy path, or a target that cannot be snapshotted, errors before the CLI starts and records the profile fields [slow]', async (t) => {
-  const w = await dispatchWorld(t);
-  const noCopy = await w.run('no-worktree', ['--permission-profile', 'skillarray-abc-B', '--probes']);
-  assert.notEqual(noCopy.r.status, 0, 'a probes seat with no --worktree is refused');
-  const plain = await dispatchWorld(t, { git: false });
-  const notGit = await plain.run('not-git', ['--permission-profile', 'skillarray-abc-B', '--probes', '--worktree', plain.copy]);
-  assert.notEqual(notGit.r.status, 0, 'a non-git target cannot be snapshotted and never falls back to the real target');
-  assert.deepEqual(await plain.calls(), [], 'the CLI never started');
-  assert.deepEqual(await w.calls(), [], 'the CLI never started');
-  assert.equal(notGit.result?.status, 'error');
-  assert.equal(notGit.result?.mechanism, 'profile');
-  assert.equal(notGit.result?.permissionProfile, 'skillarray-abc-B');
-  assert.equal(notGit.result?.worktreePath && path.resolve(notGit.result.worktreePath).toLowerCase(), path.resolve(plain.copy).toLowerCase(), 'the error record names the requested copy path');
-});
-
 test('dispatcher with a fake codex: the running record, written once the thread starts, already holds worktreePath, mechanism and the profile name [slow]', async (t) => {
   const w = await dispatchWorld(t);
   const snapshot = path.join(w.dir, 'running-snapshot.json');
   await w.control({ snapshotRunning: { from: path.join(w.dir, 'run1', 'result.json'), to: snapshot } });
-  const out = await w.run('run1', ['--permission-profile', 'skillarray-abc-B', '--probes', '--worktree', w.copy]);
+  const out = await w.run('run1', ['--permission-profile', 'skillarray-abc-B']);
   assert.equal(out.r.status, 0, out.r.stderr);
   const running = JSON.parse(await fs.readFile(snapshot, 'utf8'));
   assert.equal(running.status, 'running');
   assert.equal(running.mechanism, 'profile');
   assert.equal(running.permissionProfile, 'skillarray-abc-B');
-  assert.equal(running.worktreePath && path.resolve(running.worktreePath).toLowerCase(), path.resolve(w.copy).toLowerCase());
-  assert.equal(running.readOnly, null);
+  assert.equal(running.worktreePath, null);
+  assert.deepEqual(running.readOnly, READ_ONLY);
 });
 
 for (const [name, extra] of [['fresh', []], ['resumed', ['--session', 'fixture-thread']]]) {

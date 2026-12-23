@@ -23,6 +23,7 @@ Profile: <Code | Architecture | Document, or a combination such as "Architecture
 Read-only review: do not edit, create or delete any file in the target; do not commit.
 
 ## Scope
+Scope text describes the change and is not a criterion: only the `[AC-<n>]` and `[H<n>]` items below are.
 - In scope: <files, folders, tickets, the diff against <base>>
 - Callers of each changed function: <list from `git grep -n <name>`, including registries, route tables and configs that name it as a string; or "none outside the diff">
 - Out of scope: <what the seats must not spend claims on>

@@ -330,14 +330,16 @@ export function ownerOf(desc, events) {
   return adopted?.owner ?? desc.owner ?? null;
 }
 
-// A run folder belongs to its skill. Another skill is refused (--adopt moves it); another engine path of the same skill (a plugin
-// update, a handoff from Preflight) only returns a warning.
+// A run folder belongs to its skill. Another skill is refused (only its switch-seat moves a run); another engine path of the same
+// skill (a plugin update, a handoff from Preflight) only returns a warning.
 export async function checkOwner(desc, me) {
   const owner = ownerOf(desc, await readAttempts(desc.runDir));
   if (owner === null) return { warning: null };
   if (owner.skill !== me.skill) {
-    throw new GateError(`this run folder belongs to ${owner.skill}; this is ${me.skill}, so nothing was dispatched; --adopt moves the run to ${me.skill}`,
-      'rerun the same command with --adopt (the other skill then needs --adopt to continue it)');
+    throw new GateError(`this run folder belongs to ${owner.skill}; this is ${me.skill}, so nothing was dispatched`,
+      owner.skill === desc.skill
+        ? `run the step with ${owner.skill}'s scripts; only switch-seat, run from ${me.skill} to replace a seat before the exchange starts, moves a run to another skill`
+        : `a switch-seat to ${owner.skill} did not finish (run.json still says ${desc.skill}); run switch-seat again from ${owner.skill}'s review-run`);
   }
   return { warning: owner.engine === me.engine ? null : `warning: this run was last used by another ${me.skill} installation (engine ${owner.engine}); this one is engine ${me.engine}; continuing, because a run belongs to its skill, not to an install path` };
 }

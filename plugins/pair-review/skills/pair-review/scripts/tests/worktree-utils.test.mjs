@@ -219,41 +219,15 @@ test('a --cd typed in another letter case than the folder on disk still resolves
   assert.deepEqual((await fs.readdir(path.dirname(r.worktree))).filter((n) => n.toLowerCase() === 'target' && n !== 'target'), []);
 });
 
-// Plan step 1(d): a probes seat writes in its own copy, so reuse (Phase 2) must accept changes inside the copy.
-// The option name allowWorktreeChanges is the test writer's reading; the plan names no option (see step1-result.md).
-test('probes copy reuse: changes inside the copy are accepted only with allowWorktreeChanges; the default still refuses them [slow]', async (t) => {
+test('reuse refuses a copy that was changed after it was built, and keeps the change [slow]', async (t) => {
   const r = await repository(t);
   const built = await setupIsolatedWorktree(r.target, r.worktree);
   assert.equal(built.ok, true, built.reason);
-  await fs.writeFile(path.join(r.worktree, 'root.txt'), 'probe edit\n');
-  await fs.writeFile(path.join(r.worktree, 'probe-test.mjs'), 'console.log(1)\n');
-  const strict = await setupIsolatedWorktree(r.target, r.worktree);
-  assert.equal(strict.ok, false, 'default reuse refuses a changed copy');
-  assert.match(strict.reason, /worktree snapshot mismatch/);
-  const probes = await setupIsolatedWorktree(r.target, r.worktree, { allowWorktreeChanges: true });
-  assert.equal(probes.ok, true, `a probes seat's copy may differ from the build: ${probes.reason}`);
-  assert.equal(probes.reused, true);
-  assert.equal(await fs.readFile(path.join(r.worktree, 'root.txt'), 'utf8'), 'probe edit\n', 'the seat\'s edit is not rebuilt away');
-});
-
-test('probes copy reuse: a changed source fingerprint is still refused even with allowWorktreeChanges [slow]', async (t) => {
-  const r = await repository(t);
-  assert.equal((await setupIsolatedWorktree(r.target, r.worktree)).ok, true);
-  await fs.writeFile(path.join(r.target, 'root.txt'), 'target drifted\n');
-  const refused = await setupIsolatedWorktree(r.target, r.worktree, { allowWorktreeChanges: true });
+  await fs.writeFile(path.join(r.worktree, 'root.txt'), 'seat edit\n');
+  const refused = await setupIsolatedWorktree(r.target, r.worktree);
   assert.equal(refused.ok, false);
-  assert.match(refused.reason, /snapshot fingerprint mismatch/);
-});
-
-test('probes copy reuse: a copy whose recorded worktree path no longer matches the marker is refused even with allowWorktreeChanges [slow]', async (t) => {
-  const r = await repository(t);
-  assert.equal((await setupIsolatedWorktree(r.target, r.worktree)).ok, true);
-  const markerFile = `${r.worktree}.snapshot-complete`;
-  const marker = JSON.parse(await fs.readFile(markerFile, 'utf8'));
-  marker.worktree.toplevel = path.join(r.dir, 'some-other-worktree');
-  await fs.writeFile(markerFile, JSON.stringify(marker));
-  const refused = await setupIsolatedWorktree(r.target, r.worktree, { allowWorktreeChanges: true });
-  assert.equal(refused.ok, false, 'the recorded worktree path must still match');
+  assert.match(refused.reason, /worktree snapshot mismatch/);
+  assert.equal(await fs.readFile(path.join(r.worktree, 'root.txt'), 'utf8'), 'seat edit\n');
 });
 
 test('worktreeRegistration answers registered, unregistered, or unknown when the listing fails [slow]', async (t) => {

@@ -23,8 +23,8 @@ const UNEXPANDED_VAR = /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$(?:env:)?[A-Za-z_][A-Za-z
 function parseArgs(argv) {
   const args = { mode: null, packet: null, seat: null, out: null, outputPath: null, repoOnly: false,
     peerView: null, auditDir: null, targetDir: null, runDir: null, claim: null, rebuttal: null, sourceDirs: [],
-    channel: null, rules: null, timeLimitS: null, probes: false, worktree: null };
-  const flags = { '--worktree': 'worktree', '--mode': 'mode', '--packet': 'packet', '--seat': 'seat', '--out': 'out', '--rules': 'rules',
+    channel: null, rules: null, timeLimitS: null };
+  const flags = { '--mode': 'mode', '--packet': 'packet', '--seat': 'seat', '--out': 'out', '--rules': 'rules',
     '--output-path': 'outputPath', '--peer-view': 'peerView', '--audit-dir': 'auditDir',
     '--target-dir': 'targetDir', '--run-dir': 'runDir', '--claim': 'claim', '--rebuttal': 'rebuttal',
     '--channel': 'channel', '--time-limit-s': 'timeLimitS' };
@@ -32,7 +32,6 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--repo-only') { args.repoOnly = true; continue; }
     if (a === '--no-record') { args.noRecord = true; continue; }
-    if (a === '--probes') { args.probes = true; continue; }
     if (!Object.hasOwn(flags, a) && a !== '--source-dir') throw new RelayError(`unrecognized argument: ${a}`);
     const v = argv[++i];
     if (v === undefined || v.startsWith('--')) throw new RelayError(`${a} requires a value`);
@@ -49,9 +48,6 @@ function parseArgs(argv) {
   for (const key of need) {
     if (!args[key]) throw new RelayError(`--mode ${args.mode} requires --${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`);
   }
-  if (args.probes && args.mode !== 'phase1') throw new RelayError('--probes is only accepted by --mode phase1');
-  if (args.probes && !args.worktree) throw new RelayError('--probes requires --worktree, the seat\'s own copy of the target');
-  if (args.worktree && !args.probes) throw new RelayError('--worktree is only accepted with --probes');
   if (args.seat && !['A', 'B'].includes(args.seat)) throw new RelayError('--seat must be A or B');
   if (args.channel !== null) {
     if (!['file', 'final-message'].includes(args.channel)) throw new RelayError('--channel must be file or final-message');
@@ -191,11 +187,7 @@ async function buildPhase1(args, protocol) {
       '`Blocked: <what>: <the error>` (the seat rules below).',
     phase1Delivery(args.outputPath),
     ...(args.outputPath && shell ? [seatCheckLine(s, args.outputPath)] : []),
-    args.probes
-      ? `Your own scratch folder is your private copy of the target: ${args.worktree}\nYou may create and change files there and run probe tests in it; the real target and every other path stay read-only for you. ` +
-        'When a probe test settles a claim, mark that claim\'s evidence EXECUTED and give the command and its output. ' +
-        'Cite files by their repo-relative name, never by the copy path.'
-      : scratch
+    scratch
       ? `Your own scratch folder (create it when you first need it): ${scratch}\nThe other reviewer has a different one. Put every scratch file there, not in a scratch folder ` +
         'the packet names; cite a scratch file by its name only, never by its folder path; delete what you created there before you reply, and never delete or ' +
         'overwrite a file or folder you did not create.'

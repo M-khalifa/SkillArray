@@ -1066,7 +1066,7 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
     freshAuditor: m.exchange?.auditor ? String(m.exchange.auditor) : null,
     falsificationRequested: m.falsification?.requested ?? null,
     verifiersRun: verifiers ?? null,
-    ledger: typeof m.coverage?.line === 'string' ? { verdict: String(m.coverage.verdict), failure: m.coverage.failure ?? null, snapshot: m.coverage.snapshot ?? null, rejected: Number(m.coverage.rejected) || 0, line: m.coverage.line } : null,
+    ledger: typeof m.coverage?.line === 'string' ? { verdict: String(m.coverage.verdict), failure: m.coverage.failure ?? null, snapshot: m.coverage.snapshot ?? null, rejected: Number(m.coverage.rejected) || 0, line: m.coverage.line, reasons: Array.isArray(m.coverage.reasons) ? m.coverage.reasons.map(String) : [] } : null,
     blind: typeof m.blind_audit?.line === 'string' ? { status: String(m.blind_audit.status), line: m.blind_audit.line } : null,
   };
 
@@ -1094,7 +1094,9 @@ export function buildReport({ findingsDoc, manifest, packetText = '', seatTexts 
     caveats.push(`LATE_RESULT: ${m.late_results.map((l) => `${l?.actor} (${String(l?.file).slice(0, 80)})`).join(', ')} arrived after a newer attempt began; it is kept, not merged, and its cost is not counted again.`);
   }
   if (coverage.ledger && (coverage.ledger.failure || coverage.ledger.rejected > 0 || coverage.ledger.snapshot !== 'matches')) {
-    caveats.push(`Coverage numbers need care: ${coverage.ledger.line}. They count what seats cited, not what was reviewed, so a missing finding in a file or role no seat cited is not a clean result.`);
+    // Only why they need care: the full line is in the coverage section (and in manifest.json for the chat and SARIF forms).
+    const why = (coverage.ledger.reasons ?? []).join('; ') || coverage.ledger.line;
+    caveats.push(`Coverage numbers need care: ${coverage.ledger.failure ? `${coverage.ledger.failure}: ` : ''}${why}. They count what seats cited, not what was reviewed, so a missing finding in a file or role no seat cited is not a clean result.`);
   }
   const blind = m.blind_audit;
   if (coverage.blind && blind?.status === 'PENDING') {
@@ -1605,9 +1607,12 @@ const clipTo = (text, n) => (text.length > n ? `${text.slice(0, Math.max(0, n - 
 // cap is never reached"); "wrong value returned" or a word later in free text is not an outcome.
 export const OUTCOMES = ['fixed', 'wrong', 'intentional', 'not-worth-it', 'pre-existing', 'decided'];
 export function outcomeOf(note) {
-  const m = /^\s*([a-z]+(?:-[a-z]+)*)(?:\s*$|\s*[:;,.]\s*|\s+[-—–]\s+|\s*(?=\())(.*)$/i.exec(String(note ?? ''));
+  // A trailing "(by owner)" or "(by agent)" names who decided; it is not part of the reason.
+  const raw = String(note ?? '');
+  const by = /\s*\(by (owner|agent)\)\s*$/i.exec(raw);
+  const m = /^\s*([a-z]+(?:-[a-z]+)*)(?:\s*$|\s*[:;,.]\s*|\s+[-—–]\s+|\s*(?=\())(.*)$/i.exec(by ? raw.slice(0, by.index) : raw);
   if (!m || !OUTCOMES.includes(m[1].toLowerCase())) return null;
-  return { word: m[1].toLowerCase(), reason: m[2].trim() };
+  return { word: m[1].toLowerCase(), reason: m[2].trim(), ...(by ? { by: by[1].toLowerCase() } : {}) };
 }
 
 // An outcome word decides whether a note means fixed; free-text kinds are read only for a note with no outcome word.

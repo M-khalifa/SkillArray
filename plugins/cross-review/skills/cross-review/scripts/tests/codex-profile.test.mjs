@@ -83,10 +83,10 @@ test('writeProfile writes <codex home>/<name>.config.toml equal to the hand-writ
   assert.equal((await fs.readFile(file, 'utf8')).replace(/\r\n/g, '\n'), want);
 });
 
-test('a probes seat adds :workspace_roots write and nothing else; the peer is the other role', { skip: !WIN && 'Windows-only generator' }, async (t) => {
+test('the qualification control profile (writableWorkspace) adds :workspace_roots write and nothing else; the peer is the other role', { skip: !WIN && 'Windows-only generator' }, async (t) => {
   const { writeProfile } = await load();
   const w = await world(t);
-  const { name, file } = await writeProfile({ runDir: w.run, role: 'B', probes: true, platform: 'win32', env: {}, homeDir: w.home });
+  const { name, file } = await writeProfile({ runDir: w.run, role: 'B', writableWorkspace: true, platform: 'win32', env: {}, homeDir: w.home });
   const want = await golden('golden-probes.toml', { NAME: name, RUN: w.run, PEER: 'A', SESSIONS: path.join(w.codexHome, 'sessions'), AUTH: path.join(w.codexHome, 'auth.json'), HOME: w.home });
   assert.equal((await fs.readFile(file, 'utf8')).replace(/\r\n/g, '\n'), want);
 });
@@ -164,7 +164,7 @@ test('writeProfiles: a failed write for the second seat removes the first seat\'
   const w = await world(t);
   const bName = `${profileName(w.run, 'B')}.config.toml`;
   const writeFile = (file, ...rest) => (path.basename(file) === bName ? Promise.reject(new Error('disk full')) : fs.writeFile(file, ...rest));
-  await assert.rejects(writeProfiles({ runDir: w.run, seats: [{ role: 'A' }, { role: 'B', probes: true }], platform: 'win32', env: {}, homeDir: w.home, writeFile }), /disk full/);
+  await assert.rejects(writeProfiles({ runDir: w.run, seats: [{ role: 'A' }, { role: 'B' }], platform: 'win32', env: {}, homeDir: w.home, writeFile }), /disk full/);
   await assert.rejects(fs.access(path.join(w.codexHome, `${profileName(w.run, 'A')}.config.toml`)), { code: 'ENOENT' }, 'the first profile is gone');
   await assert.rejects(fs.access(path.join(w.run, 'profile-record.json')), { code: 'ENOENT' }, 'the record is gone');
 });
@@ -190,7 +190,7 @@ test('the record is written before the profile file: a kill between the two leav
 test('writeProfiles writes both seats\' profiles and one record naming both', { skip: !WIN && 'Windows-only generator' }, async (t) => {
   const { writeProfiles } = await load();
   const w = await world(t);
-  const written = await writeProfiles({ runDir: w.run, seats: [{ role: 'A' }, { role: 'B', probes: true }], platform: 'win32', env: {}, homeDir: w.home });
+  const written = await writeProfiles({ runDir: w.run, seats: [{ role: 'A' }, { role: 'B' }], platform: 'win32', env: {}, homeDir: w.home });
   assert.equal(written.length, 2);
   for (const { file } of written) await fs.access(file);
   const record = JSON.parse(await fs.readFile(path.join(w.run, 'profile-record.json'), 'utf8'));
@@ -523,7 +523,7 @@ test('denyConflicts names a target, working folder or packet path that equals or
   assert.ok(denyConflicts({ ...args, paths: [{ what: 'x', path: path.join(w.home, '.CLAUDE', 'a') }] }).length === 1, 'case-insensitive on Windows');
 });
 
-test('seatLayoutProblem: probes are held; two Codex CLI seats on Windows are refused (the auditor follows seat A); everything else passes', async () => {
+test('seatLayoutProblem: two Codex CLI seats on Windows are refused (the auditor follows seat A); everything else passes', async () => {
   const { seatLayoutProblem } = await load();
   const cx = { runtime: 'codex', transport: 'cli' };
   const cl = { runtime: 'claude', transport: 'cli' };
@@ -536,7 +536,6 @@ test('seatLayoutProblem: probes are held; two Codex CLI seats on Windows are ref
   assert.match(plain.next, /Claude seat.*non-Windows host/is);
   assert.equal(seatLayoutProblem({ platform: 'linux', seats: { A: cx, B: cx } }), null);
   assert.equal(seatLayoutProblem({ platform: 'win32', seats: { A: cl, B: cx } }), null);
-  assert.equal(seatLayoutProblem({ platform: 'win32', seats: { A: cx, B: cx }, allowProbes: true }).kind, 'two-codex', 'allowProbes does not lift the layout rule');
   assert.equal(seatLayoutProblem({ platform: 'win32', seats: { A: cx, B: cx }, allowLayout: true }), null, 'the layout test seam does');
   const native = { ...cx, transport: 'native' };
   assert.equal(seatLayoutProblem({ platform: 'win32', seats: { A: cx, B: cx, auditor: native } }), null, 'a native auditor has no profile or ACL, so two Codex CLI seats are fine');
@@ -544,8 +543,6 @@ test('seatLayoutProblem: probes are held; two Codex CLI seats on Windows are ref
   assert.equal(seatLayoutProblem({ platform: 'win32', seats: { A: cx, B: cx, auditor: cl } }), null);
   assert.equal(seatLayoutProblem({ platform: 'linux', seats: { A: cx, B: cx, auditor: cx } }), null);
   assert.equal(seatLayoutProblem({ platform: 'win32', seats: { A: { ...cx, transport: 'native' }, B: cx }, preflight: true }), null);
-  assert.equal(seatLayoutProblem({ platform: 'win32', seats: { A: { ...cx, probes: true }, B: cl } }).kind, 'probes');
-  assert.equal(seatLayoutProblem({ platform: 'win32', seats: { A: { ...cx, probes: true }, B: cl }, allowProbes: true }), null);
 });
 
 test('F1: a relative CODEX_HOME is refused with a message naming an absolute path; an absolute one is used as given', async (t) => {
@@ -616,14 +613,6 @@ test('xr3 F2: an unreadable record keeps the record and every profile file, and 
   await assert.rejects(removeProfile({ runDir: w.run, role: 'A' }), (err) => /unreadable|not valid JSON/.test(err.message));
   await fs.access(recordFile);
   await fs.access(a.file);
-});
-
-test('F9: a probes seat on a Codex CLI seat is refused in a Preflight run too', async () => {
-  const { seatLayoutProblem } = await load();
-  const cx = { runtime: 'codex', transport: 'cli', probes: true };
-  const cl = { runtime: 'claude', transport: 'cli' };
-  assert.equal(seatLayoutProblem({ platform: 'win32', seats: { A: cx, B: cl }, preflight: true }).kind, 'probes');
-  assert.equal(seatLayoutProblem({ platform: 'win32', seats: { A: cx, B: cl }, preflight: true, allowProbes: true }), null);
 });
 
 test('F11: two denies that resolve to the same path are written once; distinct link and real spellings stay', { skip: !WIN && 'Windows-only generator' }, async (t) => {

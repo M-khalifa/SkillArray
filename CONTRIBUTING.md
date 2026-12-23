@@ -6,11 +6,10 @@ Keep changes focused and preserve each skill's standalone installation.
 
 | The idea | Where it goes |
 |---|---|
-| A bug, a confusing message, a missing test | A pull request, or a [bug issue](https://github.com/M-khalifa/SkillArray/issues/new?template=bug.yml) with the exact command and output |
-| How a real review run went | A [field report](https://github.com/M-khalifa/SkillArray/issues/new?template=field-report.yml); short notes are fine |
+| A fix for a bug or a confusing message, a missing test | A pull request. The project does not collect bug, security or field reports ([SECURITY.md](SECURITY.md#reporting)) |
 | A small option, off by default | A pull request |
-| A change to the review protocol, the severity rules or the audit | An issue first: the maintainer decides |
-| A new reviewer runtime, a web interface, a hosted service | Your own repository; open an issue to have it linked |
+| A change to the review protocol, the severity rules or the audit | A pull request that explains why: the maintainer decides |
+| A new reviewer runtime, a web interface, a hosted service | Your own repository |
 
 [`.github/maintainer/MAINTAINER.md`](.github/maintainer/MAINTAINER.md) has the merge rules every pull request is
 reviewed against.
@@ -33,9 +32,9 @@ reviewed against.
    maintainer bumps it at release.
 
 `cross-review` is the source copy. Scripts, tests and shared references bundled in
-`pair-review` must remain identical: edit `cross-review` first, copy to
-`pair-review` in the same pull request, then run `node scripts/build-packages.mjs`
-to rebuild the engine under `plugins/skillarray`. The two `SKILL.md` files, the
+`pair-review` must remain identical: edit `cross-review` only, then run
+`node scripts/build-packages.mjs`, which writes them into `pair-review` and
+rebuilds the engine under `plugins/skillarray`. The two `SKILL.md` files, the
 host files and the phase 1 and 2 references differ by skill: edit each by hand.
 
 Do not commit credentials, review transcripts, generated findings, result

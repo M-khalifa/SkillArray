@@ -1018,6 +1018,16 @@ export async function resolveAutoTranscript(spec, env = process.env) {
   throw new RelayError("--seat-transcript ...=auto needs CLAUDE_CODE_SESSION_ID (Claude Code) or CODEX_THREAD_ID (Codex) in the environment: run review-run manifest from the orchestrator's own shell, or pass the transcript path");
 }
 
+// The body's step0 and interventions; null or absent means not recorded.
+function checkHostFields(manifest, source) {
+  const count = (v) => v === null || (Number.isInteger(v) && v >= 0);
+  const { step0, interventions } = manifest;
+  if (step0 !== undefined && step0 !== null && !(typeof step0 === 'object' && !Array.isArray(step0) && typeof step0.ran === 'boolean' && count(step0.findings) && count(step0.fixed_before_review))) {
+    throw new RelayError(`${source} has a "step0" that is not { "ran": true|false, "findings": <count or null>, "fixed_before_review": <count or null> }`);
+  }
+  if (interventions !== undefined && !count(interventions)) throw new RelayError(`${source} has an "interventions" that is not a whole number or null`);
+}
+
 async function run(args) {
   let initial = null;
   for (const [role, specs] of Object.entries(args.seatTranscripts ?? {})) args.seatTranscripts[role] = (await Promise.all(specs.map((s) => resolveAutoTranscript(s)))).flat();
@@ -1083,6 +1093,8 @@ async function run(args) {
     );
   }
 
+  checkHostFields(manifest, initial === null ? `--in "${args.in}"` : `the body ${path.join(path.resolve(args.runDir), 'phase3', 'manifest-body.json')}`);
+
   const seatUsage = { ...(args.seatUsage ?? {}) };
   const warnings = [];
   for (const [role, files] of Object.entries(args.seatTranscripts ?? {})) {
@@ -1137,7 +1149,7 @@ async function run(args) {
   const bodyOrchestrator = bodyUsage?.orchestrator;
   const bodyCounted = bodyOrchestrator !== null && typeof bodyOrchestrator === 'object' && !Array.isArray(bodyOrchestrator) && Object.values(bodyOrchestrator).some(Number.isFinite);
   if (firstBrief !== null && !(args.seatTranscripts?.orchestrator?.length > 0) && !Object.hasOwn(seatUsage, 'orchestrator') && !bodyCounted) {
-    warnings.push(`seat_usage.orchestrator is not counted: no --seat-transcript orchestrator was given; to count this session's own cost, rerun review-run manifest with --seat-transcript orchestrator=auto@${new Date(firstBrief).toISOString()} (the first brief time; or the session .jsonl path with that @start)`);
+    warnings.push(`seat_usage.orchestrator is not counted: no --seat-transcript orchestrator was given; to count this session's own cost, rerun review-run manifest with --seat-transcript orchestrator=auto@${new Date(firstBrief).toISOString()} (the first brief time; or the session .jsonl path with that @start; an orchestrator running as a subagent gives its own subagents/agent-<id>.jsonl path, because auto finds the parent session)`);
   }
   const seats = Object.fromEntries(Object.entries(reviewerResults).filter(([role]) => role === 'A' || role === 'B'));
   const actors = Object.fromEntries(Object.entries(reviewerResults).filter(([role]) => role !== 'A' && role !== 'B'));

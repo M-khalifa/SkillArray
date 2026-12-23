@@ -28,8 +28,8 @@ function makeRoot(t) {
     put(root, `${base}/scripts/tests/a.test.mjs`, '// test\n');
     put(root, `${base}/references/r.md`, 'reference\n');
   }
-  put(root, `${CROSS}/references/hosts.md`, 'cross only\n');
-  put(root, `${PAIR}/references/hosts.md`, 'pair only\n');
+  put(root, `${CROSS}/references/hosts/codex.md`, 'cross only\n');
+  put(root, `${PAIR}/references/hosts/codex.md`, 'pair only\n');
   put(root, 'plugins/skillarray/skills/x/SKILL.md', 'Read `references/r.md`.\n');
   return root;
 }
@@ -43,7 +43,7 @@ test('writes the shared scripts and references, skips tests and files that diffe
   assert.equal(r.status, 0, r.stderr);
   for (const rel of ['scripts/a.mjs', 'scripts/b.mjs', 'scripts/seat-settings.json', 'references/r.md', 'MANIFEST.json']) assert.ok(existsSync(engine(root, rel)), rel);
   assert.equal(existsSync(engine(root, 'scripts/tests/a.test.mjs')), false);
-  assert.equal(existsSync(engine(root, 'references/hosts.md')), false);
+  assert.equal(existsSync(engine(root, 'references/hosts/codex.md')), false);
   const manifest = JSON.parse(readFileSync(engine(root, 'MANIFEST.json'), 'utf8'));
   assert.deepEqual(Object.keys(manifest.files), ['references/r.md', 'scripts/a.mjs', 'scripts/b.mjs', 'scripts/seat-settings.json']);
   assert.match(manifest.digest, /^[0-9a-f]{64}$/);
@@ -82,21 +82,33 @@ test('--check fails on a changed, a missing and a stale engine file, naming each
   assert.equal(existsSync(engine(root, 'scripts/old.mjs')), false);
 });
 
-test('a new shared script is picked up with no list to edit, and a canonical-only script is left out', (t) => {
+test('a new canonical script is copied into the twin and the engine with no list to edit', (t) => {
   const root = makeRoot(t);
   run(root);
-  for (const base of [CROSS, PAIR]) put(root, `${base}/scripts/verify.mjs`, "export const v = 1;\n");
-  put(root, `${CROSS}/scripts/cross-only.mjs`, "export const c = 1;\n");
-  assert.equal(run(root, '--check').status, 1);
+  put(root, `${CROSS}/scripts/verify.mjs`, "export const v = 1;\n");
   assert.equal(run(root).status, 0);
+  assert.equal(readFileSync(path.join(root, PAIR, 'scripts/verify.mjs'), 'utf8'), 'export const v = 1;\n');
   assert.ok(existsSync(engine(root, 'scripts/verify.mjs')));
-  assert.equal(existsSync(engine(root, 'scripts/cross-only.mjs')), false);
 });
 
-test('a shared script that imports a file the twin lacks makes the build fail instead of shipping a broken engine', (t) => {
+test('the twin loses a removed shared file, keeps its per-skill files, and --check writes nothing', (t) => {
   const root = makeRoot(t);
-  for (const base of [CROSS, PAIR]) put(root, `${base}/scripts/c.mjs`, "import './only-cross.mjs';\n");
-  put(root, `${CROSS}/scripts/only-cross.mjs`, 'export {};\n');
+  put(root, `${PAIR}/scripts/gone.mjs`, 'export {};\n');
+  put(root, `${PAIR}/SKILL.md`, 'pair\n');
+  put(root, `${CROSS}/scripts/b.mjs`, 'export const b = 2;\n');
+  run(root, '--check');
+  assert.ok(existsSync(path.join(root, PAIR, 'scripts/gone.mjs')));
+  assert.equal(readFileSync(path.join(root, PAIR, 'scripts/b.mjs'), 'utf8'), 'export const b = 1;\n');
+  assert.equal(run(root).status, 0);
+  assert.equal(existsSync(path.join(root, PAIR, 'scripts/gone.mjs')), false);
+  assert.equal(readFileSync(path.join(root, PAIR, 'scripts/b.mjs'), 'utf8'), 'export const b = 2;\n');
+  assert.equal(readFileSync(path.join(root, PAIR, 'references/hosts/codex.md'), 'utf8'), 'pair only\n');
+  assert.equal(readFileSync(path.join(root, PAIR, 'SKILL.md'), 'utf8'), 'pair\n');
+});
+
+test('a shared script that imports a missing file makes the build fail instead of shipping a broken engine', (t) => {
+  const root = makeRoot(t);
+  put(root, `${CROSS}/scripts/c.mjs`, "import './only-cross.mjs';\n");
   const r = run(root);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /c\.mjs imports \.\/only-cross\.mjs/);
@@ -105,11 +117,12 @@ test('a shared script that imports a file the twin lacks makes the build fail in
 
 test('a script that reads a reference which only one skill has, and a skill naming a missing reference, both fail the build', (t) => {
   const root = makeRoot(t);
-  for (const base of [CROSS, PAIR]) put(root, `${base}/scripts/c.mjs`, "const p = path.join(dir, 'references', 'hosts.md');\n");
+  put(root, `${CROSS}/references/phase-1-independent-passes.md`, 'cross only\n');
+  put(root, `${CROSS}/scripts/c.mjs`, "const p = path.join(dir, 'references', 'phase-1-independent-passes.md');\n");
   let r = run(root);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /reads references\/hosts\.md/);
-  for (const base of [CROSS, PAIR]) put(root, `${base}/scripts/c.mjs`, 'export {};\n');
+  assert.match(r.stderr, /reads references\/phase-1-independent-passes\.md/);
+  put(root, `${CROSS}/scripts/c.mjs`, 'export {};\n');
   put(root, 'plugins/skillarray/skills/x/SKILL.md', 'Read `references/missing.md`.\n');
   r = run(root);
   assert.equal(r.status, 1);
@@ -121,31 +134,27 @@ test('the committed engine of this repository is up to date', () => {
   assert.equal(r.status, 0, r.stderr);
 });
 
-test('a script whose twin has other bytes fails the build and is named; a canonical-only script does not', (t) => {
+test('--check fails on a script whose twin has other bytes and names it; a build copies it over', (t) => {
   const root = makeRoot(t);
   put(root, `${CROSS}/scripts/b.mjs`, 'export const b = 2;\n');
-  const r = run(root);
+  const r = run(root, '--check');
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /scripts\/b\.mjs/);
-  assert.match(r.stderr, /differs/);
-  assert.equal(existsSync(engine(root, 'MANIFEST.json')), false);
-  assert.equal(run(root, '--check').status, 1);
-  put(root, `${CROSS}/scripts/b.mjs`, 'export const b = 1;\n');
-  put(root, `${CROSS}/scripts/cross-only.mjs`, 'export {};\n');
+  assert.match(r.stderr, /scripts\/b\.mjs differs/);
   assert.equal(run(root).status, 0);
+  assert.deepEqual(twinParity(root), []);
 });
 
 test('reference files left out of the bundle are listed', (t) => {
   const root = makeRoot(t);
   const r = run(root);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /left out of the bundle \(the twin differs or lacks them\): references\/hosts\.md/);
+  assert.match(r.stdout, /left out of the bundle \(the twin differs or lacks them\): references\/hosts\/codex\.md/);
 });
 
-// makeRoot's unshared hosts.md is not a documented per-skill file, so parity tests drop it.
+// Parity tests start without any per-skill file.
 function parityRoot(t) {
   const root = makeRoot(t);
-  for (const base of [CROSS, PAIR]) rmSync(path.join(root, ...base.split('/'), 'references', 'hosts.md'));
+  for (const base of [CROSS, PAIR]) rmSync(path.join(root, ...base.split('/'), 'references', 'hosts'), { recursive: true });
   return root;
 }
 

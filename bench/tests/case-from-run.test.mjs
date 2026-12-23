@@ -24,7 +24,7 @@ const NOTES = '## Finding status\n- F3: fixed\n- F4: wrong: the input never happ
 test('groundTruth: settled-agree findings only; with outcomes, "fixed" adds one and "wrong" removes one; hints are file:line by base name', () => {
   const plain = groundTruth(FINDINGS, NOTES, false);
   assert.deepEqual(plain.defects.map((d) => d.source_finding), ['F1', 'F4'], 'a refuted finding is never ground truth');
-  assert.deepEqual(plain.defects[0], { id: 'D1', description: 'Last slot is never read.', severity: 'HIGH', matches: ['pg.py:40', 'test_pg.py:9'], source_finding: 'F1', confirmed_by: null });
+  assert.deepEqual(plain.defects[0], { id: 'D1', description: 'Last slot is never read.', severity: 'HIGH', matches: ['pg.py:40', 'test_pg.py:9'], source_finding: 'F1', person_confirmed: false, confirmed_by: null });
   const withOutcomes = groundTruth(FINDINGS, NOTES, true);
   assert.deepEqual(withOutcomes.defects.map((d) => [d.source_finding, d.severity]), [['F1', 'HIGH'], ['F3', 'MEDIUM']]);
 });
@@ -58,7 +58,14 @@ test('buildCase: writes case.json, ground-truth.json and the packet; score.mjs r
     assert.deepEqual((await fs.readdir(partial)).sort(), [name]);
     assert.equal(await fs.readFile(path.join(partial, name), 'utf8'), 'keep me\n');
   }
-  const forbidden = path.join(REPO, 'bench', 'cases', 'zz-should-not-exist');
+  const cliOut = path.join(root, 'cases', 'from-cli');
+  const built = spawnSync(process.execPath, [SCRIPT, '--run-dir', run, '--target', root, '--out', cliOut], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const warning = built.stderr.trimEnd().split('\n');
+  assert.equal(warning.length, 1, built.stderr);
+  assert.ok(warning[0].includes(`WARNING: ${path.join(cliOut, 'ground-truth.json')}: a person must confirm every defect against the snapshot`), warning[0]);
+  assert.ok(warning[0].includes('real-miss cases (defects found later) by hand'), warning[0]);
+  const forbidden = path.join(REPO,'bench', 'cases', 'zz-should-not-exist');
   assert.equal(await fs.access(forbidden).then(() => true, () => false), false, 'left over from an earlier run');
   // A regression that writes it anyway must not leave it in the repository.
   t.after(() => fs.rm(forbidden, { recursive: true, force: true }));

@@ -2,8 +2,8 @@
 
 ## 1.3.0 - Unreleased
 
-- Windows Codex seats run under a per-run permission profile (`codex -p <name> exec`) that denies the run folder, the other seat's folders, the sessions folder and secrets, instead of `--sandbox read-only`; the opt-in seat setting `probes` (a writable copy of the target for probe tests) is built but held and refused (next line); `qualify --mechanism profile` certifies it; manifest and report record `can_execute`.
-- Probes and a Preflight run with two Codex CLI seats on Windows are refused (shared deny ACLs lock a seat out of its own folder).
+- Windows Codex seats run under a per-run permission profile (`codex -p <name> exec`) that denies the run folder, the other seat's folders, the sessions folder and secrets, instead of `--sandbox read-only`; `qualify --mechanism profile` certifies it.
+- A Preflight run with two Codex CLI seats on Windows is refused (shared deny ACLs lock a seat out of its own folder).
 - Cleanup removes only a registered worktree of the target and a profile file the run's record names; profile files are created exclusively.
 - Phase 2 stops before any dispatch when a seat that ran under a profile has a missing or changed profile.
 - Qualification counts only EPERM or EACCES as a denial and checks the permitted write on disk.
@@ -31,11 +31,11 @@
 - All plugins, skills and tests carry version 1.3.0; the repository check accepts an "Unreleased" top CHANGELOG header that matches.
 - Every CLI launch (seat, auditor, hand-started verifier) is checked against the run's allowed vendors inside the gate, using its real provider; a refused launch is not logged, and a verifier folder launched without `--run-dir` is refused.
 - A run made by this release must carry `recipients` in `run.json`; deleting it is refused (older runs keep working).
-- One run-wide lock covers the call-limit check, the append and `--adopt`; a failed launch frees its call only when no child ran; a native seat or auditor prompt file counts one attempt; a native verifier is not counted. An empty or unreadable lock older than 3 s is taken over, and only one waiter at a time removes a dead holder's lock.
+- One run-wide lock covers the call-limit check, the append and a `switch-seat` takeover; a failed launch frees its call only when no child ran; a native seat or auditor prompt file counts one attempt; a native verifier is not counted. An empty or unreadable lock older than 3 s is taken over, and only one waiter at a time removes a dead holder's lock.
 - Each dispatcher attempt also writes `result.run-<startedAt>.json`, and a late result of an older attempt no longer replaces the newer `result.json`; a late result that arrives while the wait step is waiting is kept as `result.late-<n>.json` and listed in the manifest and report (one that arrives after the last wait, and a late auditor result, are not covered yet).
 - `auth.json` is checked only where paid work is admitted (never on `--wait`, status, manifest or report), has no 168-hour expiry, and is written with a note only for a run made before request records existed; a run made by this release whose `auth.json` is gone is refused.
 - Wording: "authorization" is the "request record" and the `--max-tokens` "token limit" is the "forecast ceiling" in messages and `--help` (file names and JSON keys are unchanged).
-- A run belongs to its skill: a changed engine path prints a warning instead of refusing; `--adopt` stays as a no-op with a note; a `--wait` step writes no adopt line.
+- A run belongs to its skill: a changed engine path prints a warning instead of refusing; a `--wait` step writes no adopt line.
 - A model id outside the provider catalog (for example `gpt-99-uncataloged`) is no longer refused at setup, ready check or `switch-seat`: it runs with the warning "not in the catalog: experimental, not qualified" in `review-config`, the ready check, the manifest and the report, and blocks READY; the provider comes from `--a-provider`/`--b-provider` or the id prefix, else the command asks for the flag.
 - Provider catalog: GPT-6.3 Astra added as the newest OpenAI model; Sonnet labelled 5.5.
 - Qualification: the Codex MCP switches are listed with the seat's own overrides, so a plugin-only server no longer fails every call; Preflight Claude seats read only their own, source and output folders and write only their own file.
@@ -97,7 +97,7 @@
 - Hand-started verifiers (`claude-dispatch` and `codex-dispatch` with `--run-dir`) and `switch-seat` use the same gate; a seat or verifier with an unknown outcome needs `--redispatch` there too.
 - A running record with only `workerPid` (no dispatch step recorded), or with cost or usage, is an unknown outcome; cost or usage is checked before any login-error text.
 - A result that arrives after a redispatch is kept as `result.late-<n>.json`, listed as `late_results` in the manifest and report, and earns no second credit.
-- `run.json` records the creating package (skill and engine path digest); another install refuses to dispatch the run without `--adopt`; older run folders without the field stay owned by the canonical skill and are never rewritten.
+- `run.json` records the creating package (skill and engine path digest); another skill refuses to dispatch the run (`switch-seat` moves it); older run folders without the field stay owned by the canonical skill and are never rewritten.
 - Setup commands take the skill from `run.json` or `--skill cross-review|pair-review`; a folder not named cross-review or pair-review (such as `engine`) without the flag is refused and the flag is named.
 - `audit` writes `phase3/coverage.json`: each seat's `file:line` citations become byte spans of the snapshot (files and spans only, no parser), and a quote of up to 200 characters that does not match the bytes there is rejected and listed.
 - The coverage ledger gives numbers only, no `COMPLETE`/`PARTIAL`: files cited per role (x/y), bytes cited, bytes whose quote was found in the file, and the same over the changed files when the run lists them (`changed-files.json`), else "whole target"; a missing snapshot hash is "unknown", a role with no accepted span is `ROLE_NO_CITATION`; the manifest has `coverage` and the report a `Coverage ledger:` line and a caveat when the numbers need care.
@@ -136,6 +136,25 @@
 - Logtop keeps severity first; the passing-test demotion applies only within one severity.
 - Logtop's example calls the script by absolute path.
 - Blueprint hand-off prints the absolute `preflight.mjs` path.
+- SECURITY.md: no reporting channel; `pair-review` sends material to its vendor (Anthropic or OpenAI).
+- README headline reworded to what the data shows.
+- `review-run stats`: outcome table by stage (auditor-refuted, peer-disputed, both seats, one seat) and by decider.
+- `review-run outcome --by owner|agent`.
+- Manifest body takes `step0` and `interventions`.
+- Citation check: a bare file name resolves to the root file.
+- `case-from-run` marks defects `person_confirmed: false`.
+- Held `probes` setting and `--adopt` removed; both are refused with a message.
+- `switch-seat` records a cross-skill takeover only after its checks pass.
+- `build-packages` writes `pair-review`'s shared files.
+- SKILL.md and engine script size ceilings.
+- Issue forms for bug and field reports removed.
+- Host file: in an interactive session a background-subagent orchestrator uses `--max-wait 160` (Claude Code may move a longer wait to the background after about 3 minutes).
+- Packet template: Scope text is not a criterion; only `[AC-<n>]` and `[H<n>]` items are.
+- Cost record: a subagent orchestrator passes its own transcript path; `orchestrator=auto` finds the parent session. The manifest warning says so.
+- SKILL.md: three or more repositories run best as one run each, or as full copies in one target folder.
+- Coverage: a cited path counts when exactly one snapshot name ends with it; rejected citations are counted by reason, and the report caveat shows only the reasons.
+- The "REVIEW.md not read" note prints only when a REVIEW.md exists in the target, a parent folder up to its repository root, or a `--repo`.
+- The pair-review deprecation note names `cross-review (/cross-review)`; the duplicate Codex copies warning says it applies to a Codex host only.
 
 ## 1.2.4 - 2026-12-11
 

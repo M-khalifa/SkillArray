@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Generates plugins/skillarray/engine from the canonical shared review engine, so the skillarray plugin works from one install.
-// Canonical source: plugins/cross-review/skills/cross-review, minus tests/. A script is shared when pair-review ships the same bytes.
+// Copies the shared review files from the canonical skill into pair-review, then generates plugins/skillarray/engine from them.
+// Canonical source: plugins/cross-review/skills/cross-review. The engine leaves out tests/. --check writes nothing.
 // usage: node scripts/build-packages.mjs [--check] [--root <repo root>]
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -49,11 +49,38 @@ function sharedFiles(root, sub, skip) {
   return { shared, differing, canonicalOnly };
 }
 
+const sharedPaths = (dir, sub) => (existsSync(path.join(dir, sub)) ? walk(dir, sub) : []).filter((rel) => !SKILL_SPECIFIC.some((re) => re.test(rel)));
+
+// Writes each shared file into the twin byte for byte and removes a shared one the canonical skill no longer has.
+function syncTwin(root) {
+  const [from, to] = [CANONICAL, TWIN].map((dir) => path.join(root, dir));
+  let changed = 0;
+  for (const sub of ["scripts", "references"]) {
+    // A wrong --root must not empty the twin.
+    if (!existsSync(path.join(from, sub))) continue;
+    const wanted = new Set(sharedPaths(from, sub));
+    for (const rel of wanted) {
+      const bytes = readFileSync(path.join(from, rel));
+      const file = path.join(to, rel);
+      if (existsSync(file) && readFileSync(file).equals(bytes)) continue;
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, bytes);
+      changed++;
+    }
+    for (const rel of sharedPaths(to, sub)) {
+      if (wanted.has(rel)) continue;
+      rmSync(path.join(to, rel), { force: true });
+      changed++;
+    }
+  }
+  return changed;
+}
+
 // Every file under scripts/ and references/ in either twin must exist in both with the same bytes, except SKILL_SPECIFIC.
 export function twinParity(root) {
   const problems = [];
   const dirs = [path.join(root, CANONICAL), path.join(root, TWIN)];
-  const lists = dirs.map((dir) => new Set(["scripts", "references"].flatMap((sub) => (existsSync(path.join(dir, sub)) ? walk(dir, sub) : [])).filter((rel) => !SKILL_SPECIFIC.some((re) => re.test(rel)))));
+  const lists = dirs.map((dir) => new Set(["scripts", "references"].flatMap((sub) => sharedPaths(dir, sub))));
   for (const [i, name] of ["cross-review", "pair-review"].entries()) {
     for (const rel of lists[i]) if (!lists[1 - i].has(rel)) problems.push(`${rel} is in ${name} but not in ${i === 0 ? "pair-review" : "cross-review"}`);
   }
@@ -170,6 +197,10 @@ function main(argv) {
     else if (argv[i] === "--root") root = path.resolve(argv[++i] ?? "");
     else if (argv[i] === "-h" || argv[i] === "--help") { process.stdout.write(USAGE); return 0; }
     else { process.stderr.write(`build-packages: unrecognized argument: ${argv[i]}\n${USAGE}`); return 2; }
+  }
+  if (!check) {
+    const synced = syncTwin(root);
+    if (synced > 0) process.stdout.write(`build-packages: ${TWIN} updated (${synced} shared file(s) changed)\n`);
   }
   const { files, problems, left } = buildEngine(root);
   if (left.references.length > 0) process.stdout.write(`build-packages: left out of the bundle (the twin differs or lacks them): ${left.references.join(", ")}\n`);
