@@ -32,8 +32,9 @@ exchange (the lite arm). `bench/evolution.mjs import` pairs the two runs by thei
 
 `node bench/shadow-fork.mjs --from <full run> --out <new run folder>` builds the fork. It starts nothing.
 
-- Only runs with mode `adversarial`, no falsification pass, no accepted drift and an unchanged target qualify. A run
-  whose Phase 1 files name its own run folder is refused: the fork's auditor would see where the full results are.
+- Only runs with mode `adversarial`, no falsification pass, no accepted drift, no redaction round and an unchanged
+  target qualify. A run whose Phase 1 files name its own run folder is refused: the fork's auditor would see where the
+  full results are.
 - Copied: only what the audit and the manifest read (`run.json`, the task packet and rules, the launch records and
   `phase1/`), with `phase1/original/*` restored as the seat files. So `native-agents.json`, `phase2/`, `phase3/`,
   `manifest.json` and the full run's reports stay behind.
@@ -65,6 +66,7 @@ Pre-registered: fixed before the first shadow audit, applied once, not changed a
 - **Comparison:** keep or reject only. Lite cannot settle by concession (review-protocol.md) and the skill is not
   changed for this test, so Downgrades are reported as their own count and do not enter the rule.
 - **Noise floor:** before the pairs, a second full-run audit on 10 pairs gives the audit-to-audit disagreement rate.
+  `shadow-fork.mjs --repeat` builds it (same mode, same auditor input); compare it with its source by hand.
 - **One look at 60 informative code-review clusters** (repeat reviews of a target add none):
   - Adopt lite for code reviews when the exact one-sided 95% upper bound on the per-pair Harm rate is at most 5% and
     no Harm event involves a HIGH or CRITICAL item. At 60 clusters this needs zero Harm events (bound about 4.9%; one

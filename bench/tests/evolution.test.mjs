@@ -510,6 +510,42 @@ test('decision differences: claims decided differently, with both final states, 
   await assert.rejects(buildReport(out), /claim A:1 is missing/);
 });
 
+test('the truth.todo of a pair, with only the differing claims labelled, is read as truth.json; a scored kind refuses its null labels', async (t) => {
+  const out = await pairedImport(t, (lite) => edit(path.join(lite, 'phase3', 'findings.json'), (f) => { f.findings[1].final_state = 'unresolved-low-stakes'; }));
+  const todo = await cellJson(out, 'full', 'truth.todo');
+  for (const c of todo.claims) if (c.differs) c.label = 'false:x';
+  assert.ok(todo.claims.some((c) => c.label === null));
+  await writeFile(path.join(out, 'cases', 'full', 'trial-1', 'truth.json'), JSON.stringify(todo));
+  const report = await buildReport(out);
+  assert.deepEqual(report.aggregate.decision_differences.rows.map((r) => [r.claim_id, r.label]), [['A:2', 'false:x']]);
+  for (const kind of ['clean', 'defect']) {
+    await edit(path.join(out, 'plan.json'), (p) => { p.cases[0].kind = kind; });
+    if (kind === 'defect') await edit(path.join(out, 'cases', 'full', 'trial-1', 'truth.json'), (v) => { v.defects = [{ id: 'D1', severity: 'HIGH' }]; });
+    await assert.rejects(buildReport(out), /claim A:1 has a missing or unknown label/, kind);
+  }
+});
+
+test('import: a ":0" in the evidence is not a line number', async (t) => {
+  const out = await imported(t, (dir) => writeFile(path.join(dir, 'phase1', 'original', 'B-findings.md'),
+    '# B\n\n## B1 - listens on all interfaces\nSeverity: HIGH\nEvidence: bind address 0.0.0.0:0 in server.js\n\n## Checks performed\nBlocked: none\n'));
+  const phase1 = await cellJson(out, 'one', 'phase1');
+  assert.deepEqual([phase1.seats.B[0].file, phase1.seats.B[0].line], [null, null]);
+});
+
+test('import validates the Phase 1 claims before it writes anything', async (t) => {
+  const root = await tmpRoot(t);
+  const dir = await fakeRun(root, 'one');
+  const file = path.join(dir, 'phase1', 'original', 'B-findings.md');
+  await writeFile(file, (await readFile(file, 'utf8')).replace('## B1', '## B0'));
+  await edit(path.join(dir, 'phase3', 'findings.json'), (f) => {
+    f.findings[0].origins = ['A1', 'B0'];
+    f.findings[0].peer_responses[1].claim = 'B0';
+  });
+  const out = path.join(root, 'exp');
+  await assert.rejects(importRuns([dir], out), /seat B claim id must look like B:1/);
+  await assert.rejects(readdir(out), { code: 'ENOENT' });
+});
+
 test('unresolved:<id> is one shared item, a bare label is its own, and a typed label never merges with a bare one', async (t) => {
   const root = await demo(t);
   const truth = (labels) => edit(cellFile(root, 'accept-1', 'truth'), (v) => { for (const c of v.claims) if (labels[c.claim_id]) c.label = labels[c.claim_id]; });

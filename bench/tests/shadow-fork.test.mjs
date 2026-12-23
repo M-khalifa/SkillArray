@@ -40,7 +40,11 @@ async function reviewStep(base, run, ...args) {
 
 const exchange = (run, target, half) => exchangeStep([half, '--run-dir', run, '--target-dir', target, ...(half === 'prepare' ? ['--tokens', 'model-A,gpt-test'] : [])]);
 
-// A finished full adversarial run: seat files, a real exchange, a real audit --prepare, and hand-written audit results.
+// What audit-prep stages for the auditor; audit --finish adds its own brief and answer beside them.
+const STAGED = ['X-findings.md', 'Y-findings.md', 'review-protocol.md', 'task-packet.md'];
+
+// A finished full adversarial run: seat files, a real exchange, a real audit, and hand-written results. A native
+// auditor also gets a real --finish (it only prints the spawn line) and a written answer.
 async function fullRun(t, { auditor = {}, callLimit = null, seatA = ['A1', 'A2'] } = {}) {
   const base = await mkdtemp(path.join(tmpdir(), 'shadow fork '));
   t.after(() => rm(base, { recursive: true, force: true }));
@@ -73,6 +77,11 @@ async function fullRun(t, { auditor = {}, callLimit = null, seatA = ['A1', 'A2']
   assert.equal(finished.code, 0, finished.all);
   const audit = await reviewStep(base, run, 'audit', '--prepare');
   assert.equal(audit.code, 0, audit.out);
+  if (desc.auditor.transport === 'native') {
+    const finish = await reviewStep(base, run, 'audit', '--finish');
+    assert.equal(finish.code, 0, finish.out);
+    await writeFile(path.join(`${run}-audit-input`, 'findings.audit.json'), '{"findings":[]}\n');
+  }
   await mkdir(path.join(run, 'phase3'), { recursive: true });
   await writeFile(path.join(run, 'phase3', 'findings.json'), JSON.stringify({ findings: [] }));
   await writeFile(path.join(run, 'manifest.json'), '{"status":"completed"}');
@@ -102,17 +111,17 @@ test('the fork keeps the coin flip, moves its paths, drops the full run results,
   assert.match(prep.out, /flip: kept the earlier coin flip/);
   assert.equal(await readFile(path.join(s.out, 'phase3-private', 'seat-to-audit-label.json'), 'utf8'), source['phase3-private/seat-to-audit-label.json']);
   const [full, lite] = [await snapshot(`${s.run}-audit-input`), await snapshot(`${s.out}-audit-input`)];
-  assert.deepEqual(Object.keys(lite).sort(), Object.keys(full).sort());
-  for (const name of Object.keys(full)) assert.equal(lite[name].trimEnd(), withoutRebuttals(full[name]), name);
+  assert.deepEqual(Object.keys(lite).sort(), STAGED);
+  assert.ok(Object.keys(full).includes('auditor-brief.txt'), 'the source audit finished');
+  for (const name of STAGED) assert.equal(lite[name].trimEnd(), withoutRebuttals(full[name]), name);
   assert.ok(Object.values(full).some((text) => /^## Rebuttals /m.test(text)));
   assert.deepEqual(await snapshot(s.run), source, 'the source run is only read');
 });
 
 test('the gate gives a native shadow auditor its own launch only with --redispatch', async (t) => {
   const s = await fullRun(t);
-  const desc = await readRunDescriptor(s.run);
-  // As review-run records a native auditor's prompt: a begin line that is never confirmed.
-  await beginLaunch(desc, { phase: 'audit', role: 'auditor', dir: path.join(s.run, 'phase3'), payload: 'native:auditor:auditor', kind: 'native', provider: 'anthropic' });
+  // The source's own --finish recorded its native auditor's prompt: a begin line that is never confirmed.
+  assert.equal((await readAttempts(s.run)).filter((e) => e.event === 'begin' && e.role === 'auditor').length, 1);
   const text = await main(['--from', s.run, '--out', s.out]);
   assert.match(text, /--finish --redispatch {3}\(one paid auditor run\)/);
   assert.equal((await reviewStep(s.base, s.out, 'audit', '--prepare')).code, 0);
@@ -201,18 +210,85 @@ test('--check passes when the two audit inputs differ only by the exchange text,
   assert.equal((await reviewStep(s.base, s.out, 'audit', '--prepare')).code, 0);
   assert.match(await main(['--check', s.out]), /differ only by the exchange text/);
   const dir = `${s.out}-audit-input`;
-  const [name] = await readdir(dir);
+  const name = 'Y-findings.md';
   const text = await readFile(path.join(dir, name), 'utf8');
   await writeFile(path.join(dir, name), `${text}\nextra line\n`);
   await assert.rejects(main(['--check', s.out]), (err) => err.message.includes(name));
   await writeFile(path.join(dir, name), text);
-  await writeFile(path.join(dir, 'stray.md'), 'x');
-  await assert.rejects(main(['--check', s.out]), /different files/);
+  // Every staged file must be in both folders; what audit --finish adds is not compared.
+  await writeFile(path.join(dir, 'findings.audit.json'), '{}');
+  assert.match(await main(['--check', s.out]), /differ only by the exchange text/);
+  for (const folder of [dir, `${s.run}-audit-input`]) {
+    const file = path.join(folder, 'review-protocol.md');
+    const kept = await readFile(file, 'utf8');
+    await rm(file);
+    await assert.rejects(main(['--check', s.out]), /review-protocol\.md is missing/);
+    await writeFile(file, kept);
+  }
+});
+
+test('the fork refuses a source with a redaction after the exchange', async (t) => {
+  const s = await fullRun(t);
+  const refused = async (message) => {
+    for (const extra of [[], ['--repeat']]) await assert.rejects(main(['--from', s.run, '--out', s.out, ...extra]), message);
+    assert.deepEqual(await readdir(s.base).then((n) => n.filter((x) => x.startsWith('run-shadow'))), []);
+  };
+  await mkdir(path.join(s.run, 'phase3', 'redact-B'));
+  await refused(/redaction round \(phase3\/redact-B\)/);
+  await rm(path.join(s.run, 'phase3', 'redact-B'), { recursive: true });
+  // A native seat's redaction leaves no folder: the claim block no longer matches the pre-exchange copy.
+  const file = path.join(s.run, 'phase1', 'A-findings.md');
+  const current = await readFile(file, 'utf8');
+  await writeFile(file, current.replace('app.js:1 ran it', '[redacted: name, line 1]'));
+  await refused(/A-findings\.md was changed after the exchange/);
+  await writeFile(file, current);
+  await forkRun(s.run, s.out);
+});
+
+test('--repeat keeps the mode and the exchange text, checks byte for byte, and is not imported', async (t) => {
+  const s = await fullRun(t);
+  const source = await snapshot(s.run);
+  const text = await main(['--from', s.run, '--out', s.out, '--repeat']);
+  assert.match(text, /must be byte-identical/);
+  assert.doesNotMatch(text, /evolution\.mjs import/);
+  const desc = await readRunDescriptor(s.out);
+  assert.deepEqual([desc.flags.mode, desc.flags.exchangeSource, desc.auditor.outputDir], ['adversarial', undefined, `${s.out}-audit-input`]);
+  const fork = await snapshot(s.out);
+  for (const file of ['phase1/A-findings.md', 'phase1/B-findings.md', 'phase1/original/A-findings.md', 'phase2/A-rebuttals-raw.md']) assert.equal(fork[file], source[file], file);
+  assert.deepEqual(Object.keys(fork).filter((f) => /native-agents|manifest\.json|report\.md|^phase3\//.test(f)), []);
+  assert.equal(JSON.parse(fork['shadow-source.json']).kind, 'repeat');
+
+  const prep = await reviewStep(s.base, s.out, 'audit', '--prepare');
+  assert.equal(prep.code, 0, prep.out);
+  const dir = `${s.out}-audit-input`;
+  for (const name of STAGED) assert.equal(await readFile(path.join(dir, name), 'utf8'), await readFile(path.join(`${s.run}-audit-input`, name), 'utf8'), name);
+  assert.match(await main(['--check', s.out]), /byte-identical/);
+  const finish = await reviewStep(s.base, s.out, 'audit', '--finish', '--redispatch');
+  assert.equal(finish.code, 0, finish.out);
+  const file = path.join(dir, 'X-findings.md');
+  const staged = await readFile(file, 'utf8');
+  await writeFile(file, `${staged}\n`);
+  await assert.rejects(main(['--check', s.out]), /X-findings\.md is not byte-identical/);
+
+  const exp = path.join(s.base, 'exp');
+  await assert.rejects(importRuns([s.out], exp), /repeat fork/);
+  assert.deepEqual(await snapshot(s.run), source, 'the source run is only read');
+  // With a source that imports on its own, the repeat listed after it is still refused and nothing is written.
+  await writeFile(path.join(s.run, 'phase3', 'findings.json'), JSON.stringify({ findings: ['A1', 'A2', 'B1'].map((id, i) => ({ id: `F${i + 1}`, origins: [id], final_state: 'settled-agree' })) }));
+  await writeFile(path.join(s.run, 'manifest.json'), '{"mode":"adversarial","status":"completed"}');
+  await assert.rejects(importRuns([s.run, s.out], exp), /repeat fork/);
+  await assert.rejects(readdir(exp), { code: 'ENOENT' });
+
+  // The repeat's auditor reads the current files, so a run-folder path in the exchange text is refused.
+  const current = path.join(s.run, 'phase1', 'A-findings.md');
+  await writeFile(current, `${source['phase1/A-findings.md']}- see ${path.join(s.run, 'phase3', 'findings.json')}\n`);
+  await assert.rejects(forkRun(s.run, path.join(s.base, 'other'), { repeat: true }), /names the run folder/);
 });
 
 test('import pairs the full run with its fork', async (t) => {
   const s = await fullRun(t);
   await forkRun(s.run, s.out);
+  assert.equal(JSON.parse(await readFile(path.join(s.out, 'shadow-source.json'), 'utf8')).kind, 'lite');
   const findings = (state) => JSON.stringify({ findings: ['A1', 'A2', 'B1'].map((id, i) => ({ id: `F${i + 1}`, origins: [id], final_state: state })) });
   for (const [dir, mode, state] of [[s.run, 'adversarial', 'settled-refuted'], [s.out, 'none', 'unresolved-high-stakes']]) {
     await mkdir(path.join(dir, 'phase3'), { recursive: true });

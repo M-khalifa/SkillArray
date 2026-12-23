@@ -176,13 +176,15 @@
 - Bench: a Claude CLI seat's tokens are counted (its cache reads were subtracted as if it were Codex, so the run had no token figure).
 - Evolution Lab: no interval when every case has the same X-A delta (a zero-width interval is not equivalence).
 - Evolution Lab: distinct items kept by A only, X only or both, with an exact sign test.
-- Evolution Lab: `import` turns stored review runs into unlabelled cases (original Phase 1 files, exchange, audit, new tokens) and a label template; `unlabelled` cases count only in a new label-free Activity section.
+- Evolution Lab: `import` turns stored review runs into unlabelled cases (original Phase 1 files, exchange, audit, new tokens) and a label template; `unlabelled` cases count in the label-free Activity, Decision differences and cost sections, not in the scored metrics.
 - Evolution Lab: shared Phase 1 cost has its own row; a claim's `file` may be null.
 - Shadow audit design: a pre-registered directional rule (60 pairs, 5% margin) and a fork recipe.
 - Evolution Lab: `import` refuses values it cannot map exactly, an `--out` that is not empty or overlaps a run or this repository, and unassignable usage.
 - Bench: a lower-bound or unknown-cache usage figure is unmetered, and the cache format follows the skill report's rule.
 - Evolution Lab: a full run and its lite fork import as one case with a decision-differences table; each item counts once per case and small sign-test values are printed.
 - Bench: `shadow-fork.mjs` forks a finished full run into a run with no exchange; it starts nothing.
+- Bench fixes: `--check` accepts a finished source audit, a redacted source is refused, `truth.todo.json` null labels and `:0` import cleanly, an unknown cache write is unmetered.
+- Bench: `shadow-fork.mjs --repeat` forks a second full-run audit of the same input (the noise floor); `import` refuses it.
 - Blind audit docs: a repeated `launch` reuses the recorded launch; `--redispatch` starts a new counted one.
 
 ## 1.2.4 - 2026-12-11

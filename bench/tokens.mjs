@@ -20,7 +20,8 @@ export function manifestUsage(provider, u, model) {
   const separate = provider === 'anthropic' || provider === 'opencode' || /^claude/i.test(model ?? '')
     || u.raw?.cache_creation_input_tokens !== undefined || u.raw?.cache_read_input_tokens !== undefined || u.raw?.tokens?.cache !== undefined;
   const write = num(u.cache_write_input_tokens);
-  if (separate) return { source: 'provider', input_tokens: u.input_tokens, cache_write_input_tokens: write ?? 0, cache_read_input_tokens: num(u.cached_input_tokens), output_tokens: u.output_tokens };
+  // A separate cache write is part of the new tokens, so an unknown one leaves the record unmetered.
+  if (separate) return write === null ? null : { source: 'provider', input_tokens: u.input_tokens, cache_write_input_tokens: write, cache_read_input_tokens: num(u.cached_input_tokens), output_tokens: u.output_tokens };
   if (num(u.cached_input_tokens) === null) return null;
   return { source: 'provider', input_tokens: u.input_tokens, cached_input_tokens: u.cached_input_tokens, cache_write_input_tokens: write, output_tokens: u.output_tokens };
 }

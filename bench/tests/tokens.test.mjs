@@ -16,6 +16,14 @@ test('manifestUsage: a lower bound or an unknown cached count is not metered; ze
   assert.equal(metered('openai', { cached_input_tokens: 40 }), 70);
 });
 
+test('manifestUsage: a separate-cache record with no cache write figure is unmetered; a written 0 is metered', () => {
+  assert.equal(metered('anthropic', { cache_write_input_tokens: null, cached_input_tokens: 900 }), null);
+  assert.equal(metered('anthropic', {}), null);
+  assert.equal(metered('opencode', { cached_input_tokens: 900 }), null);
+  assert.equal(metered('anthropic', { cache_write_input_tokens: 0 }), 110);
+  assert.equal(metered('openai', { cached_input_tokens: 40 }), 70, 'a Codex record counts the write inside input');
+});
+
 test('manifestUsage decides the cache format as the skill report does', () => {
   const usage = { cached_input_tokens: 90, cache_write_input_tokens: 5 };
   const rows = [

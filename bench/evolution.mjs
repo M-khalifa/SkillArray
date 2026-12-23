@@ -132,6 +132,7 @@ function validateTruth(truth, claims, kind, at) {
   const rows = coverage(truth.claims, claims, at, 'claims', partial);
   const labels = new Map();
   for (const [id, row] of rows) {
+    if (partial && row.label === null) continue;
     const m = typeof row.label === 'string' ? /^(false|extra|unresolved)(?::(.+))?$/.exec(row.label) : null;
     check(m || defects.has(row.label), `${at}: claim ${id} has a missing or unknown label`);
     // A bare label is its own item; its key holds a NUL where a typed label has ":", so the two never merge.
@@ -629,7 +630,7 @@ export function parseSeatClaims(text, seat, at) {
     const title = h[2].replace(/^\s*\[[^\]]*\]\s*/, '').replace(/^\s*[\u2014\u2013:-]+\s*/, '').trim();
     const severity = /^Severity:\s*([A-Za-z]+)/m.exec(block)?.[1]?.toUpperCase();
     check(SEVERITIES.includes(severity), `${at}: ${seat}${h[1]} has no Severity line`);
-    const loc = /([\w./\\-]+\.[A-Za-z0-9]+):(\d+)/.exec(block.slice(h[0].length));
+    const loc = /([\w./\\-]+\.[A-Za-z0-9]+):([1-9]\d*)/.exec(block.slice(h[0].length));
     return [{ id: `${seat}:${Number(h[1])}`, file: loc ? loc[1] : null, line: loc ? Number(loc[2]) : null, title: title || `${seat}${h[1]}`, severity }];
   });
   check(claims.length > 0 || sections.some((s) => /^##\s+No findings\b/.test(s.line)), `${at}: ${seat}-findings.md has no claim heading and no "## No findings"`);
@@ -686,6 +687,8 @@ async function importOne(runDir, at) {
     check(t !== null, `${at}: ${rel} is missing`);
     try { return JSON.parse(t); } catch (err) { throw new InputError(`${at}: ${rel} is not valid JSON: ${err.message}`); }
   };
+  check((await text('shadow-source.json')) === null || (await json('shadow-source.json')).kind !== 'repeat',
+    `${at} is a repeat fork (shadow-fork --repeat): it measures audit-to-audit noise and is not paired as arm A or X; compare its findings with the source run's by hand`);
   // The exchange appends to the Phase 1 files; original/ holds them as the seats wrote them.
   const seatTexts = {};
   for (const s of SEATS) {
@@ -742,9 +745,12 @@ async function importOne(runDir, at) {
   const model = typeof auditor?.model_resolved === 'string' && NAME.test(auditor.model_resolved) ? auditor.model_resolved : null;
   // Arm A is the auditor alone; arm X adds the exchange calls.
   const armUsage = auditUsage && (arm === 'A' || metered) ? sumUsage([...(arm === 'X' ? calls(1) : []), ...auditUsage]) : null;
+  const phase1 = { target_digest: `sha256:${digest}`, seats, usage: metered ? sumUsage(calls(0)) : null };
+  // Checked here, before importRuns writes any file.
+  validateClaims(phase1, at);
   return {
     packet: manifest.hashes?.task_packet ?? null,
-    phase1: { target_digest: `sha256:${digest}`, seats, usage: metered ? sumUsage(calls(0)) : null },
+    phase1,
     arm,
     armDoc: { status: 'completed', model, target_digest: `sha256:${digest}`, usage: armUsage, decisions },
     todo: {

@@ -155,7 +155,7 @@ cases/<case_id>/trial-<n>/phase1.json  arm-A.json  arm-X.json  truth.json
 
 `plan.json`: `{ "experiment_id", "seed", "synthetic": false, "cases": [ { "case_id", "family", "split",
 "kind": "defect"|"clean"|"unlabelled", "trials": 1 } ] }`. An `unlabelled` case is never scored and needs no
-`truth.json`; it counts only in the Activity section. Trials are numbered 1 to `trials`. A case folder that is not in the
+`truth.json`; it counts in the Activity and Decision differences sections and the cost sums. Trials are numbered 1 to `trials`. A case folder that is not in the
 plan, or a case listed twice, is refused. Ids use letters, digits, `.`, `_` and `-`.
 
 `phase1.json` (shared by both arms; keep every raw claim, do not merge duplicates):
@@ -191,7 +191,7 @@ exactly once. `target_digest` is optional on an arm and must equal Phase 1's whe
 A `label` is a planted defect id, `false:<id>`, `extra:<id>` (real but not planted) or `unresolved:<id>`. Claims with
 the same label are the same item. A bare `false`, `extra` or `unresolved` counts as its own distinct item, so give
 duplicates an id. A clean case has `"defects": []`. The `truth.json` of an `unlabelled` case may label only some claims
-(such as those the arms decide differently); the labels are shown with the differences and never scored.
+(such as those the arms decide differently; a `null` label counts as not labelled); the labels are shown with the differences and never scored.
 
 ### How it counts
 

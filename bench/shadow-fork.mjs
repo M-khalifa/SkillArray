@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Forks a finished full review run into a lite run (no exchange) for the shadow audit of docs/design/shadow-audit.md.
-// Reads the source, writes only the new folder, and starts nothing: the printed commands are run by a person.
+// Forks a finished full review run into a lite run (no exchange), or with --repeat into a second full-run audit, for
+// the shadow audit of docs/design/shadow-audit.md. Reads the source, writes only the new folder, and starts nothing:
+// the printed commands are run by a person.
 
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -20,7 +21,9 @@ const LABEL = path.join('phase3-private', 'seat-to-audit-label.json');
 // Only what the audit and the manifest read. A finished run folder also holds reports of the full run's results.
 const COPIED = ['run.json', 'task-packet.md', 'review-rules.md', 'auth.json', 'attempts.jsonl', 'phase1-done.json', 'fingerprint-files.json', 'seat-switches.json', 'phase1'];
 const SIBLINGS = ['', '-audit-input', '-audit-dispatch', '-worktrees'];
-const HELP = 'Usage: node bench/shadow-fork.mjs --from <full review run> --out <new run folder>\n       node bench/shadow-fork.mjs --check <forked run folder>\nForks the run into a lite run for one more audit with no exchange; --check compares the two auditor inputs after\naudit --prepare. Makes no call and starts nothing.\n';
+const HELP = 'Usage: node bench/shadow-fork.mjs --from <full review run> --out <new run folder> [--repeat]\n       node bench/shadow-fork.mjs --check <forked run folder>\nForks the run into a lite run for one more audit with no exchange, or with --repeat into a second audit of the same\ninput (the noise floor); --check compares the two auditor inputs after audit --prepare. Makes no call and starts\nnothing.\n';
+// The files audit-prep stages for the auditor; audit --finish adds its brief and answer beside them.
+const STAGED = ['X-findings.md', 'Y-findings.md', 'task-packet.md', 'review-protocol.md'];
 
 const check = (ok, message) => { if (!ok) throw new InputError(message); };
 
@@ -46,7 +49,7 @@ async function callLimit(runDir) {
   return { limit: auth?.callLimit ?? null, used: live.size };
 }
 
-export async function forkRun(from, out, { repoRoot = REPO_ROOT } = {}) {
+export async function forkRun(from, out, { repoRoot = REPO_ROOT, repeat = false } = {}) {
   const source = path.resolve(from);
   const dest = path.resolve(out);
   const desc = await readRunDescriptor(source);
@@ -56,6 +59,8 @@ export async function forkRun(from, out, { repoRoot = REPO_ROOT } = {}) {
   check(phase3.includes('findings.json') && manifest?.status === 'completed', `${source} is not a finished review (phase3/findings.json and a completed manifest.json)`);
   check(desc.flags.falsification !== true && !phase3.some((f) => /^verification-.+\.md$/.test(f)), `${source} had a falsification pass; the two audits would not read the same inputs`);
   check(!phase3.includes('drift-accepted.json'), `${source} accepted a target drift; the two audits would not read the same target`);
+  const redaction = phase3.find((f) => f.startsWith('redact-'));
+  check(!redaction, `${source} had a redaction round (phase3/${redaction}); the two audits would not read the same text`);
   check(existsSync(path.join(source, LABEL)), `${source} has no ${LABEL}; a new coin flip would differ between the arms`);
   const repos = [{ dir: desc.targetDir, snapshotHash: desc.fingerprint?.snapshotHash }, ...(desc.extraRepos ?? [])];
   for (const repo of repos) {
@@ -69,9 +74,16 @@ export async function forkRun(from, out, { repoRoot = REPO_ROOT } = {}) {
     const file = path.join(source, 'phase1', 'original', `${seat}-findings.md`);
     check(existsSync(file), `${file} is missing`);
     const text = (await readFile(file, 'utf8')).replace(/^\uFEFF/, '');
+    // The exchange only appends. Any other difference is a later edit, such as a redaction that left no folder.
+    const current = path.join(source, 'phase1', `${seat}-findings.md`);
+    check(existsSync(current), `${current} is missing`);
+    const now = (await readFile(current, 'utf8')).trimStart();
+    const kept = text.trim();
     // The seat copies are scrubbed by audit-prep; any other mention of the run folder would reach the fork's auditor.
-    const named = runDirNamedIn(text.replaceAll(`${source}-worktrees`, '').replaceAll(`${source}-worktrees`.replaceAll('\\', '/'), ''), source, desc.targetDir);
-    check(!named, `${file} names the run folder (${named?.leaked}); the fork's auditor would see where the full results are`);
+    const staged = repeat ? now : text;
+    const named = runDirNamedIn(staged.replaceAll(`${source}-worktrees`, '').replaceAll(`${source}-worktrees`.replaceAll('\\', '/'), ''), source, desc.targetDir);
+    check(!named, `${repeat ? current : file} names the run folder (${named?.leaked}); the fork's auditor would see where the full results are`);
+    check(now.startsWith(kept) && /^\s*(?:$|## Rebuttals \(from [AB]\) of )/.test(now.slice(kept.length)), `${current} was changed after the exchange (a redaction?); the two audits would not read the same text`);
     digest.update(seat === 'B' ? '\0' : '').update(text);
   }
   const realDest = await realish(dest);
@@ -86,23 +98,25 @@ export async function forkRun(from, out, { repoRoot = REPO_ROOT } = {}) {
   }
 
   await mkdir(dest, { recursive: true });
-  for (const name of COPIED) {
+  for (const name of repeat ? [...COPIED, 'phase2'] : COPIED) {
     if (existsSync(path.join(source, name))) await cp(path.join(source, name), path.join(dest, name), { recursive: true });
   }
-  for (const seat of SEATS) await cp(path.join(dest, 'phase1', 'original', `${seat}-findings.md`), path.join(dest, 'phase1', `${seat}-findings.md`));
-  await rm(path.join(dest, 'phase1', 'original'), { recursive: true });
+  if (!repeat) {
+    for (const seat of SEATS) await cp(path.join(dest, 'phase1', 'original', `${seat}-findings.md`), path.join(dest, 'phase1', `${seat}-findings.md`));
+    await rm(path.join(dest, 'phase1', 'original'), { recursive: true });
+  }
   await mkdir(path.join(dest, 'phase3-private'), { recursive: true });
   await cp(path.join(source, LABEL), path.join(dest, LABEL));
   const run = moved(JSON.parse((await readFile(path.join(source, 'run.json'), 'utf8')).replace(/^\uFEFF/, '')), source, dest);
-  Object.assign(run.flags, { mode: 'none', exchange: false, exchangeSource: 'lite' });
+  if (!repeat) Object.assign(run.flags, { mode: 'none', exchange: false, exchangeSource: 'lite' });
   run.auditor.outputDir = `${dest}-audit-input`;
   await writeFile(path.join(dest, 'run.json'), `${JSON.stringify(run, null, 2)}\n`);
   const label = createHash('sha256').update(await readFile(path.join(source, LABEL))).digest('hex');
-  await writeFile(path.join(dest, 'shadow-source.json'), `${JSON.stringify({ source_run: source, phase1_digest: `sha256:${digest.digest('hex')}`, label_sha256: label }, null, 2)}\n`);
-  return { source, dest, desc, gate: await callLimit(dest) };
+  await writeFile(path.join(dest, 'shadow-source.json'), `${JSON.stringify({ kind: repeat ? 'repeat' : 'lite', source_run: source, phase1_digest: `sha256:${digest.digest('hex')}`, label_sha256: label }, null, 2)}\n`);
+  return { source, dest, desc, repeat, gate: await callLimit(dest) };
 }
 
-function nextSteps({ source, dest, desc, gate }) {
+function nextSteps({ source, dest, desc, repeat, gate }) {
   const run = `node "${path.join(desc.skillDir, 'scripts', 'review-run.mjs')}"`;
   // A native auditor's prompt would otherwise attach to the full run's launch and leave none of its own.
   const own = desc.auditor.transport === 'native' ? ' --redispatch' : '';
@@ -110,42 +124,45 @@ function nextSteps({ source, dest, desc, gate }) {
   if (gate.limit !== null && gate.used >= gate.limit) lines.push(`WARNING: the call limit ${gate.limit} is used (${gate.used} launches recorded), so the auth gate will refuse the shadow audit; the fork does not raise it`);
   lines.push(
     `1. ${run} audit --run-dir "${dest}" --prepare`,
-    `2. node bench/shadow-fork.mjs --check "${dest}"   (only the exchange text may differ; stop if it does not pass)`,
+    `2. node bench/shadow-fork.mjs --check "${dest}"   (${repeat ? 'the staged files must be byte-identical' : 'only the exchange text may differ'}; stop if it does not pass)`,
     `3. ${run} audit --run-dir "${dest}" --finish${own}   (one paid auditor run)`,
     `4. ${run} manifest --run-dir "${dest}"`,
-    `5. node bench/evolution.mjs import --run-dir "${source}" --run-dir "${dest}" --out <new experiment dir>`,
+    repeat ? `5. compare phase3/findings.json of "${source}" and "${dest}" by hand (import refuses a repeat fork)`
+      : `5. node bench/evolution.mjs import --run-dir "${source}" --run-dir "${dest}" --out <new experiment dir>`,
   );
   return `${lines.join('\n')}\n`;
 }
 
-// The two staged auditor inputs may differ only by the rebuttals the exchange appended to the full run's files.
+// Staged inputs: a lite fork may differ only by the rebuttals appended to the source's files, a repeat not at all.
 export async function checkFork(dir) {
   const fork = path.resolve(dir);
   const record = await readFile(path.join(fork, 'shadow-source.json'), 'utf8').catch(() => null);
   check(record, `${fork} has no shadow-source.json; it was not written by this script`);
+  const { source_run: sourceRun, kind } = JSON.parse(record);
   const inputs = [];
-  for (const run of [JSON.parse(record).source_run, fork]) inputs.push((await readRunDescriptor(run)).auditor.outputDir);
-  const names = [];
-  for (const input of inputs) names.push((await readdir(input).catch(() => [])).sort());
-  check(names[1].length > 0, `${inputs[1]} is empty or missing; run audit --prepare on the fork first`);
-  check(JSON.stringify(names[0]) === JSON.stringify(names[1]), `the auditor inputs hold different files: ${names[0]} against ${names[1]}`);
-  for (const name of names[0]) {
-    const [full, lite] = await Promise.all(inputs.map((input) => readFile(path.join(input, name), 'utf8')));
-    check(full.split(/^## Rebuttals /m)[0].trimEnd() === lite.trimEnd(), `${name} differs by more than the exchange text (${inputs[0]} against ${inputs[1]})`);
+  for (const run of [sourceRun, fork]) inputs.push((await readRunDescriptor(run)).auditor.outputDir);
+  check((await readdir(inputs[1]).catch(() => [])).length > 0, `${inputs[1]} is empty or missing; run audit --prepare on the fork first`);
+  for (const name of STAGED) {
+    const [full, forked] = await Promise.all(inputs.map((input) => readFile(path.join(input, name)).catch((err) => {
+      throw new InputError(err.code === 'ENOENT' ? `${name} is missing from ${input}` : `cannot read ${path.join(input, name)}: ${err.message}`);
+    })));
+    if (kind === 'repeat') check(full.equals(forked), `${name} is not byte-identical (${inputs[0]} against ${inputs[1]})`);
+    else check(String(full).split(/^## Rebuttals /m)[0].trimEnd() === String(forked).trimEnd(), `${name} differs by more than the exchange text (${inputs[0]} against ${inputs[1]})`);
   }
-  return `the auditor inputs differ only by the exchange text (${names[0].length} files)\n`;
+  return `the auditor inputs ${kind === 'repeat' ? 'are byte-identical' : 'differ only by the exchange text'} (${STAGED.length} files)\n`;
 }
 
 export async function main(argv) {
   if (argv.includes('--help')) return HELP;
   if (argv[0] === '--check' && argv.length === 2) return checkFork(argv[1]);
   const args = {};
-  for (let i = 0; i < argv.length; i += 2) {
-    if (!['--from', '--out'].includes(argv[i]) || argv[i + 1] === undefined || argv[i + 1].startsWith('--')) throw new UsageError(`unknown or incomplete argument ${argv[i]}`);
-    args[argv[i].slice(2)] = argv[i + 1];
+  const pairs = argv.filter((a) => a !== '--repeat');
+  for (let i = 0; i < pairs.length; i += 2) {
+    if (!['--from', '--out'].includes(pairs[i]) || pairs[i + 1] === undefined || pairs[i + 1].startsWith('--')) throw new UsageError(`unknown or incomplete argument ${pairs[i]}`);
+    args[pairs[i].slice(2)] = pairs[i + 1];
   }
   if (!args.from || !args.out) throw new UsageError('--from and --out are required');
-  return nextSteps(await forkRun(args.from, args.out));
+  return nextSteps(await forkRun(args.from, args.out, { repeat: pairs.length < argv.length }));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
