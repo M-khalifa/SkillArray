@@ -1,11 +1,13 @@
 // Pure-function tests for ../codex-dispatch.mjs. No live codex CLI, no network.
 // Run: node --test scripts/tests/codex-dispatch.test.mjs
 // (name the file -- the directory form `node --test scripts/tests/` reports a spurious failure)
+import './isolated-codex-home.mjs';
 import { test } from 'node:test';
 import { assertWin32Safe, posixKillTree } from '../spawn-utils.mjs';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { promises as fs } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -29,6 +31,7 @@ import {
   mcpOffOverrides,
   resolvedEffort,
   CODEX_DEFAULT_EFFORT,
+  runCapture,
 } from '../codex-dispatch.mjs';
 
 test('Linux round F9: the resolved effort is the rollout\'s own; with none and no --effort it is the Codex-default marker, never a silent null', () => {
@@ -283,24 +286,44 @@ test('fresh and resumed argument vectors forward selections without resume sandb
   const options = { cd: '/target', sandbox: 'read-only', model: 'gpt-test', effort: 'high', userExtensions: true };
   assert.deepEqual(buildCodexArgs(options), [
     'exec', '-C', '/target', '-s', 'read-only', '--model', 'gpt-test',
-    '-c', 'model_reasoning_effort=high', '--json', '-',
+    '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', '-c', 'approval_policy=never', '--json', '-',
   ]);
   assert.deepEqual(buildCodexArgs({ ...options, session: 'thread-123' }), [
     'exec', 'resume', 'thread-123', '--model', 'gpt-test',
-    '-c', 'model_reasoning_effort=high', '--json', '-',
+    '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', '-c', 'approval_policy=never', '--json', '-',
   ]);
   const defaults = buildCodexArgs({ cd: '.', sandbox: 'read-only', userExtensions: true });
   assert.equal(defaults.includes('--model'), false);
-  assert.equal(defaults.includes('-c'), false);
+  assert.deepEqual(defaults.filter((_, i) => defaults[i - 1] === '-c'), ['web_search=disabled', 'approval_policy=never']);
+});
+
+test('buildCodexArgs: --keep-user-extensions keeps the user\'s extensions but still passes approval_policy=never, fresh and resumed', () => {
+  for (const session of [undefined, 'th-2']) {
+    const kept = buildCodexArgs({ cd: '/t', sandbox: 'read-only', session, userExtensions: true });
+    assert.deepEqual(kept.filter((_, i) => kept[i - 1] === '-c' && SEAT_CONFIG_OVERRIDES.includes(kept[i])), ['approval_policy=never']);
+    assert.equal(kept.includes('agents.enabled=false'), false);
+    const seat = buildCodexArgs({ cd: '/t', sandbox: 'read-only', session });
+    assert.equal(seat.filter((a) => a === 'approval_policy=never').length, 1, 'the seat mode passes it once');
+  }
+});
+
+test('buildCodexArgs: a seat runs with approvals off (approval_policy=never) on fresh AND resumed calls, so a sandbox denial is final', () => {
+  assert.ok(SEAT_CONFIG_OVERRIDES.includes('approval_policy=never'));
+  assert.ok(SEAT_CONFIG_OVERRIDES.every((o) => !/["%]/.test(o)), 'no override carries a character cmd.exe refuses to pass to codex.cmd');
+  for (const session of [undefined, 'th-1']) {
+    const args = buildCodexArgs({ cd: '/t', sandbox: 'read-only', session });
+    assert.equal(args[args.indexOf('approval_policy=never') - 1], '-c');
+    assert.ok(args.indexOf('approval_policy=never') < args.indexOf('--json'));
+  }
 });
 
 test('buildCodexArgs: a seat runs without sub-agents, plugins, apps or the skills catalog on fresh AND resumed calls unless --keep-user-extensions', () => {
   const overrides = SEAT_CONFIG_OVERRIDES.flatMap((o) => ['-c', o]);
   assert.ok(SEAT_CONFIG_OVERRIDES.includes('agents.enabled=false'));
   assert.deepEqual(buildCodexArgs({ cd: '/t', sandbox: 'read-only', effort: 'high' }), [
-    'exec', '-C', '/t', '-s', 'read-only', '-c', 'model_reasoning_effort=high', ...overrides, '--json', '-',
+    'exec', '-C', '/t', '-s', 'read-only', '-c', 'model_reasoning_effort=high', '-c', 'web_search=disabled', ...overrides, '--json', '-',
   ]);
-  assert.deepEqual(buildCodexArgs({ cd: '/t', sandbox: 'read-only', session: 'th-1' }), ['exec', 'resume', 'th-1', ...overrides, '--json', '-']);
+  assert.deepEqual(buildCodexArgs({ cd: '/t', sandbox: 'read-only', session: 'th-1' }), ['exec', 'resume', 'th-1', '-c', 'web_search=disabled', ...overrides, '--json', '-']);
   assert.equal(buildCodexArgs({ cd: '/t', sandbox: 'read-only', userExtensions: true }).includes('agents.enabled=false'), false);
   assert.equal(parseArgs(['--brief', 'b', '--cd', 'c']).userExtensions, false);
   assert.equal(parseArgs(['--brief', 'b', '--cd', 'c', '--keep-user-extensions']).userExtensions, true);
@@ -340,16 +363,32 @@ test('findChildThreads: finds every descendant of the seat thread written during
 
 test('buildCodexArgs: --web prepends --search BEFORE "exec" (a global codex flag, rejected if placed after), on both fresh and resumed argv shapes', () => {
   const fresh = buildCodexArgs({ cd: '/target', sandbox: 'read-only', web: true, userExtensions: true });
-  assert.deepEqual(fresh, ['--search', 'exec', '-C', '/target', '-s', 'read-only', '--json', '-']);
+  assert.deepEqual(fresh, ['--search', 'exec', '-C', '/target', '-s', 'read-only', '-c', 'approval_policy=never', '--json', '-']);
   assert.equal(fresh[0], '--search', '--search must be argv[0], ahead of "exec"');
   assert.equal(fresh.indexOf('--search') < fresh.indexOf('exec'), true);
 
   const resumed = buildCodexArgs({ cd: '/target', sandbox: 'read-only', session: 'thread-123', web: true, userExtensions: true });
-  assert.deepEqual(resumed, ['--search', 'exec', 'resume', 'thread-123', '--json', '-']);
+  assert.deepEqual(resumed, ['--search', 'exec', 'resume', 'thread-123', '-c', 'approval_policy=never', '--json', '-']);
   assert.equal(resumed.indexOf('--search') < resumed.indexOf('exec'), true);
 
   const withoutWeb = buildCodexArgs({ cd: '/target', sandbox: 'read-only' });
   assert.equal(withoutWeb.includes('--search'), false);
+});
+
+// codex-hosted-search: with web verification off the seat must not carry the hosted search tool.
+test('buildCodexArgs: hosted web search is turned off with -c web_search=disabled whenever --web is not given, fresh and resumed, with or without user extensions', () => {
+  for (const userExtensions of [false, true]) {
+    for (const session of [undefined, 'th-9']) {
+      const args = buildCodexArgs({ cd: '/t', sandbox: 'read-only', session, userExtensions });
+      const at = args.indexOf('web_search=disabled');
+      assert.ok(at > 0 && args[at - 1] === '-c', args.join(' '));
+      assert.equal(args.includes('--search'), false);
+      assert.ok(at > args.indexOf('exec'), 'the override follows exec like every other -c');
+    }
+  }
+  const live = buildCodexArgs({ cd: '/t', sandbox: 'read-only', web: true });
+  assert.equal(live.includes('web_search=disabled'), false, 'a run that asked for web keeps --search and no disabling override');
+  assert.equal(live[0], '--search');
 });
 
 test('spawnCli: the POSIX branch passes detached:true and shell:false to spawn(), the load-bearing options for posixKillTree\'s process-group kill', () => {
@@ -769,7 +808,317 @@ test('flake fix: retryDeadline on the 23-hour spring DST day does not move a pas
   }
 });
 
+test('M2 --run-dir and --redispatch are accepted, and a hand launch without the run authorization stops before any codex call', async () => {
+  const parsed = parseArgs(['--brief', 'b.txt', '--cd', 'c', '--model', 'gpt-x', '--run-dir', 'r', '--redispatch']);
+  assert.equal(parsed.runDir, 'r');
+  assert.equal(parsed.redispatch, true);
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'codex gate '));
+  try {
+    const { writeRunDescriptor } = await import('../run-descriptor.mjs');
+    const { evaluateSupport } = await import('../host-support.mjs');
+    const runDir = path.join(base, 'run');
+    const actor = (role, extra = {}) => ({ role, provider: 'anthropic', runtime: 'claude', model: `m-${role}`, effort: null, transport: 'cli', sessionId: null, outputDir: path.join(runDir, role), resultPath: null, worktreePath: null, ...extra });
+    const desc = { skill: 'cross-review', skillDir: base, targetDir: base, host: 'claude-code', flags: { falsification: false, mode: 'adversarial' }, fingerprint: null, seatA: actor('A'), seatB: actor('B', { model: 'm-B2' }), auditor: actor('auditor'), verifiers: [actor('verifier-1')], recipients: ['anthropic'], dispatchProtocol: 2 };
+    desc.support = evaluateSupport(desc).map(({ role, runtime, transport, status }) => ({ role, runtime, transport, status }));
+    await writeRunDescriptor(runDir, desc);
+    const brief = path.join(runDir, 'phase3', 'verifier-1', 'brief.txt');
+    await fs.mkdir(path.dirname(brief), { recursive: true });
+    await fs.writeFile(brief, 'brief');
+    const script = new URL('../codex-dispatch.mjs', import.meta.url);
+    const r = spawnSync(process.execPath, [script.pathname.replace(/^\/([A-Za-z]:)/, '$1'), '--brief', brief, '--cd', base, '--model', 'gpt-5.5', '--run-dir', runDir], { encoding: 'utf8' });
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /provider "openai"/, 'a Claude-only run does not admit a Codex verifier');
+    await assert.rejects(fs.stat(path.join(path.dirname(brief), 'result.json')), { code: 'ENOENT' });
+    await assert.rejects(fs.stat(path.join(runDir, 'attempts.jsonl')), { code: 'ENOENT' }, 'a refused launch is not logged');
+    const bare = spawnSync(process.execPath, [script.pathname.replace(/^\/([A-Za-z]:)/, '$1'), '--brief', brief, '--cd', base, '--model', 'gpt-5.5'], { encoding: 'utf8' });
+    assert.equal(bare.status, 2, bare.stderr);
+    assert.match(bare.stderr, /needs --run-dir/);
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
 test('a read-only Codex run records a read-only guarantee for the manifest and any other sandbox records none', () => {
   assert.deepEqual(codexReadOnly({ sandbox: 'read-only' }), { fileTools: 'enforced', shell: 'enforced', cwd: 'target' });
   assert.equal(codexReadOnly({ sandbox: 'workspace-write' }), null);
+});
+
+// ---- Permission profile: --permission-profile <name>, parsed as permissionProfile; result.json fields mechanism
+// ('profile'|'sandbox'), permissionProfile, worktreePath. ----
+const READ_ONLY = { fileTools: 'enforced', shell: 'enforced', cwd: 'target' };
+const OVERRIDES = SEAT_CONFIG_OVERRIDES.flatMap((o) => ['-c', o]);
+
+test('profile argv: -p <name> comes before exec and no -s or --sandbox is passed, fresh and resumed', () => {
+  const fresh = buildCodexArgs({ cd: '/t', permissionProfile: 'skillarray-abc-A', sandbox: null });
+  assert.deepEqual(fresh, ['-p', 'skillarray-abc-A', 'exec', '-C', '/t', '-c', 'web_search=disabled', ...OVERRIDES, '--json', '-']);
+  const resumed = buildCodexArgs({ cd: '/t', permissionProfile: 'skillarray-abc-A', sandbox: null, session: 'th-1' });
+  assert.deepEqual(resumed, ['-p', 'skillarray-abc-A', 'exec', 'resume', 'th-1', '-c', 'web_search=disabled', ...OVERRIDES, '--json', '-']);
+  for (const argv of [fresh, resumed]) {
+    assert.equal(argv.includes('-s'), false);
+    assert.equal(argv.includes('--sandbox'), false);
+    assert.ok(argv.indexOf('-p') < argv.indexOf('exec'));
+  }
+});
+
+test('profile argv: with the profile the copy is the fresh call\'s -C (the caller passes it as cd)', () => {
+  const argv = buildCodexArgs({ cd: 'C:\\run-worktrees\\B', permissionProfile: 'p', sandbox: null });
+  assert.deepEqual(argv.slice(0, 3), ['-p', 'p', 'exec']);
+  assert.equal(argv[argv.indexOf('-C') + 1], 'C:\\run-worktrees\\B');
+});
+
+test('no profile: the argv still carries -s <sandbox> after -C and a resume still has no -s (characterization)', () => {
+  const fresh = buildCodexArgs({ cd: '/t', sandbox: 'read-only' });
+  assert.deepEqual(fresh.slice(0, 5), ['exec', '-C', '/t', '-s', 'read-only']);
+  assert.equal(fresh.includes('-p'), false);
+  const resumed = buildCodexArgs({ cd: '/t', sandbox: 'read-only', session: 'th-1' });
+  assert.equal(resumed.includes('-s'), false);
+  assert.equal(resumed.includes('-p'), false);
+});
+
+test('parseArgs: --permission-profile parses and is refused together with --sandbox; defaults are unchanged without it', () => {
+  const common = ['--brief', 'b.txt', '--cd', '.'];
+  const plain = parseArgs(common);
+  assert.equal(plain.sandbox, 'read-only', 'characterization: no profile keeps the read-only default');
+  assert.equal(plain.permissionProfile ?? null, null);
+  const profiled = parseArgs([...common, '--permission-profile', 'skillarray-abc-A']);
+  assert.equal(profiled.permissionProfile, 'skillarray-abc-A');
+  assert.equal(profiled.sandbox, null, 'a profile seat has no --sandbox default to pass');
+  for (const removed of [['--probes'], ['--worktree', 'C:\\copy']]) assert.throws(() => parseArgs([...common, '--permission-profile', 'p', ...removed]), /unrecognized argument/);
+  assert.throws(() => parseArgs([...common, '--permission-profile', 'p', '--sandbox', 'read-only']), /--permission-profile.*--sandbox|--sandbox.*--permission-profile/);
+  assert.throws(() => parseArgs([...common, '--permission-profile']), /--permission-profile requires a value/);
+  assert.throws(() => parseArgs([...common, '--permission-profile', 'bad name; x']), /profile name/i);
+});
+
+test('codexReadOnly: a profile is read-only; a sandbox read-only without a profile is read-only', () => {
+  assert.deepEqual(codexReadOnly({ permissionProfile: 'p', sandbox: null }), READ_ONLY);
+  assert.deepEqual(codexReadOnly({ sandbox: 'read-only' }), READ_ONLY, 'characterization: existing behaviour');
+  assert.deepEqual(codexReadOnly({ permissionProfile: null, sandbox: 'read-only' }), READ_ONLY);
+});
+
+// A fake codex on PATH, as dispatch-integration.test.mjs builds one. Behaviour comes from control.json beside it: writes: [abs paths
+// written on every exec call]; the call log (calls.jsonl) records argv, cwd and whether an exec ran.
+const FAKE_CODEX = `
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+const here = path.dirname(fileURLToPath(import.meta.url));
+const argv = process.argv.slice(2);
+if (argv.includes('--version')) { console.log('codex-cli 9.9.9'); process.exit(0); }
+if (argv.includes('mcp')) { process.stdout.write('[]\\n'); process.exit(0); }
+let input = '';
+for await (const chunk of process.stdin) input += chunk;
+let ctl = {};
+try { ctl = JSON.parse(fs.readFileSync(path.join(here, 'control.json'), 'utf8')); } catch { ctl = {}; }
+fs.appendFileSync(path.join(here, 'calls.jsonl'), JSON.stringify({ argv, cwd: process.cwd(), exec: argv.includes('exec') }) + '\\n');
+if (ctl.hang) { fs.writeFileSync(path.join(here, 'hang.pid'), String(process.pid)); await new Promise((resolve) => setTimeout(resolve, 60000)); }
+for (const f of ctl.writes ?? []) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, 'written by the seat\\n'); }
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'fixture-thread' }));
+if (ctl.snapshotRunning) {
+  for (let i = 0; i < 100; i++) {
+    try { const r = JSON.parse(fs.readFileSync(ctl.snapshotRunning.from, 'utf8')); if (r.status === 'running') { fs.writeFileSync(ctl.snapshotRunning.to, JSON.stringify(r)); break; } } catch { /* not written yet */ }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'seat final message' } }));
+`;
+
+function gitSync(args, cwd) {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout;
+}
+
+async function dispatchWorld(t, { git = true } = {}) {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'dispatch profile ')));
+  const target = path.join(dir, 'target');
+  const bin = path.join(dir, 'bin');
+  await fs.mkdir(target);
+  await fs.mkdir(bin);
+  await fs.writeFile(path.join(target, 'a.txt'), 'one\n');
+  if (git) {
+    gitSync(['init', '-q'], target);
+    gitSync(['config', 'user.email', 't@example.com'], target);
+    gitSync(['config', 'user.name', 'T'], target);
+    gitSync(['add', '.'], target);
+    gitSync(['commit', '-q', '-m', 'one'], target);
+  }
+  const fake = path.join(bin, 'fake.mjs');
+  await fs.writeFile(fake, FAKE_CODEX);
+  const shim = path.join(bin, process.platform === 'win32' ? 'codex.cmd' : 'codex');
+  await fs.writeFile(shim, process.platform === 'win32'
+    ? `@echo off\r\n"${process.execPath}" "${fake}" %*\r\n`
+    : `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
+  t.after(async () => {
+    await fs.rm(`${dir}-worktrees`, { recursive: true, force: true });
+    await fs.rm(`${dir}-worktrees.snapshot-building`, { force: true });
+    if (git) spawnSync('git', ['worktree', 'prune'], { cwd: target });
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const script = new URL('../codex-dispatch.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  const gitDir = path.dirname(spawnSync(process.platform === 'win32' ? 'where' : 'which', ['git'], { encoding: 'utf8' }).stdout.split(/\r?\n/)[0]);
+  const control = (values) => fs.writeFile(path.join(bin, 'control.json'), JSON.stringify(values));
+  const calls = async () => (await fs.readFile(path.join(bin, 'calls.jsonl'), 'utf8').catch(() => '')).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((c) => c.exec);
+  const run = async (name, extra, { timeout = 120000, env: extraEnv = {} } = {}) => {
+    const folder = path.join(dir, name);
+    await fs.mkdir(folder, { recursive: true });
+    const brief = path.join(folder, 'brief.txt');
+    await fs.writeFile(brief, 'fixture prompt');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'path'));
+    env.PATH = bin + path.delimiter + gitDir;
+    const r = spawnSync(process.execPath, [script, '--brief', brief, '--cd', target, '--model', 'gpt-fixture', ...extra], { env: { ...env, ...extraEnv }, encoding: 'utf8', timeout });
+    const resultFile = path.join(folder, 'result.json');
+    const result = await fs.readFile(resultFile, 'utf8').then(JSON.parse, () => null);
+    return { r, result, folder, resultFile, final: path.join(folder, 'final.md') };
+  };
+  return { dir, target, bin, run, control, calls };
+}
+
+test('dispatcher with a fake codex: a profile seat starts with -p <name> before exec, no -s, -C the real target, and records mechanism, profile name and worktreePath null [slow]', async (t) => {
+  const w = await dispatchWorld(t);
+  const out = await w.run('fresh', ['--permission-profile', 'skillarray-abc-A']);
+  assert.equal(out.r.status, 0, out.r.stderr);
+  const [call] = await w.calls();
+  assert.deepEqual(call.argv.slice(0, 3), ['-p', 'skillarray-abc-A', 'exec']);
+  assert.equal(call.argv.includes('-s') || call.argv.includes('--sandbox'), false);
+  assert.equal(call.argv[call.argv.indexOf('-C') + 1], w.target);
+  assert.equal(out.result.mechanism, 'profile');
+  assert.equal(out.result.permissionProfile, 'skillarray-abc-A');
+  assert.equal(out.result.worktreePath, null);
+  assert.deepEqual(out.result.readOnly, READ_ONLY, 'codexReadOnly: set for a profile seat');
+});
+
+test('dispatcher with a fake codex: a --sandbox read-only seat still starts with exec -C <target> -s read-only and records read-only (characterization of the legacy path) [slow]', async (t) => {
+  const w = await dispatchWorld(t);
+  const out = await w.run('legacy', ['--sandbox', 'read-only']);
+  assert.equal(out.r.status, 0, out.r.stderr);
+  const [call] = await w.calls();
+  assert.equal(call.argv[0], 'exec');
+  assert.equal(call.argv[call.argv.indexOf('-s') + 1], 'read-only');
+  assert.equal(call.argv[call.argv.indexOf('-C') + 1], w.target);
+  assert.deepEqual(out.result.readOnly, READ_ONLY);
+  assert.equal(out.result.worktreePath, null);
+});
+
+test('dispatcher with a fake codex: a --sandbox read-only seat records mechanism sandbox and no profile name [slow]', async (t) => {
+  const w = await dispatchWorld(t);
+  const out = await w.run('legacy', ['--sandbox', 'read-only']);
+  assert.equal(out.r.status, 0, out.r.stderr);
+  assert.equal(out.result.mechanism, 'sandbox');
+  assert.equal(out.result.permissionProfile ?? null, null);
+});
+
+test('dispatcher with a fake codex: a resumed profile seat passes -p <name> before exec resume and no -s [slow]', async (t) => {
+  const w = await dispatchWorld(t);
+  const out = await w.run('resume', ['--permission-profile', 'skillarray-abc-A', '--session', 'fixture-thread']);
+  assert.equal(out.r.status, 0, out.r.stderr);
+  const [call] = await w.calls();
+  assert.deepEqual(call.argv.slice(0, 5), ['-p', 'skillarray-abc-A', 'exec', 'resume', 'fixture-thread']);
+  assert.equal(call.argv.includes('-s') || call.argv.includes('--sandbox'), false);
+  assert.equal(out.result.mechanism, 'profile');
+  assert.equal(out.result.permissionProfile, 'skillarray-abc-A');
+});
+
+test('dispatcher with a fake codex: --final-message-out still arrives under a profile [slow]', async (t) => {
+  const w = await dispatchWorld(t);
+  const final = path.join(w.dir, 'out', 'B-findings.md');
+  await fs.mkdir(path.dirname(final));
+  const out = await w.run('final', ['--permission-profile', 'skillarray-abc-A', '--final-message-out', final]);
+  assert.equal(out.r.status, 0, out.r.stderr);
+  assert.equal((await fs.readFile(final, 'utf8')).trim(), 'seat final message');
+});
+
+test('dispatcher with a fake codex: a write into the real target is named in touchedFiles in a fresh and in a resumed call, by the inventory [slow]', async (t) => {
+  const w = await dispatchWorld(t);
+  const base = ['--permission-profile', 'skillarray-abc-B'];
+  await w.control({ writes: [path.join(w.target, 'leak-fresh.txt')] });
+  const fresh = await w.run('fresh', base);
+  assert.equal(fresh.r.status, 0, fresh.r.stderr);
+  assert.ok(fresh.result.touchedFiles?.includes('leak-fresh.txt'), JSON.stringify(fresh.result.touchedFiles));
+  await fs.rm(path.join(w.target, 'leak-fresh.txt'));
+  await w.control({ writes: [path.join(w.target, 'leak-resume.txt')] });
+  const resumed = await w.run('resume', [...base, '--session', 'fixture-thread']);
+  assert.equal(resumed.r.status, 0, resumed.r.stderr);
+  assert.ok(resumed.result.touchedFiles?.includes('leak-resume.txt'), JSON.stringify(resumed.result.touchedFiles));
+});
+
+test('dispatcher with a fake codex: with the inventory unavailable (more than 20000 files) the git-status fallback still names a write into the real target, fresh and resumed [slow]', async (t) => {
+  const w = await dispatchWorld(t);
+  const many = path.join(w.target, 'many');
+  await fs.mkdir(many);
+  const names = Array.from({ length: 20001 }, (_, i) => path.join(many, `f${i}.txt`));
+  for (let i = 0; i < names.length; i += 500) await Promise.all(names.slice(i, i + 500).map((f) => fs.writeFile(f, 'x')));
+  await w.control({ writes: [path.join(w.target, 'leak-fresh.txt')] });
+  const fresh = await w.run('fresh', ['--permission-profile', 'skillarray-abc-A'], { timeout: 280000 });
+  assert.equal(fresh.r.status, 0, fresh.r.stderr);
+  assert.ok(fresh.result.touchedFiles?.includes('leak-fresh.txt'), `${JSON.stringify(fresh.result.touchedFiles)} ${fresh.r.stderr.slice(-300)}`);
+  await w.control({ writes: [path.join(w.target, 'leak-resume.txt')] });
+  const resumed = await w.run('resume', ['--permission-profile', 'skillarray-abc-A', '--session', 'fixture-thread'], { timeout: 280000 });
+  assert.equal(resumed.r.status, 0, resumed.r.stderr);
+  assert.ok(resumed.result.touchedFiles?.includes('leak-resume.txt'), JSON.stringify(resumed.result.touchedFiles));
+});
+
+test('dispatcher with a fake codex: the running record, written once the thread starts, already holds worktreePath, mechanism and the profile name [slow]', async (t) => {
+  const w = await dispatchWorld(t);
+  const snapshot = path.join(w.dir, 'running-snapshot.json');
+  await w.control({ snapshotRunning: { from: path.join(w.dir, 'run1', 'result.json'), to: snapshot } });
+  const out = await w.run('run1', ['--permission-profile', 'skillarray-abc-B']);
+  assert.equal(out.r.status, 0, out.r.stderr);
+  const running = JSON.parse(await fs.readFile(snapshot, 'utf8'));
+  assert.equal(running.status, 'running');
+  assert.equal(running.mechanism, 'profile');
+  assert.equal(running.permissionProfile, 'skillarray-abc-B');
+  assert.equal(running.worktreePath, null);
+  assert.deepEqual(running.readOnly, READ_ONLY);
+});
+
+for (const [name, extra] of [['fresh', []], ['resumed', ['--session', 'fixture-thread']]]) {
+  test(`dispatcher: a ${name} profile seat is refused when the Codex home config sets sandbox_mode [slow]`, async (t) => {
+    const w = await dispatchWorld(t);
+    const home = path.join(w.dir, 'codex-home');
+    await fs.mkdir(home);
+    await fs.writeFile(path.join(home, 'config.toml'), 'model = "m"\nsandbox_mode = "workspace-write"\n');
+    const out = await w.run(name, ['--permission-profile', 'skillarray-abc-A', ...extra], { env: { CODEX_HOME: home } });
+    assert.equal(out.r.status, 2, out.r.stderr);
+    assert.ok(out.r.stderr.includes(`${path.join(home, 'config.toml')} line 2 sets sandbox_mode`), out.r.stderr);
+    assert.match(out.r.stderr, /profile cannot be guaranteed/);
+    assert.deepEqual(await w.calls(), []);
+    assert.equal(out.result, null);
+  });
+}
+
+test('dispatcher: a CODEX_HOME without a drive is refused on Windows before anything starts [slow]', { skip: process.platform !== 'win32' }, async (t) => {
+  const w = await dispatchWorld(t);
+  const out = await w.run('driveless', ['--sandbox', 'read-only'], { env: { CODEX_HOME: '\\no-drive-codex-home' } });
+  assert.equal(out.r.status, 2, out.r.stderr);
+  assert.match(out.r.stderr, /without a drive/);
+  assert.deepEqual(await w.calls(), []);
+});
+
+test('dispatcher: a failed tree kill after the timeout keeps the child identity and says it was not stopped [slow]', { skip: process.platform !== 'win32' }, async (t) => {
+  const w = await dispatchWorld(t);
+  await w.control({ hang: true });
+  // The dispatcher gets a SystemRoot with no taskkill.exe; the shim restores it for the fake CLI, which node needs.
+  const breakSystemRoot = `--import=data:text/javascript,${encodeURIComponent('process.env.SystemRoot="C:/no-windows-folder"')}`;
+  const shim = path.join(w.bin, 'codex.cmd');
+  await fs.writeFile(shim, (await fs.readFile(shim, 'utf8')).replace('@echo off\r\n', `@echo off\r\nset "SystemRoot=${process.env.SystemRoot}"\r\nset "NODE_OPTIONS="\r\n`));
+  const pidFile = path.join(w.bin, 'hang.pid');
+  const out = await w.run('nokill', ['--sandbox', 'read-only', '--timeout', '15'], { env: { NODE_OPTIONS: breakSystemRoot, REVIEW_SEAT_JOB: 'off' } });
+  // The CLI left running holds the target folder, so it goes before the folder does.
+  try { process.kill(Number(await fs.readFile(pidFile, 'utf8'))); } catch { /* gone */ }
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  assert.equal(out.result?.status, 'timed-out', out.r.stderr);
+  assert.equal(out.result.stopIncomplete, true);
+  assert.equal(out.result.killFailed, true);
+  assert.ok(out.result.childPid > 0);
+  assert.ok(Date.parse(out.result.childStartedAt));
+  assert.match(out.r.stderr, /could not be stopped/);
+});
+
+test('runCapture does not kill a helper that already exited with its output still open', async () => {
+  const child = new EventEmitter();
+  Object.assign(child, { pid: 999999999, exitCode: 0, signalCode: null, stdout: new EventEmitter(), stderr: new EventEmitter() });
+  const killed = [];
+  const res = await runCapture('x', [], '.', {}, 10, { start: () => child, kill: async (c) => killed.push(c.pid) });
+  assert.equal(res.timedOut, true);
+  assert.deepEqual(killed, []);
 });

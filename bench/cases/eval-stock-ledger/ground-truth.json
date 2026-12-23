@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "reserve is not atomic: items reserved before a failing item stay reserved when it throws, leaking stock.",
+      "severity": "CRITICAL",
+      "matches": [
+        "not atomic",
+        "earlier items",
+        "stock leaks",
+        "leaks stock"
+      ],
+      "file": "ledger.mjs",
+      "line": 33
+    },
+    {
+      "id": "D2",
+      "description": "release never forgets the order, so releasing twice frees the same stock twice and an order can still be shipped after release.",
+      "severity": "HIGH",
+      "matches": [
+        "release twice",
+        "releasing twice",
+        "calling it twice",
+        "twice frees"
+      ],
+      "file": "ledger.mjs",
+      "line": 47
+    },
+    {
+      "id": "D3",
+      "description": "reorderReport sorts by shortage ascending although the spec wants the largest shortage first.",
+      "severity": "MEDIUM",
+      "matches": [
+        "a.shortage - b.shortage",
+        "smallest first",
+        "ascending order",
+        "largest shortage first"
+      ],
+      "file": "ledger.mjs",
+      "line": 76
+    }
+  ]
+}

@@ -1,0 +1,146 @@
+{
+  "policyVersion": "preflight-policy-1",
+  "effects": [
+    "runs-in-production",
+    "data-bearing",
+    "destructive",
+    "irreversible",
+    "destination-dependent",
+    "replication-dependent",
+    "service-affecting",
+    "access-affecting",
+    "recovery"
+  ],
+  "effectExclusions": {
+    "runs-in-production": [{ "id": "no-production-target", "requiresEvidence": true }],
+    "data-bearing": [{ "id": "target-holds-no-data", "requiresEvidence": true }],
+    "destructive": [{ "id": "no-delete-or-overwrite", "requiresEvidence": true }],
+    "irreversible": [{ "id": "every-step-has-reverse", "requiresEvidence": true }],
+    "destination-dependent": [{ "id": "no-capacity-or-state-dependency", "requiresEvidence": true }],
+    "replication-dependent": [{ "id": "no-replication-involved", "requiresEvidence": true }],
+    "service-affecting": [{ "id": "no-degraded-or-stopped-service", "requiresEvidence": true }],
+    "access-affecting": [{ "id": "no-identity-or-access-change", "requiresEvidence": true }],
+    "recovery": [{ "id": "not-a-recovery-runbook", "requiresEvidence": true }]
+  },
+  "rows": [
+    {
+      "id": "all",
+      "appliesTo": { "always": true },
+      "obligations": [
+        { "id": "frozen-basis-and-target" },
+        { "id": "scope" },
+        { "id": "owners" },
+        { "id": "requirement-mapping" },
+        { "id": "dependency-order" },
+        { "id": "step-check-and-expected-result" },
+        { "id": "assumptions" },
+        { "id": "open-risks-with-owner" }
+      ]
+    },
+    {
+      "id": "implementation",
+      "appliesTo": { "planType": "implementation" },
+      "obligations": [
+        { "id": "design-and-repository-revisions" },
+        { "id": "paths-or-new" },
+        { "id": "test-or-characterization-first" },
+        { "id": "runnable-prerequisites" },
+        { "id": "expected-result-independent-of-new-code" }
+      ]
+    },
+    {
+      "id": "runs-in-production",
+      "appliesTo": { "effectsAny": ["runs-in-production"] },
+      "obligations": [
+        { "id": "blast-radius" },
+        { "id": "window", "skipWhenEffects": ["recovery"] },
+        { "id": "critical-path-timing" },
+        { "id": "abort-triggers-with-decision-owner" },
+        { "id": "recovery-strategy-per-step" },
+        { "id": "post-checks" },
+        { "id": "observation-period" },
+        {
+          "id": "communication",
+          "exclusions": [{ "id": "no-user-visible-impact", "requiresEvidence": true }]
+        },
+        { "id": "schedule-check" },
+        { "id": "approval-authority" }
+      ]
+    },
+    {
+      "id": "data-bearing-or-destructive",
+      "appliesTo": { "effectsAny": ["data-bearing", "destructive", "recovery"] },
+      "obligations": [
+        { "id": "rpo-rto" },
+        { "id": "recovery-shown-to-work" },
+        {
+          "id": "writes-after-cutover",
+          "exclusions": [{ "id": "target-read-only-after-cutover", "requiresEvidence": true }]
+        },
+        { "id": "partial-completion" },
+        { "id": "safe-retries" },
+        { "id": "timed-out-step-succeeded-remotely" },
+        { "id": "rollback-failure" }
+      ]
+    },
+    {
+      "id": "destination-or-replication",
+      "appliesTo": { "effectsAny": ["destination-dependent", "replication-dependent"] },
+      "obligations": [
+        { "id": "headroom-in-comparable-units" },
+        {
+          "id": "sync-status",
+          "onlyWithEffects": ["replication-dependent"],
+          "exclusions": [{ "id": "no-replication-involved", "requiresEvidence": true }]
+        },
+        {
+          "id": "lag-bound",
+          "onlyWithEffects": ["replication-dependent"],
+          "exclusions": [{ "id": "no-replication-involved", "requiresEvidence": true }]
+        },
+        { "id": "measurement-time" },
+        { "id": "cutover-tolerance" }
+      ]
+    },
+    {
+      "id": "service-affecting",
+      "appliesTo": { "effectsAny": ["service-affecting"] },
+      "obligations": [
+        { "id": "capacity-while-redundancy-reduced" },
+        { "id": "monitoring-shows-each-abort-trigger" },
+        { "id": "alerts-routed-to-responder-on-duty" },
+        {
+          "id": "vendor-support",
+          "exclusions": [{ "id": "plan-does-not-depend-on-vendor-support", "requiresEvidence": false }]
+        }
+      ]
+    },
+    {
+      "id": "access-affecting",
+      "appliesTo": { "effectsAny": ["access-affecting"] },
+      "obligations": [
+        { "id": "break-glass-path-last-tested" },
+        { "id": "operator-access-check-after-step" }
+      ]
+    },
+    {
+      "id": "irreversible",
+      "appliesTo": { "effectsAny": ["irreversible"] },
+      "obligations": [{ "id": "point-of-no-return-go-no-go-check" }]
+    },
+    {
+      "id": "recovery",
+      "appliesTo": { "effectsAny": ["recovery"] },
+      "obligations": [
+        { "id": "declaration-criteria-and-authority" },
+        { "id": "notification-and-roles" },
+        { "id": "service-recovery-order-by-priority" },
+        { "id": "recovery-resources-available" },
+        { "id": "cross-system-order-and-consistency-points" },
+        { "id": "combined-schedule-meets-rto-rpo" },
+        { "id": "failback-writes-resync-consistency" },
+        { "id": "last-dr-test-date-and-result" }
+      ]
+    }
+  ]
+}

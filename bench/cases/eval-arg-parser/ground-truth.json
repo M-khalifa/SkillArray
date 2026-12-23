@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "After the -- terminator the slice skips one token too many, so the first positional after -- is lost.",
+      "severity": "MEDIUM",
+      "matches": [
+        "slice(i + 2)",
+        "first positional after",
+        "first token after",
+        "after the -- terminator"
+      ],
+      "file": "args.mjs",
+      "line": 46
+    },
+    {
+      "id": "D2",
+      "description": "The number pattern has no end anchor, so values like 12abc pass the check and become NaN instead of a UsageError.",
+      "severity": "MEDIUM",
+      "matches": [
+        "end anchor",
+        "not anchored",
+        "const decimal",
+        "number regex"
+      ],
+      "file": "args.mjs",
+      "line": 3
+    },
+    {
+      "id": "D3",
+      "description": "A multiple option with an array default shares that array with the schema, so pushes change the schema and leak between calls.",
+      "severity": "LOW",
+      "matches": [
+        "default array",
+        "shared array",
+        "spec.default ?? []",
+        "mutates the schema"
+      ],
+      "file": "args.mjs",
+      "line": 35
+    }
+  ]
+}

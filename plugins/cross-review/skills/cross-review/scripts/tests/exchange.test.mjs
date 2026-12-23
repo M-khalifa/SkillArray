@@ -12,7 +12,7 @@ import { parseArgs, RelayError, runStep } from '../exchange.mjs';
 const TOKENS = 'model-alpha,model-beta';
 
 function claim(id, extra = '') {
-  return `## ${id} — claim ${id}\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n\`\`\`text\nran it${extra}\n\`\`\`\n\n`;
+  return `## ${id} — claim ${id}\nSeverity: HIGH\nHarm: a customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n\`\`\`text\nran it${extra}\n\`\`\`\n\n`;
 }
 
 const A_TEXT = `# Seat A findings\n\n${claim('A1')}${claim('A2')}`;
@@ -108,6 +108,33 @@ test('Linux round: a run-folder path a seat pasted reaches the peer view and the
     for (const spelling of [runDir, runDir.replace(/\\/g, '/')]) assert.doesNotMatch(text, new RegExp(`${esc(spelling)}(?![A-Za-z0-9_])`, 'i'), `${f}: ${spelling}`);
     assert.match(text, /<run-dir>[\\/]phase1[\\/]x/);
     assert.ok(text.includes(path.join(root, 'Runner')), 'a sibling that only starts with the name stays');
+  }
+  assert.equal(await fs.readFile(path.join(runDir, 'phase1', 'A-findings.md'), 'utf8'), a, 'the seat file itself is unchanged');
+});
+
+test('a path into a seat\'s own copy of the target (the fixed <run>-worktrees/<role> and the recorded worktreePath) reaches the peer view and the delta brief as the repo-relative name, so the seat letter stays out; the seat file keeps it [slow]', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'exchange-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const runDir = path.join(root, 'run');
+  const target = path.join(root, 'target');
+  const recordedCopy = path.join(root, 'elsewhere', 'snapshot-A');
+  const fixedCopy = path.join(`${runDir}-worktrees`, 'A');
+  const pasted = [`ran ${path.join(fixedCopy, 'main.py')}`, `ran ${path.join(fixedCopy, 'pkg', 'util.py').replace(/\\/g, '/')}`, `ran ${path.join(recordedCopy, 'main.py')}`].join('\n');
+  const a = `# Seat A findings\n\n${claim('A1', `\n${pasted}`)}${claim('A2')}`;
+  await fs.mkdir(path.join(runDir, 'phase1', 'A'), { recursive: true });
+  await fs.mkdir(target);
+  await fs.writeFile(path.join(target, 'main.py'), 'print("hello")\n');
+  await fs.writeFile(path.join(runDir, 'phase1', 'A-findings.md'), a);
+  await fs.writeFile(path.join(runDir, 'phase1', 'B-findings.md'), B_TEXT);
+  await fs.writeFile(path.join(runDir, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'completed', worktreePath: recordedCopy }));
+  const r = await run(['prepare', '--run-dir', runDir, '--target-dir', target, '--tokens', TOKENS]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /a path into a seat's copy of the target in seat A's file written as its repo-relative name in peer-view-for-B\.md/);
+  for (const f of [path.join(runDir, 'phase2', 'peer-view-for-B.md'), path.join(runDir, 'phase2', 'B', 'delta-brief.txt')]) {
+    const text = await fs.readFile(f, 'utf8');
+    assert.doesNotMatch(text, /worktrees|snapshot-A/i, f);
+    assert.match(text, /ran main\.py/, f);
+    assert.match(text, /ran pkg[\\/]util\.py/, f);
   }
   assert.equal(await fs.readFile(path.join(runDir, 'phase1', 'A-findings.md'), 'utf8'), a, 'the seat file itself is unchanged');
 });
@@ -450,4 +477,81 @@ test('finish counts a conceded claim in every rebuttal shape append-rebuttals ac
     assert.doesNotMatch(r.stderr, /audit/, name);
     assert.deepEqual(JSON.parse(r.stdout).concede, 6, name);
   }
+});
+
+// Seat B rebuts seat A's claims A1..An with the given Evidence blocks; seat A concedes B1 with a command.
+async function flipRun(t, { aExtra = '', evidences }) {
+  const aText = `# Seat A findings\n\n${evidences.map((_, i) => claim(`A${i + 1}`, i === 0 ? aExtra : '')).join('')}`;
+  const s = await setup(t, { a: aText });
+  assert.equal((await run(prepareArgs(s))).status, 0);
+  await fs.writeFile(s.p('phase2', 'B-rebuttals-raw.md'), evidences.map((ev, i) => `### P${i + 1}\nClaim: P${i + 1}\nAction: CONCEDE\nEvidence:\n${ev}\n\n`).join(''));
+  await fs.writeFile(s.p('phase2', 'A-rebuttals-raw.md'), '### P1\nClaim: P1\nAction: CONCEDE\nEvidence:\nI ran `python main.py --check` and it fails\n');
+  const r = await run(finishArgs(s));
+  assert.equal(r.status, 0, r.stderr);
+  const log = JSON.parse(await fs.readFile(s.p('phase2', 'flip-log.json'), 'utf8'));
+  return { s, r, log, by: (claimId) => log.concessions.find((c) => c.claim === claimId) };
+}
+
+test('finish writes flip-log.json and leaves exchange-result.json unchanged [slow]', async (t) => {
+  const { s, r, log } = await flipRun(t, { evidences: ['Same as the claim, nothing more.'] });
+  assert.deepEqual(JSON.parse(await fs.readFile(s.p('phase2', 'exchange-result.json'), 'utf8')), { appended: ['A', 'B'], incomplete: [], no_peer_claims: [], concede: 2, dispute: 0 });
+  assert.deepEqual(JSON.parse(r.stdout), { appended: ['A', 'B'], incomplete: [], no_peer_claims: [], concede: 2, dispute: 0 });
+  assert.deepEqual(log, {
+    concede: 2,
+    without_new_evidence: ['A1'],
+    concessions: [
+      { claim: 'A1', by: 'B', new_evidence: false, cited: { locations: 0, links: 0, commands: 0 }, web_not_rechecked: false },
+      { claim: 'B1', by: 'A', new_evidence: true, cited: { locations: 0, links: 0, commands: 1 }, web_not_rechecked: false },
+    ],
+  });
+  assert.doesNotMatch(r.stderr, /every rebuttal conceded|WARNING: all/);
+  assert.doesNotMatch(r.stderr, /audit/);
+});
+
+test('a DISPUTE is not in flip-log.json [slow]', async (t) => {
+  const s = await setup(t);
+  assert.equal((await run(prepareArgs(s))).status, 0);
+  await fs.writeFile(s.p('phase2', 'A-rebuttals-raw.md'), RAW_FOR_ONE);
+  await fs.writeFile(s.p('phase2', 'B-rebuttals-raw.md'), RAW_FOR_TWO);
+  assert.equal((await run(finishArgs(s))).status, 0);
+  const log = JSON.parse(await fs.readFile(s.p('phase2', 'flip-log.json'), 'utf8'));
+  assert.deepEqual(log.concessions.map((c) => c.claim), ['A1', 'B1']);
+  assert.deepEqual(log.without_new_evidence, ['A1', 'B1']);
+});
+
+test('a CONCEDE that repeats the claim\'s own file:line is a flip without new evidence [slow]', async (t) => {
+  const { by, log } = await flipRun(t, { aExtra: '\nsrc/app.py:12', evidences: ['Confirmed at src/app.py:12, as the claim says.'] });
+  assert.equal(by('A1').new_evidence, false);
+  assert.deepEqual(log.without_new_evidence, ['A1']);
+});
+
+test('a CONCEDE with a new file:line, a backticked command or a link is not flagged [slow]', async (t) => {
+  const { by, log } = await flipRun(t, {
+    aExtra: '\nsrc/app.py:12',
+    evidences: ['Also src/other.py:7 has it.', 'I ran `python -m app --check` and it fails.', 'See https://example.com/docs/limits for the limit.'],
+  });
+  assert.deepEqual(log.without_new_evidence, []);
+  assert.deepEqual([by('A1').cited, by('A2').cited, by('A3').cited], [
+    { locations: 1, links: 0, commands: 0 },
+    { locations: 0, links: 0, commands: 1 },
+    { locations: 0, links: 1, commands: 0 },
+  ]);
+});
+
+test('a tag or P-id in backticks is not a citation [slow]', async (t) => {
+  const { by } = await flipRun(t, { evidences: ['Agreed: `HIGH` is right and `foo` holds.'] });
+  assert.equal(by('A1').new_evidence, false);
+  assert.equal(by('A1').cited.commands, 0);
+});
+
+test('a CONCEDE whose evidence is inside a fenced block is read [slow]', async (t) => {
+  const { by, log } = await flipRun(t, { evidences: ['```text\nsrc/fenced.py:44 raises\n```'] });
+  assert.equal(by('A1').cited.locations, 1);
+  assert.deepEqual(log.without_new_evidence, []);
+});
+
+test('Web fact not re-checked is marked and not counted as without new evidence [slow]', async (t) => {
+  const { by, log } = await flipRun(t, { evidences: ['Web fact not re-checked.'] });
+  assert.equal(by('A1').web_not_rechecked, true);
+  assert.deepEqual(log.without_new_evidence, []);
 });

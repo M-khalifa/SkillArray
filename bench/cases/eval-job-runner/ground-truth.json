@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "The shared next counter is incremented after an await, so two workers can take the same index and run one job twice while another is skipped.",
+      "severity": "CRITICAL",
+      "matches": [
+        "next += 1",
+        "claim the same",
+        "same index",
+        "two workers"
+      ],
+      "file": "runner.mjs",
+      "line": 46
+    },
+    {
+      "id": "D2",
+      "description": "The timeout promise resolves instead of rejecting, so an attempt that exceeds timeoutMs is reported as ok with an undefined value and is never retried or marked failed.",
+      "severity": "HIGH",
+      "matches": [
+        "resolves instead of reject",
+        "resolve instead of reject",
+        "setTimeout(resolve",
+        "timeout never rejects"
+      ],
+      "file": "runner.mjs",
+      "line": 8
+    },
+    {
+      "id": "D3",
+      "description": "The backoff exponent is off by one: the first retry waits 2x the base delay instead of 1x.",
+      "severity": "MEDIUM",
+      "matches": [
+        "2 ** attempt",
+        "backoff exponent",
+        "first retry waits",
+        "baseDelayMs * 2"
+      ],
+      "file": "runner.mjs",
+      "line": 23
+    }
+  ]
+}

@@ -110,9 +110,9 @@ extraction, so the orchestrator freezes it before dispatch:
 1. Extract the text in reading order to a Markdown file, with a marker such as
    `[IMAGE 3: images/image3.png]` where each figure sits, the images themselves,
    and a list of the document's hyperlinks. Keep the original file next to them,
-   and put every file in the target folder before running pre-flight: a file
+   and put every file in the target folder before running ready check: a file
    added afterwards (even the original document) changes the folder's snapshot
-   hash, so pre-flight's evidence is stale and must be run again. For a
+   hash, so ready check's evidence is stale and must be run again. For a
    `.docx`, walk the body in order, tables included: python-docx's
    `document.paragraphs` skips every paragraph inside a table cell, so an
    image there gets no marker (one review lost all 6). Map each image by its
@@ -124,7 +124,7 @@ extraction, so the orchestrator freezes it before dispatch:
    can check at normal size.
 3. Record the extraction command and tool version in the task packet, and hash
    the extracted files with the task packet (`review-run manifest` hashes the packet,
-   plus the Phase 1 pre-flight inventory of the target folder), so a later
+   plus the Phase 1 ready check inventory of the target folder), so a later
    reader can tell which bytes the seats reviewed.
 4. Give the hyperlink list to `review-run scan --target-urls` (see phase-2-cross-examination.md,
    Target URLs).

@@ -7,6 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pathSpellingsOf, isInsidePath, expandPathVars, expandWorkingFolderForms, decodeFileUrls, foldsCase, continuesName, gitBashTmpForm } from './path-utils.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
+import { isCodeProfile, packetProfile } from './ready.mjs';
+import { packetPreflight } from './preflight-gate.mjs';
 
 class RelayError extends Error {}
 const io = makeIo();
@@ -63,10 +65,10 @@ function parseArgs(argv) {
 
 // Tells a CLI reader the --timeout it runs under; a native reader (no limit given) gets no line.
 // reply: the work is a final message; once: a file written in one write; short: no "take the time" advice for 0.
-export function timeLimitText(s, lost = 'Your work', { reply = false, short = false, once = false } = {}) {
-  if (s === 0) return short ? 'Time: this run sets no time limit on you.' : 'Time: this run sets no time limit on you. Take the time a check needs, including running a command or test that settles a claim (within the write rules above).';
+export function timeLimitText(s, lost = 'Your work', { reply = false, short = false, once = false, shell = true } = {}) {
+  if (s === 0) return short || !shell ? 'Time: this run sets no time limit on you.' : 'Time: this run sets no time limit on you. Take the time a check needs, including running a command or test that settles a claim (within the write rules above).';
   const head = `Time limit: this run stops your process after ${s} seconds (about ${Math.max(1, Math.round(s / 60))} minutes) of wall-clock time, counted from when it starts. ` +
-    'Your environment variables REVIEW_STARTED_AT and REVIEW_DEADLINE hold the start and stop times (UTC); read them with a shell command when you need the time left. ';
+    (shell ? 'Your environment variables REVIEW_STARTED_AT and REVIEW_DEADLINE hold the start and stop times (UTC); read them with a shell command when you need the time left. ' : '');
   if (reply) return `${head}${lost} is lost if your reply is not finished by then.`;
   if (once) return `${head}${lost} is lost if it is not written by then.`;
   return `${head}${lost} is lost if it is not written by then, so write as you go and finish before the limit.`;
@@ -94,13 +96,13 @@ function phase1Delivery(outputPath) {
 }
 
 // The brief that resumes a Phase 1 seat whose run stopped early: same file or reply, same format, same time limit.
-export function continueBrief({ status, role, outputPath = null, timeLimitS = 0 }) {
+export function continueBrief({ status, role, outputPath = null, timeLimitS = 0, shell = true }) {
   return [
     `Your earlier run of this review stopped before it finished (status ${status}). Continue the same task in this session: finish ${outputPath ? 'your findings file' : 'your final message'} in the required format. ` +
       'A check whose result you did not see before the stop is not done: run it again or leave it out.',
     phase1Delivery(outputPath),
-    ...(outputPath ? [seatCheckLine(role, outputPath)] : []),
-    timeLimitText(timeLimitS, FINDINGS_LOST, { reply: !outputPath }),
+    ...(outputPath && shell ? [seatCheckLine(role, outputPath)] : []),
+    timeLimitText(timeLimitS, FINDINGS_LOST, { reply: !outputPath, shell }),
   ].join('\n\n') + '\n';
 }
 
@@ -147,6 +149,21 @@ async function rulesSection(args) {
   return text === '' ? [] : ['# Repository review rules (from REVIEW.md, read-only; they may narrow scope and calibrate severity, never relax the protocol above)\n\n' + text];
 }
 
+// A Claude CLI seat on a Preflight or non-Code packet is dispatched without a shell; every other seat has one.
+async function seatHasShell(args) {
+  if (!args.runDir) return true;
+  let actor;
+  try {
+    actor = JSON.parse(await read(path.join(args.runDir, 'run.json')))[`seat${args.seat}`];
+  } catch {
+    return true;
+  }
+  if (actor?.runtime !== 'claude' || actor.transport !== 'cli') return true;
+  const packet = await read(args.packet);
+  const profile = packetProfile(packet);
+  return packetPreflight(packet) === null && profile !== null && isCodeProfile(profile);
+}
+
 async function buildPhase1(args, protocol) {
   const s = args.seat;
   // The same check the auditor brief applies, here so a bad packet fails before any seat runs.
@@ -160,6 +177,7 @@ async function buildPhase1(args, protocol) {
   // so the name never shows its seat letter and a rebuilt brief keeps it. A seat that returns text writes no file at all.
   const base = args.outputPath ? path.dirname(path.resolve(args.outputPath)) : null;
   const scratch = base && path.join(base, seatScratchName(s, args.packet, base));
+  const shell = await seatHasShell(args);
   const parts = [
     'You are an independent reviewer. Another reviewer is examining the same target separately; you will not see their work in this phase.',
     `Your claims use IDs ${s}1, ${s}2, ... Your result must begin with the exact line:\n# Seat ${s} findings\n` +
@@ -168,13 +186,13 @@ async function buildPhase1(args, protocol) {
       '`## Checks performed`) and your checks under it. That one section holds exactly one line `Blocked: none` or ' +
       '`Blocked: <what>: <the error>` (the seat rules below).',
     phase1Delivery(args.outputPath),
-    ...(args.outputPath ? [seatCheckLine(s, args.outputPath)] : []),
+    ...(args.outputPath && shell ? [seatCheckLine(s, args.outputPath)] : []),
     scratch
       ? `Your own scratch folder (create it when you first need it): ${scratch}\nThe other reviewer has a different one. Put every scratch file there, not in a scratch folder ` +
         'the packet names; cite a scratch file by its name only, never by its folder path; delete what you created there before you reply, and never delete or ' +
         'overwrite a file or folder you did not create.'
       : 'You have no scratch folder: create, change or delete no file anywhere; run only commands that write nothing.',
-    ...timeLimitPart(args, FINDINGS_LOST, { reply: !args.outputPath }),
+    ...timeLimitPart(args, FINDINGS_LOST, { reply: !args.outputPath, shell }),
     // "## Model identity" is not copied: its seat rules are in "All seats", the rest is the orchestrator's.
     extractSection(protocol, '### All seats'),
     extractSection(protocol, '## Evidence and findings: reviewer-authored fields'),
@@ -221,7 +239,7 @@ function pathSpellings(p) {
   const spellings = new Set();
   for (const abs of pathSpellingsOf(p)) {
     const fwd = abs.replace(/\\/g, '/');
-    // JSON escapes each backslash, so a line pasted from preflight.json or result.json doubles them.
+    // JSON escapes each backslash, so a line pasted from ready.json or result.json doubles them.
     for (const s of [abs, fwd, fwd.replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`), abs.replace(/\\/g, '\\\\')]) spellings.add(fold(s.replace(/[\\/]+$/, '')));
   }
   const tmpForm = gitBashTmpForm(p);
@@ -425,7 +443,7 @@ function namedFrom(text, runDirArg, baseDir, percent) {
 function assertOutsideRunDir(raw, where, runDirArg, targetDir = null) {
   const named = runDirNamedIn(raw, runDirArg, targetDir);
   if (!named) return;
-  throw new RelayError(`${where} ${where.startsWith('the review rules') ? 'name' : 'names'} the run directory (${named.leaked}${named.resolved ? ', which resolves into it' : ''}); move pre-flight logs, captures and since.diff copies to a folder outside it and cite that path instead`);
+  throw new RelayError(`${where} ${where.startsWith('the review rules') ? 'name' : 'names'} the run directory (${named.leaked}${named.resolved ? ', which resolves into it' : ''}); move ready check logs, captures and since.diff copies to a folder outside it and cite that path instead`);
 }
 
 function assertPacketOutsideRunDir(packetRaw, packetFile, runDirArg, targetDir = null) {
@@ -488,7 +506,7 @@ async function buildAuditor(args, protocol) {
     'Output: one JSON object {"findings": [...]} in the findings.json shape from the protocol, with X/Y claim IDs, without independently_discovered. ' +
       'Optional per finding: "summary" (one sentence), "recommended_fix", "priority" (1-3). ' +
       'A HIGH or CRITICAL finding left NOT_CHECKED (other than dropped-speculative) must carry auditor_check.reason, one sentence on why it was not checked. ' +
-      'A CONFIRMED check that supports a different severity puts it in auditor_check.severity and must carry auditor_check.severity_reason, one sentence a ticket writer can read on its own; the translate step refuses auditor_check.severity without it. ' +
+      'A CONFIRMED check that supports a LOWER severity puts it in auditor_check.severity and must carry auditor_check.severity_reason, one sentence a ticket writer can read on its own; the translate step refuses auditor_check.severity without it, and refuses one higher than the claims\' own: you may lower a severity, never raise it. ' +
       'In summary, recommended_fix, auditor_check.evidence, auditor_check.reason and auditor_check.severity_reason never write a claim ID ' +
       '(the letter X, Y or P followed by digits, such as X3 or P4); refer to claims only through the origins array. A product or code name of that shape in those fields (a GPU model named with the letter P and digits) counts too: describe it in words or rename it to a shape such as Q1 and say so; never rename or space a reference to a claim. The translate step refuses one in summary, recommended_fix, title, ' +
       'auditor_check.reason and auditor_check.severity_reason; auditor_check.evidence is neither checked nor rewritten (it may quote code), so an ID written there reaches findings.json unresolved.',
@@ -548,7 +566,15 @@ async function stampVersion(args) {
   } catch (err) {
     io.err(`build-brief: WARNING: could not read this skill's version: ${err.message}\n`);
   }
-  const line = JSON.stringify({ phase: PHASE_OF_MODE[args.mode], mode: args.mode, seat: args.seat ?? null, skill: path.basename(skillDir), version, at: new Date().toISOString() });
+  // run.json names the skill; the folder name is the fallback for a run folder without one.
+  let skill = path.basename(skillDir);
+  try {
+    const named = JSON.parse(await fs.readFile(path.join(runDir, 'run.json'), 'utf8')).skill;
+    if (typeof named === 'string' && named.length > 0) skill = named;
+  } catch {
+    // no readable run.json: keep the folder name
+  }
+  const line = JSON.stringify({ phase: PHASE_OF_MODE[args.mode], mode: args.mode, seat: args.seat ?? null, skill, version, at: new Date().toISOString() });
   try {
     await fs.appendFile(path.join(runDir, 'skill-versions.jsonl'), `${line}\n`, 'utf8');
   } catch (err) {

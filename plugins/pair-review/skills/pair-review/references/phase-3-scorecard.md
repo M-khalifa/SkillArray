@@ -29,8 +29,8 @@ b. **Staged auditor folder.** `audit --prepare` then builds a new, empty folder 
    each file carries both real letters), scans each result for vendor/model tokens, both real seat
    letters (`--forbid-seats A,B`, fenced Evidence included) and leftover peer `P` labels, and only
    if everything is clean writes `X-findings.md`, `Y-findings.md`, a byte-exact `task-packet.md`
-   and review-protocol.md into the folder. A hit is a hard stop, one redaction round, then stop and
-   report — same as Phase 2's scan. It refuses, writing nothing, when a seat had peer claims but its
+   and review-protocol.md into the folder. A hit is a hard stop; redaction
+   rounds per file as in SKILL.md, rule 6. It refuses, writing nothing, when a seat had peer claims but its
    rebuttal section is missing from the peer's findings file (for example after the Phase 2 append
    step refused and restored both files), unless that step recorded the seat as incomplete in
    `phase2/exchange-result.json`. It refuses a folder that is not empty: never copy files into it by
@@ -73,7 +73,7 @@ c. **Falsification (only when explicitly requested).** Apply the protocol's Fals
    - When falsification was not requested, skip this entire step, but
      still report how many claims would have qualified.
 d. **Fresh auditor.** `audit --finish` builds the auditor's brief in the staged folder (the audit
-   depth from `run.json`, the repository's REVIEW.md rules when preflight wrote
+   depth from `run.json`, the repository's REVIEW.md rules when ready check wrote
    `<run-dir>/review-rules.md`, and the run's `sourceDirs`). The brief copies review-protocol.md's
    Auditor instructions; the brief step refuses a staged folder, brief or output path inside the run
    directory, or a task packet that names it (a sibling such as `<run-dir>-evidence` is fine). A CLI
@@ -178,6 +178,7 @@ target. The auditor never reads a seat's worktree, and no actor reads another ac
 is the one actor `review-run` does not start: a native verifier is a fresh agent you spawn with its
 brief; dispatch each CLI Claude verifier with
 `node "<skill-dir>/scripts/claude-dispatch.mjs" --run-dir "<run-dir>" --brief "<run-dir>/phase3/verifier-<n>/brief.txt" --cd "<target-dir>" --model <model> --timeout <t>`
+(add `--no-shell` unless the packet's Profile line names Code: an Architecture or Document review, or a packet with no Profile line, runs without Bash)
 (`<t>` is run.json `flags.timeoutS`, or 3600 when it is unset (0 = no limit); use the same `<t>` as the brief's `--time-limit-s`; a native verifier gets neither),
 which refuses a changed target before it builds the worktree and, with no environment option of its own, takes
 the auditor's environment settings from `run.json` (the host file names the verifier's model and transport). Give each CLI verifier its own dispatch folder, `<run-dir>/phase3/verifier-<n>/`
@@ -190,6 +191,10 @@ and a rerun of `audit --finish` reads it again. Delete it with the run folder. F
 `audit --finish` prints the brief path; rerun it with `--native-agent auditor=<agent id>` (or
 `--native-done auditor` once its agent replied "written").
 
+The blind audit (`phase3/blind-audit-brief.md`, a sample of spans for an auditor who sees no findings) is answered by an agent you start yourself. Record its launch first:
+`node "<skill-dir>/scripts/blind-audit.mjs" launch --run-dir "<run-dir>" --model <model id> [--provider <anthropic|openai>]`
+(it writes no model call; it records the launch and the model in `attempts.jsonl` and fills both into the brief). The answer file must carry the launch key and the model; without a recorded launch the answer is `ANSWER_INVALID: unbound answer`. Running `launch` again with the same model and sample reuses the recorded launch and says so: start no second auditor. To start a new one (the first never started, or its answer was refused), rerun `launch` with `--redispatch`; that is a new counted launch with a new key.
+
 An auditor that hit a usage limit cannot be switched: rerun `audit --finish` after the limit resets (with `--limit-passed` when
 the user says it is over before the printed time, or the CLI printed no time the script can read), or start a new run.
 
@@ -200,9 +205,10 @@ Every actor that ran in a worktree is cleaned up: each seat, the auditor and eac
 auditor's and each verifier's dispatch folder) and from `run.json`. Remove each one from the target
 repository, not from the worktree: `git -C "<target-dir>" worktree remove --force "<worktreePath>"`,
 and delete the sibling marker file `<worktreePath>.snapshot-complete`. Do this after the report is
-written. Then run `git -C "<target-dir>" worktree prune` once; it also clears the stale entry left
-in `.git/worktrees/` when a run directory holding a worktree was deleted before the cleanup ran.
-`review-run.mjs audit --finish` does this as its last step and prints how many it removed.
+written. `review-run.mjs audit --finish` does this as its last step and prints how many it removed;
+it never runs `git worktree prune`, which acts on every worktree of the repository. Only if a run directory
+holding a worktree was deleted before the cleanup ran, run `git -C "<target-dir>" worktree prune` by hand
+to clear the stale entry left in `.git/worktrees/`.
 
 ## Manifest
 
@@ -287,7 +293,7 @@ name in several project folders) given with the same window, only the copy with 
 copies given with different windows are each counted. With several windows, `counted_from` and
 `counted_until` are the earliest start and the latest end (the gaps between windows are not counted);
 either is left out when a transcript was given without that bound.
-The scripts store every time in UTC (`startedAt`, `finishedAt`, pre-flight
+The scripts store every time in UTC (`startedAt`, `finishedAt`, ready check
 times), except Codex's `retryAfter`, which is this machine's local time. When
 you tell the user a time, in a progress note or the report, give this machine's
 local time first, for example "started 8:14 AM (13:14 UTC)"; plain `Get-Date` or
@@ -326,14 +332,16 @@ marked `Pre-existing: yes` (and none marked `no`) is listed as pre-existing too,
 `FORCE_COLOR` or `--color always`; never with `NO_COLOR` or `--color never`) from `findings.json`, `manifest.json`, the task packet and
 the Phase 1 files: status, blockers, findings by severity,
 every packet criterion as issue found, not met or partial (no finding), no issue found or NOT VERIFIED, coverage, caveats and cost. IDs, counts and
-states are never retyped. Status is COMPLETE only when the manifest's status is `completed`; no merge or ship verdict is printed.
+states are never retyped. A concession whose Evidence adds no new file:line, command or link is a minor caveat ("may be agreement, not a checked fact"), read from `exchange.flips` in the manifest. Status is COMPLETE only when the manifest's status is `completed`; no merge or ship verdict is printed.
 A missing cost figure prints as unknown, never an estimate. `--format chat` prints plain markdown for a chat window (paste it
 verbatim as your reply); `--all`, only when the user asks for the full report, adds every finding, criterion and the cost to it. `--notes <file>` names the notes file when it
 is not `<run-dir>/phase3/report-notes.md`. `--change-diff <diff>` (repeat it for a second repository; default `<run-dir>/since.diff`,
-which `review-run recheck` writes; for a first round the preflight's `tier1.diff` log) adds a Where hint per finding (added lines, near the
+which `review-run recheck` writes; for a first round the ready check's `tier1.diff` log) adds a Where hint per finding (added lines, near the
 change (within 20 lines of a hunk), changed file, outside the change, unknown); it never moves a finding. `--out report.md` adds a plain
 copy for a ticket; `--json report.json` writes the facts the report is built from; `--html page.html` adds a standalone page (no scripts,
 light and dark theme), only when the user asks for it. The checklist below is what the report must cover; it says nothing the script already prints.
+
+**SARIF.** `--sarif <file>` writes the audited findings as SARIF 2.1.0 for a CI upload. It needs `phase3/findings.json` and refuses without it, because a report built from the seats' unaudited claims would mislead. One result per finding that still stands (refuted, dropped and author-withdrawn findings are left out). `ruleId` is `<skill>/<evidence basis>` (EXECUTED, STATIC_TRACE, SOURCE_CITATION, INFERENCE): the skill has no bug-class list, so the basis is the only category. `level` is the audited severity: CRITICAL and HIGH `error`, MEDIUM `warning`, LOW `note`, otherwise `none`. The message is the short title plus the fix, at most 1000 characters. Locations are the first 3 distinct `file:line` evidence entries, relative to `run.json` `targetDir` (`%SRCROOT%`); a path outside it or a snapshot copy (`REVIEW/...`) is kept as text in `properties.evidenceLocations`, and a finding with no usable location is written without one. `partialFingerprints` hash the rule, the first path and the title (not the line): stable for one run uploaded twice, not reliably across runs, because the title is model text. `invocations` carries `executionSuccessful` (false unless the report is COMPLETE) and every report caveat as a warning. Left out: code flows, fixes, related locations, confidence figures, cost, dismissed-finding memory. No exit code is set from the findings; the CI job decides. Check the file as you would the report before it leaves the machine: evidence text can hold secrets or customer data. Not verified here: whether GitHub code scanning accepts a result with no region, and how much titles drift across runs.
 
 **An unresolved-high-stakes finding needs a next step.** When a finding ends
 `unresolved-high-stakes` and falsification was not requested, list it at the top
@@ -345,7 +353,7 @@ came, in the report.
 
 **Fixes made after the review are not reviewed.** The findings cover the
 snapshot the seats read. When the target changes after it (a fix for a finding,
-typically), `preflight --check-stale` reports `stale: true`; say in the report
+typically), `ready.mjs --check-stale` reports `stale: true`; say in the report
 which findings were fixed after the reviewed snapshot and that those fixes were
 not re-reviewed, so nobody reads the final diff as the reviewed one.
 Final output: pairing/manifest, key findings, unresolved disagreements, evidence
@@ -379,9 +387,9 @@ checks, say what they prove: that the tests notice a change in the code, not
 that the behavior is right.
 
 **Read-only statement for CLI Claude seats.** For every CLI Claude seat, the auditor and each
-verifier, the report says: file tools are enforced (`fileTools: enforced`) and the shell is
-prompt-only (`shell: prompt-only`), so a shell can still read peer files and write by absolute
-path. `touchedFiles` in each `result.json`, checked against the real target after every actor,
+verifier, the report says: file tools are enforced (`fileTools: enforced`); a seat or verifier on a Code review
+has a prompt-only shell (`shell: prompt-only`), which can still read peer files and write by absolute
+path; otherwise, and for the CLI auditor, `shell` is `none`. `touchedFiles` in each `result.json`, checked against the real target after every actor,
 is the check. `review-run audit --finish` reads every verifier's `result.json` and attempt files and stops on a recorded write; a result that says `node_modules` was not inventoried (`touchedFilesNote`) is reported in the run line. The manifest records `readOnly` per actor, with `cwd` as `worktree` or `target`.
 
 ## Fix pass
@@ -391,8 +399,16 @@ the fix. It is not a loop that runs until clean.
 
 1. The user picks the findings to fix, by ID. Never fix a finding the user did not pick.
 2. Write `review-run report --run-dir "<run-dir>" --json "<run-dir>/phase3/report.json"`. Each finding there carries
-   `title`, `severity`, `fix`, `trigger` and `sameShape` (the other places with the same defect).
-3. Keep the state before the fix: the run's kept target copy (`preflight --keep-target-copy`), or copy the target to a
+   `title`, `severity`, `fix`, `trigger` and `sameShape` (the other places with the same defect). To hand the findings to a
+   coding agent as files instead, `review-run fix-tasks --run-dir "<run-dir>" --out "<new folder outside the run and the target>" [--all]`
+   writes one `F<n>.md` per Fix now finding (`--all` adds Fix next): what is wrong, where (file:line), the seats' evidence and the
+   auditor's check, the suggested fix, the same-shape places and how to confirm. A finding whose evidence has a line
+   ``Reproducer: `<command>` `` (optionally followed by `expect exit <n>`; the command must run without a shell) also becomes a case
+   of `verify-spec.json` (schema `verify-spec/1`), so `/skillarray:verify run` (on Codex, `$verify`) can check before and after; no other command is ever guessed. It
+   makes no model call and never writes inside the run folder or the target. When the run folder has a `previous-run.json` (written
+   by `recheck`), the earlier runs in its chain (at most 10) add a `regression` case for each finding the author marked `fixed`
+   whose evidence has a reproducer, with the id `<earlier-run-folder>.<finding id>`; duplicate commands are skipped.
+3. Keep the state before the fix: the run's kept target copy (`ready.mjs --keep-target-copy`), or copy the target to a
    folder outside it now. The re-review diffs against it.
 4. Give one fresh agent the picked findings' entries from `report.json`. Its brief: fix only these findings, including
    every `sameShape` location; add or update a test that fails without each fix when the target has tests; change
@@ -401,6 +417,13 @@ the fix. It is not a loop that runs until clean.
 6. Draft the re-review with `review-run recheck --from-run <old-run-dir> --out <new-run-dir>/task-packet.md --since-dirs "<before copy>" "<target>"` (below). Round 2 reviews the fix diff only.
    Stop there unless round 2 raised a finding on the changed code that only one seat raised (see SKILL.md, Reviewing the
    same code again); never start round 3 without the user.
+
+**What the reviews are worth.** `review-run stats --runs-root <runs folder> [--repo <repository>] [--json]` reads the finished runs
+(read-only; counts and ids only, never finding text) and reports per skill and per seat model: findings raised, auditor confirmed and
+refuted, the author's outcomes from `review-run outcome`, precision (fixed plus decided, over findings with an outcome), fix rate
+(fixed over raised), runs with no outcome yet, tokens per confirmed and per fixed finding (from `manifest.json`; a `+` marks a lower
+bound), and per run whether the exchange ran and what it changed (`not recorded` when the manifest has no record). It states when the
+sample is too small to read (fewer than 5 runs or 20 recorded outcomes): record outcomes after every review, or the rates stay empty.
 
 ## Re-review
 
@@ -421,7 +444,8 @@ It reads `<old-run-dir>/task-packet.md` and `<old-run-dir>/phase3/findings.json`
   CONFIRMED if it is still present, REFUTED if the change removed it. Hypotheses of the old packet are
   dropped, because their numbers would clash. After them one more hypothesis, not a previous finding
   (for a packet whose Profile includes Code, or has no Profile line): a
-  field the changed code reads is handled wrongly when null, missing, empty, zero or negative;
+  field the changed code reads is handled wrongly when null, missing, empty, zero or negative; and one on the cheapest passing
+  fix (a fix passes its own reproducer while the defect survives on another input or call site of the same shape);
 - "Known deviations": gets a FILL line only if the old packet has this section; a new section is
   added only when a finding is decided (see below);
 - "Evidence both seats may cite" is reset to FILL, because the old snapshot hash and test counts
@@ -460,7 +484,7 @@ Options:
   intentional, not-worth-it or decided puts the finding under Known deviations instead of the
   hypotheses; pre-existing marks its hypothesis; fixed, or no outcome word, keeps it a hypothesis.
   `--skip` wins over the notes.
-- `--preflight <file>`: this run's evidence preflight (`preflight.mjs --compact --out <file>`, run
+- `--ready <file>`: this run's evidence ready check (`ready.mjs --compact --out <file>`, run
   before the packet): the evidence section is written from it (snapshotHash, each repository's
   HEAD, each command's exit, summary line and log) instead of a FILL line.
 - `--round N`: the review round written under the title (default: the old packet's "Review round:"

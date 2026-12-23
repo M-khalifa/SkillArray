@@ -90,7 +90,7 @@ around:
 
 - **Gate**: claim-checkability, not profile, not a phrase. Default on.
   Opt-out phrase: "repo-only review".
-- **Order**: repo/pre-flight evidence first; web fetch only when the target
+- **Order**: repo/ready check evidence first; web fetch only when the target
   genuinely cannot settle the claim.
 - **Cap**: 5 fetches per seat per phase (see cost measurement above).
 - **Citation**: mandatory for any web-backed claim — `Basis: SOURCE_CITATION`

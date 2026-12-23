@@ -174,6 +174,17 @@ test('an actor env setting holds names only: mode, pass and apiKey, for a CLI ac
   }
 });
 
+test('a saved probes: false still loads; probes set to anything else is refused as a removed setting', async (t) => {
+  const s = await setup(t);
+  const write = (patch) => fs.writeFile(path.join(s.root, 'run.json'), JSON.stringify({ ...s.data, ...patch }));
+  await write({ seatB: { ...s.data.seatB, probes: false }, auditor: { ...s.data.auditor, probes: false } });
+  assert.equal((await readRunDescriptor(s.root)).seatB.probes, false);
+  for (const patch of [{ seatB: { ...s.data.seatB, probes: true } }, { seatA: { ...s.data.seatA, probes: 'yes' } }]) {
+    await write(patch);
+    await assert.rejects(readRunDescriptor(s.root), (e) => e instanceof RunDescriptorError && /probes: the setting was removed/.test(e.message));
+  }
+});
+
 test('channelFor: a Claude actor writes files, a Codex actor, the auditor included, returns its final message', () => {
   const base = { provider: 'anthropic', model: 'm', effort: null, transport: 'cli', sessionId: null, outputDir: '/x', resultPath: null, worktreePath: null };
   assert.equal(channelFor({ ...base, role: 'A', runtime: 'claude' }), 'file');
@@ -313,6 +324,8 @@ test('flags are validated: mode is an enum, the audit depth of an older run is l
     [{ falsification: 'false' }, /flags\.falsification must be the boolean/],
     [{ falsification: 0 }, /flags\.falsification must be the boolean/],
     [{ repoOnly: 'yes' }, /flags\.repoOnly must be a boolean/],
+    [{ exchange: 'on' }, /flags\.exchange must be a boolean/],
+    [{ exchangeSource: 'guess' }, /flags\.exchangeSource must be one of/],
     [{ timeoutS: -1 }, /flags\.timeoutS must be a whole number/],
     [{ timeoutS: '30' }, /flags\.timeoutS must be a whole number/],
     [{ checklists: 'TARGET' }, /flags\.checklists must be a list/],
@@ -322,8 +335,9 @@ test('flags are validated: mode is an enum, the audit depth of an older run is l
     const s = await setup(t, { flags: flags(patch) });
     await assert.rejects(readRunDescriptor(s.root), (e) => e instanceof RunDescriptorError && message.test(e.message), JSON.stringify(patch));
   }
-  const ok = await setup(t, { flags: flags({ falsification: true, repoOnly: true, timeoutS: 0, checklists: ['TARGET'] }) });
+  const ok = await setup(t, { flags: flags({ falsification: true, repoOnly: true, timeoutS: 0, checklists: ['TARGET'], exchange: false, exchangeSource: 'profile' }) });
   assert.equal((await readRunDescriptor(ok.root)).flags.falsification, true);
+  assert.deepEqual([(await readRunDescriptor(ok.root)).flags.exchange, (await readRunDescriptor(ok.root)).flags.exchangeSource], [false, 'profile']);
   // Every audit is full: a run.json without a depth reads as full, an older one keeps its own "light" or "full".
   const none = await setup(t, { flags: { falsification: false, mode: 'adversarial' } });
   assert.equal((await readRunDescriptor(none.root)).flags.auditDepth, 'full');
@@ -353,11 +367,14 @@ test('the skill layout rules apply to run.json: vendor, runtime, distinct models
   };
   const codex = (root, role, model) => actor(root, role, { provider: 'openai', runtime: 'codex', model, transport: 'cli' });
   const root = '/r';
-  await reject({ seatA: codex(root, 'A', 'gpt-5.6-sol') }, /Cross review requires seat A to run on the Claude harness/, 'cross-review with two OpenAI seats');
+  await reject({ seatA: codex(root, 'A', 'gpt-5.6-sol'), seatB: actor(root, 'B', { model: 'sonnet' }) }, /Cross review requires seat A to run on the Claude harness/, 'cross-review with Codex as seat A and Claude as seat B');
+  await reject({ seatA: codex(root, 'A', 'gpt-5.6-sol'), seatB: codex(root, 'B', 'gpt-5.6-sol') }, /Cross review requires two distinct models/, 'cross-review with one OpenAI model twice');
   await reject({ skill: 'pair-review' }, /one vendor/, 'pair-review mixing Claude and Codex');
   await reject({ skill: 'pair-review', seatB: actor(root, 'B', { model: 'model-one' }) }, /distinct/, 'pair-review with identical models');
   await reject({ skill: 'pair-review', seatA: actor(root, 'A', { runtime: 'codex' }), seatB: actor(root, 'B', { model: 'model-two' }) }, /not a supported pair/, 'anthropic provider with the codex runtime');
-  await reject({ flags: { auditDepth: 'light', falsification: false, mode: 'none' } }, /Invalid review mode/, 'cross-review in a mode other than adversarial');
+  await reject({ flags: { auditDepth: 'light', falsification: false, mode: 'collaborate' } }, /Invalid review mode/, 'cross-review in collaborate mode');
+  const lite = await setup(t, { flags: { auditDepth: 'light', falsification: false, mode: 'none' } });
+  assert.equal((await readRunDescriptor(lite.root)).flags.mode, 'none', 'cross-review lite (mode none) is a valid run.json');
   const pair = await setup(t, { skill: 'pair-review', seatA: codex(root, 'A', 'gpt-5.6-sol'), seatB: codex(root, 'B', 'gpt-5.6-terra'), flags: { auditDepth: 'light', falsification: false, mode: 'collaborate' } });
   assert.equal((await readRunDescriptor(pair.root)).seatB.model, 'gpt-5.6-terra');
 });
@@ -395,4 +412,23 @@ test('assertGrantsIsolated fails closed: a link inside an own folder, or a folde
   await fs.mkdir(bigOwn, { recursive: true });
   await Promise.all(Array.from({ length: 2100 }, (_, i) => fs.writeFile(path.join(bigOwn, `f${i}.txt`), '')));
   await assert.rejects(assertGrantsIsolated(await readRunDescriptor(big.root)), (e) => e instanceof RunDescriptorError && /more than 2000 entries/.test(e.message));
+});
+
+test('a run made by this release (dispatchProtocol 2) must carry recipients; a missing field is refused, a legacy run keeps its behaviour', async (t) => {
+  const legacy = await setup(t);
+  const old = await readRunDescriptor(legacy.root);
+  assert.equal(old.recipients, undefined);
+  const fresh = await setup(t, { dispatchProtocol: 2 });
+  await assert.rejects(readRunDescriptor(fresh.root), (e) => e instanceof RunDescriptorError && /"recipients" is missing from a run made by this release/.test(e.message));
+  const withList = await setup(t, { dispatchProtocol: 2, recipients: ['anthropic', 'openai'] });
+  assert.deepEqual((await readRunDescriptor(withList.root)).recipients, ['anthropic', 'openai']);
+});
+
+test('deleting recipients from run.json after the request record exists is refused; the auditor on another vendor cannot slip in', async (t) => {
+  const run = await setup(t, { recipients: ['anthropic', 'openai'] });
+  await fs.writeFile(path.join(run.root, 'auth.json'), '{}');
+  const edited = JSON.parse(await fs.readFile(path.join(run.root, 'run.json'), 'utf8'));
+  delete edited.recipients;
+  await fs.writeFile(path.join(run.root, 'run.json'), JSON.stringify(edited));
+  await assert.rejects(readRunDescriptor(run.root), (e) => e instanceof RunDescriptorError && /"recipients" is missing although .*auth\.json exists/.test(e.message));
 });

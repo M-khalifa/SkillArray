@@ -1,7 +1,7 @@
 // Path and file-entry helpers that see through symlinks (macOS /tmp -> /private/tmp, a symlinked
 // home or skills folder) and git calls that ignore the user's diff settings.
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, promises as fs, readFileSync, realpathSync as jsRealpath, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, promises as fs, readFileSync, realpathSync as jsRealpath, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 
 // The native realpath restores the on-disk case on case-insensitive volumes (macOS APFS, Windows), where the JS
 // implementation keeps the case the caller typed: "myrepo" for a folder on disk called "MyRepo" must equal git's spelling.
@@ -10,6 +10,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
+
+// Windows starts a bare "git" from the child's working folder unless this process has the variable set.
+if (process.platform === 'win32') process.env.NoDefaultCurrentDirectoryInExePath = '1';
 
 // A packet path written through a variable ("$TMPDIR/run1/x", "${HOME}/x", "$env:TEMP\x", "%TEMP%\x"; the macOS default
 // run folder lives under TMPDIR), expanded from the environment so the run-folder and reach checks see the real path. On
@@ -132,7 +135,7 @@ export function sameFileEntry(a, b) {
 }
 
 // Where the file system ignores letter case (Windows, macOS by default), so two spellings that differ only in case are one path.
-// A run records what preflight found for its own folder (a Linux run folder on WSL /mnt/c, CIFS or exFAT folds case too);
+// A run records what ready check found for its own folder (a Linux run folder on WSL /mnt/c, CIFS or exFAT folds case too);
 // review-run sets it here for the run, and the platform default applies without it. Windows paths always fold.
 let runFoldsCase = null;
 export function setFoldsCase(value) {
@@ -316,7 +319,7 @@ export function gitRepoFromProbe({ code, stdout = '', stderr = '' }, dir) {
 export const GIT_PLAIN = ['-c', 'color.diff=false', '-c', 'core.quotepath=false', '-c', 'diff.context=3'];
 export const DIFF_PLAIN = ['--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/'];
 
-// A plugin version: a string of dotted numbers (1.2.1); shared by preflight's update check and the report's update line.
+// A plugin version: a string of dotted numbers (1.2.1); shared by ready check's update check and the report's update line.
 export const isVersion = (v) => typeof v === 'string' && /^\d+(\.\d+)*$/.test(v);
 
 // Dotted version compare: 1 when a is newer than b, -1 when older, 0 when equal or either is not a version.
@@ -328,4 +331,29 @@ export function compareVersions(a, b) {
     if (d !== 0) return d > 0 ? 1 : -1;
   }
   return 0;
+}
+
+const RENAME_BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+// Renames a temp file into place, retrying while another process holds the target; the last error is thrown and the temp file kept.
+export async function renameRetry(from, to, { rename = fs.rename, tries = 5, delayMs = 100 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await rename(from, to);
+    } catch (err) {
+      if (!RENAME_BUSY.has(err.code) || attempt >= tries) throw err;
+      await new Promise((r) => setTimeout(r, delayMs * attempt));
+    }
+  }
+}
+
+export function renameRetrySync(from, to, { rename = renameSync, tries = 5, delayMs = 100 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return rename(from, to);
+    } catch (err) {
+      if (!RENAME_BUSY.has(err.code) || attempt >= tries) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs * attempt);
+    }
+  }
 }

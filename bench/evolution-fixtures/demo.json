@@ -1,0 +1,136 @@
+{
+  "synthetic": true,
+  "plan": {
+    "experiment_id": "demo",
+    "seed": 17,
+    "cases": [
+      { "case_id": "accept-1", "family": "accept", "split": "dev", "kind": "defect", "trials": 1 },
+      { "case_id": "clean-1", "family": "clean", "split": "dev", "kind": "clean", "trials": 1 },
+      { "case_id": "limited-1", "family": "limited", "split": "dev", "kind": "defect", "trials": 1 },
+      { "case_id": "same-1", "family": "same", "split": "dev", "kind": "defect", "trials": 1 },
+      { "case_id": "silent-1", "family": "silent", "split": "dev", "kind": "defect", "trials": 1 }
+    ]
+  },
+  "cells": [
+    {
+      "case_id": "accept-1",
+      "trial": 1,
+      "phase1": {
+        "target_digest": "synthetic-accept-1",
+        "seats": {
+          "A": [
+            { "id": "A:1", "file": "app.js", "line": 10, "title": "synthetic D1", "severity": "HIGH" },
+            { "id": "A:2", "file": "app.js", "line": 40, "title": "synthetic D2", "severity": "CRITICAL" },
+            { "id": "A:3", "file": "app.js", "line": 90, "title": "synthetic false claim F", "severity": "MEDIUM" }
+          ],
+          "B": [
+            { "id": "B:1", "file": "app.js", "line": 41, "title": "synthetic D2", "severity": "HIGH" },
+            { "id": "B:2", "file": "app.js", "line": 90, "title": "synthetic false claim F", "severity": "LOW" }
+          ]
+        }
+      },
+      "arm-A": {
+        "status": "completed", "model": null,
+        "usage": { "input_tokens": 1000, "output_tokens": 100, "cost_usd": 0.1 },
+        "decisions": [
+          { "claim_id": "A:1", "audit": "keep" },
+          { "claim_id": "A:2", "audit": "keep" },
+          { "claim_id": "A:3", "audit": "reject" },
+          { "claim_id": "B:1", "audit": "keep" },
+          { "claim_id": "B:2", "audit": "reject" }
+        ]
+      },
+      "arm-X": {
+        "status": "completed", "model": null,
+        "usage": { "input_tokens": 3000, "output_tokens": 300, "cost_usd": 0.3 },
+        "decisions": [
+          { "claim_id": "A:1", "exchange": "disputed", "audit": "keep" },
+          { "claim_id": "A:2", "exchange": "none", "audit": "reject" },
+          { "claim_id": "A:3", "exchange": "disputed", "audit": "reject" },
+          { "claim_id": "B:1", "exchange": "none", "audit": "reject" },
+          { "claim_id": "B:2", "exchange": "none", "audit": "reject" }
+        ]
+      },
+      "truth": {
+        "defects": [
+          { "id": "D1", "severity": "HIGH" },
+          { "id": "D2", "severity": "CRITICAL" },
+          { "id": "D3", "severity": "MEDIUM" }
+        ],
+        "claims": [
+          { "claim_id": "A:1", "label": "D1" },
+          { "claim_id": "A:2", "label": "D2" },
+          { "claim_id": "A:3", "label": "false:F" },
+          { "claim_id": "B:1", "label": "D2" },
+          { "claim_id": "B:2", "label": "false:F" }
+        ]
+      }
+    },
+    {
+      "case_id": "clean-1",
+      "trial": 1,
+      "phase1": {
+        "target_digest": "synthetic-clean-1",
+        "seats": { "A": [{ "id": "A:1", "file": "clean.js", "line": 3, "title": "synthetic false claim", "severity": "LOW" }], "B": [] }
+      },
+      "arm-A": {
+        "status": "completed", "model": null,
+        "usage": { "input_tokens": 500, "output_tokens": 50, "cost_usd": 0.05 },
+        "decisions": [{ "claim_id": "A:1", "audit": "reject" }]
+      },
+      "arm-X": {
+        "status": "completed", "model": null,
+        "usage": { "input_tokens": 900, "output_tokens": 90, "cost_usd": 0.09 },
+        "decisions": [{ "claim_id": "A:1", "exchange": "disputed", "audit": "reject" }]
+      },
+      "truth": { "defects": [], "claims": [{ "claim_id": "A:1", "label": "false:G" }] }
+    },
+    {
+      "case_id": "limited-1",
+      "trial": 1,
+      "phase1": {
+        "target_digest": "synthetic-limited-1",
+        "seats": { "A": [{ "id": "A:1", "file": "l.js", "line": 1, "title": "synthetic D1", "severity": "LOW" }], "B": [] }
+      },
+      "arm-A": {
+        "status": "completed", "model": null,
+        "usage": { "input_tokens": 500, "output_tokens": 50, "cost_usd": 0.05 },
+        "decisions": [{ "claim_id": "A:1", "audit": "keep" }]
+      },
+      "arm-X": { "status": "rate_limited", "model": null, "usage": null },
+      "truth": { "defects": [{ "id": "D1", "severity": "LOW" }], "claims": [{ "claim_id": "A:1", "label": "D1" }] }
+    },
+    {
+      "case_id": "same-1",
+      "trial": 1,
+      "phase1": {
+        "target_digest": "synthetic-same-1",
+        "seats": {
+          "A": [{ "id": "A:1", "file": "s.js", "line": 5, "title": "synthetic D1", "severity": "HIGH" }],
+          "B": [{ "id": "B:1", "file": "s.js", "line": 50, "title": "synthetic unplanted bug", "severity": "LOW" }]
+        }
+      },
+      "arm-A": {
+        "status": "completed", "model": null,
+        "usage": { "input_tokens": 700, "output_tokens": 70, "cost_usd": 0.07 },
+        "decisions": [{ "claim_id": "A:1", "audit": "keep" }, { "claim_id": "B:1", "audit": "keep" }]
+      },
+      "arm-X": {
+        "status": "completed", "model": null, "usage": null,
+        "decisions": [{ "claim_id": "A:1", "exchange": "none", "audit": "keep" }, { "claim_id": "B:1", "exchange": "none", "audit": "keep" }]
+      },
+      "truth": {
+        "defects": [{ "id": "D1", "severity": "HIGH" }],
+        "claims": [{ "claim_id": "A:1", "label": "D1" }, { "claim_id": "B:1", "label": "extra" }]
+      }
+    },
+    {
+      "case_id": "silent-1",
+      "trial": 1,
+      "phase1": { "target_digest": "synthetic-silent-1", "seats": { "A": [], "B": [] } },
+      "arm-A": { "status": "completed", "model": null, "usage": { "input_tokens": 0, "output_tokens": 0, "cost_usd": 0 }, "decisions": [] },
+      "arm-X": { "status": "completed", "model": null, "usage": { "input_tokens": 0, "output_tokens": 0, "cost_usd": 0 }, "decisions": [] },
+      "truth": { "defects": [{ "id": "D1", "severity": "HIGH" }], "claims": [] }
+    }
+  ]
+}

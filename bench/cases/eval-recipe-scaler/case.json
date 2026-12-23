@@ -1,0 +1,8 @@
+{
+  "id": "eval-recipe-scaler",
+  "description": "Recipe scaler with exact fractions and unit conversion.",
+  "target": "bench/targets/recipe-scaler",
+  "scope": null,
+  "kind": "defect",
+  "split": "eval"
+}

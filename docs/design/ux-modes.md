@@ -22,10 +22,10 @@ Checked against the code on 2026-11-01 (1.2.0 with its 2026-11-02 update).
 - Status exists: `review-run status --run-dir <a> [--run-dir <b>]` prints each run's step and each seat's progress and
   runs nothing.
 - Resume partly exists: `review-run` keeps its state in the run folder, and a CLI seat that stopped part way (a
-  reboot, a crash, a killed worker) is dispatched again by the next `--wait` of its phase, alone. A native seat is
+  reboot, a crash, a killed worker) is dispatched again by the next `--wait` of its phase, alone, only when its call never reached the CLI; otherwise it stops as an unknown outcome until `--redispatch`. A native seat is
   resumed by its agent id. Not shown: resuming when the orchestrator session itself is lost and a native seat's agent
   is gone.
-- Scope: `preflight --base <commit>` lists the work committed since that commit, as evidence for the task packet.
+- Scope: `ready.mjs --base <commit>` lists the work committed since that commit, as evidence for the task packet.
   There is still no structured path or diff scope; the packet's Scope section is free text.
 - Cost: the manifest records each seat's token usage, so a tier can be priced from real runs.
 - Background: CLI seats run detached and `--wait` exits 3 while a seat runs; the orchestrator reruns it. The user's
@@ -63,7 +63,7 @@ upper bound.
 | `max_verifiers` | New. Bounds Falsification pass fan-out under DEEP; today there is no cap on how many verifier subagents a single run can spawn. |
 | `timeout` | Exists: `flags.timeoutS` in run.json bounds CLI seats (0, the default, is no limit); a native seat is bounded by `--max-wait` on the orchestrator side. |
 | `max_duration` | New. A run-level wall-clock budget distinct from any single dispatcher's `--timeout`. |
-| `target`/`base` | Partly exists: `preflight --base` lists committed work for the packet; the review itself is not scoped to a diff. A mode that assumes a diff-scoped target would be scoping by convention, not by mechanism. |
+| `target`/`base` | Partly exists: `ready.mjs --base` lists committed work for the packet; the review itself is not scoped to a diff. A mode that assumes a diff-scoped target would be scoping by convention, not by mechanism. |
 | `paths`/`scope` | New structured version of what is today free text in the task packet. |
 | `profile` | Already exists — `review-profiles.md`'s Code/Architecture/Document lenses, selected per target. |
 | `execution_policy` | New; see the separate Phase E security design — referenced here, not redesigned. |

@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { twinParity } from "./build-packages.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -54,6 +55,7 @@ async function main() {
   assert(Array.isArray(marketplace.plugins), "marketplace plugins must be an array");
 
   const expectedPlugins = new Map([
+    ["skillarray", "./plugins/skillarray"],
     ["pair-review", "./plugins/pair-review"],
     ["cross-review", "./plugins/cross-review"],
   ]);
@@ -68,7 +70,7 @@ async function main() {
   const codexMarketplace = await readJson(".agents/plugins/marketplace.json");
   assert(Array.isArray(codexMarketplace.plugins), "Codex marketplace plugins must be an array");
   let reviews = null;
-  for (const skill of ["pair-review", "cross-review"]) {
+  for (const skill of ["skillarray", "pair-review", "cross-review"]) {
     const plugin = await readJson(`plugins/${skill}/.claude-plugin/plugin.json`);
     assert(plugin.name === skill, `plugins/${skill}: unexpected plugin name ${plugin.name}`);
     assert(typeof plugin.version === "string" && plugin.version.length > 0, `${skill} plugin.json must declare a version`);
@@ -83,25 +85,13 @@ async function main() {
   }
 
   {
-    // CHANGELOG's top RELEASED header (skipping a leading "- Unreleased"
-    // section, which documents in-progress work for a version plugin.json
-    // has not been bumped to yet) is another place a version could silently
-    // drift from plugin.json's, the actual source of truth -- checked here
-    // instead of a hardcoded literal, which itself needed hand-editing on
-    // every version bump.
+    // CHANGELOG's top version header, released or "Unreleased", must name plugin.json's version.
     const changelog = (await readFile(await requireFile("CHANGELOG.md"))).toString("utf8");
-    // The negative lookahead must sit right after the full version match, not
-    // merely after "\d+\.\d+\.\d+": a backtracking-friendly pattern like
-    // (?! - Unreleased) placed after the digits lets the regex engine
-    // backtrack the last \d+ (e.g. "10" -> "1") to satisfy the lookahead,
-    // silently matching a truncated version on any two-digit patch/minor
-    // (e.g. "## 1.3.10 - Unreleased" would wrongly match "1.3.1"). Anchoring
-    // "(?!Unreleased)" immediately after a literal " - " closes that hole.
-    const releasedHeader = changelog.match(/^## (\d+\.\d+\.\d+) - (?!Unreleased)/m);
-    assert(releasedHeader, "CHANGELOG.md: missing a top-level released ## <version> header");
+    const topHeader = changelog.match(/^## (\d+\.\d+\.\d+) - /m);
+    assert(topHeader, "CHANGELOG.md: missing a top-level ## <version> header");
     assert(
-      releasedHeader[1] === reviews.version,
-      `CHANGELOG.md's top released header is ${releasedHeader[1]}, but plugin.json's version is ${reviews.version}`,
+      topHeader[1] === reviews.version,
+      `CHANGELOG.md's top header is ${topHeader[1]}, but plugin.json's version is ${reviews.version}`,
     );
   }
 
@@ -115,6 +105,35 @@ async function main() {
   );
   assert(pairVersion === reviews.version, "pair-review version differs from plugin version");
   assert(crossVersion === reviews.version, "cross-review version differs from plugin version");
+  // Logtop ships in the skillarray plugin but needs no review engine, and a model may start it.
+  const logtopVersion = await readSkillVersion("plugins/skillarray/skills/logtop/SKILL.md", "logtop");
+  assert(logtopVersion === reviews.version, "logtop version differs from plugin version");
+  const readerFitVersion = await readSkillVersion("plugins/skillarray/skills/reader-fit/SKILL.md", "reader-fit");
+  assert(readerFitVersion === reviews.version, "reader-fit version differs from plugin version");
+
+  // The /preflight, /snaptrail, /blueprint and /verify entry skills ship in the skillarray plugin, start only when named, and carry the plugin's version.
+  for (const entry of ["preflight", "snaptrail", "blueprint", "verify"]) {
+    const dir = `plugins/skillarray/skills/${entry}`;
+    assert((await readSkillVersion(`${dir}/SKILL.md`, entry)) === reviews.version, `${entry} version differs from plugin version`);
+    assert(
+      /^disable-model-invocation: true$/m.test(await readFile(await requireFile(`${dir}/SKILL.md`), "utf8")),
+      `${entry} SKILL.md must set disable-model-invocation: true`,
+    );
+    assert(
+      /allow_implicit_invocation: false/.test(await readFile(await requireFile(`${dir}/agents/openai.yaml`), "utf8")),
+      `${entry} agents/openai.yaml must set allow_implicit_invocation: false`,
+    );
+  }
+  for (const file of ["scripts/locate-engine.mjs", "scripts/tests/locate-engine.test.mjs", "LICENSE"]) await requireFile(`plugins/skillarray/${file}`);
+  {
+    // The engine bundled in the skillarray plugin is generated from the shared review files; drift fails here.
+    const bundled = spawnSync(process.execPath, [path.join(root, "scripts/build-packages.mjs"), "--check", "--root", root], { encoding: "utf8" });
+    assert(bundled.status === 0, `plugins/skillarray/engine is not in sync with the shared engine:\n${(bundled.stderr || bundled.stdout || String(bundled.error)).trim()}`);
+  }
+  assert(
+    !/Forwarding file/.test(await readFile(await requireFile("plugins/cross-review/skills/cross-review/scripts/preflight.mjs"), "utf8")),
+    "scripts/preflight.mjs must be the Preflight front door, not the old ready.mjs forwarder",
+  );
 
   {
     // phase-3-scorecard.md previously referenced a "confidence-floor rule" review-protocol.md
@@ -137,8 +156,8 @@ async function main() {
       );
     }
     assert(
-      /worktree prune/.test(scorecard),
-      "phase-3-scorecard.md: Isolation cleanup must cover 'git worktree prune' for a scratchpad wiped before cleanup ran",
+      /never runs `git worktree prune`/.test(scorecard) && /prune`? by hand/.test(scorecard),
+      "phase-3-scorecard.md: Isolation cleanup must say review-run never runs 'git worktree prune' and keep it as a manual note for a scratchpad wiped before cleanup ran",
     );
     assert(
       /-C\s+"?<target-dir>"?\s+worktree remove/.test(scorecard),
@@ -154,8 +173,8 @@ async function main() {
       )
     ).toString("utf8");
     assert(
-      /worktree prune/.test(scorecard),
-      "pair-review phase-3-scorecard.md: Isolation cleanup must cover 'git worktree prune'",
+      /never runs `git worktree prune`/.test(scorecard) && /prune`? by hand/.test(scorecard),
+      "pair-review phase-3-scorecard.md: Isolation cleanup must say review-run never runs 'git worktree prune' and keep it as a manual note",
     );
     assert(
       /-C\s+"?<target-dir>"?\s+worktree remove/.test(scorecard),
@@ -260,90 +279,24 @@ async function main() {
     }
   }
 
-  // SKILL.md's Maintenance section names these as shared; parity is enforced, not assumed.
-  for (const file of [
-    "scripts/review-config.mjs",
-    "scripts/provider-catalog.mjs",
-    "scripts/tests/review-config.test.mjs",
-    "scripts/validate-package.mjs",
-    "scripts/blind-relabel.mjs",
-    "scripts/tests/blind-relabel.test.mjs",
-    "scripts/build-manifest.mjs",
-    "scripts/tests/build-manifest.test.mjs",
-    "scripts/exchange.mjs",
-    "scripts/tests/exchange.test.mjs",
-    "scripts/detach-utils.mjs",
-    "scripts/claude-dispatch.mjs",
-    "scripts/codex-dispatch.mjs",
-    "scripts/host-support.mjs",
-    "scripts/native-agent.mjs",
-    "scripts/tests/native-agent.test.mjs",
-    "scripts/tests/host-support.test.mjs",
-    "scripts/tests/codex-dispatch.test.mjs",
-    "scripts/tests/claude-dispatch.test.mjs",
-    "scripts/worktree-utils.mjs",
-    "scripts/rollout-utils.mjs",
-    "scripts/tests/detach-utils.test.mjs",
-    "scripts/tests/worktree-utils.test.mjs",
-    "scripts/tests/rollout-utils.test.mjs",
-    "scripts/run-descriptor.mjs",
-    "scripts/tests/run-descriptor.test.mjs",
-    "scripts/tests/validate-package.test.mjs",
-    "scripts/env-filter.mjs",
-    "scripts/tests/env-filter.test.mjs",
-    "scripts/spawn-utils.mjs",
-    "scripts/tests/spawn-utils.test.mjs",
-    "scripts/preflight.mjs",
-    "scripts/tests/preflight.test.mjs",
-    "scripts/tests/preflight-host.test.mjs",
-    "scripts/build-report.mjs",
-    "scripts/build-recheck-packet.mjs",
-    "scripts/tests/build-recheck-packet.test.mjs",
-    "scripts/tests/build-report.test.mjs",
-    "scripts/review-run.mjs",
-    "scripts/tests/review-run.test.mjs",
-    "scripts/context-builder.mjs",
-    "scripts/tests/context-builder.test.mjs",
-    "scripts/build-brief.mjs",
-    "scripts/tests/build-brief.test.mjs",
-    "scripts/snapshot-utils.mjs",
-    "scripts/tests/snapshot-utils.test.mjs",
-    "references/review-protocol.md",
-    "references/task-packet-template.md",
-    "references/review-profiles.md",
-    "references/configuration.md",
-    "references/model-capabilities.md",
-    "CHANGELOG.md",
-  ]) {
-    const pair = await readFile(
-      await requireFile(path.join("plugins/pair-review/skills/pair-review", file)),
-    );
-    const cross = await readFile(
-      await requireFile(path.join("plugins/cross-review/skills/cross-review", file)),
-    );
-    assert(pair.equals(cross), `${file}: pair-review and cross-review copies differ`);
-  }
+  // Every file the twins share is present in both and byte-identical; only the documented per-skill files may differ.
+  const parity = twinParity(root);
+  assert(parity.length === 0, `pair-review and cross-review shared files drifted:\n  ${parity.join("\n  ")}`);
 
-  // Every pair-review script also ships in cross-review, byte for byte, so a new shared module needs no list entry.
-  const scriptFiles = async (skill) => {
-    const base = path.join(root, "plugins", skill, "skills", skill, "scripts");
-    const found = [];
-    const walk = async (dir) => {
-      for (const entry of await readdir(dir, { withFileTypes: true })) {
-        if (entry.isDirectory()) await walk(path.join(dir, entry.name));
-        else found.push(path.relative(base, path.join(dir, entry.name)).split(path.sep).join("/"));
-      }
-    };
-    await walk(base);
-    return { base, found: found.sort() };
-  };
-  const crossScripts = await scriptFiles("cross-review");
-  const pairScripts = await scriptFiles("pair-review");
-  for (const file of pairScripts.found) {
-    assert(crossScripts.found.includes(file), `scripts/${file} is in pair-review but not in cross-review`);
-    const pair = await readFile(path.join(pairScripts.base, file));
-    const cross = await readFile(path.join(crossScripts.base, file));
-    assert(pair.equals(cross), `scripts/${file}: pair-review and cross-review copies differ`);
+  // Release ceilings: raise one only on purpose.
+  const SKILL_MD_MAX_BYTES = { "cross-review": 41000, "pair-review": 38000 };
+  const SCRIPT_MAX_LINES = 31500;
+  for (const [skill, max] of Object.entries(SKILL_MD_MAX_BYTES)) {
+    const size = (await readFile(await requireFile(`plugins/${skill}/skills/${skill}/SKILL.md`))).length;
+    assert(size <= max, `${skill} SKILL.md is ${size} bytes; the release ceiling is ${max}`);
+  }
+  {
+    const dir = path.join(root, "plugins/cross-review/skills/cross-review/scripts");
+    let lines = 0;
+    for (const name of await readdir(dir)) {
+      if (name.endsWith(".mjs")) lines += (await readFile(path.join(dir, name), "utf8")).split("\n").length - 1;
+    }
+    assert(lines <= SCRIPT_MAX_LINES, `cross-review scripts are ${lines} lines; the release ceiling is ${SCRIPT_MAX_LINES}`);
   }
 
   // The two skills' test fixtures: the same files, byte for byte.
@@ -379,14 +332,16 @@ async function main() {
   if (ignored.status !== 1) console.log(`SkillArray: note: git check-ignore could not run (${String(ignored.stderr || ignored.error?.message || ignored.status).trim()}); fixture ignore rules not checked`);
 
   // A shipped skill file git does not track (not even staged) is left out of a commit and missing from the release.
-  const untracked = spawnSync("git", ["-C", root, "ls-files", "--others", "--exclude-standard", "--", "plugins/*/skills/*/scripts/*", "plugins/*/skills/*/references/*", "plugins/*/skills/*/SKILL.md"], { encoding: "utf8" });
+  const untracked = spawnSync("git", ["-C", root, "ls-files", "--others", "--exclude-standard", "--", "plugins/*/scripts/*", "plugins/*/skills/*/scripts/*", "plugins/*/skills/*/references/*", "plugins/*/skills/*/SKILL.md", "plugins/skillarray/engine"], { encoding: "utf8" });
   if (untracked.status === 0 && untracked.stdout.trim()) throw new Error(`shipped skill files not tracked by git (git add them): ${untracked.stdout.trim().split("\n").slice(0, 5).join(", ")}`);
   if (untracked.status !== 0) console.log(`SkillArray: note: git ls-files could not run (${String(untracked.stderr || untracked.error?.message || untracked.status).trim()}); untracked skill files not checked`);
 
   // Each installed skill folder ships the release notes, so a user can see what changed.
   const rootChangelog = await readFile(await requireFile("CHANGELOG.md"));
-  const skillChangelog = await readFile(await requireFile("plugins/cross-review/skills/cross-review/CHANGELOG.md"));
-  assert(rootChangelog.equals(skillChangelog), "plugins/*/skills/*/CHANGELOG.md must be a copy of CHANGELOG.md");
+  for (const file of ["plugins/cross-review/skills/cross-review/CHANGELOG.md", "plugins/pair-review/skills/pair-review/CHANGELOG.md", "plugins/skillarray/skills/logtop/CHANGELOG.md"]) {
+    const skillChangelog = await readFile(await requireFile(file));
+    assert(rootChangelog.equals(skillChangelog), `${file} must be a copy of CHANGELOG.md`);
+  }
 
   console.log("SkillArray: repository metadata and shared review files passed");
 }

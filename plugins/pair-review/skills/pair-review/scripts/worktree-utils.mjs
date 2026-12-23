@@ -133,14 +133,20 @@ function parentDir(p) {
   return Buffer.isBuffer(p) ? p.subarray(0, p.lastIndexOf(0x2f)) : path.dirname(p);
 }
 
-async function isDetachedWorktreeOf(targetDir, worktreeDir) {
-  const res = await runCapture('git', ['worktree', 'list', '--porcelain'], targetDir);
-  if (res.code !== 0) return false;
+// 'registered' (listed as a detached worktree), 'unregistered', or 'unknown' when the listing itself failed.
+export async function worktreeRegistration(targetDir, worktreeDir) {
+  const res = await runCapture('git', ['worktree', 'list', '--porcelain'], targetDir).catch(() => ({ code: -1, stdout: '' }));
+  if (res.code !== 0) return 'unknown';
   const want = comparablePath(worktreeDir);
-  return res.stdout.split(/\r?\n\r?\n/).some((entry) => {
+  const found = res.stdout.split(/\r?\n\r?\n/).some((entry) => {
     const dir = /^worktree (.+)$/m.exec(entry)?.[1];
     return dir !== undefined && comparablePath(dir) === want && /^detached$/m.test(entry);
   });
+  return found ? 'registered' : 'unregistered';
+}
+
+async function isDetachedWorktreeOf(targetDir, worktreeDir) {
+  return (await worktreeRegistration(targetDir, worktreeDir)) === 'registered';
 }
 
 async function setupRootWorktree(targetDir, worktreeDir) {
@@ -256,13 +262,19 @@ async function setupRootWorktree(targetDir, worktreeDir) {
     };
   }
 
+  // Returns a refusal text when git will not remove a registered worktree (a locked one included): the folder and markers stay.
   const cleanup = async () => {
-    await runCapture('git', ['worktree', 'remove', '--force', worktreeDir], targetDir).catch(() => {});
+    const removed = await runCapture('git', ['worktree', 'remove', '--force', worktreeDir], targetDir).catch(() => ({ code: -1, stderr: '' }));
+    if (removed.code !== 0 && (await worktreeRegistration(targetDir, worktreeDir)) !== 'unregistered') {
+      return `git worktree remove refused to remove "${worktreeDir}" (${String(removed.stderr).trim()}); it is kept with its markers - unlock or remove it by hand, then restart`;
+    }
     await fs.rm(worktreeDir, { recursive: true, force: true }).catch(() => {});
     await fs.rm(markerPath, { force: true }).catch(() => {});
+    return null;
   };
   const fail = async (reason) => {
-    await cleanup();
+    const refused = await cleanup();
+    if (refused !== null) return { ok: false, reason: `${reason}; ${refused}` };
     await fs.rm(buildingPath, { force: true }).catch(() => {});
     return { ok: false, reason };
   };
@@ -270,7 +282,8 @@ async function setupRootWorktree(targetDir, worktreeDir) {
   try {
     await fs.mkdir(path.dirname(worktreeDir), { recursive: true });
     await fs.writeFile(buildingPath, '');
-    await cleanup();
+    const refused = await cleanup();
+    if (refused !== null) return { ok: false, reason: refused };
     // No checkout hook runs: a post-checkout hook in the target could rewrite the files the seat reviews. The hooks folder
     // named here never exists.
     const addRes = await runCapture(

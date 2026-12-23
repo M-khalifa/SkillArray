@@ -107,7 +107,12 @@ export function stopRecordedChild(rec, { kill = (pid, sig) => process.kill(pid, 
     if (Number.isNaN(recorded)) return false;
     if (exists(pid)) {
       const start = readStart(pid);
-      if (start == null || Math.abs(start - recorded) > START_TOLERANCE_MS) return false;
+      // A start time that cannot be read (a protected process holding a reused pid) leaves the identity unknown, not failed.
+      if (start == null) {
+        outcome.unknown = true;
+        return false;
+      }
+      if (Math.abs(start - recorded) > START_TOLERANCE_MS) return false;
       const killed = killTree(pid);
       if (!killed) outcome.failed = true;
       return killed;
@@ -126,12 +131,12 @@ export function stopRecordedChild(rec, { kill = (pid, sig) => process.kill(pid, 
   }
   // Linux and macOS: what the CLI left anywhere carries its run id, unique to that CLI run, so it is stopped whoever holds the pid.
   const marked = rec.childRunId ? markedStop(rec.childRunId, { platform, kill }) : [];
-  if (!rec.childStartToken) return marked.length > 0;
   // Identity from the start token, which a zombie still has: another token means another process holds the pid. No
   // token means nothing is signalled: a live pid is unproven, and once a gone pid's group empties its id can be handed
   // to an unrelated group, which nothing left can tell apart. Tool commands the dead CLI left in its group stay running,
   // except where the run id above found them (Linux and macOS).
-  const token = readToken(pid);
+  const token = rec.childStartToken ? readToken(pid) : null;
+  if (token == null && !marked.includes(pid) && exists(pid)) outcome.unknown = true;
   if (token == null || token !== rec.childStartToken) return marked.length > 0;
   const table = readTable();
   const groups = [...new Set([pid, ...(table ? treeGroups(pid, table) : [])])];
@@ -195,6 +200,49 @@ export function workerIsLive(pid, recordedStart, { readStart = processStartMs, r
   return true;
 }
 
+export const START_WINDOW_MS = 120000;
+
+// A detached worker that left result.json at running: its pid is gone or reused, or it never recorded a pid in the start window.
+export function workerGone(record) {
+  if (!record || record.status !== 'running') return false;
+  if (record.workerPid) return !workerIsLive(record.workerPid, record.workerStartedAt, { recordedToken: record.workerStartToken });
+  return Date.now() - Date.parse(record.startedAt) > START_WINDOW_MS;
+}
+
+// What the CLIs (or the shell that starts them) print when they refuse a call before running it: a login or key problem, an unknown model, a bad flag, a CLI that is not installed.
+// The CLI's own refusals start a line or a reported item (after "error:", "stderr:", "codex reported:" or "claude reported <subtype>:"); loose words and bare status codes are not matched.
+const PRE_EXECUTION_REJECTION = /(?:^|\n|\| )[ \t]*(?:(?:error|stderr|codex reported|claude reported(?: [a-z_]+)?)[ \t]*:[ \t]*)*(?:not logged in|please run \/login|invalid api key|invalid x-api-key|not authenticated|authentication[ _](?:failed|error)|unknown model|invalid model|unsupported model|no such model|model\b[^\n]{0,60}(?:not found|does not exist|is not supported)|the '[^'\n]{1,80}' model is not supported|http 40[13]:[ \t]*incorrect api key|api error:[ \t]*401\b[^\n]{0,300}?invalid x-api-key)|is not recognized as an internal or external command|: command not found/i;
+
+// A bad flag counts only as a CLI error line ("error: unknown option ..."), never as bare text that happens to start that way.
+const PRE_EXECUTION_OPTION = /(?:^|\n|\| )[ \t]*(?:(?:error|stderr|codex reported|claude reported(?: [a-z_]+)?)[ \t]*:[ \t]*)+(?:unknown (?:option|flag)|unrecognized (?:option|argument)|unexpected argument|invalid value for)/i;
+
+export function preExecutionRejection(text) {
+  return typeof text === 'string' && (PRE_EXECUTION_REJECTION.test(text) || PRE_EXECUTION_OPTION.test(text));
+}
+
+// How far a dispatch got, from the record its worker left (dispatch.state: intent, spawned, receipt, not-spawned):
+// 'never-sent' (no intent was written, or the CLI never started), 'rejected' (the CLI exited before any session or thread
+// existed, with a known pre-execution refusal), else 'unknown': the CLI may have run and been charged. A record from before
+// the dispatch field counts a session or thread id, a child pid, a cost or usage as evidence the CLI ran.
+export function dispatchOutcome(record) {
+  const d = record?.dispatch;
+  if (record?.status === 'timed-out') return 'unknown';
+  const receipt = Boolean(record?.sessionId || record?.threadId || d?.state === 'receipt');
+  if (record && (record.costUsd != null || record.usage?.source === 'provider')) return 'unknown';
+  if (!d && record && record.childPid != null) return 'unknown';
+  // A record from a worker that predates dispatchProtocol 2 and holds only its own pid: its CLI may have started before it died.
+  if (!d && record?.workerPid != null && record.dispatchProtocol !== 2) return 'unknown';
+  if (!receipt && (!d || d.state === 'not-spawned')) return 'never-sent';
+  if (!receipt && record?.status === 'error' && d?.state === 'spawned' && preExecutionRejection(record.error)) return 'rejected';
+  return 'unknown';
+}
+
+// A usage-limit record that shows the call started (a session or thread id, a receipt, a cost or provider usage): the limit hit
+// mid-run, so a new start may be charged again. A limit refused before any receipt is not.
+export function rateLimitedStarted(record) {
+  return record?.status === 'rate-limited' && Boolean(record.sessionId || record.threadId || record.dispatch?.state === 'receipt' || record.costUsd != null || record.usage?.source === 'provider');
+}
+
 // The deadline is the first minute, within 27 hours from `after` (record time) less an hour, or 12 hours before now without
 // one, whose local clock shows the reset time, or a spring-skipped time when the clock jumps past it.
 const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -242,7 +290,12 @@ export function retryDeadline(text, now = new Date(), { after = null } = {}) {
 }
 
 // Dispatcher callbacks preserve each provider's result schema and error type.
-export function createDetachHandlers({ scriptPath, dispatch, runningRecord, atomicWriteJson, RelayError, log, workerEnvNames = ['PATH', 'CODEX_HOME'] }) {
+// PowerShell treats U+2018, U+2019, U+201A and U+201B as single quotes too.
+export const psQuote = (s) => s.replace(/['\u2018\u2019\u201A\u201B]/g, (c) => c + c);
+
+const runPowerShell = (powershell, ps) => spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+
+export function createDetachHandlers({ scriptPath, dispatch, runningRecord, atomicWriteJson, RelayError, log, workerEnvNames = ['PATH', 'CODEX_HOME'], runRelay = runPowerShell }) {
   const JOB_FILE = 'dispatch-job.json';
   const WORKER_LOG = 'dispatch-worker.log';
 
@@ -261,7 +314,7 @@ export function createDetachHandlers({ scriptPath, dispatch, runningRecord, atom
     try {
       return launchThroughWmi(jobPath, cwd);
     } catch (err) {
-      if (mode === 'wmi' || !(err instanceof RelayError)) throw err;
+      if (mode === 'wmi' || err.unknownLaunch || !(err instanceof RelayError)) throw err;
       log(`${err.message}; started the worker as a plain detached process instead (it ends with the host job if the host stops its child processes)`);
       return plain();
     }
@@ -269,20 +322,25 @@ export function createDetachHandlers({ scriptPath, dispatch, runningRecord, atom
 
   function launchThroughWmi(jobPath, cwd) {
     const script = scriptPath;
-    const q = (s) => s.replace(/'/g, "''");
     const commandLine = `"${process.execPath}" "${script}" --job "${jobPath}"`;
-    const ps = `$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${q(commandLine)}'; CurrentDirectory = '${q(cwd)}' }; ` +
-      '"$($r.ReturnValue) $($r.ProcessId)"';
+    const ps = `try { $r = Invoke-CimMethod -ErrorAction Stop -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${psQuote(commandLine)}'; CurrentDirectory = '${psQuote(cwd)}' }; ` +
+      '"$($r.ReturnValue) $($r.ProcessId)" } catch { "failed $($_.Exception.Message)" }';
     // REVIEW_DETACH_POWERSHELL names another PowerShell for the WMI call (a test makes it fail this way).
     const powershell = process.env.REVIEW_DETACH_POWERSHELL || (process.env.SystemRoot
       ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
       : 'powershell.exe');
-    const res = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
-    const m = /^(\d+) (\d+)\s*$/.exec((res.stdout || '').trim());
-    if (res.status !== 0 || !m || m[1] !== '0') {
-      throw new RelayError(`could not start the detached worker through WMI: ${(res.stderr || res.stdout || '').trim() || res.error?.message || `exit ${res.status}`}`);
+    const res = runRelay(powershell, ps);
+    const out = (res.stdout || '').trim();
+    const m = /^(\d+)(?: (\d+))?$/.exec(out);
+    // A reported pid is a launch, however the relay itself ended.
+    if (m && m[1] === '0' && m[2]) return Number(m[2]);
+    const why = (res.stderr || '').trim() || out || res.error?.message || `exit ${res.status}`;
+    const neverRan = Boolean(res.error) && !['ETIMEDOUT', 'ENOBUFS'].includes(res.error.code);
+    if (neverRan || out.startsWith('failed ') || (m && m[1] !== '0')) {
+      throw new RelayError(`could not start the detached worker through WMI: ${why}`);
     }
-    return Number(m[2]);
+    throw Object.assign(new RelayError(`could not tell whether WMI started the detached worker (${why}); nothing else was started. ` +
+      'Look for a running worker before dispatching again, which may be charged again (REVIEW_DETACH_MODE=plain skips WMI)'), { unknownLaunch: true });
   }
 
   async function runDetach(args, argv) {
@@ -305,8 +363,16 @@ export function createDetachHandlers({ scriptPath, dispatch, runningRecord, atom
     await fs.writeFile(jobPath, JSON.stringify({ argv: argv.filter((a) => a !== '--detach'), cwd: process.cwd(), env }, null, 2) + '\n', 'utf8');
     await fs.rm(workerLog, { force: true });
     const startedAt = new Date().toISOString();
-    await atomicWriteJson(resultPath, runningRecord(args, { startedAt, worker: { detached: true, workerPid: null, workerLog } }));
-    const pid = launchWorker(jobPath, process.cwd());
+    const placeholder = runningRecord(args, { startedAt, worker: { detached: true, workerPid: null, workerLog } });
+    await atomicWriteJson(resultPath, placeholder);
+    let pid;
+    try {
+      pid = launchWorker(jobPath, process.cwd());
+    } catch (err) {
+      // 'intent' makes dispatchOutcome read the record as unknown; a worker that did start overwrites it.
+      if (err.unknownLaunch) await atomicWriteJson(resultPath, { ...placeholder, dispatch: { state: 'intent', at: startedAt } });
+      throw err;
+    }
     process.stdout.write(
       `relay: detached worker pid ${pid} started; its log is ${workerLog}.\n` +
         `relay: wait with: node "${scriptPath}" --wait "${resultPath}"\n`
@@ -349,11 +415,19 @@ export function createDetachHandlers({ scriptPath, dispatch, runningRecord, atom
         // The worker may have finished between the read and the liveness check; it writes its final record before it exits.
         const again = await fs.readFile(resultPath, 'utf8').then((t) => JSON.parse(t.charCodeAt(0) === 0xfeff ? t.slice(1) : t)).catch(() => null);
         if (again && again.status !== 'running') continue;
-        const stopped = stopRecordedChild(rec);
+        const outcome = {};
+        const stopped = stopRecordedChild(rec, { outcome });
+        if (outcome.failed || outcome.unknown) {
+          waitExit(
+            `relay: worker ${rec.workerPid} is gone but result.json still says "running"; the seat process it had started (process ${rec.childPid}) ` +
+              (outcome.failed ? 'could not be stopped and may still be running: end it by hand before any new dispatch.' : 'could not be verified: that pid may now belong to another process; check it before any new dispatch.') + `${rec.threadId ? ` Its thread is ${rec.threadId}.` : rec.sessionId ? ` Its session is ${rec.sessionId}.` : ''} Its log: ${rec.workerLog ?? WORKER_LOG}\n`,
+            1
+          );
+        }
         waitExit(
           `relay: worker ${rec.workerPid} is gone but result.json still says "running"` +
             (stopped ? '; the seat process it had started was still running and has been stopped with the process groups it led' + (rec.childRunId && process.platform !== 'win32' ? '' : ' (a process it had moved out of its own tree cannot be found)') : '') +
-            (rec.threadId ? `; resume thread ${rec.threadId} with --session` : rec.sessionId ? `; resume session ${rec.sessionId} with --session` : '; no thread was started, so dispatch again') +
+            (rec.threadId ? `; resume thread ${rec.threadId} with --session` : rec.sessionId ? `; resume session ${rec.sessionId} with --session` : rec.dispatch ? '; the CLI may have been sent the call before the worker stopped, so a new dispatch may be charged again (review-run asks for --redispatch)' : '; no thread was started, so dispatch again') +
             `. Its log: ${rec.workerLog ?? WORKER_LOG}\n`,
           1
         );

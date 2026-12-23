@@ -1,4 +1,4 @@
-// Shared win32-safe process spawning and tree-killing, used by both dispatchers and by preflight.mjs for its own
+// Shared win32-safe process spawning and tree-killing, used by both dispatchers and by ready.mjs for its own
 // --exec-spawned child.
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -225,10 +225,28 @@ export async function renameRetrying(from, to, { rename = fs.rename, tries = 10,
 }
 
 // result.json through a temp file and a rename, so a reader never sees a half-written record.
+// A result.json record that names its startedAt is also kept in its own result.run-<startedAt>.json, and result.json is only
+// replaced by an attempt that did not start before the one it holds, so a late worker never overwrites a newer attempt's record.
 export async function atomicWriteJson(filePath, data, { rename } = {}) {
-  const tmpPath = path.join(path.dirname(filePath), `.result.json.tmp-${process.pid}`);
-  await fs.writeFile(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
-  await renameRetrying(tmpPath, filePath, { rename });
+  const dir = path.dirname(filePath);
+  const tmpPath = path.join(dir, `.result.json.tmp-${process.pid}`);
+  const write = async (target) => {
+    await fs.writeFile(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    await renameRetrying(tmpPath, target, { rename });
+  };
+  const started = path.basename(filePath) === 'result.json' && typeof data?.startedAt === 'string' ? Date.parse(data.startedAt) : NaN;
+  if (Number.isNaN(started)) return write(filePath);
+  const ownName = `result.run-${data.startedAt.replace(/[^0-9A-Za-z]/g, '')}.json`;
+  await write(path.join(dir, ownName));
+  const current = await fs.readFile(filePath, 'utf8').then((t) => JSON.parse(t), () => null);
+  if (Date.parse(current?.startedAt ?? '') > started) return false;
+  await write(filePath);
+  // The detaching launcher's own "running" record (same worker log, earlier start) is superseded by the worker's: its sidecar is removed.
+  if (current?.status === 'running' && !current.workerPid && current.workerLog && current.workerLog === data.workerLog && Date.parse(current.startedAt) < started) {
+    await fs.rm(path.join(dir, `result.run-${current.startedAt.replace(/[^0-9A-Za-z]/g, '')}.json`), { force: true });
+  }
+  await fs.writeFile(path.join(dir, 'result.current.json'), `${JSON.stringify({ file: ownName, startedAt: data.startedAt })}\n`, 'utf8');
+  return true;
 }
 
 // --final-message-out: the seat's final message as UTF-8 without BOM, via temp file + rename,
@@ -269,10 +287,10 @@ export function winQuote(arg) {
 const JOB_WRAPPER = String.raw`
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
-$report = $env:PREFLIGHT_EXEC_REPORT
-$cmd = $env:PREFLIGHT_EXEC_COMMAND
-$modules = $env:PREFLIGHT_EXEC_PSMODULEPATH
-$dll = $env:PREFLIGHT_EXEC_JOBDLL
+$report = $env:READY_EXEC_REPORT
+$cmd = $env:READY_EXEC_COMMAND
+$modules = $env:READY_EXEC_PSMODULEPATH
+$dll = $env:READY_EXEC_JOBDLL
 $inJob = $false
 # The report only describes the run: a report folder deleted meanwhile (a temp cleanup) must not change the command's exit code.
 function Write-Report($text) { try { [IO.File]::WriteAllText($report, $text) } catch { } }
@@ -280,7 +298,7 @@ try {
 $src = @'
 using System;
 using System.Runtime.InteropServices;
-public static class PreflightJob {
+public static class ReadyJob {
   [StructLayout(LayoutKind.Sequential)] public struct Basic { public long A; public long B; public uint LimitFlags; public UIntPtr C; public UIntPtr D; public uint E; public UIntPtr F; public uint G; public uint H; }
   [StructLayout(LayoutKind.Sequential)] public struct Io { public ulong A, B, C, D, E, F; }
   [StructLayout(LayoutKind.Sequential)] public struct Ext { public Basic Basic; public Io Io; public UIntPtr P1, P2, P3, P4; }
@@ -355,10 +373,10 @@ if (-not $trusted) {
   # Loaded from bytes through .NET (the Add-Type cmdlet loads its module first, about 2 seconds); a file swap after the check cannot matter.
   try { $bytes = [IO.File]::ReadAllBytes($dll); [void][Reflection.Assembly]::Load($bytes) } catch { Remove-Item -LiteralPath $dll -Force -ErrorAction SilentlyContinue; throw }
 }
-[PreflightJob]::Enter()
+[ReadyJob]::Enter()
 $inJob = $true
 } catch { Write-Report ("nojob " + $_.Exception.Message) }
-foreach ($name in 'PREFLIGHT_EXEC_REPORT', 'PREFLIGHT_EXEC_COMMAND', 'PREFLIGHT_EXEC_PSMODULEPATH', 'PREFLIGHT_EXEC_JOBDLL') { [Environment]::SetEnvironmentVariable($name, $null) }
+foreach ($name in 'READY_EXEC_REPORT', 'READY_EXEC_COMMAND', 'READY_EXEC_PSMODULEPATH', 'READY_EXEC_JOBDLL') { [Environment]::SetEnvironmentVariable($name, $null) }
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $(if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' })
 $psi.Arguments = '/d /s /c "' + $cmd + '"'
@@ -372,9 +390,9 @@ $code = $p.ExitCode
 if ($inJob) {
   # The command has ended; a timer that fires while the leftovers are checked below waits for the final report (afterJobSettles).
   Write-Report ("exit " + $code)
-  $left = @([PreflightJob]::Pids() | Where-Object { $_ -ne $PID })
+  $left = @([ReadyJob]::Pids() | Where-Object { $_ -ne $PID })
   # A process still exiting on its own is not a leftover: look again for up to about 1 s.
-  for ($i = 0; $i -lt 20 -and $left.Count -gt 0; $i++) { Start-Sleep -Milliseconds 50; $left = @([PreflightJob]::Pids() | Where-Object { $_ -ne $PID }) }
+  for ($i = 0; $i -lt 20 -and $left.Count -gt 0; $i++) { Start-Sleep -Milliseconds 50; $left = @([ReadyJob]::Pids() | Where-Object { $_ -ne $PID }) }
   Write-Report ("left " + ($left -join ' '))
   foreach ($id in $left) { try { [System.Diagnostics.Process]::GetProcessById($id).Kill() } catch { } }
 }
@@ -383,16 +401,16 @@ exit $code
 
 // Starts a command line through the job wrapper; the report file (in a new temp folder) says what was left and stopped.
 export function jobSpawn(command, { cwd, env, spawnFn = spawn } = {}) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'preflight-exec-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'ready-exec-'));
   const report = path.join(dir, 'job.txt');
   const shell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   // The job helper is compiled once per version of JOB_WRAPPER and kept in a per-user folder a sandboxed process cannot write.
   const cacheDir = process.env.REVIEW_JOB_CACHE_DIR || path.join(process.env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local'), 'review-skills', 'job');
-  const jobDll = path.join(cacheDir, `review-preflight-job-${createHash('sha256').update(JOB_WRAPPER).digest('hex').slice(0, 16)}.dll`);
+  const jobDll = path.join(cacheDir, `review-ready-job-${createHash('sha256').update(JOB_WRAPPER).digest('hex').slice(0, 16)}.dll`);
   const modulePath = (source) => Object.entries(source).find(([k]) => k.toLowerCase() === 'psmodulepath')?.[1];
-  const vars = { PREFLIGHT_EXEC_JOBDLL: jobDll, PREFLIGHT_EXEC_COMMAND: command, PREFLIGHT_EXEC_REPORT: report, PREFLIGHT_EXEC_PSMODULEPATH: modulePath(env ?? process.env) ?? '<unset>' };
+  const vars = { READY_EXEC_JOBDLL: jobDll, READY_EXEC_COMMAND: command, READY_EXEC_REPORT: report, READY_EXEC_PSMODULEPATH: modulePath(env ?? process.env) ?? '<unset>' };
   // The wrapper itself starts with this process's PSModulePath: without it PowerShell took about 20 s to run the wrapper on a
-  // GitHub Windows runner. The command still gets the PSModulePath of `env` (PREFLIGHT_EXEC_PSMODULEPATH above).
+  // GitHub Windows runner. The command still gets the PSModulePath of `env` (READY_EXEC_PSMODULEPATH above).
   const own = modulePath(process.env);
   const shellEnv = { ...Object.fromEntries(Object.entries(env ?? process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath')), ...(own === undefined ? {} : { PSModulePath: own }), ...vars };
   const child = spawnFn(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(JOB_WRAPPER, 'utf16le').toString('base64')], { windowsHide: true, cwd, env: shellEnv });
@@ -477,19 +495,32 @@ export function posixKillTree(child, { kill = realKill, escalateMs = 5000, waitF
 // the POSIX branch can inject a recording fake `kill` instead of sending a
 // real signal to an arbitrary pid, which would otherwise reach a real
 // process group on a Linux/macOS CI runner if one happened to match.
-export function killTree(child, { log = () => {}, platform = process.platform, kill, escalateMs, waitForGroup } = {}) {
+export function killTree(child, { log = () => {}, platform = process.platform, kill, escalateMs, waitForGroup, spawnFn = spawn, exitWaitMs = 5000 } = {}) {
   if (platform === 'win32') {
     // Absolute path, not "taskkill": a caller may have narrowed PATH down to
     // just the CLI it wants dispatched, and taskkill.exe would not resolve.
     const taskkillPath = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
     return new Promise((resolvePromise) => {
-      const killer = spawn(taskkillPath, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+      const killer = spawnFn(taskkillPath, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
       let settled = false;
+      let exitWait = null;
       // taskkill is not detached, so it dies when this process exits: wait for it (a loaded host can take over 5 s).
-      const cap = setTimeout(() => finish(), 30000);
-      const finish = () => { if (!settled) { settled = true; clearTimeout(cap); resolvePromise(); } };
-      killer.on('error', (err) => { log(`taskkill failed: ${err.message}`); finish(); });
-      killer.on('close', finish);
+      const cap = setTimeout(() => finish(false), 30000);
+      // gone is true only when the kill worked and the child is seen to have exited.
+      const finish = (gone) => { if (!settled) { settled = true; clearTimeout(cap); clearTimeout(exitWait); resolvePromise({ gone }); } };
+      killer.on('error', (err) => { log(`taskkill failed: ${err.message}`); finish(false); });
+      killer.on('close', (code) => {
+        // 128: no such process; Node may not have delivered the child's exit yet.
+        if (code !== 0 && code !== 128) {
+          log(`taskkill failed: exit ${code} for pid ${child.pid}`);
+          finish(false);
+        } else if (hasExited(child)) {
+          finish(true);
+        } else {
+          child.once('exit', () => finish(true));
+          exitWait = setTimeout(() => finish(hasExited(child)), exitWaitMs);
+        }
+      });
     });
   }
   return posixKillTree(child, { kill, escalateMs, waitForGroup });
@@ -554,4 +585,38 @@ export function spawnCli(cmd, args, opts, { spawnFn = spawn, platform = process.
   // detached:true puts the child in its own process group so posixKillTree
   // can kill(-pid) the whole group, not just the direct child.
   return spawnFn(cmd, args, { windowsHide: true, ...opts, shell: false, detached: true });
+}
+
+/** The first dotted version in a CLI's --version output, or null. */
+export function parseCliVersion(text) {
+  const m = /\d+\.\d+\.\d+[\w.+-]*/.exec(String(text ?? ''));
+  return m ? m[0] : null;
+}
+
+/** Version of an installed CLI (`<cmd> --version`); null when it cannot be read in time. Starts no model call. */
+export function readCliVersion(cmd, { args = ['--version'], cwd = process.cwd(), env = process.env, timeoutMs = 15000, start = spawnCli, kill = killTree } = {}) {
+  return new Promise((resolve) => {
+    let out = '';
+    let done = false;
+    let child = null;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try { if (child && !hasExited(child)) kill(child); } catch { /* the child may already be gone */ }
+      finish(null);
+    }, timeoutMs);
+    try {
+      child = start(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      finish(null);
+      return;
+    }
+    child.stdout.on('data', (d) => { out += d.toString('utf8'); });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => finish(code === 0 ? parseCliVersion(out) : null));
+  });
 }

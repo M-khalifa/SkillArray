@@ -3,7 +3,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -97,6 +97,42 @@ function runCase(args, scratch, layout, testCase) {
   return problems.length === 0 ? { ok: true, line: `PASS ${where}` } : { ok: false, line: `FAIL ${where}: ${problems.join("; ")}` };
 }
 
+// Copies only plugins/skillarray to an empty folder and proves it works with no other plugin, no home engine and no engine variable.
+function runSkillarrayOnly(args, scratch) {
+  const label = "skillarray only (plugin copied alone: bundled engine, blueprint, snaptrail, logtop)";
+  const project = path.join(scratch, "skillarray-only");
+  const plugin = path.join(project, "plugins", "skillarray");
+  const home = path.join(project, "home");
+  const work = path.join(project, "work");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(work, { recursive: true });
+  cpSync(path.join(args.root, "plugins", "skillarray"), plugin, { recursive: true, filter: (from) => !SKIPPED.has(path.basename(from)) });
+  const env = { ...process.env, HOME: home, USERPROFILE: home, SKILLARRAY_ENGINE_DIR: "" };
+  const run = (script, scriptArgs) => spawnSync(process.execPath, [script, ...scriptArgs], { cwd: work, encoding: "utf8", env });
+  const fail = (why) => ({ ok: false, line: `FAIL ${label}: ${why}` });
+  const lastLine = (r) => (r.error ? r.error.message : (r.stderr || r.stdout).trim().split(/\r?\n/).at(-1));
+  const locator = path.join(plugin, "scripts", "locate-engine.mjs");
+  const engineDir = path.join(plugin, "engine");
+  for (const need of ["preflight.mjs", "blueprint.mjs", "snaptrail.mjs"]) {
+    const found = run(locator, ["--need", need]);
+    if (found.error || found.status !== 0) return fail(`locate-engine --need ${need}: ${lastLine(found)}`);
+    let info;
+    try { info = JSON.parse(found.stdout); } catch { return fail(`locate-engine --need ${need} printed no JSON`); }
+    if (info.bundled !== true || path.resolve(info.skillDir) !== path.resolve(engineDir)) return fail(`locate-engine --need ${need} did not choose the bundled engine: ${found.stdout.trim()}`);
+  }
+  for (const script of ["blueprint.mjs", "snaptrail.mjs"]) {
+    const help = run(path.join(engineDir, "scripts", script), ["--help"]);
+    if (help.error || help.status !== 0) return fail(`${script} --help: ${lastLine(help)}`);
+  }
+  const log = path.join(work, "app.log");
+  writeFileSync(log, Array.from({ length: 6 }, (_, i) => `2026-01-01T00:00:0${i}Z ERROR connection refused by backend ${i}\n`).join("") + "2026-01-01T00:01:00Z INFO started\n");
+  const digest = path.join(work, "digest.json");
+  const ran = run(path.join(plugin, "skills", "logtop", "scripts", "digest.mjs"), ["--log", log, "--out", digest]);
+  if (ran.error || ran.status !== 0) return fail(`logtop digest: ${lastLine(ran)}`);
+  try { JSON.parse(readFileSync(digest, "utf8")); } catch { return fail("logtop digest wrote no valid digest.json"); }
+  return { ok: true, line: `PASS ${label}` };
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const scratch = mkdtempSync(path.join(os.tmpdir(), "install-check-"));
@@ -108,6 +144,11 @@ function main() {
         process.stdout.write(`${result.line}\n`);
         if (!result.ok) failed++;
       }
+    }
+    if (args.skills === ALL_SKILLS && existsSync(path.join(args.root, "plugins", "skillarray"))) {
+      const result = runSkillarrayOnly(args, scratch);
+      process.stdout.write(`${result.line}\n`);
+      if (!result.ok) failed++;
     }
   } finally {
     if (args.keep) process.stdout.write(`install-check: kept ${scratch}\n`);

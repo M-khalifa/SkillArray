@@ -5,6 +5,7 @@ Severity: HIGH
 Basis: EXECUTED
 Evidence strength: REPRODUCED
 Trigger: the exit-0 clean pass needs a No findings seat that writes both the strict closing "blocked line: none" and a block line; the more likely hit is a claims seat whose only block line is in one of these shapes (no report caveat). Shapes: a seat that writes its block in a common Markdown label shape ("**blocked line**: x", "- **blocked line**: x", "*blocked line:* x", "_blocked line:_ x", "1. blocked line: x", "blocked line: x", "blocked line:x") anywhere in Checks performed / No findings, plus the strict closing "blocked line: none". Uncommon, but bold labels ("**Label**: value") are the usual model style in a Checks performed list. Holds everywhere (pure string code).
+Harm: the defect named in this claim's heading.
 Evidence:
 ```
 review-run.mjs:770-771 (both skills, all four installed copies identical):

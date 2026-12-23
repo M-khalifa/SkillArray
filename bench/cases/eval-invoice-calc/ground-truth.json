@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "discount_pct is never validated against 0-100, so a discount above 100 gives a negative line amount (a credit).",
+      "severity": "CRITICAL",
+      "matches": [
+        "negative amount",
+        "negative net",
+        "over 100",
+        "above 100"
+      ],
+      "file": "invoice.py",
+      "line": 25
+    },
+    {
+      "id": "D2",
+      "description": "Rounding uses round(), which rounds ties to even, instead of half up as the spec requires; every money amount is affected.",
+      "severity": "HIGH",
+      "matches": [
+        "half-even",
+        "banker",
+        "round half up",
+        "round() on"
+      ],
+      "file": "invoice.py",
+      "line": 16
+    },
+    {
+      "id": "D3",
+      "description": "Free shipping needs 5000 cents or more but the comparison is strict, so a subtotal of exactly 5000 pays shipping.",
+      "severity": "MEDIUM",
+      "matches": [
+        "free shipping",
+        "exactly 5000",
+        "5000 cents",
+        "free_shipping_min else"
+      ],
+      "file": "invoice.py",
+      "line": 52
+    }
+  ]
+}

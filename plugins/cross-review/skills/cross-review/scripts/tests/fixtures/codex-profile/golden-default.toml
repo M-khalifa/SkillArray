@@ -1,0 +1,17 @@
+# skillarray profile for run folder @RUN@
+default_permissions = "@NAME@"
+
+[permissions.@NAME@.filesystem]
+":root" = "read"
+'@RUN@' = "deny"
+'@RUN@-audit-input' = "deny"
+'@RUN@-audit-dispatch' = "deny"
+'@RUN@-scratch-kept' = "deny"
+'@RUN@-worktrees\@PEER@' = "deny"
+'@SESSIONS@' = "deny"
+'@AUTH@' = "deny"
+'@HOME@\.claude' = "deny"
+'@HOME@\.ssh' = "deny"
+
+[permissions.@NAME@.network]
+enabled = false

@@ -1,0 +1,8 @@
+{
+  "name": "skillarray",
+  "description": "Skills for the SkillArray engineering lifecycle: /blueprint turns an approved design into a traced plan, /preflight reviews a plan before anyone runs it, /snaptrail writes the change paperwork for a reviewed change, /verify replays a review's reproducers before and after a fix (these four run from the engine bundled in this plugin), /logtop ranks the errors in log files with no model call, and /reader-fit writes or cleans up text for its reader (tickets, PRs, emails, chat, code comments).",
+  "version": "1.3.0",
+  "author": {
+    "name": "Mahmoud Khalifa"
+  }
+}

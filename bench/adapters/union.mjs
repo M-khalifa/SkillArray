@@ -27,7 +27,7 @@ function normalizePath(p) {
 }
 
 function rangesOverlap(a, b) {
-  if (a.start === null || b.start === null) return true; // path-only match, no range to compare
+  if (a.start === null || b.start === null) return a.start === b.start; // path-only match needs both without a range
   return a.start <= b.end && b.start <= a.end;
 }
 

@@ -34,6 +34,12 @@ test('unionFindings: two findings with no line range on the same path ARE merged
   assert.equal(merged[0].independently_discovered, true);
 });
 
+test('unionFindings: a finding with no line range is not merged with a ranged one', () => {
+  const merged = unionFindings([{ id: 'A1', location: 's.py' }], [{ id: 'B1', location: 's.py:900' }]);
+  assert.equal(merged.length, 2);
+  assert.deepEqual(merged.map((f) => f.independently_discovered), [false, false]);
+});
+
 test('unionFindings: backslash and forward-slash paths are normalized before comparison', () => {
   const a = [{ id: 'A1', location: 'src\\retry.py:10-20' }];
   const b = [{ id: 'B1', location: 'src/retry.py:15-25' }];

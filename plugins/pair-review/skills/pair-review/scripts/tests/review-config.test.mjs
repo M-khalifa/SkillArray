@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { configPath, readConfig, writeConfig, resolveConfig, parseOptions, buildSeats } from '../review-config.mjs';
+import { configPath, readConfig, writeConfig, resolveConfig, parseOptions, buildSeats, applyPreset, configWarnings } from '../review-config.mjs';
 import { isSupportedPair } from '../provider-catalog.mjs';
 
 test('first setup requires two distinct pair models', () => {
@@ -34,7 +34,10 @@ test('cross-review accepts selectable providers and requires adversarial mode', 
   assert.equal(c.reviewers.A.provider, 'anthropic');
   assert.equal(c.reviewers.B.provider, 'openai');
   assert.equal(c.reviewers.B.runtime, 'codex');
-  assert.throws(() => resolveConfig(c, 'cross-review', { mode: 'none' }), /mode/);
+  assert.equal(c.mode, 'adversarial', 'the default stays the full run with the exchange');
+  assert.throws(() => resolveConfig(c, 'cross-review', { mode: 'collaborate' }), /mode/);
+  assert.equal(resolveConfig(c, 'cross-review', { mode: 'none' }).mode, 'none', 'lite mode: blind passes and the auditor, no exchange');
+  assert.equal(buildSeats(resolveConfig(c, 'cross-review', { mode: 'none' }), 'claude-code').flags.mode, 'none');
   assert.throws(() => resolveConfig(c, 'cross-review', { 'b-provider': 'openai', 'b-runtime': 'opencode', b: 'openai/x' }), /Invalid reviewer B/);
   assert.throws(() => resolveConfig(c, 'cross-review', { 'b-provider': 'google', b: 'google/example-model' }), /Invalid reviewer B/);
 });
@@ -60,6 +63,18 @@ test('a model the catalog lists under one provider sets that provider and its de
   assert.throws(() => resolveConfig(saved, 'pair-review', { a: 'opus', 'a-provider': 'openai' }), /Model opus is listed under provider anthropic in the catalog, not openai/);
   assert.equal(resolveConfig(saved, 'pair-review', { a: 'gpt-6.2-sol', b: 'gpt-6-luna', 'a-provider': 'openai' }).reviewers.A.model, 'gpt-6.2-sol', 'a provider that agrees with the catalog passes');
   assert.deepEqual([resolveConfig(saved, 'pair-review', { a: 'my-own-model' }).reviewers.A.provider, resolveConfig(saved, 'pair-review', { a: 'my-own-model' }).reviewers.A.runtime], ['openai', 'codex'], 'an uncatalogued model stays on the saved provider, as before');
+});
+
+test('a model outside the catalog is accepted with a warning; its provider comes from the flag, the prefix or the saved seat, else it is refused', () => {
+  const cross = resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-99-uncataloged' });
+  assert.deepEqual([cross.reviewers.B.provider, cross.reviewers.B.runtime, cross.reviewers.B.model], ['openai', 'codex', 'gpt-99-uncataloged']);
+  assert.deepEqual(configWarnings(cross), ['seat B model "gpt-99-uncataloged" is not in the catalog: experimental, not qualified']);
+  assert.deepEqual(configWarnings(resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-6.2-sol' })), []);
+  const claude = resolveConfig(null, 'cross-review', { a: 'claude-opus-9', b: 'gpt-6.2-sol' });
+  assert.equal(claude.reviewers.A.provider, 'anthropic');
+  assert.equal(resolveConfig(null, 'cross-review', { a: 'opus', b: 'o9-mini' }).reviewers.B.provider, 'openai');
+  assert.equal(resolveConfig(null, 'cross-review', { a: 'opus', b: 'my-own', 'b-provider': 'openai' }).reviewers.B.provider, 'openai');
+  assert.throws(() => resolveConfig(null, 'cross-review', { a: 'opus', b: 'my-own' }), /not in the catalog and its provider cannot be told from its name: give --a-provider or --b-provider/);
 });
 
 test('storage precedence is portable and skill files are independent', () => {
@@ -112,6 +127,20 @@ test('atomic save round-trips changes without touching another skill', async (t)
   assert.deepEqual(await fs.readdir(path.dirname(file)), ['pair-review.json']);
 });
 
+test('show marks the duplicate Codex copies warning as for a Codex host only', async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'review-config-copies-'));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  for (const parts of [['.agents', 'skills'], ['.codex', 'plugins', 'cache', 'market', 'plugin', '1.0.0', 'skills']]) {
+    const dir = path.join(home, ...parts, 'cross-review');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'SKILL.md'), '---\nname: cross-review\n---\n');
+  }
+  const env = { ...process.env, REVIEW_SKILLS_CONFIG_DIR: home, REVIEW_SKILLS_HOME: home };
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('../review-config.mjs', import.meta.url)), 'show', '--skill', 'cross-review'], { encoding: 'utf8', env });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(JSON.parse(r.stdout).duplicateCopies, /^Codex host only: cross-review is installed twice for Codex/);
+});
+
 test('invalid flags, blank values, and implicit inherited model fail', () => {
   for (const argv of [['setup', '--a'], ['setup', '--a', ''], ['show', '--b', 'x'],
     ['setup', '--unknown', 'x'], ['setup', '--a', 'x', '--a', 'y']]) {
@@ -152,7 +181,7 @@ test('CLI setup, resolve, reconfigure, show, reset preserve per-skill isolation 
     return JSON.parse(result.stdout);
   };
   assert.equal(invoke('show').configured, false);
-  invoke('setup', '--a', 'opus', '--b', 'test-model-b', '--b-effort', 'high');
+  invoke('setup', '--a', 'opus', '--b', 'test-model-b', '--b-provider', skill === 'pair-review' ? 'anthropic' : 'openai', '--b-effort', 'high');
   assert.equal(invoke('resolve', '--b', 'other-model').config.reviewers.B.effort, 'default');
   assert.equal(invoke('show').config.reviewers.B.model, 'test-model-b');
   invoke('setup', '--b', 'replacement');
@@ -163,6 +192,32 @@ test('CLI setup, resolve, reconfigure, show, reset preserve per-skill isolation 
   await assert.rejects(fs.stat(path.join(dir, skill + '.json')), { code: 'ENOENT' });
 });
 
+test('setup refuses to save mode none for cross-review, keeps it for pair-review; seats --mode none stays per run', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'review-config-none-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('../review-config.mjs', import.meta.url));
+  const env = { ...process.env, REVIEW_SKILLS_CONFIG_DIR: dir };
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
+  const pair = path.basename(path.resolve(path.dirname(script), '..')) === 'pair-review';
+  const seats = pair
+    ? ['--a-provider', 'openai', '--a-runtime', 'codex', '--a', 'gpt-5.6-terra', '--b-provider', 'openai', '--b-runtime', 'codex', '--b', 'gpt-6-sol']
+    : ['--a', 'opus', '--b-provider', 'openai', '--b-runtime', 'codex', '--b', 'gpt-6-sol'];
+  const none = run('setup', ...seats, '--mode', 'none');
+  if (pair) {
+    assert.equal(none.status, 0, none.stderr);
+    assert.equal(JSON.parse(run('show').stdout).config.mode, 'none');
+    return;
+  }
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /cannot save mode none as its default: lite is chosen per run/);
+  assert.equal(JSON.parse(run('show').stdout).configured, false, 'nothing was written');
+  assert.equal(run('setup', ...seats).status, 0);
+  const perRun = run('seats', '--host', 'claude-code', '--mode', 'none');
+  assert.equal(perRun.status, 0, perRun.stderr);
+  assert.equal(JSON.parse(perRun.stdout).flags.mode, 'none');
+  assert.equal(JSON.parse(run('show').stdout).config.mode, 'adversarial', 'the saved default is unchanged');
+});
+
 test('writeConfig rejects an undispatchable cross-review seat layout and writes nothing to disk', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'review-config-reject-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -171,21 +226,20 @@ test('writeConfig rejects an undispatchable cross-review seat layout and writes 
     version: 2, skill: 'cross-review', mode: 'adversarial',
     reviewers: {
       A: { provider: 'openai', runtime: 'codex', model: 'gpt-6-astra', effort: 'default' },
-      B: { provider: 'openai', runtime: 'codex', model: 'gpt-5.6-sol', effort: 'default' },
+      B: { provider: 'anthropic', runtime: 'claude', model: 'sonnet', effort: 'default' },
     },
   };
   await assert.rejects(() => writeConfig(file, bad), /seat A to run on the Claude harness/);
   await assert.rejects(fs.stat(file), { code: 'ENOENT' });
 });
 
-test('cross review rejects seat B on the claude runtime and seat A on anything but the claude harness', () => {
-  assert.throws(() => resolveConfig(null, 'cross-review', {
-    a: 'opus', 'b-provider': 'anthropic', 'b-runtime': 'claude', b: 'sonnet',
-  }), /seat B to run through codex-dispatch/);
+test('cross review rejects a mixed layout with Codex as seat A or Claude as seat B; one vendor with two distinct models is the same-vendor layout', () => {
   assert.throws(() => resolveConfig(null, 'cross-review', {
     'a-provider': 'openai', 'a-runtime': 'codex', a: 'gpt-6-astra',
-    'b-provider': 'openai', b: 'gpt-5.6-sol',
+    'b-provider': 'anthropic', b: 'sonnet',
   }), /seat A to run on the Claude harness/);
+  assert.equal(resolveConfig(null, 'cross-review', { a: 'opus', 'b-provider': 'anthropic', 'b-runtime': 'claude', b: 'sonnet' }).reviewers.B.runtime, 'claude');
+  assert.equal(resolveConfig(null, 'cross-review', { 'a-provider': 'openai', a: 'gpt-6-astra', 'b-provider': 'openai', b: 'gpt-5.6-sol' }).reviewers.A.runtime, 'codex');
 });
 
 test('a garbage-shaped or prototype-chain provider name is rejected and never crashes', () => {
@@ -220,7 +274,7 @@ test('catalog command exposes current OpenAI tiers and Fable', () => {
   assert.equal(result.status, 0, result.stderr);
   const value = JSON.parse(result.stdout);
   assert.deepEqual(value.providers.openai.models.map((model) => model.id), [
-    'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
+    'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
     'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
   ]);
   assert.ok(value.providers.anthropic.models.some((model) => model.id === 'fable'));
@@ -239,7 +293,7 @@ test('seats: the seats file is built from the resolved choices, native for the h
   assert.equal(onCodex.seatA.transport, 'cli', 'a Claude actor runs through its CLI on a Codex host');
   assert.equal(onCodex.seatB.transport, 'native');
   const pair = resolveConfig(null, 'pair-review', { a: 'gpt-5.6-sol', b: 'gpt-5.6-terra', 'a-provider': 'openai', 'b-provider': 'openai' });
-  assert.deepEqual(['seatA', 'seatB', 'auditor'].map((role) => buildSeats(pair, 'claude-code')[role].transport), ['cli', 'cli', 'cli']);
+  assert.deepEqual(['seatA', 'seatB', 'auditor'].map((role) => buildSeats(pair, 'claude-code', { platform: 'linux' })[role].transport), ['cli', 'cli', 'cli']);
   assert.deepEqual(['seatA', 'seatB', 'auditor'].map((role) => buildSeats(pair, 'codex')[role].transport), ['native', 'native', 'native']);
   assert.equal(buildSeats(pair, 'codex').flags.mode, 'collaborate');
   assert.throws(() => buildSeats(pair, 'gemini'), /--host must be claude-code or codex/);
@@ -251,9 +305,11 @@ test('Linux round F9: seats notes, without picking an effort, when a Codex CLI s
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const script = fileURLToPath(new URL('../review-config.mjs', import.meta.url));
   const env = { ...process.env, REVIEW_SKILLS_CONFIG_DIR: dir };
-  const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
   // pair-review needs one vendor (two Codex models); cross-review needs two.
   const pair = path.basename(path.resolve(path.dirname(script), '..')) === 'pair-review';
+  // Two Codex CLI seats are refused on Windows; this test is not about that rule, so the child sees another platform.
+  const pin = pair && process.platform === 'win32' ? ['--import', 'data:text/javascript,Object.defineProperty(process,"platform",{value:"linux"})'] : [];
+  const run = (...args) => spawnSync(process.execPath, [...pin, script, ...args], { encoding: 'utf8', env });
   const setup = pair
     ? ['setup', '--a-provider', 'openai', '--a-runtime', 'codex', '--a', 'gpt-5.6-terra', '--b-provider', 'openai', '--b-runtime', 'codex', '--b', 'gpt-6-sol']
     : ['setup', '--a', 'opus', '--b-provider', 'openai', '--b-runtime', 'codex', '--b', 'gpt-6-sol'];
@@ -296,7 +352,7 @@ test('seats CLI: --host is required, an output file is never overwritten, and th
   const again = run('seats', '--host', 'claude-code', '--out', out);
   assert.notEqual(again.status, 0, 'an existing file is not overwritten');
   assert.match(again.stderr, /already exists: choose a new --out path, or add --replace to overwrite it/);
-  // Field feedback S9: --replace overwrites on purpose (switching a seat's transport before preflight).
+  // Field feedback S9: --replace overwrites on purpose (switching a seat's transport before ready check).
   const replaced = run('seats', '--host', 'claude-code', '--transport', 'cli', '--out', out, '--replace');
   assert.equal(replaced.status, 0, replaced.stderr);
   assert.equal(JSON.parse(await fs.readFile(out, 'utf8')).seatA.transport, 'cli', 'field feedback S9: the file was replaced');
@@ -308,6 +364,16 @@ test('seats CLI: --host is required, an output file is never overwritten, and th
   // An effort override alone keeps the saved model.
   const effortOnly = JSON.parse(run('seats', '--host', 'claude-code', '--b-effort', 'high').stdout);
   assert.equal(effortOnly.seatB.selectionSource, 'saved');
+});
+
+test('seats: --exchange on|off sets flags.exchange, is absent by default, and a bad value is refused', () => {
+  const cross = resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-5.6-terra', 'b-provider': 'openai', 'b-runtime': 'codex', 'b-effort': 'high' });
+  assert.ok(!('exchange' in buildSeats(cross, 'claude-code').flags));
+  assert.equal(buildSeats(cross, 'claude-code', { exchange: true }).flags.exchange, true);
+  assert.equal(buildSeats(cross, 'claude-code', { exchange: false }).flags.exchange, false);
+  assert.deepEqual(parseOptions(['seats', '--host', 'codex', '--exchange', 'off']).options, { host: 'codex', exchange: 'off' });
+  assert.throws(() => parseOptions(['seats', '--host', 'codex', '--exchange', 'maybe']), /--exchange takes on or off/);
+  assert.throws(() => parseOptions(['resolve', '--exchange', 'on']), /Unknown option: --exchange/);
 });
 
 test('seats: --repo-only sets flags.repoOnly, and is false by default (field: the web choice must be readable from the file)', async () => {
@@ -377,6 +443,15 @@ test('seats --env, --env-mode and --use-api-key write a per-actor env setting of
   assert.throws(() => parseOptions(['resolve', '--env', 'A=X']), /Unknown option/);
 });
 
+const BOTH_CODEX = { mode: 'collaborate', reviewers: { A: { provider: 'openai', runtime: 'codex', model: 'gpt-6.1-sol', effort: 'default' }, B: { provider: 'openai', runtime: 'codex', model: 'gpt-6.1-terra', effort: 'default' } } };
+const CLAUDE_AND_CODEX = { mode: 'adversarial', reviewers: { A: { provider: 'anthropic', runtime: 'claude', model: 'opus', effort: 'default' }, B: { provider: 'openai', runtime: 'codex', model: 'gpt-6.1-sol', effort: 'default' } } };
+
+test('the removed --probes option of seats is refused with a message saying so, and seats carry no probes field', () => {
+  assert.throws(() => parseOptions(['seats', '--host', 'claude-code', '--probes', 'A']), /--probes: the probes setting was removed/);
+  const seats = buildSeats(BOTH_CODEX, 'claude-code', { transport: 'cli', platform: 'linux' });
+  for (const role of ['seatA', 'seatB', 'auditor']) assert.equal(Object.hasOwn(seats[role], 'probes'), false, role);
+});
+
 test('checklists: a user\'s own bug checklists are listed and read from the config directory, names cannot leave it', async (t) => {
   const { checklistDir, listChecklists, readChecklist, parseOptions } = await import('../review-config.mjs');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'checklists-'));
@@ -395,9 +470,148 @@ test('checklists: a user\'s own bug checklists are listed and read from the conf
   assert.throws(() => parseOptions(['show', '--name', 'x']), /takes no options|Unknown option/);
 });
 
-test('seats --auditor: a catalog model of the other provider is refused; one of seat A\'s provider and an uncatalogued model pass', () => {
+test('seats --auditor: a catalog model of the other provider runs on that provider; a conflicting --auditor-provider is refused; one of seat A\'s provider and an uncatalogued model pass', () => {
   const cross = resolveConfig(null, 'cross-review', { a: 'opus', b: 'gpt-6.2-sol' });
-  assert.throws(() => buildSeats(cross, 'claude-code', { auditorModel: 'gpt-6.2-sol' }), /Model gpt-6\.2-sol is listed under provider openai in the catalog, not anthropic/);
+  const other = buildSeats(cross, 'claude-code', { auditorModel: 'gpt-6.1-terra', auditorEffort: 'high', transport: 'cli' });
+  assert.deepEqual([other.auditor.provider, other.auditor.runtime, other.auditor.model, other.auditor.effort, other.auditor.transport], ['openai', 'codex', 'gpt-6.1-terra', 'high', 'cli']);
+  assert.throws(() => buildSeats(cross, 'claude-code', { auditorModel: 'gpt-6.2-sol', auditorProvider: 'anthropic' }), /Model gpt-6\.2-sol is listed under provider openai in the catalog, not anthropic/);
+  assert.throws(() => buildSeats(cross, 'claude-code', { auditorModel: 'gpt-6.2-sol' }), /same model as seat B/);
   assert.equal(buildSeats(cross, 'claude-code', { auditorModel: 'sonnet' }).auditor.model, 'sonnet');
   assert.equal(buildSeats(cross, 'claude-code', { auditorModel: 'my-own-model' }).auditor.model, 'my-own-model');
+});
+const presetBase = (extra = {}) => resolveConfig(null, 'pair-review', { a: 'opus', b: 'sonnet', ...extra });
+
+test('preset quick sets seat A and B effort low and leaves deep verify off', () => {
+  const r = applyPreset(presetBase(), 'quick');
+  assert.deepEqual([r.config.reviewers.A.effort, r.config.reviewers.B.effort, r.falsification], ['low', 'low', false]);
+});
+
+test('preset deep sets effort high on both seats and turns deep verify on', () => {
+  const r = applyPreset(presetBase(), 'deep');
+  assert.deepEqual([r.config.reviewers.A.effort, r.config.reviewers.B.effort, r.falsification], ['high', 'high', true]);
+});
+
+test('preset standard changes nothing', () => {
+  const config = presetBase();
+  const r = applyPreset(config, 'standard');
+  assert.deepEqual(r.config, config);
+  assert.deepEqual([r.falsification, r.auditorEffort, r.applied, r.kept], [false, null, [], []]);
+});
+
+test('an explicit --a-effort beats the preset, and so does --a-effort default', () => {
+  for (const value of ['xhigh', 'default']) {
+    const options = { 'a-effort': value };
+    const r = applyPreset(presetBase(options), 'deep', options);
+    assert.deepEqual([r.config.reviewers.A.effort, r.config.reviewers.B.effort], [value, 'high']);
+    assert.match(r.kept.join(), new RegExp(`seat A effort ${value} \\(given with --a-effort\\)`));
+  }
+});
+
+test('a saved non-default effort beats the preset; a saved default is filled', () => {
+  const r = applyPreset(presetBase({ 'b-effort': 'xhigh' }), 'quick');
+  assert.deepEqual([r.config.reviewers.A.effort, r.config.reviewers.B.effort], ['low', 'xhigh']);
+  assert.deepEqual(r.kept, ['seat B effort xhigh (saved)']);
+});
+
+test('a model changed in this run takes the preset effort', () => {
+  const saved = presetBase({ 'b-effort': 'xhigh' });
+  const options = { b: 'haiku' };
+  assert.equal(applyPreset(resolveConfig(saved, 'pair-review', options), 'deep', options).config.reviewers.B.effort, 'high');
+});
+
+test('explicit --falsification stays on under quick', () => {
+  assert.equal(applyPreset(presetBase(), 'quick', { falsification: true }).falsification, true);
+});
+
+test('preset sets auditor effort only with --auditor and without --auditor-effort', () => {
+  assert.equal(applyPreset(presetBase(), 'deep', {}).auditorEffort, null);
+  assert.equal(applyPreset(presetBase(), 'deep', { auditor: 'haiku' }).auditorEffort, 'high');
+  assert.equal(applyPreset(presetBase(), 'deep', { auditor: 'haiku', 'auditor-effort': 'xhigh' }).auditorEffort, 'xhigh');
+});
+
+test('an unknown preset is refused and names the three valid ones; --preset is refused on setup and resolve', () => {
+  assert.throws(() => parseOptions(['seats', '--host', 'codex', '--preset', 'fast']), /quick, standard or deep/);
+  assert.deepEqual(parseOptions(['seats', '--host', 'codex', '--preset', 'deep']).options.preset, 'deep');
+  for (const command of ['setup', 'resolve']) assert.throws(() => parseOptions([command, '--preset', 'deep']), /Unknown option: --preset/);
+});
+
+test('seats --preset prints a note naming applied and kept values; without it the output is unchanged [slow]', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'seats-preset '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('../review-config.mjs', import.meta.url));
+  const env = { ...process.env, REVIEW_SKILLS_CONFIG_DIR: dir };
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
+  const pair = path.basename(path.resolve(path.dirname(script), '..')) === 'pair-review';
+  const setup = pair
+    ? ['setup', '--a', 'opus', '--b', 'sonnet']
+    : ['setup', '--a', 'opus', '--b-provider', 'openai', '--b-runtime', 'codex', '--b', 'gpt-6-sol'];
+  assert.equal(run(...setup).status, 0);
+  const base = ['seats', '--host', 'claude-code', '--transport', 'cli'];
+  const plain = run(...base);
+  const standard = run(...base, '--preset', 'standard');
+  assert.equal(standard.stdout, plain.stdout);
+  const deep = run(...base, '--preset', 'deep', '--b-effort', 'xhigh');
+  assert.equal(deep.status, 0, deep.stderr);
+  assert.match(deep.stderr, /note: preset deep: seat A effort high, deep verify on; kept as set: seat B effort xhigh \(given with --b-effort\)\./);
+  const seats = JSON.parse(deep.stdout);
+  assert.deepEqual([seats.seatA.effort, seats.seatB.effort, seats.flags.falsification], ['high', 'xhigh', true]);
+});
+
+test('buildSeats refuses two Codex CLI seats on Windows (Preflight or not); the same layout passes elsewhere', () => {
+  assert.throws(() => buildSeats(BOTH_CODEX, 'claude-code', { transport: 'cli', preflight: true, platform: 'win32' }), /two Codex CLI seats.*Windows.*deny ACL/is);
+  assert.equal(buildSeats(BOTH_CODEX, 'claude-code', { transport: 'cli', preflight: true, platform: 'linux' }).seatA.runtime, 'codex');
+  assert.throws(() => buildSeats(BOTH_CODEX, 'claude-code', { transport: 'cli', preflight: false, platform: 'win32' }), /two Codex CLI seats.*Codex CLI auditor.*Windows.*CodexSandboxUsers deny ACEs lock the auditor out.*Claude seat.*non-Windows host/is);
+  assert.equal(buildSeats(BOTH_CODEX, 'claude-code', { transport: 'cli', preflight: false, platform: 'linux' }).seatA.runtime, 'codex', 'a code review with two Codex seats is fine off Windows');
+  assert.equal(buildSeats(CLAUDE_AND_CODEX, 'claude-code', { transport: 'cli', preflight: true, platform: 'win32' }).seatB.runtime, 'codex', 'one Codex seat is fine');
+  assert.equal(buildSeats(BOTH_CODEX, 'codex', { preflight: true, transport: 'native', platform: 'win32' }).seatA.transport, 'native', 'native Codex seats are not CLI seats');
+  assert.equal(parseOptions(['seats', '--host', 'claude-code', '--preflight']).options.preflight, true);
+});
+
+test('seats --preflight without --transport gives every actor of the host\'s own runtime the cli transport; a given transport and a code review keep theirs', () => {
+  const cli = (seats) => ['seatA', 'seatB', 'auditor'].map((role) => seats[role].transport);
+  assert.deepEqual(cli(buildSeats(CLAUDE_AND_CODEX, 'claude-code', { preflight: true, platform: 'linux' })), ['cli', 'cli', 'cli']);
+  assert.deepEqual(cli(buildSeats(CLAUDE_AND_CODEX, 'claude-code', { platform: 'linux' })), ['native', 'cli', 'native'], 'a code review keeps the native default');
+  assert.deepEqual(cli(buildSeats(CLAUDE_AND_CODEX, 'claude-code', { preflight: true, transport: 'native', platform: 'linux' })), ['native', 'cli', 'native'], 'an explicit transport wins');
+  assert.throws(() => buildSeats(BOTH_CODEX, 'codex', { preflight: true, platform: 'win32' }), /two Codex CLI seats.*Windows/is, 'the cli default reaches the Windows layout rule');
+});
+
+test('the two-Codex refusal at seats offers a Claude auditor and the extra recipient; an explicit Claude auditor passes, a Codex one is still refused', () => {
+  const refusal = /--auditor opus.*adds anthropic to the recipients/is;
+  assert.throws(() => buildSeats(BOTH_CODEX, 'claude-code', { transport: 'cli', platform: 'win32' }), refusal);
+  assert.throws(() => buildSeats(BOTH_CODEX, 'claude-code', { transport: 'cli', platform: 'win32' }), (err) => !/does not avoid it/.test(err.message));
+  assert.throws(() => buildSeats(BOTH_CODEX, 'claude-code', { transport: 'cli', auditorModel: 'gpt-6.1-terra', platform: 'win32' }), refusal, 'a Codex CLI auditor is still refused');
+  for (const transport of ['cli', null]) {
+    const seats = buildSeats(BOTH_CODEX, 'claude-code', { transport, auditorModel: 'sonnet', platform: 'win32' });
+    assert.deepEqual([seats.auditor.provider, seats.auditor.runtime, seats.auditor.model], ['anthropic', 'claude', 'sonnet']);
+    assert.deepEqual([seats.seatA.runtime, seats.seatB.runtime], ['codex', 'codex']);
+  }
+  assert.equal(buildSeats(BOTH_CODEX, 'claude-code', { transport: 'cli', platform: 'linux' }).auditor.runtime, 'codex', 'off Windows the auditor still follows seat A');
+});
+
+test('seats with an OpenAI pair and a Claude auditor: the CLI prints the recipients note, takes --auditor-provider, and the auditor takes no seat A env', () => {
+  const dir = os.tmpdir();
+  const script = fileURLToPath(new URL('../review-config.mjs', import.meta.url));
+  const env = { ...process.env, REVIEW_SKILLS_CONFIG_DIR: path.join(dir, 'review-config-no-such-dir') };
+  const args = [script, 'seats', '--skill', 'cross-review', '--host', 'claude-code', '--transport', 'cli', '--a-provider', 'openai', '--b-provider', 'openai', '--a', 'gpt-6.3-astra', '--b', 'gpt-6.2-astra'];
+  const withAuditor = (...extra) => spawnSync(process.execPath, [...args, ...extra], { encoding: 'utf8', env });
+  const r = withAuditor('--auditor', 'opus', '--env', 'A=FOO');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /note: the auditor runs on anthropic \(opus\).*recipients.*: anthropic, openai/);
+  const seats = JSON.parse(r.stdout);
+  assert.deepEqual([seats.auditor.provider, seats.auditor.runtime], ['anthropic', 'claude']);
+  assert.equal(seats.auditor.env, undefined);
+  assert.deepEqual(seats.seatA.env, { pass: ['FOO'] });
+  const custom = withAuditor('--auditor', 'my-own-claude', '--auditor-provider', 'anthropic');
+  assert.equal(custom.status, 0, custom.stderr);
+  assert.equal(JSON.parse(custom.stdout).auditor.provider, 'anthropic');
+  const same = withAuditor('--auditor', 'gpt-6.2-sol');
+  assert.doesNotMatch(same.stderr, /note: the auditor runs on/);
+});
+
+test('F13: the seats help line names --preflight and the Preflight skill names it in its seats step', async () => {
+  const help = spawnSync(process.execPath, [fileURLToPath(new URL('../review-config.mjs', import.meta.url)), '--help'], { encoding: 'utf8' });
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /seats:[^\n]*--preflight/);
+  const skill = await fs.readFile(fileURLToPath(new URL('../../../../../skillarray/skills/preflight/SKILL.md', import.meta.url)), 'utf8');
+  assert.match(skill, /review-config\.mjs seats[^\n]*--preflight/);
 });

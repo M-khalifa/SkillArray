@@ -126,7 +126,7 @@ test('run: adds run_id (a real UUID) and hashes to the manifest, preserving ever
 
   assert.equal(result.protocol, skeleton.protocol);
   assert.equal(result.topology, skeleton.topology);
-  assert.deepEqual(result.reviewers, skeleton.reviewers);
+  assert.deepEqual(result.reviewers, [{ ...skeleton.reviewers[0], can_execute: false }]);
   assert.match(result.run_id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   assert.deepEqual(result.hashes, { task_packet: sha256(Buffer.from('content')) });
 
@@ -287,7 +287,7 @@ test('--reviewer-result: fills a reviewers[] entry from a dispatcher result.json
   assert.equal(b.duration_ms, 237000);
   assert.deepEqual(b.usage, { source: 'provider', input_tokens: 412000 });
   assert.ok(!('finalMessage' in b), 'only the mapped fields are copied');
-  assert.deepEqual(out.reviewers.find((r) => r.role === 'A'), { role: 'A', provider: 'anthropic' });
+  assert.deepEqual(out.reviewers.find((r) => r.role === 'A'), { role: 'A', provider: 'anthropic', can_execute: false });
   await fs.writeFile(inPath, JSON.stringify({ protocol: 'x' }));
   assert.equal((await run({ ...base, reviewerResults: { B: resultPath } })).reviewers[0].model_requested, 'gpt-6-sol');
   await fs.writeFile(path.join(dir, 'bad.json'), '{"findings":[]}');
@@ -747,6 +747,125 @@ test('--reviewer-result: per-call Phase 1 and Phase 2 usage is summed even with 
     [calls[0].host, calls[0].transport, calls[0].readOnly]);
 });
 
+// Plan step 1(f) / R5: can_execute per actor kind, computed from what was dispatched (the result.json), not from the setting.
+// The result fields read here (readOnly, mechanism, worktreePath) are the dispatcher fields the plan names; see step1-result.md.
+const CODEX_READ_ONLY = { fileTools: 'enforced', shell: 'enforced', cwd: 'target' };
+async function canExecute(t, entries) {
+  const dir = await tmpDir(t);
+  const input = path.join(dir, 'body.json');
+  const reviewers = entries.filter((e) => e.collection !== 'actors').map((e) => e.body ?? { role: e.role });
+  const actors = entries.filter((e) => e.collection === 'actors').map((e) => e.body ?? { role: e.role });
+  await fs.writeFile(input, JSON.stringify({ reviewers, actors }));
+  const flags = ['--in', input, '--out', path.join(dir, 'manifest.json')];
+  for (const e of entries) {
+    if (!e.result) continue;
+    const file = path.join(dir, `${e.role}-${e.collection ?? 'reviewers'}-result.json`);
+    await fs.writeFile(file, JSON.stringify({ status: 'completed', modelRequested: 'm', usage: { source: 'unavailable' }, ...e.result }));
+    flags.push('--reviewer-result', `${e.role}=${file}`);
+  }
+  const out = await run(parseArgs(flags));
+  const pick = (list, role) => (list ?? []).find((r) => r.role === role);
+  return { out, reviewer: (role) => pick(out.reviewers, role), actor: (role) => pick(out.actors, role) };
+}
+
+test('can_execute: a Codex seat under the profile without probes is false; with probes dispatched (no read-only record, a copy) it is true', async (t) => {
+  const m = await canExecute(t, [
+    { role: 'A', result: { transport: 'cli', host: null, readOnly: CODEX_READ_ONLY, mechanism: 'profile', permissionProfile: 'skillarray-x-A', worktreePath: null, threadId: 'tA' } },
+    { role: 'B', result: { transport: 'cli', host: null, readOnly: null, mechanism: 'profile', permissionProfile: 'skillarray-x-B', worktreePath: 'C:\\run-worktrees\\B', threadId: 'tB' } },
+  ]);
+  assert.equal(m.reviewer('A').can_execute, false, 'default Codex seat');
+  assert.equal(m.reviewer('B').can_execute, true, 'Codex seat with probes');
+  assert.deepEqual([m.reviewer('A').mechanism, m.reviewer('A').permissionProfile], ['profile', 'skillarray-x-A'], 'the dispatcher keys reach the manifest');
+});
+
+test('--reviewer-result: calls of one seat that disagree on mechanism or permissionProfile are refused', async (t) => {
+  const dir = await tmpDir(t);
+  const input = path.join(dir, 'body.json');
+  await fs.writeFile(input, JSON.stringify({ reviewers: [{ role: 'B' }] }));
+  const common = { status: 'completed', modelRequested: 'm', usage: { source: 'unavailable' }, transport: 'cli', mechanism: 'profile', permissionProfile: 'p1' };
+  const one = path.join(dir, 'one.json');
+  await fs.writeFile(one, JSON.stringify(common));
+  const base = ['--in', input, '--out', path.join(dir, 'manifest.json'), '--reviewer-result', 'B=' + one];
+  for (const [key, other] of [['mechanism', 'sandbox'], ['permissionProfile', 'p2']]) {
+    const two = path.join(dir, key + '.json');
+    await fs.writeFile(two, JSON.stringify({ ...common, [key]: other }));
+    await assert.rejects(run(parseArgs([...base, '--reviewer-result', 'B=' + two])), new RegExp('disagree on ' + key));
+  }
+});
+
+test('--reviewer-result: a CLI result without a mechanism reads as sandbox, so it merges with a sandbox result and is still refused against a profile result', async (t) => {
+  const dir = await tmpDir(t);
+  const input = path.join(dir, 'body.json');
+  await fs.writeFile(input, JSON.stringify({ reviewers: [{ role: 'B' }] }));
+  const common = { status: 'completed', modelRequested: 'm', usage: { source: 'unavailable' }, transport: 'cli', threadId: 't1' };
+  const files = {};
+  for (const [name, extra] of [['bare', {}], ['sandbox', { mechanism: 'sandbox', permissionProfile: null }], ['profile', { mechanism: 'profile', permissionProfile: 'p1' }]]) {
+    files[name] = path.join(dir, `${name}.json`);
+    await fs.writeFile(files[name], JSON.stringify({ ...common, ...extra }));
+  }
+  const base = ['--in', input, '--out', path.join(dir, 'manifest.json')];
+  const out = await run(parseArgs([...base, '--reviewer-result', `B=${files.bare}`, '--reviewer-result', `B=${files.sandbox}`]));
+  assert.deepEqual([out.reviewers[0].mechanism, out.reviewers[0].permissionProfile], ['sandbox', null]);
+  await assert.rejects(run(parseArgs([...base, '--reviewer-result', `B=${files.bare}`, '--reviewer-result', `B=${files.profile}`])), /disagree on mechanism/);
+});
+
+test('--reviewer-result: a body value for mechanism, permissionProfile, readOnly or worktreePath that contradicts the dispatcher result is refused; can_execute comes from the result', async (t) => {
+  const result = { transport: 'cli', readOnly: CODEX_READ_ONLY, mechanism: 'sandbox', permissionProfile: null, worktreePath: null, threadId: 'tB' };
+  for (const [key, bodyValue] of [['mechanism', 'profile'], ['permissionProfile', 'p9'], ['readOnly', { fileTools: 'none', shell: 'prompt-only', cwd: 'worktree' }], ['worktreePath', 'C:\\somewhere']]) {
+    await assert.rejects(canExecute(t, [{ role: 'B', body: { role: 'B', [key]: bodyValue }, result }]), new RegExp(`reviewers\\[B\\]\\.${key} .*contradicts`), key);
+  }
+  const m = await canExecute(t, [{ role: 'B', body: { role: 'B', can_execute: true, mechanism: 'sandbox' }, result }]);
+  assert.equal(m.reviewer('B').can_execute, false, 'derived from the result, not the body');
+});
+
+test('xr3 F5: a body transport, isolated or host that contradicts the dispatcher result is refused, also when the result lacks the key; other body fields still warn', async (t) => {
+  const result = { transport: 'cli', host: null, isolated: true, threadId: 'tB' };
+  for (const [key, bodyValue] of [['transport', 'native'], ['isolated', false], ['host', 'codex']]) {
+    await assert.rejects(canExecute(t, [{ role: 'B', body: { role: 'B', [key]: bodyValue }, result }]), new RegExp(`reviewers\\[B\\]\\.${key} .*contradicts`), key);
+  }
+  const { isolated, ...noIsolated } = result;
+  await assert.rejects(canExecute(t, [{ role: 'B', body: { role: 'B', isolated: true }, result: noIsolated }]), /reviewers\[B\]\.isolated .*(contradicts|does not report)/, 'result lacks the key');
+  const ok = await canExecute(t, [{ role: 'B', body: { role: 'B', isolated: true, transport: 'cli', model_requested: 'other' }, result }]);
+  assert.equal(ok.reviewer('B').isolated, true);
+  assert.match(ok.out.warnings.join('\n'), /reviewers\[B\]\.model_requested/);
+});
+
+test('an all-null readOnly object in the body (the protocol example) is unset and takes the dispatcher value; a real contradiction names the field and says to delete it', async (t) => {
+  const result = { transport: 'cli', readOnly: CODEX_READ_ONLY, mechanism: 'sandbox', permissionProfile: null, worktreePath: null, threadId: 'tB' };
+  const unset = { fileTools: null, shell: null, cwd: null };
+  const m = await canExecute(t, [{ role: 'B', body: { role: 'B', readOnly: unset }, result }]);
+  assert.deepEqual(m.reviewer('B').readOnly, CODEX_READ_ONLY);
+  await assert.rejects(canExecute(t, [{ role: 'B', body: { role: 'B', readOnly: { fileTools: 'none', shell: 'prompt-only', cwd: 'worktree' } }, result }]), /reviewers\[B\]\.readOnly is .*"fileTools":"none".* in the body but .* in .*; it contradicts the dispatcher result, so delete the readOnly field from the body \(the dispatcher value is used\)/);
+  await assert.rejects(canExecute(t, [{ role: 'B', body: { role: 'B', isolated: false }, result: { transport: 'cli', threadId: 'tB' } }]), /reviewers\[B\]\.isolated is false in the body but .* does not report it; delete the isolated field from the body \(the dispatcher value is used\)/);
+});
+
+test('can_execute: a legacy --sandbox read-only Codex seat is false', async (t) => {
+  const m = await canExecute(t, [{ role: 'B', result: { transport: 'cli', readOnly: CODEX_READ_ONLY, worktreePath: null, threadId: 'tB' } }]);
+  assert.equal(m.reviewer('B').can_execute, false);
+});
+
+test('can_execute: probes configured but suppressed (the seat was dispatched read-only) shows false, because it is computed from the dispatch', async (t) => {
+  const m = await canExecute(t, [{ role: 'B', body: { role: 'B', probes: true }, result: { transport: 'cli', readOnly: CODEX_READ_ONLY, mechanism: 'sandbox', worktreePath: null, threadId: 'tB' } }]);
+  assert.equal(m.reviewer('B').can_execute, false);
+});
+
+test('can_execute: a Claude seat with a full shell is true; an evidence-only seat and a no-shell seat are false', async (t) => {
+  const claude = (shell) => ({ transport: 'cli', sessionId: 's1', readOnly: { fileTools: 'enforced', shell, cwd: 'worktree' }, worktreePath: 'C:\\run-worktrees\\A' });
+  const full = await canExecute(t, [{ role: 'A', result: claude('prompt-only') }]);
+  assert.equal(full.reviewer('A').can_execute, true, 'full shell');
+  const none = await canExecute(t, [{ role: 'A', result: claude('none') }]);
+  assert.equal(none.reviewer('A').can_execute, false, 'evidence-only and no-shell record shell: none');
+});
+
+test('can_execute: a native seat is false, and so is the auditor even when its result shows a shell', async (t) => {
+  const m = await canExecute(t, [
+    { role: 'A', body: { role: 'A', provider: 'anthropic', transport: 'native' } },
+    { role: 'auditor', collection: 'actors', result: { transport: 'cli', sessionId: 's2', readOnly: { fileTools: 'enforced', shell: 'prompt-only', cwd: 'worktree' }, worktreePath: 'C:\\audit-wt' } },
+  ]);
+  assert.equal(m.reviewer('A').can_execute, false, 'native seat');
+  assert.equal(m.actor('auditor').can_execute, false, 'auditor');
+});
+
 test('--reviewer-result: auditor and repeated verifier roles populate actors and do not warn as unlisted', async (t) => {
   const dir = await tmpDir(t);
   const files = [];
@@ -758,19 +877,20 @@ test('--reviewer-result: auditor and repeated verifier roles populate actors and
   }
   const input = path.join(dir, 'body.json');
   const authored = { role: 'A', host: 'claude-code', transport: 'native', readOnly: { shell: 'prompt-only' } };
-  await fs.writeFile(input, JSON.stringify({ reviewers: [authored], actors: [{ role: 'auditor', host: 'claude-code' }] }));
+  await fs.writeFile(input, JSON.stringify({ reviewers: [authored], actors: [{ role: 'auditor' }] }));
   const flags = ['--in', input, '--out', path.join(dir, 'manifest.json'),
     ...['auditor', 'verifier-1', 'verifier-2'].flatMap((role) => files.flatMap((file) => ['--reviewer-result', role + '=' + file]))];
   const out = await run(parseArgs(flags));
-  assert.deepEqual(out.reviewers, [authored]);
+  assert.deepEqual(out.reviewers, [{ ...authored, can_execute: false }]);
   assert.deepEqual(out.actors.map((actor) => actor.role), ['auditor', 'verifier-1', 'verifier-2']);
   for (const actor of out.actors) {
     assert.equal(actor.usage.input_tokens, 17);
     assert.equal(actor.duration_ms, 3000);
     assert.equal(actor.transport, 'cli');
   }
-  assert.equal(out.actors[0].host, 'claude-code');
-  assert.match(out.warnings.join('\n'), /actors\[auditor\]\.host/);
+  assert.equal(out.actors[0].host, null, 'host comes from the dispatcher result');
+  await fs.writeFile(input, JSON.stringify({ reviewers: [authored], actors: [{ role: 'auditor', host: 'claude-code' }] }));
+  await assert.rejects(run(parseArgs(flags)), /actors\[auditor\]\.host .*contradicts/);
   assert.ok(!out.warnings.some((warning) => /not passed to --reviewer-result/.test(warning)));
   for (const role of ['verifier', 'verifier-x', 'orchestrator', 'C']) {
     assert.throws(() => parseArgs(['--in', 'i', '--out', 'o', '--reviewer-result', role + '=x']), /must look like/);
@@ -813,12 +933,14 @@ test('--reviewer-result: provenance is preserved in body with warnings and misma
   const file = path.join(dir, 'result.json');
   await fs.writeFile(file, JSON.stringify(first));
   const body = { role: 'A', host: 'claude-code', transport: 'native', readOnly: { shell: 'prompt-only', cwd: 'target' } };
-  await fs.writeFile(input, JSON.stringify({ reviewers: [body] }));
+  await fs.writeFile(input, JSON.stringify({ reviewers: [{ role: 'A' }] }));
   const base = ['--in', input, '--out', path.join(dir, 'manifest.json'), '--reviewer-result', 'A=' + file];
   const out = await run(parseArgs(base));
+  assert.deepEqual([out.reviewers[0].host, out.reviewers[0].transport], [first.host, first.transport]);
+  const strict = path.join(dir, 'strict.json');
   for (const key of ['host', 'transport', 'readOnly']) {
-    assert.deepEqual(out.reviewers[0][key], body[key]);
-    assert.ok(out.warnings.some((warning) => warning.includes('reviewers[A].' + key)));
+    await fs.writeFile(strict, JSON.stringify({ reviewers: [{ role: 'A', [key]: body[key] }] }));
+    await assert.rejects(run(parseArgs(['--in', strict, ...base.slice(2)])), new RegExp(`reviewers\\[A\\]\\.${key} .*contradicts`), key);
     const second = path.join(dir, key + '.json');
     await fs.writeFile(second, JSON.stringify({ ...first, [key]: body[key] }));
     await assert.rejects(run(parseArgs([...base, '--reviewer-result', 'A=' + second])), new RegExp('disagree on ' + key));
@@ -1170,7 +1292,7 @@ test('field northwind-1a: a usage window that starts after the first brief was w
   // No orchestrator transcript at all: one warning names the flag, its start the first brief time.
   await fs.rm(path.join(runDir, 'manifest.json'), { force: true });
   const none = await run(parseArgs(['--run-dir', runDir]));
-  assert.deepEqual(none.warnings.filter((w) => w.includes('orchestrator')), [`seat_usage.orchestrator is not counted: no --seat-transcript orchestrator was given; to count this session's own cost, rerun review-run manifest with --seat-transcript orchestrator=auto@${at(0)} (the first brief time; or the session .jsonl path with that @start)`]);
+  assert.deepEqual(none.warnings.filter((w) => w.includes('orchestrator')), [`seat_usage.orchestrator is not counted: no --seat-transcript orchestrator was given; to count this session's own cost, rerun review-run manifest with --seat-transcript orchestrator=auto@${at(0)} (the first brief time; or the session .jsonl path with that @start; an orchestrator running as a subagent gives its own subagents/agent-<id>.jsonl path, because auto finds the parent session)`]);
   // A body orchestrator entry silences the warning only when it holds a number; an empty placeholder does not.
   const bodyPath = path.join(runDir, 'phase3', 'manifest-body.json');
   const body = JSON.parse(await fs.readFile(bodyPath, 'utf8'));
@@ -1182,6 +1304,18 @@ test('field northwind-1a: a usage window that starts after the first brief was w
   for (const entry of [null, {}, '', 0, { total_tokens: null }]) assert.equal(await warned(entry), true, `placeholder ${JSON.stringify(entry)}`);
   assert.equal(await warned({ final_context_tokens: null, duration_ms: 5000, source: 'clock' }), false, 'a hand-timed entry counts');
   assert.equal(await warned({ total_tokens: 0, calls: 0 }), false, 'measured zeros count');
+});
+
+test('--init marks a seat whose model is outside the catalog as experimental and leaves a catalog seat unmarked', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  const descPath = path.join(runDir, 'run.json');
+  const desc = JSON.parse(await fs.readFile(descPath, 'utf8'));
+  desc.seatB.model = 'gpt-99-uncataloged';
+  await fs.writeFile(descPath, JSON.stringify(desc));
+  const out = path.join(runDir, 'body.json');
+  await run(parseArgs(['--init', '--run-dir', runDir, '--out', out]));
+  const body = JSON.parse(await fs.readFile(out, 'utf8'));
+  assert.deepEqual(body.reviewers.map((r) => r.model_status), [undefined, 'not in the catalog: experimental, not qualified']);
 });
 
 test('--init writes the minimal body from run.json and refuses to overwrite it', async (t) => {
@@ -1197,7 +1331,7 @@ test('--init writes the minimal body from run.json and refuses to overwrite it',
   assert.equal(body.mode, 'adversarial');
   assert.equal(body.status, 'incomplete', 'no findings.json yet');
   // Restructure round 2 F7: nothing was exchanged or audited yet, so the body says so (the report reads these fields).
-  assert.deepEqual(body.exchange, { blinded: false, seat_to_audit_label: { A: 'Y', B: 'X' }, auditor_model_family: 'same-as-reviewer-A', auditor: 'none', audit_depth: 'full' });
+  assert.deepEqual(body.exchange, { enabled: true, ran: false, blinded: false, seat_to_audit_label: { A: 'Y', B: 'X' }, auditor_model_family: 'same-as-reviewer-A', auditor: 'none', audit_depth: 'full' });
   // Restructure round 3 F7: peer views alone (a run stopped mid-exchange) are no exchange; a rebuttal section in an
   // older run's Phase 1 file is, and so is an exchange result that appended a seat.
   await fs.mkdir(path.join(runDir, 'phase2'), { recursive: true });
@@ -1558,6 +1692,22 @@ test('--run-dir after --init drops exchange keys the run no longer reports (a se
   assert.equal(manifest.exchange.operator_note, 'kept');
 });
 
+test('exchange.flips is copied from phase2/flip-log.json; absent without it', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  assert.equal(await run(parseArgs(['--init', '--run-dir', runDir])), null);
+  await fs.mkdir(path.join(runDir, 'phase2'), { recursive: true });
+  await fs.writeFile(path.join(runDir, 'phase2', 'exchange-result.json'), JSON.stringify({ appended: ['A', 'B'], incomplete: [], no_peer_claims: [] }));
+  await fs.writeFile(path.join(runDir, 'phase3', 'findings.json'), '{"findings":[]}');
+  await fs.mkdir(path.join(runDir, 'phase1'), { recursive: true });
+  for (const role of ['A', 'B']) await fs.writeFile(path.join(runDir, 'phase1', `${role}-findings.md`), `## ${role}1\nSame shape elsewhere: none found\n\n## Checks performed\n- AC-1: ok. MET\nBlocked: none\n`);
+  const without = await run(parseArgs(['--run-dir', runDir]));
+  assert.ok(!('flips' in without.exchange));
+  const log = { concede: 2, without_new_evidence: ['B1'], concessions: [{ claim: 'B1', by: 'A', new_evidence: false }] };
+  await fs.writeFile(path.join(runDir, 'phase2', 'flip-log.json'), JSON.stringify(log));
+  const withLog = await run(parseArgs(['--run-dir', runDir]));
+  assert.deepEqual(withLog.exchange.flips, { concede: 2, without_new_evidence: ['B1'] });
+});
+
 test('--run-dir alone collects the packet, both phases, findings and every completed result.json; an explicit flag wins', async (t) => {
   const { dir, runDir } = await fixtureRun(t);
   const write = (file, text) => fs.mkdir(path.dirname(file), { recursive: true }).then(() => fs.writeFile(file, text));
@@ -1704,6 +1854,27 @@ test('initBody: each reviewer records the model run.json requested, so a native 
   const marked = await initBody(descriptor, dir);
   assert.deepEqual(marked.seat_blind_lines, { B: ['Blocked: rg missing'] });
   assert.deepEqual(marked.stop_incomplete, ['seat B (phase1)', 'auditor (audit)']);
+});
+
+test('initBody: the exchange record says whether it was on, why, whether it ran and what it changed', async (t) => {
+  const base = { skill: 'cross-review', seatA: { provider: 'anthropic', model: 'opus', transport: 'native' }, seatB: { provider: 'openai', model: 'gpt-6.1-sol' }, auditor: { provider: 'anthropic' } };
+  const off = await initBody({ ...base, flags: { falsification: false, mode: 'none', exchange: false, exchangeSource: 'profile' } }, await tmpDir(t));
+  assert.deepEqual([off.exchange.enabled, off.exchange.setting_source, off.exchange.ran], [false, 'profile', false]);
+  assert.equal(off.exchange.effect, undefined);
+  const dir = await tmpDir(t);
+  await fs.mkdir(path.join(dir, 'phase2'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'phase2', 'exchange-result.json'), JSON.stringify({ concede: 2, dispute: 1, incomplete: [] }));
+  await fs.mkdir(path.join(dir, 'phase3'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'phase3', 'findings.json'), JSON.stringify({ findings: [
+    { id: 'F1', severity: 'HIGH', severity_audited: 'MEDIUM', final_state: 'settled-agree' },
+    { id: 'F2', severity: 'LOW', final_state: 'settled-refuted', peer_responses: [{ response: 'conceded' }] },
+  ] }));
+  const on = await initBody({ ...base, flags: { falsification: false, mode: 'adversarial', exchange: true, exchangeSource: 'flag' } }, dir);
+  assert.deepEqual([on.exchange.enabled, on.exchange.setting_source, on.exchange.ran], [true, 'flag', true]);
+  assert.deepEqual(on.exchange.effect, { conceded: 2, disputed: 1, withdrawn: 1, severity_lowered: 1 });
+  const older = await initBody({ ...base, flags: { falsification: false, mode: 'adversarial' } }, await tmpDir(t));
+  assert.equal(older.exchange.enabled, true, 'a run.json from before the setting reads as on unless mode none');
+  assert.equal(older.exchange.setting_source, undefined);
 });
 
 test('initBody: a replaced seat\'s stop-incomplete record under replaced/ stays in stop_incomplete, prefixed', async (t) => {
@@ -2058,4 +2229,136 @@ test('--init: a mode none run records no exchange even when a Phase 1 file holds
   const out = path.join(runDir, 'body-none-mode.json');
   assert.equal(await run(parseArgs(['--init', '--run-dir', runDir, '--out', out])), null);
   assert.equal(JSON.parse(await fs.readFile(out, 'utf8')).exchange.blinded, false);
+});
+
+test('--init: a cross-review lite run (mode none) records mode none and no exchange', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  const file = path.join(runDir, 'run.json');
+  const desc = JSON.parse(await fs.readFile(file, 'utf8'));
+  await fs.writeFile(file, JSON.stringify({ ...desc, flags: { ...desc.flags, mode: 'none' } }));
+  await fs.writeFile(path.join(runDir, 'phase1', 'B-findings.md'), '## B1 x\n\n## Rebuttals (from A) of B claims\n\n### B1\nAction: CONCEDE\n');
+  const out = path.join(runDir, 'body-lite.json');
+  assert.equal(await run(parseArgs(['--init', '--run-dir', runDir, '--out', out])), null);
+  const body = JSON.parse(await fs.readFile(out, 'utf8'));
+  assert.equal(body.mode, 'none');
+  assert.equal(body.exchange.blinded, false);
+});
+
+test('D7: --run-dir lists an attempt whose CLI may have been charged but did not complete as unknown_outcomes, with a warning; a call that never reached its CLI or hit a limit is not listed', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  const write = async (rel, obj) => {
+    const f = path.resolve(runDir, rel);
+    await fs.mkdir(path.dirname(f), { recursive: true });
+    await fs.writeFile(f, JSON.stringify(obj));
+  };
+  const call = (extra, status = 'error') => ({ status, modelRequested: 'opus', usageSemantics: 'per-call', usage: { input_tokens: 1 }, durationMs: 1, ...extra });
+  await write('phase1/B/result.json', call({}, 'completed'));
+  await write('phase2/B/result.attempt-1.json', call({ sessionId: 'sess-9', dispatch: { state: 'receipt' } }));
+  await write('phase2/B/result.json', call({}, 'completed'));
+  await write('phase2/A/result.attempt-1.json', call({ dispatch: { state: 'not-spawned' } }));
+  await write('phase3/redact-A/result.attempt-1.json', call({ dispatch: { state: 'spawned', childPid: 9 } }, 'rate-limited'));
+  const manifest = await run(parseArgs(['--run-dir', runDir]));
+  assert.deepEqual(manifest.unknown_outcomes, [{ actor: 'B', file: 'phase2/B/result.attempt-1.json', status: 'error', session_id: 'sess-9' }]);
+  assert.ok(manifest.warnings.some((w) => /^UNKNOWN_OUTCOME: B \(phase2\/B\/result\.attempt-1\.json\) ended with an unknown outcome/.test(w)), manifest.warnings.join('\n'));
+});
+
+test('M2 a late result is listed in late_results with its ledger key, and its cost is not counted again', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  const write = async (rel, obj) => {
+    const f = path.resolve(runDir, rel);
+    await fs.mkdir(path.dirname(f), { recursive: true });
+    await fs.writeFile(f, JSON.stringify(obj));
+  };
+  const call = (extra, status = 'completed') => ({ status, modelRequested: 'opus', usageSemantics: 'per-call', usage: { input_tokens: 1 }, durationMs: 1, ...extra });
+  await write('phase1/A/result.json', call({ costUsd: 0.5 }));
+  await write('phase1/A/result.late-1.json', call({ costUsd: 9.99, usage: { input_tokens: 99999, source: 'provider' } }));
+  await fs.writeFile(path.join(runDir, 'attempts.jsonl'), `${JSON.stringify({ event: 'late', key: 'auth:phase1:A:1', phase: 'phase1', role: 'A', file: 'result.late-1.json', at: '2026-12-16T00:00:00.000Z' })}\n`);
+  const manifest = await run(parseArgs(['--run-dir', runDir]));
+  assert.deepEqual(manifest.late_results, [{ actor: 'A', file: 'phase1/A/result.late-1.json', key: 'auth:phase1:A:1' }]);
+  assert.ok(manifest.warnings.some((w) => /^LATE_RESULT: A \(phase1\/A\/result\.late-1\.json\)/.test(w)), manifest.warnings.join('\n'));
+  assert.ok(!JSON.stringify(manifest).includes('99999'), 'the late call earns no second credit');
+});
+
+test('M3/M4 the coverage ledger and the blind audit of the run folder are copied into the manifest, and coverage numbers that need care or a pending audit are warned', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  const none = await run(parseArgs(['--run-dir', runDir]));
+  assert.ok(!('coverage' in none) && !('blind_audit' in none), 'a run without the files has neither field');
+  await fs.rm(path.join(runDir, 'manifest.json'), { force: true });
+  await fs.mkdir(path.join(runDir, 'phase3'), { recursive: true });
+  const ledger = { version: 2, status: 'NUMBERS', verdict: 'NUMBERS', failure: 'ROLE_NO_CITATION', reasons: ['seat B cited no span'], roles: ['A', 'B'], files: 3, requiredCells: 6, coveredCells: 2, bytes: { total: 300, covered: 50, quoteChecked: 10 }, filesCitedByRole: { A: 2, B: 0 }, rejectedTotal: 1, rolesWithoutCitation: ['B'], plannerFailure: ['B'], snapshotMatches: true, diff: null };
+  await fs.writeFile(path.join(runDir, 'phase3', 'coverage.json'), JSON.stringify(ledger));
+  await fs.writeFile(path.join(runDir, 'phase3', 'blind-audit.json'), JSON.stringify({ status: 'PENDING', counts: { files: 3, eligible: 3, uniform: 3, risk: 0 }, samples: [{ id: 'S1' }, { id: 'S2' }, { id: 'S3' }], brief: 'phase3/blind-audit-brief.md', answer: 'phase3/blind-audit-answer.json' }));
+  const manifest = await run(parseArgs(['--run-dir', runDir]));
+  const line = 'coverage numbers, not a review verdict. Whole target: files cited A 2/3, B 0/3; bytes cited 50 of 300 (16.7%); quote counts not recorded; bytes in citations whose quote matched 10 (3.3%); snapshot matches; changed-file scope not available (whole target); 1 citation(s) rejected; ROLE_NO_CITATION: seat B cited no span';
+  assert.deepEqual(manifest.coverage, {
+    verdict: 'NUMBERS', failure: 'ROLE_NO_CITATION', files: 3, roles: ['A', 'B'], required_cells: 6, covered_cells: 2, bytes_total: 300, bytes_covered: 50, rejected: 1, planner_failure: ['B'], reasons: ['seat B cited no span'],
+    line, file: 'phase3/coverage.json', bytes_quote_checked: 10, files_cited_by_role: { A: 2, B: 0 }, snapshot: 'matches', scope: 'whole target', diff: null,
+  });
+  assert.equal(manifest.blind_audit.status, 'PENDING');
+  assert.equal(manifest.blind_audit.sampled, 3);
+  assert.equal(manifest.blind_audit.brief, 'phase3/blind-audit-brief.md');
+  assert.ok(manifest.warnings.some((w) => /^COVERAGE_ROLE_NO_CITATION: coverage numbers, not a review verdict\. Whole target: files cited A 2\/3, B 0\/3/.test(w)), manifest.warnings.join('\n'));
+  assert.ok(manifest.warnings.some((w) => /^BLIND_AUDIT_PENDING: 3 spans sampled/.test(w)), manifest.warnings.join('\n'));
+  await fs.rm(path.join(runDir, 'manifest.json'), { force: true });
+  await fs.writeFile(path.join(runDir, 'phase3', 'coverage.json'), JSON.stringify({ ...ledger, failure: null, reasons: [], coveredCells: 6, rejectedTotal: 0, rolesWithoutCitation: [], plannerFailure: [] }));
+  await fs.writeFile(path.join(runDir, 'phase3', 'blind-audit.json'), JSON.stringify({ status: 'DONE', checked: 3, flagged: [{ id: 'S2', file: 'a.js', startLine: 1, endLine: 9, note: 'n' }], counts: { files: 3, eligible: 3, uniform: 3, risk: 0 }, samples: [{ id: 'S1' }, { id: 'S2' }, { id: 'S3' }] }));
+  const done = await run(parseArgs(['--run-dir', runDir]));
+  assert.equal(done.coverage.verdict, 'NUMBERS');
+  assert.ok(!done.warnings.some((w) => /^COVERAGE_/.test(w)), 'numbers with a matching snapshot, no rejected citation and no empty role add no warning');
+  await fs.rm(path.join(runDir, 'manifest.json'), { force: true });
+  await fs.writeFile(path.join(runDir, 'phase3', 'coverage.json'), JSON.stringify({ ...ledger, failure: null, reasons: [], rejectedTotal: 0, snapshotMatches: null }));
+  const unknownSnap = await run(parseArgs(['--run-dir', runDir]));
+  assert.ok(unknownSnap.warnings.some((w) => /^COVERAGE_SNAPSHOT_UNKNOWN: /.test(w)), unknownSnap.warnings.join('\n'));
+  await fs.rm(path.join(runDir, 'manifest.json'), { force: true });
+  await fs.writeFile(path.join(runDir, 'phase3', 'coverage.json'), JSON.stringify({ version: 1, verdict: 'COMPLETE', failure: null, reasons: [], roles: ['A', 'B'], files: 3, requiredCells: 6, coveredCells: 6, bytes: { total: 300, covered: 12 }, perRole: { A: { files: 3 }, B: { files: 3 } }, rejectedTotal: 0 }));
+  const legacy = await run(parseArgs(['--run-dir', runDir]));
+  assert.equal(legacy.coverage.legacy_verdict, 'COMPLETE');
+  assert.doesNotMatch(legacy.coverage.line, /COMPLETE/);
+  await fs.rm(path.join(runDir, 'manifest.json'), { force: true });
+  await fs.writeFile(path.join(runDir, 'phase3', 'coverage.json'), JSON.stringify({ ...ledger, failure: null, reasons: [], rejectedTotal: 0, plannerFailure: [] }));
+  assert.deepEqual(done.blind_audit.flagged.map((f) => f.id), ['S2']);
+  assert.ok(done.warnings.some((w) => /^BLIND_AUDIT_FLAGGED: 3 of 3 sampled spans checked blind \(older run: the answer is not bound to a launch\); 1 flagged \(S2 a\.js:1-9\)/.test(w)), done.warnings.join('\n'));
+});
+
+test('D7 F16: the unknown-outcome attempt of a seat replaced by switch-seat stays in unknown_outcomes, labelled as replaced; its completed attempts and a limit before any receipt add nothing, a limit after a receipt is listed', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  const write = async (rel, obj) => {
+    const f = path.resolve(runDir, rel);
+    await fs.mkdir(path.dirname(f), { recursive: true });
+    await fs.writeFile(f, JSON.stringify(obj));
+  };
+  const call = (extra, status = 'error') => ({ status, modelRequested: 'opus', usageSemantics: 'per-call', usage: { input_tokens: 1 }, durationMs: 1, ...extra });
+  await write('phase1/B/result.json', call({}, 'completed'));
+  await write('replaced/1-B/B/result.json', call({ sessionId: 'sess-7', dispatch: { state: 'receipt' } }));
+  await write('replaced/1-B/B/result.attempt-1.json', call({ sessionId: 'sess-6', dispatch: { state: 'receipt' } }, 'rate-limited'));
+  await write('replaced/2-A/A/result.json', call({ sessionId: 'sess-5', dispatch: { state: 'receipt' } }));
+  await write('replaced/2-A/A/result.attempt-1.json', call({ dispatch: { state: 'spawned', childPid: 9 } }, 'rate-limited'));
+  const manifest = await run(parseArgs(['--run-dir', runDir]));
+  assert.deepEqual(manifest.unknown_outcomes.filter((u) => /replaced/.test(u.actor)), [
+    { actor: 'A (replaced)', file: 'replaced/2-A/A/result.json', status: 'error', session_id: 'sess-5' },
+    { actor: 'B (replaced)', file: 'replaced/1-B/B/result.attempt-1.json', status: 'rate-limited', session_id: 'sess-6' },
+    { actor: 'B (replaced)', file: 'replaced/1-B/B/result.json', status: 'error', session_id: 'sess-7' },
+  ]);
+  assert.ok(manifest.warnings.some((w) => /^UNKNOWN_OUTCOME: .*B \(replaced\) \(replaced\/1-B\/B\/result\.json\)/.test(w)), manifest.warnings.join('\n'));
+});
+
+test('step0 and interventions: a hand-filled --init body keeps them in manifest.json, and wrong types are refused', async (t) => {
+  const { runDir } = await fixtureRun(t);
+  assert.equal(await run(parseArgs(['--init', '--run-dir', runDir])), null);
+  const bodyPath = path.join(runDir, 'phase3', 'manifest-body.json');
+  const body = JSON.parse(await fs.readFile(bodyPath, 'utf8'));
+  assert.ok(!('step0' in body) && !('interventions' in body), 'only the orchestrator adds them');
+  const step0 = { ran: true, findings: 4, fixed_before_review: null };
+  const build = async (extra) => {
+    await fs.writeFile(bodyPath, JSON.stringify({ ...body, ...extra }));
+    await fs.rm(path.join(runDir, 'manifest.json'), { force: true });
+    return run(parseArgs(['--run-dir', runDir]));
+  };
+  await build({ step0, interventions: 0 });
+  const written = JSON.parse(await fs.readFile(path.join(runDir, 'manifest.json'), 'utf8'));
+  assert.deepEqual([written.step0, written.interventions], [step0, 0]);
+  for (const bad of [true, [], { ran: 'yes', findings: null, fixed_before_review: null }, { ran: true, findings: -1, fixed_before_review: null }, { ran: true, findings: 1, fixed_before_review: 1.5 }]) {
+    await assert.rejects(build({ step0: bad }), /has a "step0" that is not/, JSON.stringify(bad));
+  }
+  for (const bad of ['2', -1, 1.5]) await assert.rejects(build({ interventions: bad }), /has an "interventions" that is not a whole number/, String(bad));
 });

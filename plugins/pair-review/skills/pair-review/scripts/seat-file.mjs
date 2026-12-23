@@ -2,11 +2,11 @@
 // claim headings "## <seat letter><n> ...", then "## Checks performed"; or "## No findings" alone. That section holds
 // exactly one unfenced line "Blocked: none" or "Blocked: <what>: <the error>". Anything else is refused with its reason.
 import { readFileSync } from 'node:fs';
-import { parseFenceLines, splitLineSpans } from './blind-relabel.mjs';
+import { claimFieldProblems, parseFenceLines, readClaimHeading, splitLineSpans } from './blind-relabel.mjs';
 import { isMainModule } from './path-utils.mjs';
 
 const CLAIM_RE = /^##[ \t]+([AB])(\d+)\b/;
-const SECTION_RE = /^## (Checks performed|No findings)[ \t]*$/;
+const SECTION_RE =/^## (Checks performed|No findings)[ \t]*$/;
 const REBUTTALS_RE = /^## Rebuttals \(from [A-Z]\) of [A-Z] claims\s*$/;
 const STRICT_BLOCKED_RE = /^Blocked: (\S.*?)[ \t]*$/;
 const NOTHING_RE = /^(?:\(none\)|`none`|nothing|no|n\/a|na|nil|-+|no blocks?)\.?$/i;
@@ -57,8 +57,14 @@ export function parseSeatFile(text, role, { sameShape = true } = {}) {
       }
       continue;
     }
+    // A seat letter or a bare number; another letter prefix ("## H1 notes") is validate's call.
+    if (!sectionLike(l.text) && /^(?:[ABab]-?)?\d/.test(readClaimHeading(l.text)?.attempted ?? '')) {
+      problems.push(`line ${l.n}: ${quote(l.text)} is not a claim heading; write each claim as exactly "## ${role}<n> — <title>" (level 2, no bold or italic marks, e.g. "## ${role}2 — title")`);
+      continue;
+    }
     if (sectionLike(l.text)) problems.push(`line ${l.n}: ${quote(l.text)} is not a section heading; write exactly "## Checks performed" or "## No findings"`);
   }
+  for (const p of claimFieldProblems(end < 0 ? all : all.slice(0, end))) problems.push(`line ${p.line}: ${p.message}`);
   if (section === null) problems.push(claims.length > 0 ? 'no "## Checks performed" heading after the claims' : 'no claim heading and no "## No findings" heading');
   if (section === 'No findings' && claims.length > 0) problems.push('the file has claims and "## No findings"; a file with claims ends with "## Checks performed"');
   if (section === 'Checks performed' && claims.length === 0) problems.push('"## Checks performed" with no claim heading; a file with no claims has "## No findings" instead');

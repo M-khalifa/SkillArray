@@ -1,6 +1,25 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { scoreRun, matchDefectsToFindings, calibrationTable, validateScoreInputs } from '../score.mjs';
+import { scoreRun, matchDefectsToFindings, calibrationTable, validateScoreInputs, LOCATION_WINDOW, SCORE_VERSION, unconfirmed } from '../score.mjs';
+import { aggregateArms } from '../run-comparison.mjs';
+
+test('a run that finds nothing right has f1 0, not null, and counts in the f1 spread', () => {
+  const defects = [{ id: 'D1', matches: ['actual'] }];
+  const scored = (title) => scoreRun({ findings: [{ id: 'F1', title }], defects });
+  const trials = ['wrong', 'actual'].map((title) => ({ arms: [{ arm: 'a', status: 'completed', score: scored(title) }] }));
+  assert.deepEqual(trials.map((t) => t.arms[0].score.f1), [0, 1]);
+  const { f1 } = aggregateArms(trials).a;
+  assert.deepEqual([f1.mean, f1.n], [0.5, 2]);
+  assert.equal(scoreRun({ findings: [], defects }).f1, null, 'no findings: precision is undefined');
+  assert.equal(scoreRun({ findings: [{ id: 'F1' }], defects: [] }).f1, null, 'no defects: recall is undefined');
+});
+
+test('one finding cannot be mapped to two defects; a repeated null mapping is allowed', () => {
+  const defects = [{ id: 'a' }, { id: 'b' }];
+  const findings = [{ id: 'f' }];
+  assert.throws(() => scoreRun({ defects, findings, mapping: { defect_to_finding: { a: 'f', b: 'f' } } }), /finding "f".*"a".*"b"/);
+  assert.equal(scoreRun({ defects, findings, mapping: { defect_to_finding: { a: null, b: null } } }).counts.true_positives, 0);
+});
 
 function finding(overrides = {}) {
   return {
@@ -473,4 +492,196 @@ test('r1 F2: explicit mappings stay reserved and may share a finding; unmatched 
   const findings = [finding({ id: 'F1', evidence: ['zzz'] }), finding({ id: 'F2', evidence: ['zzz'] })];
   assert.deepEqual(matchDefectsToFindings(defects, findings, { defect_to_finding: { D1: 'F1', D2: 'F1' } }), { D1: 'F1', D2: 'F1', D3: 'F2' });
   assert.deepEqual(matchDefectsToFindings(defects, findings), { D1: 'F1', D2: 'F2', D3: null });
+});
+
+// ---- location matching, refuted findings, real_unplanted ----
+
+const locDefect = (id, file, line, extra = {}) => ({ id, severity: 'HIGH', matches: ['zzz-no-hint'], file, line, ...extra });
+
+test('location: a reworded finding is matched by file and line, and match_method says so', () => {
+  const defects = [locDefect('D1', 'cache.mjs', 66)];
+  const findings = [finding({ id: 'F1', evidence: ['totally different words'], location: 'cache.mjs:64-69' })];
+  const r = scoreRun({ findings, defects });
+  assert.equal(r.defect_to_finding.D1, 'F1');
+  assert.deepEqual(r.match_method, { D1: 'location' });
+  assert.equal(r.recall, 1);
+});
+
+test('location: refs are read from title, summary and evidence; basenames compare case-insensitively', () => {
+  const defects = [locDefect('D1', 'src/Ledger.mjs', 33), locDefect('D2', 'recipe.py', 18)];
+  const findings = [
+    finding({ id: 'F1', evidence: ['ledger.mjs:30-37 reorders the sums'] }),
+    finding({ id: 'F2', title: 'x', summary: 'README.md:6 says one thing; recipe.py:17 defines another', evidence: ['nothing'] }),
+  ];
+  const r = scoreRun({ findings, defects });
+  assert.deepEqual(r.defect_to_finding, { D1: 'F1', D2: 'F2' });
+});
+
+test('location: window edge, 15 lines away matches and 16 does not; README refs never match a code file', () => {
+  const at = (line) => scoreRun({ findings: [finding({ id: 'F1', evidence: ['e'], location: `a.mjs:${line}` })], defects: [locDefect('D1', 'a.mjs', 100)] });
+  assert.equal(at(85).defect_to_finding.D1, 'F1');
+  assert.equal(at(115).defect_to_finding.D1, 'F1');
+  assert.equal(at(84).defect_to_finding.D1, null);
+  assert.equal(at(116).defect_to_finding.D1, null);
+  assert.equal(LOCATION_WINDOW, 15);
+  const readme = scoreRun({ findings: [finding({ id: 'F1', evidence: ['README.md:100 text'] })], defects: [locDefect('D1', 'a.mjs', 100)] });
+  assert.equal(readme.defect_to_finding.D1, null);
+});
+
+test('location: two defects in one file go to the finding with the smaller distance', () => {
+  const defects = [locDefect('D1', 'a.mjs', 50), locDefect('D2', 'a.mjs', 60)];
+  const findings = [
+    finding({ id: 'F1', evidence: ['e'], location: 'a.mjs:58' }),
+    finding({ id: 'F2', evidence: ['e'], location: 'a.mjs:52' }),
+  ];
+  const r = scoreRun({ findings, defects });
+  assert.deepEqual(r.defect_to_finding, { D1: 'F2', D2: 'F1' });
+  // One finding is used once: a single nearby finding serves only the closer defect.
+  const single = scoreRun({ findings: [findings[0]], defects });
+  assert.deepEqual(single.defect_to_finding, { D1: null, D2: 'F1' });
+});
+
+test('location: a hint match wins over location, and an explicit mapping is not overridden', () => {
+  const defects = [{ id: 'D1', severity: 'HIGH', matches: ['stale cache'], file: 'a.mjs', line: 10 }];
+  const findings = [
+    finding({ id: 'F1', evidence: ['near the line'], location: 'a.mjs:10' }),
+    finding({ id: 'F2', evidence: ['a stale cache entry'], location: 'b.mjs:900' }),
+  ];
+  const r = scoreRun({ findings, defects });
+  assert.equal(r.defect_to_finding.D1, 'F2');
+  assert.equal(r.match_method.D1, 'hint');
+  const explicit = scoreRun({ findings, defects, mapping: { defect_to_finding: { D1: 'F1' } } });
+  assert.equal(explicit.defect_to_finding.D1, 'F1');
+  assert.equal(explicit.match_method.D1, 'explicit');
+  const none = scoreRun({ findings, defects, mapping: { defect_to_finding: { D1: null } } });
+  assert.equal(none.defect_to_finding.D1, null);
+  assert.equal(none.match_method.D1, null);
+});
+
+test('findingText: title and summary take part in hint matching', () => {
+  const defects = [{ id: 'D1', matches: ['off-by-one'] }];
+  const findings = [finding({ id: 'F1', title: 'An Off-By-One in the loop', evidence: ['x'] })];
+  assert.equal(matchDefectsToFindings(defects, findings).D1, 'F1');
+  assert.equal(matchDefectsToFindings(defects, [finding({ id: 'F1', summary: 'OFF-BY-ONE', evidence: [] })]).D1, 'F1');
+});
+
+test('refuted: a settled-refuted finding is not surfaced, not a false positive, and still found by pass 2', () => {
+  const defects = [{ id: 'D1', matches: ['real bug'] }];
+  const findings = [
+    finding({ id: 'F1', final_state: 'settled-refuted', evidence: ['the real bug'] }),
+    finding({ id: 'F2', final_state: 'settled-agree', evidence: ['noise'] }),
+  ];
+  const r = scoreRun({ findings, defects });
+  assert.equal(r.counts.surfaced_findings, 1);
+  assert.equal(r.counts.dropped_speculative_findings, 1);
+  assert.deepEqual(r.false_positive_finding_ids, ['F2']);
+  assert.equal(r.defect_to_finding.D1, null);
+  assert.equal(r.defect_to_dropped_finding.D1, 'F1');
+  assert.equal(r.false_dropped_speculative, 1);
+  assert.equal(r.dropped_match_method.D1, 'hint');
+});
+
+test('real_unplanted: removes the false positive, raises precision, leaves recall alone', () => {
+  const defects = [{ id: 'D1', matches: ['planted'] }];
+  const findings = [
+    finding({ id: 'F1', evidence: ['planted'] }),
+    finding({ id: 'F2', evidence: ['another real bug'] }),
+    finding({ id: 'F3', evidence: ['noise'] }),
+  ];
+  const base = scoreRun({ findings, defects });
+  assert.equal(base.counts.false_positives, 2);
+  const r = scoreRun({ findings, defects, mapping: { real_unplanted: ['F2'] } });
+  assert.equal(r.counts.false_positives, 1);
+  assert.deepEqual(r.false_positive_finding_ids, ['F3']);
+  assert.equal(r.counts.real_unplanted, 1);
+  assert.deepEqual(r.real_unplanted_finding_ids, ['F2']);
+  assert.equal(r.precision, 2 / 3);
+  assert.equal(base.precision, 1 / 3);
+  assert.equal(r.recall, base.recall);
+});
+
+test('real_unplanted: a labelled finding is never auto-matched by a hint', () => {
+  const defects = [{ id: 'D1', matches: ['planted'] }];
+  const findings = [finding({ id: 'F1', evidence: ['planted'] }), finding({ id: 'F2', evidence: ['noise'] })];
+  const r = scoreRun({ findings, defects, mapping: { real_unplanted: ['F1'] } });
+  assert.equal(r.defect_to_finding.D1, null);
+  assert.equal(r.recall, 0);
+  assert.equal(r.counts.real_unplanted, 1);
+  assert.equal(r.precision, 1 / 2);
+  assert.equal(matchDefectsToFindings(defects, findings, { real_unplanted: ['F1'] }).D1, null);
+});
+
+test('real_unplanted: a labelled finding is never auto-matched by location, nor listed as a path mismatch', () => {
+  const defects = [{ id: 'D1', file: 'sizes.py', line: 24 }];
+  const findings = [finding({ id: 'F1', location: 'sizes.py:24' })];
+  const r = scoreRun({ findings, defects, mapping: { real_unplanted: ['F1'] } });
+  assert.equal(r.recall, 0);
+  assert.equal(r.counts.real_unplanted, 1);
+  const other = scoreRun({ findings: [finding({ id: 'F1', location: 'lib/sizes.py:24' })], defects: [{ id: 'D1', file: 'src/sizes.py', line: 24 }], mapping: { real_unplanted: ['F1'] } });
+  assert.deepEqual(other.path_mismatch_candidates, []);
+});
+
+test('real_unplanted: a dropped labelled finding counts as lost', () => {
+  const defects = [{ id: 'D1', matches: ['planted'] }];
+  const findings = [
+    finding({ id: 'F1', final_state: 'settled-refuted', evidence: ['a real extra'] }),
+    finding({ id: 'F2', final_state: 'dropped-speculative', evidence: ['noise'] }),
+  ];
+  const r = scoreRun({ findings, defects, mapping: { real_unplanted: ['F1'] } });
+  assert.equal(r.false_dropped_speculative, 1);
+  assert.equal(r.true_dropped_speculative, 1);
+  assert.deepEqual(r.real_unplanted_dropped_ids, ['F1']);
+  assert.equal(r.counts.real_unplanted, 0);
+  const hinted = scoreRun({ findings: [finding({ id: 'F1', final_state: 'settled-refuted', evidence: ['planted'] })], defects, mapping: { real_unplanted: ['F1'] } });
+  assert.deepEqual([hinted.defect_to_dropped_finding.D1, hinted.dropped_match_method.D1], [null, null]);
+});
+
+test('calibrationTable: a labelled extra counts as valid, surfaced or dropped', () => {
+  const findings = [finding({ id: 'F1' }), finding({ id: 'F2', final_state: 'settled-refuted' })];
+  const r = scoreRun({ findings, defects: [], mapping: { real_unplanted: ['F1', 'F2'] } });
+  const table = calibrationTable([{ ...r, findings }]);
+  assert.equal(table.reduce((n, row) => n + row.n, 0), 2);
+  assert.ok(table.every((row) => row.p_valid === 1), JSON.stringify(table));
+});
+
+test('scoreRun: the result carries the scoring rules version', () => {
+  assert.equal(SCORE_VERSION, 2);
+  assert.equal(scoreRun({ findings: [], defects: [] }).score_version, 2);
+});
+
+test('unconfirmed: a person_confirmed key on the file or a defect needs true plus a name; no key is allowed', () => {
+  const yes = { person_confirmed: true, confirmed_by: 'MK' };
+  assert.equal(unconfirmed({ defects: [{ id: 'D1' }] }), false);
+  assert.equal(unconfirmed({ ...yes, defects: [{ id: 'D1', ...yes }] }), false);
+  assert.equal(unconfirmed({ person_confirmed: false, defects: [] }), true);
+  assert.equal(unconfirmed({ defects: [{ id: 'D1', person_confirmed: false }] }), true);
+  for (const confirmed_by of [null, undefined, '', '  ', 1]) assert.equal(unconfirmed({ person_confirmed: true, confirmed_by }), true, String(confirmed_by));
+  assert.equal(unconfirmed({ person_confirmed: 'true', confirmed_by: 'MK' }), true);
+});
+
+test('real_unplanted: validation rejects non-arrays, non-strings, unknown ids and explicit mapping targets', () => {
+  const findings = [finding({ id: 'F1' })];
+  const defects = [{ id: 'D1', matches: ['x'] }];
+  const bad = (mapping) => assert.throws(() => validateScoreInputs({ findings, defects, mapping }), /real_unplanted/);
+  bad({ real_unplanted: 'F1' });
+  bad({ real_unplanted: [1] });
+  bad({ real_unplanted: ['NOPE'] });
+  bad({ real_unplanted: ['F1'], defect_to_finding: { D1: 'F1' } });
+  assert.doesNotThrow(() => validateScoreInputs({ findings, defects, mapping: { real_unplanted: ['F1'], defect_to_finding: { D1: null } } }));
+});
+
+test('location: another folder\'s file of the same name gets no credit and is listed apart; a compatible path still matches', () => {
+  const defects = [locDefect('D1', 'src/auth/util.mjs', 10)];
+  const score = (location) => scoreRun({ findings: [finding({ id: 'F1', evidence: ['Typo in a log message'], location })], defects });
+  const other = score('lib/format/util.mjs:24');
+  assert.equal(other.counts.true_positives, 0);
+  assert.equal(other.defect_to_finding.D1, null);
+  assert.deepEqual(other.path_mismatch_candidates, [{ defect: 'D1', finding: 'F1' }]);
+  assert.deepEqual(other.location_only_defects, []);
+  for (const location of ['util.mjs:10', 'auth\\util.mjs:10', './src/auth/util.mjs:10', 'C:\\w\\target\\src\\auth\\util.mjs:10']) {
+    const r = score(location);
+    assert.equal(r.defect_to_finding.D1, 'F1', location);
+    assert.deepEqual(r.location_only_defects, ['D1'], location);
+    assert.deepEqual(r.path_mismatch_candidates, [], location);
+  }
 });

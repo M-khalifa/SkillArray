@@ -4,10 +4,10 @@
 import { promises as fs, constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { RUNTIMES, isSupportedPair } from './provider-catalog.mjs';
-import { validateConfig } from './review-config.mjs';
+import { PROVIDERS, RUNTIMES, isSupportedPair } from './provider-catalog.mjs';
+import { validateConfig, HISTORICAL_SKILLS } from './review-config.mjs';
 import { validateSupport } from './host-support.mjs';
-import { isInsidePath } from './path-utils.mjs';
+import { isInsidePath, renameRetry } from './path-utils.mjs';
 
 class RunDescriptorError extends Error {}
 
@@ -20,8 +20,9 @@ const TRANSPORTS = ['native', 'cli'];
 const SEAT_KEYS = { A: 'seatA', B: 'seatB' };
 const TOP_STRINGS = ['skill', 'skillDir', 'targetDir', 'host'];
 const FLAG_KEYS = ['falsification', 'mode'];
+const EXCHANGE_SOURCES = ['profile', 'flag', 'lite', 'preflight'];
 const AUDIT_DEPTHS = ['light', 'full'];
-const REVIEW_SKILLS = ['cross-review', 'pair-review'];
+const REVIEW_SKILLS = HISTORICAL_SKILLS;
 const ACTOR_STRINGS = ['role', 'provider', 'runtime', 'transport', 'outputDir'];
 const ACTOR_NULLABLE = ['effort', 'sessionId', 'resultPath', 'worktreePath'];
 const ABSOLUTE_PATHS = ['outputDir', 'resultPath', 'worktreePath'];
@@ -68,6 +69,8 @@ function validateActor(actor, label, expectedRole) {
     throw new RunDescriptorError(`run descriptor: actor "${label}" "grantDirs" must be an array of absolute paths`);
   }
   if (present(actor.env)) validateEnv(actor.env, label, actor);
+  // Saved files may still carry "probes": false; anything else asks for the removed setting.
+  if (present(actor.probes) && actor.probes !== false) throw new RunDescriptorError(`run descriptor: actor "${label}" probes: the setting was removed; delete it`);
 }
 
 const ENV_KEYS = ['mode', 'pass', 'apiKey'];
@@ -100,6 +103,36 @@ function validateLayout(data, file) {
   }
 }
 
+// The vendors of every actor that may see the target: seats, auditor and verifiers.
+function actorProviders(desc) {
+  return [...new Set([desc.seatA, desc.seatB, desc.auditor, ...(desc.verifiers ?? [])].map((a) => a?.provider).filter((p) => typeof p === 'string'))].sort();
+}
+
+// The vendors this run may send the target to: frozen in run.json when the ready check wrote it; an older run.json
+// without the field is held to the vendors its actors use now.
+function allowedRecipients(desc) {
+  return Array.isArray(desc.recipients) ? [...desc.recipients] : actorProviders(desc);
+}
+
+const REAUTHORIZE = 'start a new run: review-config seats, then ready check, with the seats you want';
+
+// An actor on a vendor outside the frozen list stops every script that reads run.json, before any dispatch.
+function validateRecipients(data, file) {
+  if (!present(data.recipients)) {
+    if (data.dispatchProtocol === 2) throw new RunDescriptorError(`run descriptor ${file}: "recipients" is missing from a run made by this release, so the allowed vendors are unknown; nothing was dispatched. ${REAUTHORIZE}`);
+    return;
+  }
+  if (!Array.isArray(data.recipients) || data.recipients.length === 0 || data.recipients.some((p) => typeof p !== 'string' || !Object.hasOwn(PROVIDERS, p))) {
+    throw new RunDescriptorError(`run descriptor ${file}: "recipients" must be a non-empty list of providers (${Object.keys(PROVIDERS).join(', ')})`);
+  }
+  const labelled = [['seatA', data.seatA], ['seatB', data.seatB], ['auditor', data.auditor], ...data.verifiers.map((v, i) => [`verifiers[${i}]`, v])];
+  for (const [label, actor] of labelled) {
+    if (!data.recipients.includes(actor.provider)) {
+      throw new RunDescriptorError(`run descriptor ${file}: actor "${label}" runs on provider "${actor.provider}", which is not allowed by the request record of this run (recipients: ${data.recipients.join(', ')}); nothing was dispatched. To add a vendor, ${REAUTHORIZE}`);
+    }
+  }
+}
+
 function validate(data, file) {
   if (data === null || typeof data !== 'object' || Array.isArray(data)) {
     throw new RunDescriptorError(`run descriptor ${file} must hold one JSON object`);
@@ -127,6 +160,8 @@ function validate(data, file) {
     throw new RunDescriptorError(`run descriptor ${file}: flags.checklists must be a list of 2-16 upper-case letter or digit names starting with a letter`);
   }
   if (present(data.flags.repoOnly) && typeof data.flags.repoOnly !== 'boolean') throw new RunDescriptorError(`run descriptor ${file}: flags.repoOnly must be a boolean`);
+  if (present(data.flags.exchange) && typeof data.flags.exchange !== 'boolean') throw new RunDescriptorError(`run descriptor ${file}: flags.exchange must be a boolean`);
+  if (present(data.flags.exchangeSource) && !EXCHANGE_SOURCES.includes(data.flags.exchangeSource)) throw new RunDescriptorError(`run descriptor ${file}: flags.exchangeSource must be one of ${EXCHANGE_SOURCES.join(', ')}`);
   if (present(data.flags.foldsCase) && typeof data.flags.foldsCase !== 'boolean') throw new RunDescriptorError(`run descriptor ${file}: flags.foldsCase must be a boolean`);
   if (!present(data.fingerprint)) throw new RunDescriptorError(`run descriptor ${file}: "fingerprint" is missing (null is allowed)`);
   if (present(data.sourceDirs) && (!Array.isArray(data.sourceDirs) || data.sourceDirs.some((d) => typeof d !== 'string' || !path.isAbsolute(d)))) {
@@ -146,6 +181,7 @@ function validate(data, file) {
     if (seen.has(verifier.role)) throw new RunDescriptorError(`run descriptor ${file}: duplicate verifier role "${verifier.role}"`);
     seen.add(verifier.role);
   });
+  validateRecipients(data, file);
   if (present(data.support) && (!Array.isArray(data.support) || data.support.some((row) => row === null || typeof row !== 'object' || typeof row.role !== 'string' || !['supported', 'trial'].includes(row.status)))) {
     throw new RunDescriptorError(`run descriptor ${file}: "support" must be a list of { role, runtime, transport, status } rows with status supported or trial`);
   }
@@ -153,6 +189,20 @@ function validate(data, file) {
     validateSupport(data);
   } catch (err) {
     throw new RunDescriptorError(`run descriptor ${file}: ${err.message}`);
+  }
+}
+
+async function requestRecordFixesRecipients(runDir) {
+  let text;
+  try {
+    text = await fs.readFile(path.join(runDir, 'auth.json'), 'utf8');
+  } catch (err) {
+    return err.code !== 'ENOENT';
+  }
+  try {
+    return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text)?.legacyRun !== true;
+  } catch {
+    return true;
   }
 }
 
@@ -173,6 +223,11 @@ async function readRunDescriptor(runDir) {
     throw new RunDescriptorError(`run descriptor ${file} is not valid JSON: ${err.message}`);
   }
   validate(data, file);
+  // A request record written for a run that had a vendor list means that list may not be deleted from run.json; a record the
+  // engine wrote for an older run (legacyRun) leaves that run as it was.
+  if (!present(data.recipients) && await requestRecordFixesRecipients(resolved)) {
+    throw new RunDescriptorError(`run descriptor ${file}: "recipients" is missing although ${path.join(resolved, 'auth.json')} exists, so the allowed vendors are unknown; nothing was dispatched. ${REAUTHORIZE}`);
+  }
   if (!present(data.flags.timeoutS)) data.flags.timeoutS = DEFAULT_TIMEOUT_S;
   return { ...data, runDir: resolved };
 }
@@ -202,7 +257,7 @@ async function rewriteRunDescriptor(runDir, descriptor) {
   const temp = `${file}.${process.pid}.tmp`;
   try {
     await fs.writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-    await fs.rename(temp, file);
+    await renameRetry(temp, file);
   } catch (err) {
     const rmErr = await fs.rm(temp, { force: true }).then(() => null, (e) => e);
     throw new RunDescriptorError(`could not write ${file}: ${err.code ?? err.message}${rmErr ? `; temp file ${temp} not removed: ${rmErr.code ?? rmErr.message}` : ''}`);
@@ -363,5 +418,5 @@ async function assertGrantsIsolated(desc) {
 
 export {
   DEFAULT_TIMEOUT_S, RunDescriptorError, readRunDescriptor, writeRunDescriptor, rewriteRunDescriptor, seatOutputDir, canonicalPath, privateOutputPath, channelFor, publishSeatOutput,
-  assertGrantsIsolated, seatTable, grantedFolders,
+  assertGrantsIsolated, seatTable, grantedFolders, actorProviders, allowedRecipients, REAUTHORIZE,
 };

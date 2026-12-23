@@ -16,7 +16,7 @@ test('the table: the Claude Code cells that work, and every native cell the host
 test('the Codex host opens native Codex as a trial, gates a Claude CLI seat on a probe, and refuses every other combination', () => {
   assert.equal(supportOf('codex', { runtime: 'codex', transport: 'native' }).status, 'trial');
   for (const role of ['auditor', 'verifier-1']) assert.equal(supportOf('codex', { role, runtime: 'claude', transport: 'cli' }).status, 'trial', `a single-call Claude CLI ${role} starts as a plain detached process on a Codex host`);
-  for (const role of ['A', 'B']) assert.equal(supportOf('codex', { role, runtime: 'claude', transport: 'cli' }).status, 'probe', `a Claude CLI seat ${role} is usable only when preflight proved its session survives`);
+  for (const role of ['A', 'B']) assert.equal(supportOf('codex', { role, runtime: 'claude', transport: 'cli' }).status, 'probe', `a Claude CLI seat ${role} is usable only when ready check proved its session survives`);
   assert.equal(supportOf('codex', { runtime: 'codex', transport: 'cli' }).status, 'unsupported', 'codex host codex/cli');
   assert.equal(supportOf('codex', { runtime: 'claude', transport: 'native' }).status, 'unsupported', 'codex host claude/native');
   assert.match(supportOf('codex', { runtime: 'claude', transport: 'cli' }).reason, /plain detached process/);
@@ -40,7 +40,7 @@ test('evaluateSupport covers seats, auditor and verifiers; hostStatusOf is trial
 
 test('validateSupport: unsupported always throws; a trial actor needs support[] naming it as trial', () => {
   const trial = descriptor('codex', actor('A', 'codex', 'native'), actor('B', 'codex', 'native'), actor('auditor', 'codex', 'native'));
-  assert.throws(() => validateSupport(trial), /actor "A" \(codex, native\) is a trial route on host codex.*run preflight --host with --allow-trial/);
+  assert.throws(() => validateSupport(trial), /actor "A" \(codex, native\) is a trial route on host codex.*run ready.mjs --host with --allow-trial/);
   assert.throws(() => validateSupport({ ...trial, support: [{ role: 'A', status: 'supported' }] }), /trial route/);
   assert.doesNotThrow(() => validateSupport({ ...trial, support: ['A', 'B', 'auditor'].map((role) => ({ role, runtime: 'codex', transport: 'native', status: 'trial' })) }));
   const bad = descriptor('claude-code', actor('A', 'claude', 'native'), actor('B', 'codex', 'cli'), actor('auditor', 'codex', 'native'));

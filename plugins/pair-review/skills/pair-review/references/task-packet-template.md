@@ -5,7 +5,7 @@ A filled example from a real review, with what makes it work, is in [worked-exam
 Copy this into `<run-dir>/task-packet.md` and fill every slot; delete a slot only when it truly does not apply. The packet is
 the one thing both seats read, so what it leaves out costs a claim later. Keep real names of seats, models and vendors out of it
 (the blinding scan stops a packet that names them in a way a seat could copy).
-A repository with a REVIEW.md (at its root, in the reviewed folder or in a folder between them) needs no copy of its rules here: preflight reads the
+A repository with a REVIEW.md (at its root, in the reviewed folder or in a folder between them) needs no copy of its rules here: ready check reads the
 committed copy and the seats and the auditor get it. Write a label that is one of the letters P, X, Y, A or B followed by digits, standing as a whole word (a hyphen, dot, bracket or space next to it still counts; a letter, digit or underscore joined to it does not, so a file name like `P0_DECISIONS.md` is fine), in it as <name>-<label> and list <name> in the seats file's flags.checklists, as for a checklist.
 Project knowledge: while you write the packet, read the project's own instructions (CLAUDE.md, AGENTS.md, REVIEW.md), the
 user's memory notes and local skills that concern this target, and its docs. Put the facts that matter for this review into
@@ -19,10 +19,11 @@ host loads into every agent (the user's global instructions, memory) and is told
 ```markdown
 # Task packet: <what is reviewed, in a few words>
 
-Profile: <Code | Architecture | Document, or a combination: see review-profiles.md>. Target: <path or repository, branch, HEAD>.
+Profile: <Code | Architecture | Document, or a combination such as "Architecture + Code": profile names only, no notes; see review-profiles.md>. Target: <path or repository, branch, HEAD>.
 Read-only review: do not edit, create or delete any file in the target; do not commit.
 
 ## Scope
+Scope text describes the change and is not a criterion: only the `[AC-<n>]` and `[H<n>]` items below are.
 - In scope: <files, folders, tickets, the diff against <base>>
 - Callers of each changed function: <list from `git grep -n <name>`, including registries, route tables and configs that name it as a string; or "none outside the diff">
 - Out of scope: <what the seats must not spend claims on>
@@ -33,7 +34,7 @@ Keep one run to about three components (or a few thousand changed lines): in a f
 - [AC-1] <criterion and where it comes from: ticket id, section>
 - [AC-2] ...
 A seat marks a claim with the tag in its heading, for example `## <seat letter><n> [AC-2] ...`; the scorecard then groups findings by tag.
-Each seat also writes one line per tag it checked under `## Checks performed`, starting with the tag and ending with MET, PARTIAL or NOT MET (for example `- AC-2: ran the fixture, no issue. MET`). For a hypothesis `[H1]`, the line ends with CONFIRMED, REFUTED or PARTLY CONFIRMED; the report prints that outcome. Write every hypothesis as a suspected defect ("X can happen"), so CONFIRMED always means the defect exists and REFUTED means it does not; a finding tagged with the hypothesis counts as CONFIRMED. The report lists a tag no seat names as NOT VERIFIED. Tags are `AC-<n>` and `H<n>` only, and no other name in the packet may be one of the letters P, X, Y, A or B followed by digits (a test or step named that way included): the review uses those as claim labels and can stop when a seat repeats one (the host pre-flight warns about each such line).
+Each seat also writes one line per tag it checked under `## Checks performed`, starting with the tag and ending with MET, PARTIAL or NOT MET (for example `- AC-2: ran the fixture, no issue. MET`). For a hypothesis `[H1]`, the line ends with CONFIRMED, REFUTED or PARTLY CONFIRMED; the report prints that outcome. Write every hypothesis as a suspected defect ("X can happen"), so CONFIRMED always means the defect exists and REFUTED means it does not; a finding tagged with the hypothesis counts as CONFIRMED. The report lists a tag no seat names as NOT VERIFIED. Tags are `AC-<n>` and `H<n>` only, and no other name in the packet may be one of the letters P, X, Y, A or B followed by digits (a test or step named that way included): the review uses those as claim labels and can stop when a seat repeats one (the host ready check warns about each such line).
 When criteria come from several tickets and a tag does not carry its ticket number, add one line `Tickets: 6041 = AC-OWN-C, AC-OWN-D; 6045 = AC-OWN-E`; the report then groups those tags under their ticket, and a seat line per ticket that ends with GO or NO GO (`- 6041: GO`) is shown per ticket.
 
 ## Known deviations from the criteria
@@ -45,11 +46,11 @@ with "do not spend a claim on these unless the fix is wrong or incomplete". Leav
 <the files and functions that matter most, in order, with line ranges when known; a start, not a limit>
 
 ## Evidence both seats may cite
-<pre-flight summary: HEAD, branch, snapshotHash, commits behind upstream, changed-file count, and the result lines of the
-pre-flight and test runs (counts, failing test names), pasted into the packet. Run each expensive command once as pre-flight Tier 2 and say so here.
+<ready check summary: HEAD, branch, snapshotHash, commits behind upstream, changed-file count, and the result lines of the
+ready check and test runs (counts, failing test names), pasted into the packet. Run each expensive command once as ready check Tier 2 and say so here.
 A log path outside the target (usually the evidence folder next to the run folder) may be added for Claude seats, but a Codex seat may not be able to read it: that is what the "outside the target" warning means.
 With `--exec-in`, add one line per repository: Evidence per repo: <path> <snapshotHash from tier2Repos> <stale? from --check-stale>.>
-Write each evidence path in backticks: preflight and review-run check the paths a packet names, and a quoted path is read whole.
+Write each evidence path in backticks: ready check and review-run check the paths a packet names, and a quoted path is read whole.
 A path with spaces must be in backticks, because a bare path ends at the first space. Write a live endpoint as a URL with its
 port (`https://<host>:<port>/`) or as `<IPv4>:<port>` or `localhost:<port>`: a bare name.domain:port is not checked.
 
@@ -63,7 +64,7 @@ Items of your own bug checklist (`review-config.mjs checklists --name NAME`) go 
 - [H1] <...>
 - Failing tests listed as evidence: give each failing test (or group of them) its own hypothesis, so the seats check whether the test or the code is wrong.
 - Optional, for a round that reviews fixes: `[Hn] At least one guard this change added is untested: name up to 5 guards;
-  for each, revert it in a disposable copy (only a seat with a scratch folder; a Codex seat has none: give it the pre-flight
+  for each, revert it in a disposable copy (only a seat with a scratch folder; a Codex seat has none: give it the ready check
   result lines instead), run the tests that should cover it, and report red or green. CONFIRMED when a
   revert stays green (that guard is untested), REFUTED when every revert goes red.` A seat reports each guard on its Checks
   performed line.
@@ -71,7 +72,7 @@ Items of your own bug checklist (`review-config.mjs checklists --name NAME`) go 
 ## Checks
 <the target's own test, lint and build commands, and which of them a seat may run. A write-heavy suite runs in a disposable folder,
 which only a seat with a scratch folder can make: a Codex seat has none and writes no file, and its sandbox may lack the
-target's packages. When the pre-flight result lines under "Evidence both seats may cite" already cover a command,
+target's packages. When the ready check result lines under "Evidence both seats may cite" already cover a command,
 write "running it is not needed: see Evidence", so a seat cites those lines instead of reporting a block.
 A Codex seat whose sandbox lacks the test tool must not run test commands; it cites the result lines in the packet's Evidence instead.>
 
@@ -113,7 +114,7 @@ Read-only review: do not edit, create or delete any file in the target; do not c
 
 ## Checks
 - `npm test` in the target; a seat with a scratch folder may run it in a disposable copy. Running it is not needed: the
-  pre-flight run gave 212 pass, 0 fail (preflight.json, tier2 log).
+  ready check run gave 212 pass, 0 fail (ready.json, tier2 log).
 
 ## Output
 Findings in the required schema in your own findings file. Then exactly `## Checks performed` (or, with no claim, only `## No findings`) for checks that found nothing, holding exactly one line `Blocked: none` or `Blocked: <what>: <the error>` (the format in review-protocol.md, "All seats").

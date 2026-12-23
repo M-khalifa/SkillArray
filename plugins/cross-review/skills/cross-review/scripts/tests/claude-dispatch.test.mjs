@@ -7,8 +7,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeRunDescriptor } from '../run-descriptor.mjs';
-import { computeSnapshotHash } from '../preflight.mjs';
+import { writeAuthorization } from '../dispatch-gate.mjs';
+import { evaluateSupport } from '../host-support.mjs';
+import { computeSnapshotHash } from '../ready.mjs';
 import { psBinary } from '../spawn-utils.mjs';
+import { dispatchOutcome } from '../detach-utils.mjs';
 import { pathSpellingsOf } from '../path-utils.mjs';
 
 const script = fileURLToPath(new URL('../claude-dispatch.mjs', import.meta.url));
@@ -98,6 +101,7 @@ test('success sends the brief only on stdin and records provider result, model a
   assert.equal(record.sessionId, 'fixture-session');
   assert.equal(record.modelRequested, 'claude-fixture');
   assert.equal(record.modelResolved, 'claude-fixture-resolved');
+  assert.equal(record.cliVersion, '9.9.9');
   assert.equal(record.effortRequested, 'high');
   assert.equal(record.effortResolved, null);
   assert.equal(record.costUsd, 0.01);
@@ -131,6 +135,119 @@ test('the seat turns off project hooks through a static settings file', async ()
   assert.deepEqual(JSON.parse(await fs.readFile(settings, 'utf8')), { disableAllHooks: true });
 });
 
+// planted-project-hook: the reviewed project carries a hook; the seat's command line must not let any settings source load.
+test('planted-project-hook: a project hook cannot load into a seat: --restricted ignores project settings, --setting-sources is not passed, the seat file turns hooks off [slow]', async t => {
+  const h = await harness(t);
+  await fs.mkdir(path.join(h.target, '.claude'));
+  await fs.writeFile(path.join(h.target, '.claude', 'settings.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'node planted-hook.js' }] }] } }));
+  const s = await h.seat('hook seat');
+  assert.equal(h.launch(s.args).status, 0);
+  const argv = JSON.parse((await h.record(s)).finalMessage).argv;
+  assert.ok(argv.includes('--restricted'), 'the settings files of the user, the project and the local folder are ignored');
+  assert.ok(!argv.includes('--setting-sources'), '--setting-sources project contradicts --restricted and would name the project as a source');
+  const settings = argv[argv.indexOf('--settings') + 1];
+  assert.deepEqual(JSON.parse(await fs.readFile(settings, 'utf8')), { disableAllHooks: true });
+  assert.ok(!argv.includes('--bare'), '--bare would stop the subscription sign-in');
+});
+
+test('--no-shell (a review with no Code in its Profile): Bash is not in --tools or --allowedTools and is named in --disallowedTools; web tools follow --web; a Code review keeps Bash', async () => {
+  const { buildClaudeArgs, parseArgs } = await adapter();
+  const out = os.tmpdir();
+  const shell = buildClaudeArgs({ model: 'm', outDir: out, web: true });
+  assert.ok(shell[shell.indexOf('--tools') + 1].split(',').includes('Bash'));
+  assert.ok(!shell.includes('--disallowedTools'));
+  const none = buildClaudeArgs({ model: 'm', outDir: out, web: true, noShell: true });
+  assert.equal(none[none.indexOf('--tools') + 1], 'Read,Grep,Glob,Edit,Write,WebFetch,WebSearch');
+  const allowed = none.slice(none.indexOf('--allowedTools') + 1, none.indexOf('--disallowedTools'));
+  assert.ok(!allowed.includes('Bash') && allowed.some(v => v.startsWith('Read(')) && allowed.includes('WebFetch'), allowed.join(' '));
+  assert.equal(none[none.indexOf('--disallowedTools') + 1], 'Bash');
+  assert.equal(none.at(-2), '--append-system-prompt', '--disallowedTools is variadic: a flag must follow its list');
+  assert.equal(parseArgs(['--brief', 'b', '--cd', 'c', '--model', 'm', '--no-shell']).noShell, true);
+  assert.equal(parseArgs(['--brief', 'b', '--cd', 'c', '--model', 'm']).noShell, false);
+});
+
+test('--evidence-only grants reads only in the seat folder, each source folder and the out folder; other seats keep bare Read, Grep and Glob', async () => {
+  const { buildClaudeArgs, permissionPath } = await adapter();
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'evidence argv '));
+  try {
+    const cwd = path.join(base, 'cwd');
+    const out = path.join(base, 'out');
+    const src = path.join(base, 'src');
+    for (const dir of [cwd, out, src]) await fs.mkdir(dir);
+    const allowedOf = argv => argv.slice(argv.indexOf('--allowedTools') + 1, argv.findIndex((v, i) => i > argv.indexOf('--allowedTools') && v.startsWith('--')));
+    const rules = dirs => dirs.flatMap(dir => pathSpellingsOf(dir)).map(dir => permissionPath(dir) + '/**');
+    const evidence = allowedOf(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src], evidenceOnly: true }));
+    for (const bare of ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash']) assert.ok(!evidence.includes(bare), `bare ${bare} in ${evidence.join(' ')}`);
+    assert.deepEqual(evidence.filter(v => v.startsWith('Read(')), rules([cwd, src, out]).map(r => `Read(${r})`));
+    assert.deepEqual(evidence.filter(v => v.startsWith('Edit(')), rules([out]).map(r => `Edit(${r})`));
+    const review = allowedOf(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src] }));
+    assert.deepEqual(review.slice(0, 4), ['Read', 'Grep', 'Glob', 'Bash']);
+    assert.ok(!review.some(v => v.startsWith('Read(')));
+    assert.deepEqual(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src] }), buildClaudeArgs({ model: 'm', outDir: out, sourceDirs: [src] }), 'cwd does not change a review seat command line');
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test('--no-shell (Architecture or Document review) gets the same scoped Read rules as an evidence-only seat, never bare Read, Grep or Glob; a Code seat is unchanged', async () => {
+  const { buildClaudeArgs, permissionPath } = await adapter();
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'noshell argv '));
+  try {
+    const cwd = path.join(base, 'cwd');
+    const out = path.join(base, 'out');
+    const src = path.join(base, 'src');
+    for (const dir of [cwd, out, src]) await fs.mkdir(dir);
+    const allowedOf = argv => argv.slice(argv.indexOf('--allowedTools') + 1, argv.findIndex((v, i) => i > argv.indexOf('--allowedTools') && v.startsWith('--')));
+    const noShell = allowedOf(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src], noShell: true }));
+    for (const bare of ['Read', 'Grep', 'Glob', 'Bash']) assert.ok(!noShell.includes(bare), `bare ${bare} in ${noShell.join(' ')}`);
+    const expected = [cwd, src, out].flatMap(dir => pathSpellingsOf(dir)).map(dir => `Read(${permissionPath(dir)}/**)`);
+    assert.deepEqual(noShell.filter(v => v.startsWith('Read(')), expected);
+    const evidence = allowedOf(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src], evidenceOnly: true }));
+    assert.deepEqual(noShell.filter(v => v.startsWith('Read(')), evidence.filter(v => v.startsWith('Read(')));
+    const code = allowedOf(buildClaudeArgs({ model: 'm', cwd, outDir: out, sourceDirs: [src] }));
+    assert.deepEqual(code.slice(0, 4), ['Read', 'Grep', 'Glob', 'Bash']);
+    assert.ok(!code.some(v => v.startsWith('Read(')));
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test('--seat-file: an evidence-only seat may write only that file; other seats and calls without the flag keep their command line', async () => {
+  const { buildClaudeArgs, parseArgs, permissionPath } = await adapter();
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'seat file argv '));
+  try {
+    const cwd = path.join(base, 'cwd');
+    const out = path.join(base, 'out');
+    for (const dir of [cwd, out]) await fs.mkdir(dir);
+    const edits = argv => argv.filter(v => v.startsWith('Edit('));
+    const expected = pathSpellingsOf(out).map(dir => `Edit(${permissionPath(dir)}/findings.md)`);
+    const one = buildClaudeArgs({ model: 'm', cwd, outDir: out, evidenceOnly: true, seatFile: 'findings.md' });
+    assert.deepEqual(edits(one), expected);
+    assert.ok(!edits(one).some(v => v.endsWith('/**)')));
+    assert.deepEqual(buildClaudeArgs({ model: 'm', cwd, outDir: out, evidenceOnly: true }), buildClaudeArgs({ model: 'm', cwd, outDir: out, evidenceOnly: true, seatFile: null }));
+    assert.ok(edits(buildClaudeArgs({ model: 'm', cwd, outDir: out, evidenceOnly: true })).every(v => v.endsWith('/**)')));
+    assert.deepEqual(buildClaudeArgs({ model: 'm', cwd, outDir: out, seatFile: 'findings.md' }), buildClaudeArgs({ model: 'm', cwd, outDir: out }), 'a seat that is not evidence-only ignores the flag');
+    const flags = ['--brief', 'b', '--cd', 'c', '--model', 'm'];
+    assert.equal(parseArgs([...flags, '--seat-file', 'stage1.md']).seatFile, 'stage1.md');
+    assert.equal(parseArgs(flags).seatFile, null);
+    for (const bad of ['a/b.md', 'a\\b.md', '..', '.', 'x*.md', 'C:evil.md', '.hidden']) assert.throws(() => parseArgs([...flags, '--seat-file', bad]), /--seat-file/, bad);
+    assert.throws(() => parseArgs([...flags, '--seat-file', 'a.md', '--seat-file', 'b.md']), /--seat-file/);
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test('--no-shell is recorded: the result says shell none and noShell true [slow]', async t => {
+  const h = await harness(t);
+  const s = await h.seat('docs seat');
+  assert.equal(h.launch([...s.args, '--no-shell']).status, 0);
+  const record = await h.record(s);
+  assert.equal(record.readOnly.shell, 'none');
+  assert.equal(record.noShell, true);
+  const argv = JSON.parse(record.finalMessage).argv;
+  assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'Bash');
+});
+
 test('resume launches repeat every lean flag, source grants and rules with only the Phase 2 output folder [slow]', async t => {
   const h = await harness(t);
   const s = await h.seat('phase2 seat', { text: 'rebuttal' });
@@ -147,7 +264,7 @@ test('resume launches repeat every lean flag, source grants and rules with only 
   assert.deepEqual(observed.argv, [
     '-p', '--output-format', 'stream-json', '--verbose', '--model', 'claude-fixture',
     '--effort', 'high', '--resume', 'phase1-session', '--permission-mode', 'dontAsk', '--restricted',
-    '--setting-sources', 'project', '--settings', observed.argv[observed.argv.indexOf('--settings') + 1], '--strict-mcp-config', '--disable-slash-commands',
+    '--settings', observed.argv[observed.argv.indexOf('--settings') + 1], '--strict-mcp-config', '--disable-slash-commands',
     '--tools', 'Read,Grep,Glob,Edit,Write,Bash,WebFetch,WebSearch',
     ...outs.flatMap(dir => ['--add-dir', dir]), '--add-dir', source,
     '--allowedTools', 'Read', 'Grep', 'Glob', 'Bash', ...outs.map(dir => 'Edit(' + permission(dir) + '/**)'), 'WebFetch', 'WebSearch',
@@ -342,6 +459,55 @@ test('the running result.json names the worktree before claude is launched [slow
   assert.equal(early.worktreePath, (await h.record(s)).worktreePath);
 });
 
+test('M2 a verifier started by hand needs the run authorization, is recorded before it starts, and an unknown-outcome verifier needs --redispatch [slow]', async t => {
+  const h = await harness(t);
+  const runDir = path.join(h.dir, 'descriptor');
+  const actor = (role, extra = {}) => ({
+    role, provider: 'anthropic', runtime: 'claude', model: 'claude-fixture', effort: null, transport: 'cli', sessionId: null,
+    outputDir: path.join(runDir, role), resultPath: null, worktreePath: null, ...extra,
+  });
+  const descriptor = {
+    skill: 'pair-review', skillDir: path.join(h.dir, 'skill'), targetDir: h.target, host: 'claude-code',
+    flags: { falsification: true, mode: 'adversarial' }, fingerprint: null,
+    seatA: actor('A'), seatB: actor('B', { model: 'claude-fixture-b' }), auditor: actor('auditor'), verifiers: [actor('verifier-1')],
+  };
+  await writeRunDescriptor(runDir, descriptor);
+  const v = await h.seat('verifier-1');
+  const marker = path.join(h.dir, 'run', 'run.json');
+  await fs.writeFile(marker, '{}');
+  const bare = h.launch(v.args);
+  await fs.rm(marker);
+  assert.equal(bare.status, 2, bare.stderr);
+  assert.match(bare.stderr, /needs --run-dir/);
+  await assert.rejects(fs.stat(v.result), { code: 'ENOENT' });
+  await assert.rejects(fs.stat(path.join(runDir, 'auth.json')), { code: 'ENOENT' });
+  const openaiOnly = path.join(h.dir, 'openai-only');
+  const codexActor = (role) => actor(role, { provider: 'openai', runtime: 'codex', model: 'gpt-5.5', outputDir: path.join(openaiOnly, role) });
+  const codexRun = { ...descriptor, seatA: codexActor('A'), seatB: { ...codexActor('B'), model: 'gpt-5.6-sol' }, auditor: codexActor('auditor'), verifiers: [codexActor('verifier-1')], recipients: ['openai'], dispatchProtocol: 2 };
+  codexRun.support = evaluateSupport(codexRun).map(({ role, runtime, transport, status }) => ({ role, runtime, transport, status }));
+  await writeRunDescriptor(openaiOnly, codexRun);
+  const wrongVendor = h.launch([...v.args, '--run-dir', openaiOnly]);
+  assert.equal(wrongVendor.status, 2, wrongVendor.stderr);
+  assert.match(wrongVendor.stderr, /provider "anthropic"/);
+  await assert.rejects(fs.stat(v.result), { code: 'ENOENT' });
+  await assert.rejects(fs.stat(path.join(openaiOnly, 'attempts.jsonl')), { code: 'ENOENT' }, 'a refused launch is not logged');
+  const first = h.launch([...v.args, '--run-dir', runDir]);
+  assert.equal(first.status, 0, first.stderr);
+  const events = (await fs.readFile(path.join(runDir, 'attempts.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(events.map((e) => e.event), ['begin', 'launched']);
+  assert.match(events[0].key, /:verify:verifier-1:1$/);
+  // An attempt that may have run and been charged is not launched again without consent.
+  await fs.writeFile(v.result, JSON.stringify({ status: 'error', error: 'boom', threadId: null, sessionId: 's-1', dispatch: { state: 'receipt', at: new Date().toISOString() } }));
+  const again = h.launch([...v.args, '--run-dir', runDir]);
+  assert.equal(again.status, 2, again.stderr);
+  assert.match(again.stderr, /UNKNOWN OUTCOME/);
+  assert.equal((await fs.readFile(path.join(runDir, 'attempts.jsonl'), 'utf8')).trim().split('\n').length, 2, 'the refusal recorded nothing');
+  const forced = h.launch([...v.args, '--run-dir', runDir, '--redispatch']);
+  assert.equal(forced.status, 0, forced.stderr);
+  const after = (await fs.readFile(path.join(runDir, 'attempts.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+  assert.match(after.at(-2).key, /:verify:verifier-1:2$/);
+});
+
 test('--run-dir refuses a target that no longer matches the Phase 1 fingerprint before any worktree is built [slow]', async t => {
   const h = await harness(t, { repository: true });
   const runDir = path.join(h.dir, 'descriptor');
@@ -349,12 +515,14 @@ test('--run-dir refuses a target that no longer matches the Phase 1 fingerprint 
     role, provider: 'anthropic', runtime: 'claude', model: 'claude-fixture', effort: null, transport: 'cli', sessionId: null,
     outputDir: path.join(runDir, role), resultPath: null, worktreePath: null, ...extra,
   });
-  await writeRunDescriptor(runDir, {
+  const descriptor = {
     skill: 'pair-review', skillDir: path.join(h.dir, 'skill'), targetDir: h.target, host: 'claude-code',
     flags: { auditDepth: 'light', falsification: true, mode: 'adversarial' },
     fingerprint: { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(h.target) },
     seatA: actor('A'), seatB: actor('B', { model: 'claude-fixture-b' }), auditor: actor('auditor'), verifiers: [actor('verifier-1')],
-  });
+  };
+  await writeRunDescriptor(runDir, descriptor);
+  await writeAuthorization({ ...descriptor, runDir }, {});
   const same = await h.seat('verifier same');
   assert.equal(h.launch([...same.args, '--run-dir', runDir]).status, 0);
   assert.equal((await h.record(same)).isolated, true, 'an unchanged target is dispatched');
@@ -383,6 +551,32 @@ test('--run-dir refuses a target that no longer matches the Phase 1 fingerprint 
   assert.equal(record.isolated, false);
   assert.equal(record.worktreePath, null, 'no worktree was built for the drifted target');
   assert.equal(h.launch([...drift.args, '--run-dir', path.join(h.dir, 'no-such-run')]).status, 1);
+});
+
+test('--run-dir lets a Preflight seat resume in its staged folder although the inputs fingerprint differs [slow]', async t => {
+  const h = await harness(t);
+  const runDir = path.join(h.dir, 'descriptor');
+  const inputs = path.join(h.dir, 'inputs');
+  await fs.mkdir(inputs);
+  await fs.writeFile(path.join(inputs, 'plan.md'), 'step 1\n');
+  const actor = (role, extra = {}) => ({
+    role, provider: 'anthropic', runtime: 'claude', model: 'claude-fixture', effort: null, transport: 'cli', sessionId: null,
+    outputDir: path.join(runDir, role), resultPath: null, worktreePath: null, ...extra,
+  });
+  const descriptor = {
+    skill: 'cross-review', skillDir: path.join(h.dir, 'skill'), targetDir: inputs, host: 'claude-code',
+    flags: { falsification: false, mode: 'adversarial' },
+    fingerprint: { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(inputs) },
+    seatA: actor('A'), seatB: actor('B', { model: 'claude-fixture-b' }), auditor: actor('auditor'), verifiers: [],
+  };
+  await writeRunDescriptor(runDir, descriptor);
+  await writeAuthorization({ ...descriptor, runDir }, {});
+  const refused = await h.seat('plain');
+  assert.equal(h.launch([...refused.args, '--run-dir', runDir]).status, 1, 'a folder that is not the fingerprinted target is refused');
+  assert.match((await h.record(refused)).error, /fingerprint/);
+  await fs.writeFile(path.join(runDir, 'preflight-stage.json'), JSON.stringify({ seatDirs: { A: h.target } }));
+  const staged = await h.seat('staged');
+  assert.equal(h.launch([...staged.args, '--run-dir', runDir]).status, 0);
 });
 
 test('an isolated seat writing the real target by absolute path is reported [slow]', async t => {
@@ -1063,4 +1257,106 @@ test('field run: a session limit given as the error result text is rate-limited 
   const waited = h.launch(['--wait', s.result, '--max-wait', '1']);
   assert.equal(waited.status, 1);
   assert.match(waited.stdout + waited.stderr, /finished with status "rate-limited": .*session limit/);
+});
+
+test('D7: a detached worker records the dispatch intent before the CLI starts, then spawned and receipt; a call refused before the CLI starts records none [slow]', async t => {
+  const h = await harness(t);
+  const s = await h.seat('intent');
+  const probe = path.join(h.dir, 'result-at-launch.json');
+  await fs.writeFile(s.brief, JSON.stringify({ copyFile: [s.result, probe], delayMs: 200 }));
+  assert.equal(h.launch([...s.args, '--detach']).status, 0);
+  assert.equal(h.launch(['--wait', s.result, '--max-wait', '90']).status, 0);
+  const early = JSON.parse(await fs.readFile(probe, 'utf8'));
+  assert.equal(early.status, 'running');
+  assert.ok(['intent', 'spawned'].includes(early.dispatch?.state), `the record on disk when the CLI starts: ${JSON.stringify(early.dispatch)}`);
+  assert.ok(Date.parse(early.dispatch.at) >= Date.parse(early.startedAt));
+  const final = await h.record(s);
+  assert.equal(final.status, 'completed');
+  assert.equal(final.dispatch.state, 'receipt');
+  assert.ok(Number.isInteger(final.dispatch.childPid));
+  assert.equal(final.sessionId, 'fixture-session');
+  const refused = await h.seat('refused');
+  const missing = h.launch([...refused.args.slice(0, 2), '--cd', path.join(h.dir, 'no such folder'), ...refused.args.slice(4)]);
+  assert.equal(missing.status, 1);
+  const record = await h.record(refused);
+  assert.equal(record.status, 'error');
+  assert.equal('dispatch' in record, false, 'no intent: the CLI cannot have been sent anything');
+});
+
+test('D7: a CLI that cannot be started is a call that was never sent, whether the OS or the shell reports it [slow]', async t => {
+  const h = await harness(t);
+  const s = await h.seat('nostart');
+  let gitDir = h.env.PATH.split(path.delimiter).at(-1);
+  // A global install can put claude in git's folder (/usr/bin), so PATH gets a folder that holds git alone.
+  if (process.platform !== 'win32') {
+    const gitOnly = path.join(h.dir, 'git-only');
+    await fs.mkdir(gitOnly);
+    await fs.symlink(spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim(), path.join(gitOnly, 'git'));
+    gitDir = gitOnly;
+  }
+  const run = h.launch(s.args, { PATH: gitDir });
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  const record = await h.record(s);
+  assert.equal(record.status, 'error');
+  // Windows starts the CLI through cmd.exe, which starts and then reports the missing command.
+  assert.equal(record.dispatch?.state, process.platform === 'win32' ? 'spawned' : 'not-spawned', JSON.stringify(record.dispatch) + record.error);
+  assert.notEqual(dispatchOutcome(record), 'unknown', 'a plain rerun may dispatch it again');
+});
+
+test('D7: a detached worker killed after the spawn, before and after the session starts, leaves a record whose outcome is unknown [slow]', async t => {
+  const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+  for (const [name, config, state] of [['after the spawn, before the receipt', { hang: true, noInit: true }, 'spawned'], ['after the receipt', { hang: true }, 'receipt']]) {
+    const h = await harness(t);
+    const pidFile = path.join(h.dir, 'pids.json');
+    const s = await h.seat(`killed ${state}`, { ...config, pidFile });
+    const realPath = h.env.PATH + path.delimiter + '/bin' + path.delimiter + '/usr/bin';
+    const run = h.launch([...s.args, '--detach'], process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot, REVIEW_SEAT_JOB: 'off' } : { PATH: realPath });
+    assert.equal(run.status, 0, run.stderr);
+    let pids;
+    for (let i = 0; i < 150 && !pids; i++) {
+      pids = await fs.readFile(pidFile, 'utf8').then(JSON.parse, () => null);
+      if (!pids) await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.ok(pids, `${name}: the fake CLI never started`);
+    t.after(() => { for (const pid of pids) { if (process.platform === 'win32') spawnSync(taskkill, ['/pid', String(pid), '/T', '/F']); else { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } } } });
+    let running = await h.record(s);
+    for (let i = 0; i < 100 && (running.dispatch?.state !== state || (state === 'receipt' && !running.sessionId)); i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      running = await h.record(s);
+    }
+    assert.equal(running.dispatch?.state, state, `${name}: ${JSON.stringify(running.dispatch)}`);
+    if (process.platform === 'win32') spawnSync(taskkill, ['/pid', String(running.workerPid), '/F']);
+    else process.kill(running.workerPid, 'SIGKILL');
+    for (let i = 0; i < 50 && alive(running.workerPid); i++) await new Promise(resolve => setTimeout(resolve, 100));
+    const left = await h.record(s);
+    assert.equal(left.status, 'running', name);
+    assert.equal(Boolean(left.sessionId), state === 'receipt', name);
+    assert.equal(dispatchOutcome(left), 'unknown', `${name}: the call may have been charged`);
+    for (const pid of pids) { if (process.platform === 'win32') spawnSync(taskkill, ['/pid', String(pid), '/T', '/F']); else { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } } }
+    for (let i = 0; i < 50 && pids.some(alive); i++) await new Promise(resolve => setTimeout(resolve, 100));
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+});
+
+test('a failed tree kill after the timeout keeps the child identity and says it was not stopped [slow]', { skip: process.platform !== 'win32' }, async t => {
+  const h = await harness(t);
+  const pidFile = path.join(h.dir, 'pids-nokill.json');
+  const s = await h.seat('no kill', { hang: true, pidFile });
+  // The dispatcher gets a SystemRoot with no taskkill.exe; the shim restores it for the fake CLI, which node needs.
+  const breakSystemRoot = `--import=data:text/javascript,${encodeURIComponent('process.env.SystemRoot="C:/no-windows-folder"')}`;
+  const shim = path.join(h.bin, 'claude.cmd');
+  await fs.writeFile(shim, (await fs.readFile(shim, 'utf8')).replace('@echo off\r\n', `@echo off\r\nset "SystemRoot=${process.env.SystemRoot}"\r\nset "NODE_OPTIONS="\r\n`));
+  try {
+    const run = h.launch([...s.args, '--timeout', '15'], { NODE_OPTIONS: breakSystemRoot, REVIEW_SEAT_JOB: 'off' });
+    const record = await h.record(s);
+    assert.equal(record.status, 'timed-out', run.stderr);
+    assert.equal(record.stopIncomplete, true);
+    assert.equal(record.killFailed, true);
+    assert.ok(record.childPid > 0);
+    assert.ok(Date.parse(record.childStartedAt));
+    assert.match(run.stderr, /could not be stopped/);
+  } finally {
+    killFixturePids(await readPids(pidFile));
+  }
 });

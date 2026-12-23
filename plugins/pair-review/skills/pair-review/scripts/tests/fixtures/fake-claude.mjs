@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 
+if (process.argv.includes('--version')) { process.stdout.write('9.9.9 (Claude Code)\n'); process.exit(0); }
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
 const config = JSON.parse(input);

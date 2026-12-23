@@ -16,16 +16,16 @@ This file is longer than one Read returns. Read it in two parts: up to the
 - line 75: Three label layers
 - line 93: Model identity
 - line 116: Evidence and findings: reviewer-authored fields
-- line 213: Standard seat instructions
-- line 323: Web verification
-- line 391: Blind exchange
-- line 400: Interaction modes
-- line 430: Synthesis: adjudication-added fields
-- line 476: Falsification pass
-- line 593: Canonical findings
-- line 665: findings.json
-- line 857: Fresh-context auditor
-- line 1050: Manifest and final output
+- line 221: Standard seat instructions
+- line 331: Web verification
+- line 401: Blind exchange
+- line 410: Interaction modes
+- line 440: Synthesis: adjudication-added fields
+- line 486: Falsification pass
+- line 603: Canonical findings
+- line 675: findings.json
+- line 867: Fresh-context auditor
+- line 1062: Manifest and final output
 <!-- /section-index -->
 
 ## Scope and independence
@@ -52,8 +52,8 @@ gated on a fingerprint of the target (HEAD, dirty diff, untracked files) AND a
 separate fingerprint of the worktree's own content taken right after it was
 built, not merely on the worktree's own existence: either fingerprint
 mismatching (a different or drifted source target, or the worktree itself
-mutated directly since creation, since a Claude CLI seat has no enforced read-only
-shell) is refused rather than silently served stale or rebuilt, since either
+mutated directly since creation, since a Claude CLI seat's shell, when it has one, is not
+read-only) is refused rather than silently served stale or rebuilt, since either
 would violate this section's own same-source-state requirement. Both
 fingerprints exclude gitignored files and untracked nested git repositories by
 design (matching normal `git status` semantics), so "the exact Phase 1 target
@@ -67,7 +67,7 @@ Subagents may finish and later resume; do not require them to wait indefinitely
 for messages. A completed no-findings pass explicitly states scope and checks.
 An empty or missing result is not a no-findings verdict.
 
-Pre-flight evidence, repository freshness, replacing a stalled seat, a
+Ready-check evidence, repository freshness, replacing a stalled seat, a
 provider that becomes unavailable during Phase 1, shared heavy evidence, large
 targets and the Context Builder are orchestrator steps, in each skill's
 phase-1-independent-passes.md.
@@ -135,7 +135,8 @@ your own seat's IDs only):
 Severity: CRITICAL | HIGH | MEDIUM | LOW
 Basis: EXECUTED | STATIC_TRACE | SOURCE_CITATION | INFERENCE
 Evidence strength: REPRODUCED | DETERMINISTIC | SUPPORTED | PLAUSIBLE | SPECULATIVE
-Trigger: <the input or state that makes it happen, and how often a real deployment meets it, or "unknown"; for HIGH or CRITICAL also the strongest existing guard on the path and why it does not stop the defect>
+Trigger: <the input or state that makes it happen, and how often a real deployment meets it, or "unknown" (not allowed for HIGH or CRITICAL); for HIGH or CRITICAL also the strongest existing guard on the path and why it does not stop the defect>
+Harm: <HIGH or CRITICAL only: what breaks and for whom, in one concrete sentence>
 Pre-existing: yes | no | unknown
 Evidence:
 ```
@@ -153,9 +154,11 @@ evidence is not on lines the change added, and it is not a blocker: a HIGH or CR
 
 `Suggested fix:` is optional and sits on the first line after the Evidence
 fence. `translate` copies it into the finding's `suggested_fix` array, never
-into `evidence`. `Trigger:` is required for HIGH and CRITICAL and optional
-otherwise; it goes before `Evidence:`, and `validate` warns when a HIGH or
-CRITICAL claim has none. For HIGH and CRITICAL the line also names the strongest
+into `evidence`. A HIGH or CRITICAL claim is a blocker, so it must name a
+concrete harm (`Harm:`) and a likely trigger (`Trigger:`, not "unknown"):
+`validate` and the format check refuse one without both, and the seat gets
+one rewrite; a claim that cannot name both is MEDIUM or lower. `Trigger:` is
+optional otherwise; it goes before `Evidence:`. For HIGH and CRITICAL the line also names the strongest
 existing guard on the path (a caller's check, a type, a framework default, a
 setting) and why it does not stop the defect. A defect that a working guard
 already stops is not a finding; a missing second guard behind it can go under
@@ -204,6 +207,11 @@ read that could be wrong), SPECULATIVE (a hunch). These are two axes, not one
 tier — a LOW-severity claim can be REPRODUCED, and a CRITICAL claim can be
 merely PLAUSIBLE.
 
+When a claim's command runs on its own from the target folder (no pipes or
+redirects), add one Evidence line ``Reproducer: `<command>` expect exit <n>``,
+where `<n>` is the exit code once the defect is fixed; fix tasks turn it into
+a test case that later rounds keep.
+
 Keep claim IDs stable when exchanging findings. Append rebuttals in a separate
 section; preserve original claims and evidence. Never fabricate output or
 upgrade a claim's basis merely because both reviewers agree. Redact secrets
@@ -246,7 +254,7 @@ copies this section into briefs verbatim, never a paraphrase.
 - You are the only reviewer in this seat. Do not start sub-agents, other reviewers, or a
   second pass by another agent, and do not load a skill or plugin to do the review for you.
 - If a command cannot run in your environment (a missing interpreter, package or
-  service), do not keep trying other ways to run it: use the pre-flight logs the packet
+  service), do not keep trying other ways to run it: use the ready check logs the packet
   names as the executed evidence, and say once under `## Checks performed` what could
   not run.
 - The file's structure is checked mechanically: each claim under `## <your seat letter><n> ...`, then exactly
@@ -257,7 +265,7 @@ copies this section into briefs verbatim, never a paraphrase.
   to skip (out of scope, paid, no live system) is not blocked. `Blocked:` is only for a check one of your verdicts depends on:
   an optional side step that failed (git in another repository, importing a module to try it) is not blocked when your
   verdicts stand without it. Nor is a command whose result the packet already gives
-  (pre-flight result lines: cite them), a command your brief forbids (with no scratch folder, anything that writes a file),
+  (ready check result lines: cite them), a command your brief forbids (with no scratch folder, anything that writes a file),
   or a tool that failed when another way got the same result (a PowerShell search after `rg` failed): name each once
   in that section with what you used instead. Write no other text with "blocked:" in that section, and
   quote any other `Blocked:` text (from the target, a test, another file) inside a code fence (in a claim, inline code
@@ -338,7 +346,7 @@ qualifies exactly the same way. Say "repo-only review" in the task text to
 disable web verification entirely for a run — this is the ONLY gate that
 turns it off; there is no per-profile default and no separate opt-in phrase.
 
-**Repo first, web last.** Check the target and any pre-flight evidence before
+**Repo first, web last.** Check the target and any ready check evidence before
 reaching for a fetch. A claim the repo already settles never needs one.
 
 **Cap: 5 fetches per seat per phase**, unless the task packet states another
@@ -350,6 +358,8 @@ market or vendor survey), size the cap from the packet: about one query per
 outside fact to check plus one fetch per source to quote, and state it in the
 packet. At about 13,000 tokens each, a cap of 50 can add some 650,000 tokens per
 seat per phase.
+
+**Forecast.** `review-run phase1 --start --forecast` (optional; `--max-tokens` or `--runs-root` also turns it on) prints a token forecast from earlier runs of the same repository and models (see `phase-1-independent-passes.md`). `--max-tokens` only gates the start; the cap above is the only limit while a seat runs.
 
 **Citation is mandatory, not optional, for any web-backed claim.** Use
 `Basis: SOURCE_CITATION` (already in the Evidence and findings schema above;
@@ -1021,7 +1031,7 @@ the auditor ("you"). You:
 4. Leave nothing running when you reply: stop every background command you
    started and wait for it to end. A leftover process keeps using the machine's
    memory after the review.
-5. When your own check CONFIRMS a claim but supports a different severity (a
+5. When your own check CONFIRMS a claim but supports a LOWER severity (a
    peer's conceded severity correction, or what you found), put that severity
    in `auditor_check.severity`, with `auditor_check.severity_reason`: one
    sentence a ticket writer can read on its own, such as "the claimed alert
@@ -1032,7 +1042,9 @@ the auditor ("you"). You:
    `translate` refuses it there. For an unconfirmed claim, say in the evidence
    what severity it would have if true. Never change `severity` itself: it
    stays the claims' own value, and `translate` records yours as
-   `severity_audited`, which the scorecard shows as the finding's severity.
+   `severity_audited`, which the scorecard shows as the finding's severity
+   next to the original. You may lower a severity, never raise it:
+   `translate` refuses a higher one.
 6. Read efficiently: grep or read targeted line ranges in large files, and run
    reads or searches that do not depend on each other in one turn, not one per
    turn: every turn sends everything read so far again.
@@ -1052,6 +1064,10 @@ nothing to execute, a claim about a system you cannot reach) stays
 The fields below are what the manifest records. The steps that build it
 (`review-run manifest` options, seat cost and duration, hashing) and the report
 rules are in each skill's phase-3-scorecard.md, "Manifest" and "Report".
+
+Two optional body fields; null or absent means not recorded:
+- `step0`: your own code review before this one, `{"ran": true|false, "findings": <count|null>, "fixed_before_review": <count|null>}`.
+- `interventions`: your retries and by-hand redispatches or workarounds, a count or null.
 
 ```json
 {
@@ -1077,6 +1093,7 @@ rules are in each skill's phase-3-scorecard.md, "Manifest" and "Report".
       "isolated": false,
       "worktreePath": null,
       "isolationNote": null,
+      "can_execute": false,
       "webAccess": true,
       "usage": {
         "source": "summed-per-call",
@@ -1229,6 +1246,7 @@ rules are in each skill's phase-3-scorecard.md, "Manifest" and "Report".
       "isolated": true,
       "worktreePath": "/fixture/worktree",
       "isolationNote": "snapshot worktree",
+      "can_execute": false,
       "webAccess": false,
       "usage": {
         "source": "summed-per-call",
@@ -1340,14 +1358,14 @@ rules are in each skill's phase-3-scorecard.md, "Manifest" and "Report".
 }
 ```
 
-This is a schema example, not a configured pair. `run_id` and `hashes` are
+This is a schema example, not a configured pair. For a CLI seat, leave the dispatcher fields (host, transport, readOnly, isolated, worktreePath, mechanism, permissionProfile) out of the body; the manifest takes them from result.json. `run_id` and `hashes` are
 stamped by `review-run manifest`, never authored by hand (phase-3-scorecard.md, Manifest). Unknown
 resolved fields stay null. Transport and readOnly come from the dispatcher result or, for native seats, the
 orchestrator. No dispatcher stamps the host, so host is null for CLI actors unless
 the manifest body sets it; missing values stay null. The actors array records auditor
 and verifier roles with the same fields as reviewers. CLI Claude records
-readOnly as {fileTools: "enforced", shell: "prompt-only", cwd: "worktree" | "target"}:
-the shell can still write by absolute path, so worktree isolation does not enforce shell read-only.
+readOnly as {fileTools: "enforced", shell: "prompt-only" | "none", cwd: "worktree" | "target"}:
+a prompt-only shell can still write by absolute path, so worktree isolation does not enforce shell read-only.
 Usage semantics: when every call has a usable usage_delta (Codex results), the deltas are summed, so
 a thread that had usage before the review counts only this review. Otherwise cumulative results take
 each thread's last total and add the threads, and per-call results are summed (Claude

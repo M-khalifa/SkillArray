@@ -24,13 +24,18 @@ import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rolloutUsage, rolloutModel, rolloutCommands, findThreadRollout } from './rollout-utils.mjs';
 import { findAgentTranscripts, findSessionTranscripts, transcriptCommands } from './native-agent.mjs';
 import { readRunDescriptor } from './run-descriptor.mjs';
+import { dispatchOutcome, rateLimitedStarted, workerGone } from './detach-utils.mjs';
 import { comparablePath } from './path-utils.mjs';
 import { parseSeatFile } from './seat-file.mjs';
+import { summarizeCoverage } from './coverage-ledger.mjs';
+import { summarizeBlind } from './blind-audit.mjs';
+import { EXPERIMENTAL_NOTE, experimentalWarnings } from './model-identity.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
 
 class RelayError extends Error {}
@@ -181,7 +186,7 @@ async function readJsonOrAbsent(file) {
 // The minimal valid body for a run, from run.json and the files the run left; the orchestrator adds only what it knows.
 // A fresh initBody value wins; the edited body fills what initBody leaves null or does not compute, one level deep.
 // initBody writes these exchange keys only while they apply, so an edited body's copy of one that no longer applies is dropped.
-const RUN_EXCHANGE_KEYS = ['seat_to_audit_label', 'incomplete_seats', 'reason', 'no_peer_claims'];
+const RUN_EXCHANGE_KEYS = ['seat_to_audit_label', 'incomplete_seats', 'reason', 'no_peer_claims', 'effect', 'setting_source'];
 function mergeEditedBody(edited, fresh) {
   const out = { ...edited };
   // Written only while it applies: a seat file restored since --init is no longer missing.
@@ -207,6 +212,19 @@ function mergeEditedBody(edited, fresh) {
   return out;
 }
 
+// What the exchange changed: the seats' concede/dispute counts, the findings a concession ended as refuted, and (after the audit) the severities the auditor lowered.
+export function exchangeEffect(result, flipLog, findings) {
+  const list = Array.isArray(findings) ? findings.filter((f) => f && typeof f === 'object') : [];
+  const conceded = (f) => Array.isArray(f.peer_responses) && f.peer_responses.some((p) => p?.response === 'conceded');
+  return {
+    conceded: Number.isInteger(result.concede) ? result.concede : 0,
+    disputed: Number.isInteger(result.dispute) ? result.dispute : 0,
+    ...(Array.isArray(flipLog?.without_new_evidence) ? { conceded_without_new_evidence: flipLog.without_new_evidence.length } : {}),
+    withdrawn: list.filter((f) => f.final_state === 'settled-refuted' && conceded(f)).length,
+    severity_lowered: list.filter((f) => typeof f.severity_audited === 'string' && f.severity_audited !== f.severity).length,
+  };
+}
+
 export async function initBody(descriptor, runDir) {
   const phase3 = path.join(runDir, 'phase3');
   const verifications = (await readdir(phase3).catch(() => [])).filter((f) => /^verification-.+[.]md$/.test(f));
@@ -217,6 +235,7 @@ export async function initBody(descriptor, runDir) {
   const finished = findingsDoc !== null && typeof findingsDoc === 'object' && !Array.isArray(findingsDoc) && Array.isArray(findingsDoc.findings);
   // exchange.mjs finish records which seats could not complete the exchange; a run that lost one is not a completed review.
   const exchangeResult = await readJsonOrAbsent(path.join(runDir, 'phase2', 'exchange-result.json'));
+  const exchangeRan = descriptor.flags.mode !== 'none' && exchangeResult !== null && typeof exchangeResult === 'object' && !Array.isArray(exchangeResult);
   const incompleteSeats = Array.isArray(exchangeResult?.incomplete) ? exchangeResult.incomplete : [];
   // A run missing a seat's Phase 1 file, or holding one with no claim and no "## No findings" or no section heading
   // (empty, cut off, a heading only inside a fence), is not a two-seat review. Any other format problem comes from a file
@@ -241,6 +260,7 @@ export async function initBody(descriptor, runDir) {
     }
   }
   const noPeerClaims = Array.isArray(exchangeResult?.no_peer_claims) ? exchangeResult.no_peer_claims : [];
+  const flipLog = await readJsonOrAbsent(path.join(runDir, 'phase2', 'flip-log.json'));
   // review-run audit --finish --accept-drift records a target that changed after Phase 1; the report shows it as a caveat.
   const drift = await readJsonOrAbsent(path.join(phase3, 'drift-accepted.json'));
   // review-run phase1 --wait records seats whose own lines say a read or command was blocked.
@@ -266,12 +286,14 @@ export async function initBody(descriptor, runDir) {
   // An unfinished (pending) switch did not happen yet; review-run refuses the manifest over one, and it is never counted.
   const switches = Array.isArray(switchList) ? switchList.filter((s) => s?.pending !== true) : [];
   const restarts = (role) => switches.filter((s) => s?.role === role).length;
+  const experimental = (role) => experimentalWarnings({ [role]: descriptor[`seat${role}`] }).length > 0;
   const family = descriptor.auditor.provider === descriptor.seatA.provider ? 'same-as-reviewer-A'
     : descriptor.auditor.provider === descriptor.seatB.provider ? 'same-as-reviewer-B' : 'other';
   return {
     source_write: null,
     falsification: { requested: descriptor.flags.falsification === true, verifiers_run: verifications.length },
-    topology: descriptor.skill === 'cross-review' ? 'cross-vendor' : 'same-vendor',
+    topology: descriptor.seatA.provider !== descriptor.seatB.provider ? 'cross-vendor' : 'same-vendor',
+    ...(Array.isArray(descriptor.recipients) ? { recipients: [...descriptor.recipients] } : {}),
     mode: descriptor.flags.mode,
     status: finished && incompleteSeats.length === 0 && missingSeatFiles.length === 0 && blockedNoFindings.length === 0 && !formatRefused ? 'completed' : 'incomplete',
     ...(missingSeatFiles.length > 0 ? { missing_seat_files: missingSeatFiles } : {}),
@@ -281,11 +303,16 @@ export async function initBody(descriptor, runDir) {
     protocol: 'review-protocol-v1.3',
     reviewers: [
       // The requested model comes from run.json, so a native seat with no dispatcher result.json still records it.
-      { role: 'A', provider: descriptor.seatA.provider, model_requested: descriptor.seatA.model ?? null, selection_source: descriptor.seatA.selectionSource ?? 'explicit', ...(restarts('A') > 0 ? { restarts: restarts('A') } : {}) },
-      { role: 'B', provider: descriptor.seatB.provider, model_requested: descriptor.seatB.model ?? null, selection_source: descriptor.seatB.selectionSource ?? 'explicit', ...(restarts('B') > 0 ? { restarts: restarts('B') } : {}) },
+      { role: 'A', provider: descriptor.seatA.provider, model_requested: descriptor.seatA.model ?? null, selection_source: descriptor.seatA.selectionSource ?? 'explicit', ...(experimental('A') ? { model_status: EXPERIMENTAL_NOTE } : {}), ...(restarts('A') > 0 ? { restarts: restarts('A') } : {}) },
+      { role: 'B', provider: descriptor.seatB.provider, model_requested: descriptor.seatB.model ?? null, selection_source: descriptor.seatB.selectionSource ?? 'explicit', ...(experimental('B') ? { model_status: EXPERIMENTAL_NOTE } : {}), ...(restarts('B') > 0 ? { restarts: restarts('B') } : {}) },
     ],
     ...(switches.length > 0 ? { seat_switches: switches } : {}),
     exchange: {
+      // Whether Phase 2 was set to run (and why), whether it finished, and what it changed.
+      enabled: typeof descriptor.flags.exchange === 'boolean' ? descriptor.flags.exchange : descriptor.flags.mode !== 'none',
+      ...(descriptor.flags.exchangeSource ? { setting_source: descriptor.flags.exchangeSource } : {}),
+      ran: exchangeRan,
+      ...(exchangeRan ? { effect: exchangeEffect(exchangeResult, flipLog, finished ? findingsDoc.findings : []) } : {}),
       // What ran: a blind exchange when exchange finish appended a seat's rebuttals (or, in a run older than that record,
       // a rebuttal section is in a Phase 1 file); an auditor when it wrote its file or non-zero-claim findings exist.
       // An older record has its counts but no appended list: its rebuttal sections decide, as with no record.
@@ -295,10 +322,12 @@ export async function initBody(descriptor, runDir) {
           .some((text) => /^## Rebuttals \(from [A-Z]\) of [A-Z] claims\s*$/m.test(text)),
       ...(mapping ? { seat_to_audit_label: mapping } : {}),
       auditor_model_family: family,
+      ...(family === 'other' ? { auditor_provider: descriptor.auditor.provider } : {}),
       auditor: (await readJsonIfPresent(path.join(phase3, 'findings.audit.json'))) !== null || (finished && findingsDoc.zero_claims !== true) ? 'fresh-context' : 'none',
       audit_depth: descriptor.flags.auditDepth,
       ...(incompleteSeats.length > 0 ? { incomplete_seats: incompleteSeats, reason: `the exchange finished without seat ${incompleteSeats.join(', ')}` } : {}),
       ...(noPeerClaims.length > 0 ? { no_peer_claims: noPeerClaims } : {}),
+      ...(Number.isInteger(flipLog?.concede) && Array.isArray(flipLog.without_new_evidence) ? { flips: { concede: flipLog.concede, without_new_evidence: flipLog.without_new_evidence } } : {}),
     },
     ...(Array.isArray(drift?.accepted) && drift.accepted.length > 0 ? { drift_accepted: drift.accepted } : {}),
     ...(blind && typeof blind === 'object' && Object.keys(blind).length > 0 ? { seat_blind_lines: blind } : {}),
@@ -339,7 +368,16 @@ async function collectFromRun(args) {
   if (!args.falsification && descriptor.flags.falsification === true) args.falsification = await first(path.join(phase3, 'falsification-breakdown.json'));
   const completed = async (file) => (await readJsonIfPresent(file))?.status === 'completed';
   const explicit = new Set(Object.keys(args.reviewerResults));
-  const collect = async (role, file) => { if (!explicit.has(role) && (await completed(file))) (args.reviewerResults[role] ??= []).push(file); };
+  // An attempt whose CLI may have run and been charged but did not complete (dispatch outcome unknown) is listed, so it is not lost.
+  const noteUnknown = async (role, file) => {
+    const record = await readJsonIfPresent(file);
+    if (!record || record.status === 'completed' || (record.status === 'rate-limited' && !rateLimitedStarted(record)) || (record.status === 'running' && !workerGone(record)) || dispatchOutcome(record) !== 'unknown') return;
+    (args.unknownOutcomes ??= []).push({ actor: role, file: path.relative(runDir, file).split(path.sep).join('/'), status: record.status, session_id: record.sessionId ?? record.threadId ?? null });
+  };
+  const collect = async (role, file) => {
+    await noteUnknown(role, file);
+    if (!explicit.has(role) && (await completed(file))) (args.reviewerResults[role] ??= []).push(file);
+  };
   // A retried call's earlier attempts (result.attempt-<n>.json, in number order), then its result.json.
   const collectDir = async (role, dir) => {
     for (const entry of (await readdir(dir).catch(() => [])).filter((name) => /^result\.attempt-\d+\.json$/.test(name)).sort((a, b) => Number(/\d+/.exec(a)[0]) - Number(/\d+/.exec(b)[0]))) {
@@ -351,6 +389,24 @@ async function collectFromRun(args) {
     await collectDir(role, path.join(runDir, 'phase1', role));
     await collectDir(role, path.join(runDir, 'phase2', role));
     for (const entry of (await readdir(phase3).catch(() => [])).filter((name) => name.startsWith(`redact-${role}`)).sort()) await collectDir(role, path.join(phase3, entry));
+    // A seat replaced by switch-seat keeps its dispatch folder under replaced/<n>-<role>/<role>; its unknown outcomes are listed, nothing else of it is a result.
+    for (const entry of (await readdir(path.join(runDir, 'replaced')).catch(() => [])).filter((name) => new RegExp(`^\\d+-${role}$`).test(name)).sort()) {
+      const dir = path.join(runDir, 'replaced', entry, role);
+      for (const name of (await readdir(dir).catch(() => [])).filter((n) => /^result(\.attempt-\d+)?\.json$/.test(n)).sort()) await noteUnknown(`${role} (replaced)`, path.join(dir, name));
+    }
+  }
+  // A late result (kept as result.late-<n>.json by review-run, named in attempts.jsonl) is listed; it is never read as a result, so it adds no cost or findings.
+  for (const line of (await readFile(path.join(runDir, 'attempts.jsonl'), 'utf8').catch(() => '')).split('\n')) {
+    let event = null;
+    try {
+      event = line.trim() === '' ? null : JSON.parse(line);
+    } catch {
+      event = null;
+    }
+    if (event?.event !== 'late' || typeof event.file !== 'string') continue;
+    const dir = event.phase === 'phase1' || event.phase === 'phase2' ? path.join(event.phase, event.role)
+      : event.phase === 'audit' ? path.relative(runDir, `${runDir}-audit-dispatch`) : path.join(`phase3`, String(event.role));
+    (args.lateResults ??= []).push({ actor: event.role, file: path.join(dir, event.file).split(path.sep).join('/'), key: event.key });
   }
   await collectDir('auditor', path.join(path.dirname(runDir), `${path.basename(runDir)}-audit-dispatch`));
   for (const entry of (await readdir(phase3).catch(() => [])).filter((name) => /^verifier-\d+$/.test(name)).sort()) await collectDir(entry, path.join(phase3, entry));
@@ -405,7 +461,7 @@ const REVIEWER_FIELDS = [
   ['host', 'host'], ['transport', 'transport'], ['readOnly', 'readOnly'],
   ['effortRequested', 'effort_requested'], ['effortResolved', 'effort_resolved'],
   ['selectionNote', 'verification_note'], ['isolated', 'isolated'], ['worktreePath', 'worktreePath'],
-  ['isolationNote', 'isolationNote'], ['webAccess', 'webAccess'], ['usage', 'usage'], ['durationMs', 'duration_ms'],
+  ['mechanism', 'mechanism'], ['permissionProfile', 'permissionProfile'], ['isolationNote', 'isolationNote'], ['webAccess', 'webAccess'], ['usage', 'usage'], ['durationMs', 'duration_ms'],
 ];
 
 // Exactly the placeholder strings older copies of the protocol's manifest example used; a real value
@@ -415,6 +471,7 @@ const LEGACY_PLACEHOLDERS = new Set(['USER_SELECTED_OPENAI_MODEL', '/abs/path/to
 function isUnset(entry, key) {
   if (!Object.hasOwn(entry, key)) return true;
   const v = entry[key];
+  if (key === 'readOnly' && v !== null && typeof v === 'object' && !Array.isArray(v)) return Object.values(v).every((x) => x === null);
   return v === null || (typeof v === 'string' && LEGACY_PLACEHOLDERS.has(v));
 }
 
@@ -423,7 +480,19 @@ function sameEffort(field, value) {
   return (field === 'effort_requested' || field === 'effort_resolved') && (value === 'default' || value === undefined) ? null : value;
 }
 
-const IDENTITY_FIELDS = ['modelRequested', 'modelResolved', 'effortRequested', 'effortResolved', 'isolated', 'worktreePath', 'host', 'transport', 'readOnly'];
+// Whether the actor could run a command in a copy of the target, from what its dispatch recorded and not from its setting:
+// a Claude CLI seat with a shell, or a Codex seat dispatched under its profile with a copy and no read-only record.
+function canExecute(collection, entry) {
+  if (collection !== 'reviewers' || entry.transport !== 'cli') return false;
+  const shell = entry.readOnly?.shell;
+  if (typeof shell === 'string') return shell === 'prompt-only';
+  return entry.mechanism === 'profile' && typeof entry.worktreePath === 'string' && entry.worktreePath !== '';
+}
+
+// What the dispatcher recorded decides these; a body value that differs is refused.
+const DISPATCH_OWNED = new Set(['mechanism', 'permissionProfile', 'readOnly', 'worktreePath', 'transport', 'isolated', 'host']);
+
+const IDENTITY_FIELDS = ['modelRequested', 'modelResolved', 'effortRequested', 'effortResolved', 'isolated', 'worktreePath', 'host', 'transport', 'readOnly', 'mechanism', 'permissionProfile'];
 
 // The calls that report numbers are summed; a call with none (a rate-limited or failed call) is not counted as zero but
 // named: the sum is then a lower bound (calls_without_usage). A field some reporting call lacks stays unknown (null).
@@ -546,7 +615,8 @@ async function fillReviewers(manifest, reviewerResults, warnings = [], collectio
       if (result.usageSemantics !== undefined && !['cumulative', 'per-call'].includes(result.usageSemantics)) {
         throw new RelayError(`--reviewer-result ${role}: "${file}" has invalid usageSemantics; expected cumulative or per-call`);
       }
-      results.push(result);
+      // A Codex CLI result from before the dispatcher stamped a mechanism ran under the sandbox route (a Claude result never has one).
+      results.push(result.transport === 'cli' && typeof result.sessionId !== 'string' && result.mechanism == null ?{ ...result, mechanism: 'sandbox', permissionProfile: result.permissionProfile ?? null } : result);
     }
     // Every call of one seat must be the same model, effort and isolation; a mis-dispatched call
     // must not disappear into a merged entry. Each auditor or verifier dispatch gets its own temporary worktree.
@@ -570,13 +640,23 @@ async function fillReviewers(manifest, reviewerResults, warnings = [], collectio
     }
     if (results.every((r) => typeof r.durationMs === 'number')) merged.durationMs = results.reduce((s, r) => s + r.durationMs, 0);
     for (const [from, to] of REVIEWER_FIELDS) {
-      if (!Object.hasOwn(merged, from)) continue;
+      if (!Object.hasOwn(merged, from)) {
+        if (DISPATCH_OWNED.has(from) && !isUnset(entry, to)) {
+          throw new RelayError(`${collection}[${role}].${to} is ${JSON.stringify(entry[to])} in the body but ${files[0]} does not report it; delete the ${to} field from the body (the dispatcher value is used)`);
+        }
+        continue;
+      }
       if (isUnset(entry, to)) {
         entry[to] = merged[from];
+      } else if (DISPATCH_OWNED.has(from)) {
+        if (!isDeepStrictEqual(entry[to], merged[from])) {
+          throw new RelayError(`${collection}[${role}].${to} is ${JSON.stringify(entry[to])} in the body but ${JSON.stringify(merged[from])} in ${files[0]}; it contradicts the dispatcher result, so delete the ${to} field from the body (the dispatcher value is used)`);
+        }
       } else if (to !== 'usage' && to !== 'duration_ms' && JSON.stringify(sameEffort(to, entry[to])) !== JSON.stringify(sameEffort(to, merged[from]))) {
         warnings.push(`${collection}[${role}].${to} is ${JSON.stringify(entry[to])} in the body but ${JSON.stringify(merged[from])} in ${files[0]}; kept the body's value`);
       }
     }
+    entry.can_execute = canExecute(collection, merged);
     if (results.length > 1 && isUnset(entry, 'usage_per_call')) {
       entry.usage_per_call = results.map((r) => (r.usageSemantics === 'per-call' ? r.usage : r.usage_delta ?? r.usage) ?? null);
     }
@@ -938,6 +1018,16 @@ export async function resolveAutoTranscript(spec, env = process.env) {
   throw new RelayError("--seat-transcript ...=auto needs CLAUDE_CODE_SESSION_ID (Claude Code) or CODEX_THREAD_ID (Codex) in the environment: run review-run manifest from the orchestrator's own shell, or pass the transcript path");
 }
 
+// The body's step0 and interventions; null or absent means not recorded.
+function checkHostFields(manifest, source) {
+  const count = (v) => v === null || (Number.isInteger(v) && v >= 0);
+  const { step0, interventions } = manifest;
+  if (step0 !== undefined && step0 !== null && !(typeof step0 === 'object' && !Array.isArray(step0) && typeof step0.ran === 'boolean' && count(step0.findings) && count(step0.fixed_before_review))) {
+    throw new RelayError(`${source} has a "step0" that is not { "ran": true|false, "findings": <count or null>, "fixed_before_review": <count or null> }`);
+  }
+  if (interventions !== undefined && !count(interventions)) throw new RelayError(`${source} has an "interventions" that is not a whole number or null`);
+}
+
 async function run(args) {
   let initial = null;
   for (const [role, specs] of Object.entries(args.seatTranscripts ?? {})) args.seatTranscripts[role] = (await Promise.all(specs.map((s) => resolveAutoTranscript(s)))).flat();
@@ -1003,6 +1093,8 @@ async function run(args) {
     );
   }
 
+  checkHostFields(manifest, initial === null ? `--in "${args.in}"` : `the body ${path.join(path.resolve(args.runDir), 'phase3', 'manifest-body.json')}`);
+
   const seatUsage = { ...(args.seatUsage ?? {}) };
   const warnings = [];
   for (const [role, files] of Object.entries(args.seatTranscripts ?? {})) {
@@ -1057,12 +1149,47 @@ async function run(args) {
   const bodyOrchestrator = bodyUsage?.orchestrator;
   const bodyCounted = bodyOrchestrator !== null && typeof bodyOrchestrator === 'object' && !Array.isArray(bodyOrchestrator) && Object.values(bodyOrchestrator).some(Number.isFinite);
   if (firstBrief !== null && !(args.seatTranscripts?.orchestrator?.length > 0) && !Object.hasOwn(seatUsage, 'orchestrator') && !bodyCounted) {
-    warnings.push(`seat_usage.orchestrator is not counted: no --seat-transcript orchestrator was given; to count this session's own cost, rerun review-run manifest with --seat-transcript orchestrator=auto@${new Date(firstBrief).toISOString()} (the first brief time; or the session .jsonl path with that @start)`);
+    warnings.push(`seat_usage.orchestrator is not counted: no --seat-transcript orchestrator was given; to count this session's own cost, rerun review-run manifest with --seat-transcript orchestrator=auto@${new Date(firstBrief).toISOString()} (the first brief time; or the session .jsonl path with that @start; an orchestrator running as a subagent gives its own subagents/agent-<id>.jsonl path, because auto finds the parent session)`);
   }
   const seats = Object.fromEntries(Object.entries(reviewerResults).filter(([role]) => role === 'A' || role === 'B'));
   const actors = Object.fromEntries(Object.entries(reviewerResults).filter(([role]) => role !== 'A' && role !== 'B'));
+  if (args.unknownOutcomes?.length > 0) {
+    manifest.unknown_outcomes = args.unknownOutcomes;
+    warnings.push(`UNKNOWN_OUTCOME: ${args.unknownOutcomes.map((u) => `${u.actor} (${u.file})`).join(', ')} ended with an unknown outcome: the CLI may have run and been charged although no completed result exists, so the cost may be higher than this manifest shows`);
+  }
+  if (args.lateResults?.length > 0) {
+    manifest.late_results = args.lateResults;
+    warnings.push(`LATE_RESULT: ${args.lateResults.map((l) => `${l.actor} (${l.file})`).join(', ')} arrived after a newer attempt began; it is kept, not merged, and its cost is not counted again.`);
+  }
+  // The coverage ledger and the blind audit that review-run audit left in phase3/ (a run without them has neither field).
+  if (args.runDir) {
+    const p3 = path.join(path.resolve(args.runDir), 'phase3');
+    const ledger = summarizeCoverage(await readJsonOrAbsent(path.join(p3, 'coverage.json')));
+    if (ledger) {
+      const { line, bytesTotal, bytesCovered, requiredCells, coveredCells, plannerFailure } = ledger;
+      // verdict and planner_failure stay for readers of older manifests: verdict is NUMBERS or UNKNOWN, never a review verdict.
+      manifest.coverage = {
+        verdict: ledger.verdict, failure: ledger.failure, files: ledger.files, roles: ledger.roles, required_cells: requiredCells, covered_cells: coveredCells,
+        bytes_total: bytesTotal, bytes_covered: bytesCovered, rejected: ledger.rejected, planner_failure: plannerFailure, reasons: ledger.reasons, line, file: 'phase3/coverage.json',
+        bytes_quote_checked: ledger.bytesQuoteChecked, files_cited_by_role: ledger.filesCitedByRole, snapshot: ledger.snapshot, scope: ledger.scope, diff: ledger.diff,
+        ...(ledger.legacy_verdict ? { legacy_verdict: ledger.legacy_verdict } : {}),
+      };
+      const tag = ledger.failure ?? (ledger.snapshot === 'changed' ? 'SNAPSHOT_CHANGED' : ledger.snapshot === 'unknown' ? 'SNAPSHOT_UNKNOWN' : ledger.rejected > 0 ? 'REJECTED' : null);
+      if (tag) warnings.push(`COVERAGE_${tag}: ${line}`);
+    }
+    const blind = summarizeBlind(await readJsonOrAbsent(path.join(p3, 'blind-audit.json')));
+    if (blind) {
+      const { line, ...fields } = blind;
+      manifest.blind_audit = { ...fields, line };
+      const tag = blind.status === 'DONE' ? (blind.flagged.length > 0 ? 'FLAGGED' : null) : blind.status;
+      if (tag) warnings.push(`BLIND_AUDIT_${tag}: ${line.replace(/^\w+: /, '')}`);
+    }
+  }
   if (Object.keys(seats).length > 0) manifest.reviewers = await fillReviewers(manifest, seats, warnings);
   if (Object.keys(actors).length > 0) manifest.actors = await fillReviewers(manifest, actors, warnings, 'actors');
+  for (const [collection, withResult] of [['reviewers', seats], ['actors', actors]]) {
+    if (Array.isArray(manifest[collection])) manifest[collection] = manifest[collection].map((r) => (r && typeof r === 'object' ? { ...r, can_execute: Object.hasOwn(withResult, r.role) ? r.can_execute : canExecute(collection, r) } : r));
+  }
   if (args.falsification) manifest.falsification = await fillFalsification(manifest.falsification, args.falsification, warnings);
   // A deep-verify pass that was asked for and ran fewer verifiers than claims qualified (audit --accept-missing-verifiers) is not complete.
   // The measured count from audit-prep's breakdown wins over a value typed into the body.

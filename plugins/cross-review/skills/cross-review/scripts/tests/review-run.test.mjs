@@ -1,3 +1,4 @@
+import './isolated-codex-home.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
@@ -9,9 +10,11 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 
 import { readRunDescriptor, writeRunDescriptor, rewriteRunDescriptor } from '../run-descriptor.mjs';
+import { writeAuthorization, readAttempts, currentOwner } from '../dispatch-gate.mjs';
+import { recordBlindLaunch, sampleDigest } from '../blind-audit.mjs';
 import { seatScratchName } from '../build-brief.mjs';
-import { parseArgs, run as runInProcess, clockLine, seatDepth, shallowSeatNote, execFailureCount, formatElapsed, quietFor, seatStatusLines, otherPendingSeats, warnExtraRepos, failureDetail, tail, print, endedBadlyNow } from '../review-run.mjs';
-import { computeSnapshotHash, readReviewRules, runFolderInRepo } from '../preflight.mjs';
+import { parseArgs, neverSpawned, run as runInProcess, clockLine, seatDepth, shallowSeatNote, execFailureCount, formatElapsed, quietFor, seatStatusLines, otherPendingSeats, warnExtraRepos, failureDetail, tail, print, endedBadlyNow, widerRunsRoot } from '../review-run.mjs';
+import { computeSnapshotHash, readReviewRules, runFolderInRepo } from '../ready.mjs';
 import { runStep as relabelStep } from '../blind-relabel.mjs';
 import { evaluateSupport } from '../host-support.mjs';
 
@@ -57,7 +60,7 @@ const brief = get('--brief');
 const out = get('--final-message-out');
 const role = /[\\\\/]A-(findings|rebuttals)/.test(out) ? 'A' : 'B';
 const resolved = ctl.codexResolved && role in ctl.codexResolved ? ctl.codexResolved[role] : get('--model');
-fs.writeFileSync(path.join(path.dirname(brief), 'result.json'), JSON.stringify({ status: 'completed', threadId: 'thread-' + role, worktreePath: null, modelResolved: resolved, ...(role === 'B' ? ctl.recordB : null) }));
+fs.writeFileSync(path.join(path.dirname(brief), 'result.json'), JSON.stringify({ status: 'completed', threadId: 'thread-' + role, worktreePath: null, mechanism: argv.includes('--permission-profile') ? 'profile' : 'sandbox', modelResolved: resolved, ...(role === 'B' ? ctl.recordB : null) }));
 fs.writeFileSync(out, path.basename(out) === 'findings.audit.json' ? '{"fake":true}\\n' : (role === 'B' && ctl.finalB) || '# findings from ' + role + '\\n' + (/-findings\\.md$/.test(out) ? '\\n## No findings\\n\\nBlocked: none\\n' : ''));
 `,
   'build-brief.mjs': `
@@ -138,7 +141,7 @@ function inProcessRunner(hook) {
   };
 }
 
-async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = {}, seatB = {}, auditor = {}, flags = {}, verifiers = [], fingerprint = null, git = false, probed = false, phase1Done = true } = {}) {
+async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = {}, seatB = {}, auditor = {}, flags = {}, verifiers = [], fingerprint = null, git = false, probed = false, phase1Done = true, authorize = true, owner = null, limits = {}, platform = null } = {}) {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'review run '));
   t.after(() => fs.rm(base, { recursive: true, force: true }));
   const hook = path.join(base, 'hook');
@@ -149,7 +152,7 @@ async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = 
   await fs.mkdir(run);
   await fs.mkdir(target);
   await fs.writeFile(path.join(target, 'file.txt'), 'content\n');
-  await fs.writeFile(path.join(run, 'task-packet.md'), '# packet\n');
+  await fs.writeFile(path.join(run, 'task-packet.md'), '# packet\n\nReview the target for defects.\n');
   // A hand-built run starts after Phase 1 was validated; phase1Done: false leaves its marker out.
   if (phase1Done) await fs.writeFile(path.join(run, 'phase1-done.json'), '{}\n');
   if (git) {
@@ -163,17 +166,29 @@ async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = 
     seatA: actor(run, 'A', seatA),
     seatB: actor(run, 'B', { provider: 'openai', runtime: 'codex', model: 'gpt-5.5', ...seatB }),
     auditor: actor(run, 'auditor', { outputDir: `${run}-audit-input`, ...auditor }),
-    verifiers,
+    verifiers, ...(owner ? { owner } : {}),
   };
-  // probed: preflight's session probe passed, which turns a Claude CLI seat's probe row into a trial.
+  // probed: ready check's session probe passed, which turns a Claude CLI seat's probe row into a trial.
+  desc.recipients = [...new Set([desc.seatA, desc.seatB, desc.auditor, ...verifiers].map((a) => a.provider))].sort();
   desc.support = evaluateSupport(desc).map(({ role, runtime, transport, status }) => ({ role, runtime, transport, ...(probed && status === 'probe' ? { status: 'trial', probe: { ok: true } } : { status }) }));
   await writeRunDescriptor(run, desc);
+  // phase1 --start records the authorization; a hand-built run that skips it gets, before its first command, the record that start would have written.
+  const authorizeNow = async () => {
+    if (!authorize || state.noAuthorize || await fs.stat(path.join(run, 'auth.json')).then(() => true, () => false)) return;
+    const current = await readRunDescriptor(run).catch(() => null);
+    if (current !== null) await writeAuthorization({ ...current, runDir: run }, limits);
+  };
+  const reauth = async () => {
+    await fs.rm(path.join(run, 'auth.json'), { force: true });
+    await authorizeNow();
+  };
   const ctl = (values) => fs.writeFile(path.join(hook, 'control.json'), JSON.stringify(values));
   const state = { runAs: skill };
-  const execute = (args) => {
+  const execute = async (args) => {
+    await authorizeNow();
     let out = '';
     let err = '';
-    const io = { stdout: { write: (chunk) => { out += chunk; } }, stderr: { write: (chunk) => { err += chunk; } }, steps: inProcessRunner(hook), skill: state.runAs };
+    const io = { stdout: { write: (chunk) => { out += chunk; } }, stderr: { write: (chunk) => { err += chunk; } }, steps: inProcessRunner(hook), skill: state.runAs, activeRunsDir: path.join(base, 'active'), allowLayout: state.holdLayout !== true, ...(state.stopChild ? { stopChild: state.stopChild } : {}), icacls: state.icacls ?? (async () => ({ code: 0, stdout: '', stderr: '' })),...(platform ? { platform } : {}), ...(state.engineDir ? { engineDir: state.engineDir } : {}) };
     return runInProcess(args, io).then((code) => ({ code, out, err }));
   };
   const rr = async (...args) => {
@@ -185,7 +200,7 @@ async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = 
   };
   const calls = async () => (await fs.readFile(path.join(hook, 'calls.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   const flag = (call, name) => call.argv[call.argv.indexOf(name) + 1];
-  return { base, run, target, hook, desc, ctl, rr, calls, flag, state };
+  return { base, run, target, hook, desc, ctl, rr, calls, flag, state, authorize: authorizeNow, reauth, activeDir: path.join(base, 'active') };
 }
 
 const names = (calls) => calls.map((c) => `${c.script.replace('.mjs', '')}:${c.script.endsWith('dispatch.mjs') && c.argv.includes('--detach') ? 'start' : c.argv[0]}`);
@@ -214,7 +229,7 @@ test('an argument error exits 2 and still ends with a next: line', async (t) => 
 });
 
 test('phase1 --start builds both briefs from run.json, starts the CLI seats detached and reports one next: line', async (t) => {
-  const s = await setup(t);
+  const s = await setup(t, { platform: 'linux' });
   const r = await s.rr('phase1', '--run-dir', s.run, '--start');
   assert.equal(r.code, 0, r.out + r.err);
   const calls = await s.calls();
@@ -230,6 +245,18 @@ test('phase1 --start builds both briefs from run.json, starts the CLI seats deta
   assert.equal(s.flag(startB, '--final-message-out'), path.join(s.run, 'phase1', 'B-findings.md'));
   assert.equal(s.flag(startB, '--sandbox'), 'read-only');
   assert.match(r.lines.at(-1), /^next: .*review-run phase1 --run-dir .* --wait$/);
+});
+
+test('phase1 --start refuses an empty or near-empty task packet before any seat is started', async (t) => {
+  for (const text of ['', '\n  \n', '# packet\n']) {
+    const s = await setup(t);
+    await fs.writeFile(path.join(s.run, 'task-packet.md'), text);
+    const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+    assert.equal(r.code, 1, r.out + r.err);
+    assert.match(r.out, /FAILED phase1 briefs: the task packet .*task-packet\.md is empty or nearly empty/);
+    assert.match(r.out, /next: write the review request into .*task-packet\.md/);
+    assert.deepEqual(names(await s.calls()), [], 'no brief was built and no seat was started');
+  }
 });
 
 test('phase1 --start for a native seat prints its brief path and starts nothing for it', async (t) => {
@@ -431,7 +458,7 @@ const OPENAI_PAIR = {
 
 test('an OpenAI pair-review runs both seats through codex-dispatch, read-only, and compares the rollout model ids', async (t) => {
   for (const [codexResolved, code] of [[{ A: 'gpt-5.6-sol', B: 'gpt-5.6-terra' }, 0], [{ A: 'gpt-5.6-sol', B: 'GPT-5.6-SOL' }, 1]]) {
-    const s = await setup(t, OPENAI_PAIR);
+    const s = await setup(t, { ...OPENAI_PAIR, platform: 'linux' });
     await s.ctl({ codexResolved });
     assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
     const starts = (await s.calls()).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
@@ -470,6 +497,64 @@ test('audit --finish with a Codex auditor: final-message brief, read-only codex-
   assert.equal(await fs.readFile(path.join(s.run, 'phase3', 'findings.audit.json'), 'utf8'), '{"fake":true}\n');
 });
 
+const OPENAI_PAIR_CLAUDE_AUDITOR = {
+  skill: 'cross-review', platform: 'win32',
+  seatA: { provider: 'openai', runtime: 'codex', model: 'gpt-6.3-astra' },
+  seatB: { provider: 'openai', runtime: 'codex', model: 'gpt-6.2-astra' },
+  auditor: { provider: 'anthropic', runtime: 'claude', model: 'opus' },
+};
+
+test('cross-review with two OpenAI seats and a Claude auditor on Windows: Codex seats, Claude auditor dispatch, manifest and report name the other vendor', async (t) => {
+  const s = await setup(t, { ...OPENAI_PAIR_CLAUDE_AUDITOR, phase1Done: false });
+  s.state.holdLayout = true;
+  assert.deepEqual(s.desc.recipients, ['anthropic', 'openai']);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const r1 = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  assert.equal(r1.code, 0, r1.out + r1.err);
+  assert.equal((await s.rr('phase2', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.rr('phase2', '--run-dir', s.run, '--wait')).code, 0);
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  const before = (await s.calls()).length;
+  await s.ctl({ recordAuditor: { modelRequested: 'opus', isolated: true, usageSemantics: 'per-call', usage: { input_tokens: 40, output_tokens: 5 }, durationMs: 400 } });
+  const fin = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.equal(fin.code, 0, fin.out + fin.err);
+  for (const phase of ['phase1', 'phase2']) {
+    for (const role of ['A', 'B']) {
+      const file = path.join(s.run, phase, role, 'result.json');
+      const earlier = JSON.parse(await fs.readFile(file, 'utf8').catch(() => '{}'));
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, JSON.stringify({ ...earlier, status: 'completed', modelRequested: s.desc[`seat${role}`].model, usageSemantics: 'per-call', usage: { input_tokens: 50, cached_input_tokens: 10, output_tokens: 7 }, durationMs: 500 }));
+    }
+  }
+  const calls = await s.calls();
+  assert.deepEqual(calls.filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach')).map((c) => s.flag(c, '--model')).sort(), ['gpt-6.2-astra', 'gpt-6.2-astra', 'gpt-6.3-astra', 'gpt-6.3-astra']);
+  const audit = calls.slice(before).find((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach'));
+  assert.equal(s.flag(audit, '--model'), 'opus');
+  assert.equal(calls.slice(before).some((c) => c.script === 'codex-dispatch.mjs'), false, 'the auditor does not run on Codex');
+  let err = '';
+  assert.equal(await runInProcess(['manifest', '--run-dir', s.run], { stdout: { write: () => {} }, stderr: { write: (c) => { err += c; } } }), 0, err);
+  const manifest = JSON.parse(await fs.readFile(path.join(s.run, 'manifest.json'), 'utf8'));
+  assert.deepEqual([manifest.topology, manifest.exchange.auditor_model_family, manifest.exchange.auditor_provider, manifest.recipients], ['same-vendor', 'other', 'anthropic', ['anthropic', 'openai']]);
+  assert.deepEqual(manifest.actors.find((a) => a.role === 'auditor').provider, 'anthropic');
+  await fs.writeFile(path.join(s.run, 'phase3', 'findings.json'), '{"findings":[]}\n');
+  let out = '';
+  err = '';
+  const code = await runInProcess(['report', '--run-dir', s.run], { stdout: { write: (c) => { out += c; } }, stderr: { write: (c) => { err += c; } } });
+  assert.equal(code, 0, err + out);
+  const text = out + await fs.readFile(path.join(s.run, 'report.md'), 'utf8').catch(() => '');
+  assert.match(text, /same vendor, two distinct models; auditor: another vendor \(anthropic; recipients: anthropic, openai\)/);
+  assert.match(text, /auditor \(anthropic\)/);
+});
+
+test('a Codex CLI auditor behind two Codex CLI seats on Windows is still refused at phase1 start; the Claude auditor is not', async (t) => {
+  const s = await setup(t, { ...OPENAI_PAIR_CLAUDE_AUDITOR, auditor: { provider: 'openai', runtime: 'codex', model: 'gpt-6.1-terra' }, phase1Done: false });
+  s.state.holdLayout = true;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0);
+  assert.match(r.out + r.err, /two Codex CLI seats and a Codex CLI auditor.*Windows/is);
+  assert.match(r.out + r.err, /--auditor opus/);
+});
+
 test('phase2 --start runs exchange prepare, resumes every CLI seat on its Phase 1 session and phase2 --wait runs exchange finish', async (t) => {
   const s = await setup(t);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
@@ -491,6 +576,21 @@ test('phase2 --start runs exchange prepare, resumes every CLI seat on its Phase 
   assert.equal(wait.code, 0, wait.out + wait.err);
   assert.deepEqual(names((await s.calls()).slice(before + 3)), ['claude-dispatch:--wait', 'codex-dispatch:--wait', 'exchange:finish']);
   assert.ok(wait.lines.some((l) => /exchange finish: done \(appended A,B; concede 1, dispute 2\)/.test(l)));
+});
+
+test('phase2 --start that fails after exchange prepare points at phase2 --wait, not at --start again; before prepare it keeps the generic line', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
+  await s.ctl({ failStart: true });
+  const r = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /exchange prepare: peer views and delta briefs built/);
+  assert.match(r.out, /FAILED start seat A: /);
+  assert.match(r.lines.at(-1), /^next: run: review-run phase2 --run-dir .* --wait$/);
+  const early = await setup(t, { phase1Done: false });
+  const refused = await early.rr('phase2', '--run-dir', early.run, '--start');
+  assert.doesNotMatch(refused.lines.at(-1), /phase2 --run-dir .* --wait$/, 'a failure before prepare is not redirected to --wait');
 });
 
 test('restructure round 2 F10: phase2 --wait --incomplete-seat finishes the exchange without a seat that cannot be resumed', async (t) => {
@@ -662,6 +762,27 @@ test('pair-review mode none skips Phase 2 entirely and audit-prep gets no --phas
   assert.equal(auditPrep.argv.includes('--phase2-dir'), false);
 });
 
+test('cross-review lite (mode none): phase1 --wait points at audit --prepare, phase2 is skipped, audit-prep gets no --phase2-dir; the default run still goes to phase2', async (t) => {
+  const s = await setup(t, { flags: { mode: 'none' }, phase1Done: false });
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const w = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  assert.equal(w.code, 0, w.out + w.err);
+  assert.match(w.lines.at(-1), /^next: mode none skips Phase 2: run review-run audit --run-dir .* --prepare$/);
+  const before = (await s.calls()).length;
+  for (const half of ['--start', '--wait']) {
+    const r = await s.rr('phase2', '--run-dir', s.run, half);
+    assert.equal(r.code, 0);
+    assert.equal(r.lines[0], 'mode none: Phase 2 skipped, no exchange');
+    assert.match(r.lines.at(-1), /^next: run: review-run audit --run-dir .* --prepare$/);
+  }
+  assert.equal((await s.calls()).length, before, 'no script ran for Phase 2');
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  assert.equal((await s.calls()).find((c) => c.argv[0] === 'audit-prep').argv.includes('--phase2-dir'), false);
+  const full = await setup(t, { phase1Done: false });
+  assert.equal((await full.rr('phase1', '--run-dir', full.run, '--start')).code, 0);
+  assert.match((await full.rr('phase1', '--run-dir', full.run, '--wait')).lines.at(-1), /^next: run: review-run phase2 --run-dir .* --start$/);
+});
+
 test('audit --prepare flips once, stages the auditor folder outside the run directory, prints the qualified claim count and stops', async (t) => {
   const s = await setup(t, { flags: { falsification: true } });
   await s.ctl({ qualified: 2 });
@@ -731,6 +852,19 @@ test('on a Codex host a Claude CLI seat\'s answer reaches its file through --wai
   assert.equal(s.flag(resume, '--session'), 'sess-A');
   assert.equal(s.flag(resume, '--final-message-out'), path.join(s.run, 'phase2', 'A-rebuttals-raw.md'));
   assert.ok(await fs.stat(path.join(s.run, 'phase2', 'A-rebuttals-raw.md')), 'the dispatcher wrote the Phase 2 answer');
+});
+
+test('audit --finish --redispatch starts no auditor while the recorded CLI cannot be stopped or checked', async (t) => {
+  const s = await prepared(t);
+  const dir = `${s.run}-audit-dispatch`;
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ status: 'error', error: 'boom', childPid: 4242, startedAt: dispatchedAt(), touchedFiles: [] }));
+  s.state.stopChild = (record, { outcome }) => { outcome.failed = true; return false; };
+  const before = (await s.calls()).length;
+  const r = await s.rr('audit', '--run-dir', s.run, '--finish', '--redispatch');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /process 4242 may still be running/);
+  assert.equal((await s.calls()).slice(before).filter((c) => c.argv.includes('--detach')).length, 0);
 });
 
 test('audit --finish with a CLI auditor: the full-audit brief, dispatch, translate, scorecard, clear-cache, in the documented order', async (t) => {
@@ -990,6 +1124,27 @@ test('audit --finish removes every actor worktree named in the result files and 
   assert.ok(again.lines.includes('worktrees: removed 0'), 'a rerun counts what it removed, not what was recorded');
 });
 
+test('audit --finish removes its own worktrees and never runs a repository-wide git worktree prune [slow]', async (t) => {
+  const s = await setup(t, { git: true, auditor: { transport: 'native' } });
+  const stale = path.join(s.base, 'wt-someone-elses');
+  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', stale], { cwd: s.target }).status, 0);
+  await fs.rm(stale, { recursive: true, force: true });
+  const ours = path.join(s.base, 'wt-ours');
+  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', ours], { cwd: s.target }).status, 0);
+  await fs.writeFile(`${ours}.snapshot-complete`, 'ok');
+  await fs.mkdir(path.join(s.run, 'phase1', 'A'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'completed', worktreePath: ours }));
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  await fs.writeFile(path.join(`${s.run}-audit-input`, 'findings.audit.json'), '{}');
+  const r = await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.ok(r.lines.includes('worktrees: removed 1'));
+  const listed = spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: s.target, encoding: 'utf8' }).stdout;
+  assert.ok(listed.includes('prunable'), `the stale entry of another worktree is still listed as prunable:\n${listed}`);
+  assert.ok(!listed.includes('wt-ours'));
+  assert.doesNotMatch(await fs.readFile(fileURLToPath(new URL('../review-run.mjs', import.meta.url)), 'utf8'), /'worktree',\s*'prune'/, 'no automatic prune anywhere in the sequencer');
+});
+
 test('audit --finish keeps a worktree with no snapshot marker that a result file names, and warns [slow]', async (t) => {
   const s = await setup(t, { git: true, auditor: { transport: 'native' } });
   const own = path.join(s.base, 'wt-user-own');
@@ -1020,8 +1175,8 @@ test('a missing run.json fails the run.json step', async (t) => {
   const r = await s.rr('phase1', '--run-dir', s.run, '--start');
   assert.equal(r.code, 1);
   assert.match(r.lines.at(-2), /^FAILED run\.json: cannot read run descriptor/);
-  // Overnight queue: no run.json means the host preflight refused or never ran; the next line says to run it.
-  assert.match(r.lines.at(-1), /^next: run\.json is written by the host preflight: run preflight\.mjs --host <host> .*--run-dir .*, then rerun: review-run phase1/);
+  // Overnight queue: no run.json means the host ready check refused or never ran; the next line says to run it.
+  assert.match(r.lines.at(-1), /^next: run\.json is written by the host ready check: run ready\.mjs --host <host> .*--run-dir .*, then rerun: review-run phase1/);
   await fs.writeFile(path.join(s.run, 'run.json'), '{ not json');
   assert.match((await s.rr('phase1', '--run-dir', s.run, '--start')).lines.at(-1), /^next: fix "run\.json"/, 'a broken run.json is still "fix"');
 });
@@ -1198,14 +1353,14 @@ test('a wait rerun after the exchange or the audit finished runs nothing and poi
   assert.deepEqual((await s.calls()).slice(before), []);
 });
 
-test('a CLI seat whose result.json exists but cannot be parsed yet is waited for, not dispatched a second time', async (t) => {
+test('a CLI seat whose result.json exists but cannot be parsed yet holds, not dispatched a second time', async (t) => {
   const s = await setup(t);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), '{"status":');
   await s.ctl({ codexWait: 3 });
   const before = (await s.calls()).length;
   const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
-  assert.equal(r.code, 3, r.out + r.err);
+  assert.equal(r.code, 1, r.out + r.err);
   assert.equal(names((await s.calls()).slice(before)).includes('codex-dispatch:start'), false, 'no second dispatch');
 });
 
@@ -1273,15 +1428,15 @@ test('field feedback: target writes that are only Python cache items are a warni
   assert.match(bad.lines.at(-2), /^FAILED seat B touched files: /);
 });
 
-// A plain-folder run whose Phase 1 fingerprint was recorded, as preflight records it.
-async function recordedPlainRun(t, { cachesAtPreflight = false } = {}) {
-  const { computeSnapshotHash, fingerprintFiles } = await import('../preflight.mjs');
+// A plain-folder run whose Phase 1 fingerprint was recorded, as ready check records it.
+async function recordedPlainRun(t, { cachesAtReady = false } = {}) {
+  const { computeSnapshotHash, fingerprintFiles } = await import('../ready.mjs');
   const s = await setup(t);
   for (const role of ['A', 'B']) {
     await fs.mkdir(path.join(s.run, 'phase1', role), { recursive: true });
     await fs.writeFile(path.join(s.run, 'phase1', role, 'result.json'), JSON.stringify({ status: 'completed', sessionId: `sess-${role}` }));
   }
-  if (cachesAtPreflight) {
+  if (cachesAtReady) {
     await fs.mkdir(path.join(s.target, '__pycache__'), { recursive: true });
     await fs.writeFile(path.join(s.target, '__pycache__', 'file.cpython-311.pyc'), 'zz');
   }
@@ -1292,8 +1447,8 @@ async function recordedPlainRun(t, { cachesAtPreflight = false } = {}) {
   return s;
 }
 
-test('plain folder: cache items present at preflight, or written by a seat afterwards, are not drift', async (t) => {
-  const present = await recordedPlainRun(t, { cachesAtPreflight: true });
+test('plain folder: cache items present at ready check, or written by a seat afterwards, are not drift', async (t) => {
+  const present = await recordedPlainRun(t, { cachesAtReady: true });
   const a = await present.rr('phase2', '--run-dir', present.run, '--start');
   assert.equal(a.code, 0, a.out + a.err);
   const later = await recordedPlainRun(t);
@@ -1322,7 +1477,7 @@ test('audit --prepare before Phase 1 finished names Phase 1 and leaves no mappin
   assert.match(r.out, /audit-prep/);
   assert.match(r.out, /Phase 1 has not finished[\s\S]*phase1 --run-dir .* --wait/);
   assert.equal((await s.calls()).length, 0, 'no step ran');
-  assert.deepEqual((await fs.readdir(s.run)).sort(), ['run.json', 'task-packet.md']);
+  assert.deepEqual((await fs.readdir(s.run)).sort(), ['auth.json', 'run.json', 'task-packet.md']);
   await assert.rejects(fs.access(`${s.run}-audit-input`));
 });
 
@@ -1347,7 +1502,7 @@ test('F4: an auditor that wrote into the target fails the finish step before tra
 });
 
 test('zero-claim finish: an empty findings.json from an interrupted write is written again, and a changed target is refused', async (t) => {
-  const { computeSnapshotHash } = await import('../preflight.mjs');
+  const { computeSnapshotHash } = await import('../ready.mjs');
   const s = await setup(t);
   s.desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
   await fs.rm(path.join(s.run, 'run.json'));
@@ -1369,11 +1524,12 @@ test('zero-claim finish: an empty findings.json from an interrupted write is wri
 });
 
 test('F4: the target fingerprint is checked again before translate', async (t) => {
-  const { computeSnapshotHash } = await import('../preflight.mjs');
+  const { computeSnapshotHash } = await import('../ready.mjs');
   const s = await prepared(t, { auditor: { transport: 'native' } });
   s.desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
   await fs.rm(path.join(s.run, 'run.json'));
   await writeRunDescriptor(s.run, s.desc);
+  await s.reauth();
   assert.equal((await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor')).code, 0, 'the first finish builds the brief and waits for the native auditor');
   await fs.writeFile(path.join(s.target, 'file.txt'), 'changed while the auditor ran\n');
   await fs.writeFile(auditOut(s), '{"native":true}\n');
@@ -1384,7 +1540,7 @@ test('F4: the target fingerprint is checked again before translate', async (t) =
 });
 
 test('field northwind-1a: phase1 --wait stops on drift with a next: line naming --accept-drift; with it the run goes on and records step phase1; phase1 --start never accepts it', async (t) => {
-  const { computeSnapshotHash, fingerprintFiles } = await import('../preflight.mjs');
+  const { computeSnapshotHash, fingerprintFiles } = await import('../ready.mjs');
   const s = await setup(t);
   const file = path.join(s.run, 'run.json');
   const desc = JSON.parse(await fs.readFile(file, 'utf8'));
@@ -1411,12 +1567,13 @@ test('field northwind-1a: phase1 --wait stops on drift with a next: line naming 
 });
 
 test('audit --finish names the files that drifted after Phase 1, and --accept-drift goes on and records them for the manifest', async (t) => {
-  const { computeSnapshotHash, fingerprintFiles } = await import('../preflight.mjs');
+  const { computeSnapshotHash, fingerprintFiles } = await import('../ready.mjs');
   const { initBody } = await import('../build-manifest.mjs');
   const s = await prepared(t, { auditor: { transport: 'native' } });
   s.desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
   await fs.rm(path.join(s.run, 'run.json'));
   await writeRunDescriptor(s.run, s.desc);
+  await s.reauth();
   await fs.writeFile(path.join(s.run, 'fingerprint-files.json'), JSON.stringify(await fingerprintFiles(s.target)));
   assert.equal((await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor')).code, 0);
   await fs.writeFile(path.join(s.target, 'file.txt'), 'changed by another session\n');
@@ -1436,11 +1593,12 @@ test('audit --finish names the files that drifted after Phase 1, and --accept-dr
 });
 
 test('audit --finish --accept-drift with a CLI auditor prints the drift warning once, although the target is checked three times', async (t) => {
-  const { computeSnapshotHash, fingerprintFiles } = await import('../preflight.mjs');
+  const { computeSnapshotHash, fingerprintFiles } = await import('../ready.mjs');
   const s = await prepared(t);
   s.desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
   await fs.rm(path.join(s.run, 'run.json'));
   await writeRunDescriptor(s.run, s.desc);
+  await s.reauth();
   await fs.writeFile(path.join(s.run, 'fingerprint-files.json'), JSON.stringify(await fingerprintFiles(s.target)));
   await fs.writeFile(path.join(s.target, 'file.txt'), 'changed by another session\n');
   const r = await s.rr('audit', '--run-dir', s.run, '--finish', '--accept-drift');
@@ -1665,7 +1823,7 @@ test('R2-F1: a CLI seat whose result.json says running but whose worker is gone 
   const s = await setup(t);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   // Started a few seconds earlier: a Windows file time can read a few ms behind Date.now() under load.
-  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid(), startedAt: new Date(Date.now() - 5000).toISOString() }));
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: new Date(Date.now() - 5000).toISOString() }));
   // The worker wrote the seat's file and died before its final record: probably a finished answer, so the step stops
   // without a paid dispatch; moved aside, the seat is dispatched again.
   const leftover = path.join(s.run, 'phase1', 'seat-A', 'A-findings.md');
@@ -1714,7 +1872,7 @@ test('R2-F1: a running record whose pid is alive and matches its recorded start 
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   const file = path.join(s.run, 'phase1', 'A', 'result.json');
   const child = liveChild(t);
-  const running = (workerStartedAt) => fs.writeFile(file, JSON.stringify({ status: 'running', workerPid: child.pid, workerStartedAt, startedAt: workerStartedAt }));
+  const running = (workerStartedAt) => fs.writeFile(file, JSON.stringify({ status: 'running', dispatchProtocol: 2, workerPid: child.pid, workerStartedAt, startedAt: workerStartedAt }));
   await running(new Date().toISOString());
   let before = (await s.calls()).length;
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
@@ -1729,7 +1887,7 @@ test('R2-F1: a running record whose pid is alive and matches its recorded start 
 });
 
 test('R2-F2: audit --finish dispatches a CLI auditor again when its result.json says running but its worker is gone', async (t) => {
-  const s = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: new Date().toISOString() }, { output: false });
+  const s = await auditorWithBrief(t, { status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: new Date().toISOString() }, { output: false });
   const r = await s.rr('audit', '--run-dir', s.run, '--finish');
   assert.equal(r.code, 0, r.out + r.err);
   assert.equal((await dispatches(s)).length, 1, 'the auditor is dispatched once more');
@@ -1791,7 +1949,7 @@ test('R2-F16: a failed Phase 1 seat with a session id is resumed on it in the sa
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'error', error: 'boom', sessionId: 'sess-failed', worktreePath: wt, touchedFiles: [] }));
   const before = (await s.calls()).length;
-  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch')).code, 0);
   const start = (await s.calls()).slice(before).find((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach'));
   assert.equal(s.flag(start, '--session'), 'sess-failed', 'a Phase 1 retry resumes the failed session');
   assert.equal(s.flag(start, '--worktree'), wt);
@@ -1801,13 +1959,14 @@ test('R2-F16: a failed Phase 1 seat with a session id is resumed on it in the sa
 
 test('a failed Phase 1 Claude seat with a session id is resumed with a continuation brief that names its file and the format check; a second failure still stops', async (t) => {
   const s = await setup(t);
+  await codeProfilePacket(s);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
   const dir = path.join(s.run, 'phase1', 'A');
   const failed = { status: 'error', error: 'boom', sessionId: 'sess-failed', touchedFiles: [] };
   await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify(failed));
   await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'));
   const before = (await s.calls()).length;
-  const r = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
   assert.equal(r.code, 0, r.out + r.err);
   const start = (await s.calls()).slice(before).find((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach'));
   assert.equal(s.flag(start, '--session'), 'sess-failed');
@@ -1826,7 +1985,7 @@ test('a failed Phase 1 Claude seat with a session id is resumed with a continuat
   const calls = (await s.calls()).length;
   const twice = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
   assert.equal(twice.code, 1, twice.out);
-  assert.match(twice.out, /seat A failed twice/);
+  assert.match(twice.out, /seat A ended with an UNKNOWN OUTCOME/);
   assert.equal((await s.calls()).slice(calls).some((c) => c.argv.includes('--detach')), false, 'nothing is started');
 });
 
@@ -1836,7 +1995,7 @@ test('a failed Phase 1 Codex seat with a thread id is resumed with --session and
   const dir = path.join(s.run, 'phase1', 'B');
   await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ status: 'failed', error: 'boom', threadId: 'thread-failed' }));
   const before = (await s.calls()).length;
-  const r = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
   assert.equal(r.code, 0, r.out + r.err);
   const start = (await s.calls()).slice(before).find((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
   assert.equal(s.flag(start, '--session'), 'thread-failed');
@@ -1964,7 +2123,7 @@ test('final-F3: a failed Phase 1 seat with no worktree in run.json is retried in
   assert.equal(first.argv.includes('--worktree'), false, 'the first dispatch lets the dispatcher choose');
   await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'error', error: 'boom', sessionId: 'sess-failed', worktreePath: wt, touchedFiles: [] }));
   const before = (await s.calls()).length;
-  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch')).code, 0);
   const start = (await s.calls()).slice(before).find((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach'));
   assert.equal(s.flag(start, '--session'), 'sess-failed', 'a Phase 1 retry resumes the failed session');
   assert.equal(s.flag(start, '--worktree'), wt, 'the retry reuses the failed attempt\'s worktree');
@@ -2187,6 +2346,53 @@ test('audit with no claims from either seat: no auditor brief, an empty findings
   const claims = await setup(t);
   assert.equal((await claims.rr('audit', '--run-dir', claims.run, '--prepare')).code, 0);
   assert.equal(await fs.access(path.join(claims.run, 'phase3', 'findings.json')).then(() => true, () => false), false, 'a run with claims writes no empty findings file');
+});
+
+test('M4 fixture 10 zero-findings-run: the audit still draws the blind sample, writes the ledger, and a later audit --finish records the auditor answer', async (t) => {
+  const s = await setup(t);
+  await s.ctl({ zeroClaims: true });
+  const prep = await s.rr('audit', '--run-dir', s.run, '--prepare');
+  assert.equal(prep.code, 0, prep.out + prep.err);
+  assert.ok(prep.lines.some((l) => /^blind audit: PENDING: 1 spans sampled \(1 uniform, 0 risk\) from 1 files; no auditor has checked them yet/.test(l)), prep.out);
+  assert.match(prep.lines.at(-1), /^next: run: review-run manifest --run-dir /);
+  const auth = JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8'));
+  const blind = JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'blind-audit.json'), 'utf8'));
+  assert.equal(blind.status, 'PENDING');
+  assert.equal(blind.seed, auth.blindAuditSeed, 'the seed is the one committed in auth.json');
+  assert.ok((await fs.readFile(path.join(s.run, 'phase3', 'blind-audit-brief.md'), 'utf8')).includes('content'));
+  const ledger = JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'coverage.json'), 'utf8'));
+  assert.equal(ledger.verdict, 'UNKNOWN', 'neither seat cited a span');
+  assert.equal(ledger.failure, 'ROLE_NO_CITATION');
+  const answerFile = path.join(s.run, 'phase3', 'blind-audit-answer.json');
+  await fs.writeFile(answerFile, JSON.stringify({ answers: [{ id: 'S1', verdict: 'issue', note: 'x' }] }));
+  const unbound = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.equal(unbound.code, 0, unbound.out);
+  assert.ok(unbound.lines.some((l) => /^blind audit: ANSWER_INVALID: unbound answer: attempts\.jsonl records no launch/.test(l)), unbound.out);
+  const launch = await recordBlindLaunch(await readRunDescriptor(s.run), { model: 'aud-model', provider: 'anthropic' });
+  const written = JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'blind-audit.json'), 'utf8'));
+  await fs.writeFile(answerFile, JSON.stringify({ launch: launch.key, model: 'aud-model', sample: sampleDigest(written.samples), answers: [{ id: 'S1', verdict: 'issue', note: 'x' }] }));
+  const finish = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.equal(finish.code, 0, finish.out);
+  assert.ok(finish.lines.some((l) => /^blind audit: DONE: 1 of 1 sampled spans checked blind \(launch .*:blind-audit:blind-audit:1, model aud-model\); 1 flagged \(S1 file\.txt:1-1\)/.test(l)), finish.out);
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'blind-audit.json'), 'utf8')).status, 'DONE');
+});
+
+test('M3 audit --finish writes phase3/coverage.json from the seat files and the target snapshot', async (t) => {
+  const s = await setup(t, { auditor: { transport: 'native' } });
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  await fs.mkdir(path.join(s.run, 'phase1'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'A-findings.md'), '# Seat A findings\n\n## A1 - x\nEvidence:\nfile.txt:1 "content"\nSame shape elsewhere: none found\n\n## Checks performed\nBlocked: none\n');
+  await fs.writeFile(path.join(`${s.run}-audit-input`, 'findings.audit.json'), '{"done":true}\n');
+  const done = await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor');
+  assert.equal(done.code, 0, done.out);
+  const ledger = JSON.parse(await fs.readFile(path.join(s.run, 'phase3', 'coverage.json'), 'utf8'));
+  assert.equal(ledger.files, 1);
+  assert.equal(ledger.coveredCells, 1);
+  assert.equal(ledger.requiredCells, 2);
+  assert.equal(ledger.verdict, 'NUMBERS');
+  assert.deepEqual(ledger.rolesWithoutCitation, ['B']);
+  assert.equal(ledger.snapshotMatches, null, 'the run recorded no snapshot hash: unknown, not a match');
+  assert.equal(await fs.access(path.join(s.run, 'phase3', 'blind-audit.json')).then(() => true, () => false), false, 'a run with findings gets no blind audit');
 });
 
 test('F13: a seat or auditor that hit a usage limit is not dispatched again before its retryAfter time', async (t) => {
@@ -2450,7 +2656,7 @@ test('a second failure that stops a seat still stops its live CLI child, and a P
   t.after(() => { try { stuck.kill(); } catch { /* already gone */ } });
   await new Promise((r) => stuck.once('spawn', r));
   const dir = path.join(s.run, 'phase1', 'A');
-  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ status: 'error', error: 'boom', childPid: stuck.pid, childStartedAt: new Date(processStartMs(stuck.pid) ?? Date.now()).toISOString(), childStartToken: processStartToken(stuck.pid) }));
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ status: 'error', error: 'boom', dispatch: { state: 'not-spawned', at: new Date().toISOString() }, childPid: stuck.pid, childStartedAt: new Date(processStartMs(stuck.pid) ?? Date.now()).toISOString(), childStartToken: processStartToken(stuck.pid) }));
   await fs.writeFile(path.join(dir, 'result.attempt-1.json'), JSON.stringify({ status: 'error' }));
   await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'));
   const before = (await s.calls()).length;
@@ -2788,12 +2994,12 @@ test('Linux round linux-r1 O1: phase2 --start moves a seat\'s leftover Phase 1 s
   assert.ok((await fs.stat(other)).isDirectory(), 'only scratch-<hash> folders are moved');
 });
 
-test('field feedback S2: phase1 --start repeats the tools preflight found the Codex seat cannot start', async (t) => {
+test('field feedback S2: phase1 --start repeats the tools ready check found the Codex seat cannot start', async (t) => {
   const s = await setup(t);
   await fs.writeFile(path.join(s.run, 'seat-tools.json'), JSON.stringify({ python: { ok: false, why: 'x', host: null }, rg: { ok: false, why: 'y', host: null }, git: { ok: true } }));
   const r = await s.rr('phase1', '--run-dir', s.run, '--start');
   assert.equal(r.code, 0, r.out);
-  assert.ok(r.lines.some((l) => l === "warning: preflight found that the Codex seat's sandbox cannot run python, rg (seat-tools.json); it reviews those parts by reading only"), r.out);
+  assert.ok(r.lines.some((l) => l === "warning: ready check found that the Codex seat's sandbox cannot run python, rg (seat-tools.json); it reviews those parts by reading only"), r.out);
 });
 
 test('field feedback S7: cleanup lists the seats\' scratch folders, deletes them only with --yes, and never follows a link out', async (t) => {
@@ -3200,7 +3406,7 @@ test('closing round 2: a CLI seat stopped after its answer is noted, and one who
   const lost = await setup(t);
   await lost.ctl({ finalB, recordB: { status: 'failed', stopIncomplete: true }, codexWait: 1 });
   assert.equal((await lost.rr('phase1', '--run-dir', lost.run, '--start')).code, 0);
-  const l = await lost.rr('phase1', '--run-dir', lost.run, '--wait');
+  const l = await lost.rr('phase1', '--run-dir', lost.run, '--wait', '--redispatch');
   assert.notEqual(l.code, 0, l.out);
   assert.match(l.out, /warning: seat B exited without an answer, but its output stayed open: a process it started may still be running/);
   assert.doesNotMatch(l.out, /ran on past its final answer/);
@@ -3302,7 +3508,7 @@ test('the strict format: a refused seat file goes back to its seat once (a CLI s
   await failing.ctl({ finalB: file('## No findings'), recordB: { status: 'failed' } });
   assert.equal((await failing.rr('phase1', '--run-dir', failing.run, '--wait')).code, 3);
   await failing.ctl({ finalB: file('## No findings', 'Blocked: none') });
-  const retried = await failing.rr('phase1', '--run-dir', failing.run, '--wait');
+  const retried = await failing.rr('phase1', '--run-dir', failing.run, '--wait', '--redispatch');
   assert.match(retried.out, /seat B: previous attempt ended with status failed; dispatched again/, retried.out);
   const redo = (await failing.calls()).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach')).at(-1);
   assert.equal(failing.flag(redo, '--brief'), path.join(failing.run, 'phase1', 'B', 'rewrite-brief.txt'));
@@ -3440,7 +3646,7 @@ test('seatStatusLines: a running record whose worker pid is gone shows the seat 
   const dead = deadPid();
   for (const role of ['A', 'B']) await fs.mkdir(path.join(s.run, 'phase1', role), { recursive: true });
   // The record shape a field run left: an empty start token, a long-gone worker.
-  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', startedAt: started, workerPid: dead, workerStartedAt: started, workerStartToken: '' }));
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', dispatchProtocol: 2, startedAt: started, workerPid: dead, workerStartedAt: started, workerStartToken: '' }));
   await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'running', startedAt: started, workerPid: child.pid, workerStartedAt: started, workerStartToken: '' }));
   const lines = await seatStatusLines(desc, 'phase1', {}, Date.parse(started) + 60000);
   assert.equal(lines[0], `seat A: claude stopped: its worker (pid ${dead}) is gone without a final result; phase1 --wait dispatches it again`);
@@ -3517,7 +3723,7 @@ test('warnExtraRepos: a changed extra repository is named on stderr once; an unc
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'extra-repo-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(path.join(dir, 'a.md'), 'one\n');
-  const { computeSnapshotHash } = await import('../preflight.mjs');
+  const { computeSnapshotHash } = await import('../ready.mjs');
   const desc = { extraRepos: [{ dir, snapshotHash: await computeSnapshotHash(dir) }] };
   const seen = [];
   const real = process.stderr.write.bind(process.stderr);
@@ -3532,7 +3738,7 @@ test('warnExtraRepos: a changed extra repository is named on stderr once; an unc
     process.stderr.write = real;
   }
   assert.equal(seen.length, 1);
-  assert.match(seen[0], new RegExp(`WARNING: .*changed since preflight`));
+  assert.match(seen[0], new RegExp(`WARNING: .*changed since ready check`));
 });
 
 test('failureDetail: the reason lines before the last one are kept, exchange progress lines are not', () => {
@@ -3549,8 +3755,8 @@ test('failureDetail: the reason lines before the last one are kept, exchange pro
 
 test('self-review fixes: a crash shows its error line, not stack frames; a long reason line is cut; the FAILED line survives the ten-line cap', () => {
   const nl = String.fromCharCode(10);
-  const crash = ['preflight.mjs: unexpected failure: TypeError: boom', '    at a (file:///x/f.mjs:1:1)', '    at b (file:///x/f.mjs:2:2)', '    at async Promise.all (index 0)', '    at new Promise (<anonymous>)', '    at Array.map (<anonymous>)', '    at node:internal/main/run_main_module:28:49'].join(nl);
-  assert.equal(tail(crash), 'preflight.mjs: unexpected failure: TypeError: boom');
+  const crash = ['ready.mjs: unexpected failure: TypeError: boom', '    at a (file:///x/f.mjs:1:1)', '    at b (file:///x/f.mjs:2:2)', '    at async Promise.all (index 0)', '    at new Promise (<anonymous>)', '    at Array.map (<anonymous>)', '    at node:internal/main/run_main_module:28:49'].join(nl);
+  assert.equal(tail(crash), 'ready.mjs: unexpected failure: TypeError: boom');
   assert.equal(failureDetail(crash), '');
   const long = failureDetail(['codex-dispatch: started', 'x'.repeat(900), 'codex-dispatch: exited 1'].join(nl));
   assert.ok(long.length < 200, long.length);
@@ -4184,12 +4390,12 @@ test('rules-write in a plain folder needs no approval and records none, also aft
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(file, '# Review instructions\n\n## Always check\n\n- written by someone else\n');
   const dry = (await cliIn('rules-write', '--repo', dir, '--line', 'x', '--dry-run')).out;
-  assert.match(dry, /^plain folder: no approval needed \(preflight reads it from disk\)$/m);
+  assert.match(dry, /^plain folder: no approval needed \(ready check reads it from disk\)$/m);
   assert.doesNotMatch(dry, /^not approved:|^would approve:/m);
   const r = await cliIn('rules-write', '--repo', dir, '--line', 'x');
   assert.equal(r.code, 0, r.out + r.err);
   assert.match(await fs.readFile(file, 'utf8'), /- x\n$/);
-  assert.match(r.out, /^plain folder: no approval needed \(preflight reads it from disk\)$/m);
+  assert.match(r.out, /^plain folder: no approval needed \(ready check reads it from disk\)$/m);
   assert.doesNotMatch(r.out, /^approved:|^not approved:/m);
   await noApprovals(config);
   const same = await cliIn('rules-write', '--repo', dir, '--line', 'x');
@@ -4476,7 +4682,7 @@ test('rules-suggest uses the auditor severity for the filter and the row, and sh
   assert.match(r.out, /^a F3 HIGH review-confirmed\n {2}summary: only a title$/m);
 });
 
-test('rules-write measures the size without BOM and CR the way preflight does', async (t) => {
+test('rules-write measures the size without BOM and CR the way ready check does', async (t) => {
   await configDir(t);
   const { dir, file } = await plainRepo();
   const rows = Array.from({ length: 2000 }, () => '- a');
@@ -4490,7 +4696,7 @@ test('rules-write measures the size without BOM and CR the way preflight does', 
   assert.ok(Number(/^final size: (\d+) bytes/m.exec(r.out)[1]) <= 8192);
 });
 
-test('rules-suggest reads the Profile line the way preflight does: bold and bullet forms, text after Target, an empty profile counts as code', async (t) => {
+test('rules-suggest reads the Profile line the way ready check does: bold and bullet forms, text after Target, an empty profile counts as code', async (t) => {
   await configDir(t);
   const s = await runsFixture({
     bold: { packet: '**Profile:** Document\nTarget: x\n' },
@@ -4577,7 +4783,7 @@ test('switch-seat B in Phase 1: B is replaced and moved aside, A is untouched, t
   assert.deepEqual([entry.role, entry.reason, entry.from.model, entry.to.model, entry.skillFrom, entry.skillTo, entry.movedTo], ['B', 'usage limit', 'gpt-5.5', 'gpt-6.2-sol', 'cross-review', 'cross-review', moved]);
   const checks = (await s.calls()).slice(before);
   assert.deepEqual(checks.map((c) => [s.flag(c, '--seat'), c.argv.includes('--no-record')]), [['A', true]], 'only the kept seat brief is rebuilt, and without a record');
-  assert.ok(r.lines.some((l) => /never probed the Codex CLI.*preflight --host claude-code/.test(l)), r.out);
+  assert.ok(r.lines.some((l) => /never probed the Codex CLI.*ready.mjs --host claude-code/.test(l)), r.out);
   const start = await s.rr('phase1', '--run-dir', s.run, '--start');
   assert.equal(start.code, 0, start.out + start.err);
   assert.match(start.out, /seat A: already started/);
@@ -4587,18 +4793,23 @@ test('switch-seat B in Phase 1: B is replaced and moved aside, A is untouched, t
   await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), LIMIT());
   const again = await switchB(s, '--model', 'gpt-6.2-astra');
   assert.equal(again.code, 0, again.out + again.err);
-  assert.ok(!again.lines.some((l) => /never probed/.test(l)), 'a run whose preflight probed Codex gets no warning');
+  assert.ok(!again.lines.some((l) => /never probed/.test(l)), 'a run whose ready check probed Codex gets no warning');
   assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'seat-switches.json'), 'utf8')).map((e) => path.basename(e.movedTo)).join(), '1-B,2-B');
 });
 
-test('switch-seat B to Claude fits pair-review only: the pair-review review-run switches it, cross-review names that and changes nothing', async (t) => {
-  const refused = await limitedB(t, { seatB: { env: { mode: 'inherit' } } });
-  const no = await switchB(refused, '--model', 'fable');
+test('switch-seat B to Claude: cross-review takes it as the same-vendor layout and stays cross-review; the pair-review review-run moves the run to pair-review', async (t) => {
+  const same = await limitedB(t, { seatB: { env: { mode: 'inherit' } } });
+  const yes = await switchB(same, '--model', 'fable');
+  assert.equal(yes.code, 0, yes.out + yes.err);
+  const kept = await runJson(same);
+  assert.deepEqual([kept.skill, kept.flags.mode, kept.seatA.provider, kept.seatB.provider, kept.seatB.model], ['cross-review', 'adversarial', 'anthropic', 'anthropic', 'fable']);
+  const sameModel = await limitedB(t, { seatA: { model: 'opus' }, seatB: { env: { mode: 'inherit' } } });
+  const no = await switchB(sameModel, '--model', 'claude-opus-5-5', '--provider', 'anthropic', '--runtime', 'claude');
   assert.equal(no.code, 1, no.out);
-  assert.match(no.out, /FAILED switch-seat: seat B on fable \(anthropic\/claude, cli, effort default\) does not fit cross-review/);
-  assert.match(no.lines.at(-1), /^next: this pairing fits only pair-review: run the same command with pair-review's review-run\.mjs$/);
-  assert.equal((await runJson(refused)).seatB.model, 'gpt-5.5');
-  await assert.rejects(fs.access(path.join(refused.run, 'replaced')));
+  assert.match(no.out, /FAILED switch-seat: seat B on claude-opus-5-5 \(anthropic\/claude, cli, effort default\) does not fit cross-review: Cross review requires two distinct models when both seats use one vendor/);
+  assert.match(no.lines.at(-1), /^next: pick a model different from seat A's \(opus\)$/);
+  assert.equal((await runJson(sameModel)).seatB.model, 'gpt-5.5');
+  await assert.rejects(fs.access(path.join(sameModel.run, 'replaced')));
   const s = await limitedB(t, { seatB: { env: { mode: 'inherit' } } });
   s.state.runAs = 'pair-review';
   const r = await switchB(s, '--model', 'fable');
@@ -4613,15 +4824,75 @@ test('switch-seat B to Claude fits pair-review only: the pair-review review-run 
   assert.deepEqual(names((await s.calls()).slice(before)), ['build-brief:--mode', 'claude-dispatch:start'], 'the new Claude seat B starts, A is kept');
 });
 
-test('switch-seat: a model outside the catalog needs --provider and --runtime, and a provider that contradicts the catalog is refused', async (t) => {
+test('switch-seat keeps mode none: a cross-review lite run stays none, and a pair-review none run moved to cross-review stays none', async (t) => {
+  const lite = await limitedB(t, { flags: { mode: 'none' } });
+  const r = await switchB(lite, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal((await runJson(lite)).flags.mode, 'none');
+  // A pair run moves to Cross-Array only inside the vendors it was authorized for: two Claude models stay two Claude models.
+  const pair = await limitedB(t, { skill: 'pair-review', flags: { mode: 'none' }, seatB: { provider: 'anthropic', runtime: 'claude', model: 'model-B' } });
+  pair.state.runAs = 'cross-review';
+  const moved = await switchB(pair, '--model', 'sonnet');
+  assert.equal(moved.code, 0, moved.out + moved.err);
+  assert.deepEqual([(await runJson(pair)).skill, (await runJson(pair)).flags.mode], ['cross-review', 'none']);
+});
+
+// pair-then-switch-to-codex: the run was authorized for one vendor; a Codex seat would send the target to another.
+test('pair-then-switch-to-codex: a pair run switched to a Codex seat stops before any change or dispatch, under either skill, and says how to re-authorize', async (t) => {
+  for (const runAs of ['pair-review', 'cross-review']) {
+    const pair = await limitedB(t, { skill: 'pair-review', flags: { mode: 'adversarial' }, seatB: { provider: 'anthropic', runtime: 'claude', model: 'model-B' } });
+    pair.state.runAs = runAs;
+    const before = (await pair.calls()).length;
+    const r = await switchB(pair, '--provider', 'openai', '--runtime', 'codex', '--model', 'gpt-6.2-sol');
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /FAILED switch-seat: seat B on gpt-6\.2-sol \(openai\/codex, cli, effort default\) would send the target to openai, which is not allowed by the request record of this run \(recipients: anthropic\); nothing was changed or dispatched/, runAs);
+    assert.match(r.lines.at(-1), /^next: start a new run: review-config seats, then ready check, with the seats you want, naming openai; or pick a model of anthropic$/);
+    assert.equal((await runJson(pair)).seatB.model, 'model-B');
+    assert.equal((await pair.calls()).length, before, 'no script ran');
+    await assert.rejects(fs.access(path.join(pair.run, 'replaced')));
+  }
+  // A run that froze both vendors may switch inside them; a frozen list is read from run.json.
+  const both = await limitedB(t, {});
+  const frozen = await runJson(both);
+  assert.deepEqual(frozen.recipients, ['anthropic', 'openai'], 'the fixture froze the vendors its actors use');
+  assert.equal((await switchB(both, '--model', 'gpt-6.2-sol')).code, 0);
+});
+
+test('switch-seat: a model outside the catalog switches with an experimental warning, its provider told from the flag or the prefix', async (t) => {
+  const s = await limitedB(t);
+  const r = await switchB(s, '--model', 'my-own-model', '--provider', 'openai', '--runtime', 'codex');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /warning: seat B model "my-own-model" is not in the catalog: experimental, not qualified/);
+  assert.equal((await runJson(s)).seatB.model, 'my-own-model');
+  const p = await limitedB(t);
+  const byPrefix = await switchB(p, '--model', 'gpt-99-uncataloged');
+  assert.equal(byPrefix.code, 0, byPrefix.out + byPrefix.err);
+  assert.match(byPrefix.out, /warning: seat B model "gpt-99-uncataloged" is not in the catalog: experimental, not qualified/);
+  assert.deepEqual([(await runJson(p)).seatB.provider, (await runJson(p)).seatB.model], ['openai', 'gpt-99-uncataloged']);
+});
+
+test('phase1 --start: a Claude CLI seat of a review whose packet Profile has no Code runs with --no-shell; a Code packet keeps the shell and a profile-less one loses it', async (t) => {
+  const profiles = [['Profile: Architecture', true], ['Profile: Document + Architecture', true], ['Profile: Code', false], ['Profile: Architecture + Code', false], ['# packet (no Profile line)', true]];
+  for (const [line, expected] of profiles) {
+    const s = await setup(t);
+    await fs.writeFile(path.join(s.run, 'task-packet.md'), `# packet\n${line}\n\n## Scope\nx\n`);
+    assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+    const start = (await s.calls()).find((c) => names([c])[0] === 'claude-dispatch:start');
+    assert.equal(start.argv.includes('--no-shell'), expected, line);
+    const codex = (await s.calls()).find((c) => names([c])[0] === 'codex-dispatch:start');
+    assert.equal(codex.argv.includes('--no-shell'), false, 'only the Claude dispatcher takes the flag');
+  }
+});
+
+test('switch-seat: a model outside the catalog with no told provider is refused, and a provider that contradicts the catalog is refused', async (t) => {
   const s = await limitedB(t);
   const unknown = await switchB(s, '--model', 'my-own-model');
-  assert.match(unknown.out, /FAILED switch-seat: model my-own-model is not listed under exactly one provider in the catalog/);
+  assert.match(unknown.out, /FAILED switch-seat: model my-own-model is not in the catalog and its provider cannot be told from its name/);
   const conflict = await switchB(s, '--model', 'gpt-6.2-sol', '--provider', 'anthropic');
   assert.match(conflict.out, /FAILED switch-seat: Model gpt-6\.2-sol is listed under provider openai in the catalog, not anthropic/);
-  const given = await switchB(s, '--model', 'my-own-model', '--provider', 'openai', '--runtime', 'codex', '--effort', 'high');
-  assert.equal(given.code, 0, given.out + given.err);
-  assert.deepEqual([(await runJson(s)).seatB.model, (await runJson(s)).seatB.effort], ['my-own-model', 'high']);
+  const ok = await switchB(s, '--model', 'gpt-6.2-astra', '--provider', 'openai', '--runtime', 'codex', '--effort', 'high');
+  assert.equal(ok.code, 0, ok.out + ok.err);
+  assert.deepEqual([(await runJson(s)).seatB.model, (await runJson(s)).seatB.effort], ['gpt-6.2-astra', 'high']);
 });
 
 test('switch-seat refuses after the exchange started, whatever marks it', async (t) => {
@@ -4660,6 +4931,7 @@ test('switch-seat refuses when the target changed since the Phase 1 snapshot', a
   const desc = await runJson(s);
   desc.fingerprint = { head: null, diffSha256: null, untrackedSha256: null, snapshotHash: await computeSnapshotHash(s.target) };
   await fs.writeFile(path.join(s.run, 'run.json'), JSON.stringify(desc));
+  await s.reauth();
   await fs.writeFile(path.join(s.target, 'drift.txt'), 'x\n');
   const r = await switchB(s, '--model', 'gpt-6.2-sol');
   assert.equal(r.code, 1, r.out);
@@ -4752,9 +5024,9 @@ test('switch-seat: when only a switch of seat A breaks the auditor pairing, the 
   const s = await setup(t, { phase1Done: false });
   const r = await switchAs(s, 'A', '--model', 'gpt-6.2-sol');
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /FAILED switch-seat: seat A on gpt-6\.2-sol .* does not fit cross-review/);
+  assert.match(r.out, /FAILED switch-seat: after the switch the auditor or a verifier no longer runs on seat A's provider \(openai\)/);
   assert.doesNotMatch(r.lines.at(-1), /fits only pair-review/);
-  assert.match(r.lines.at(-1), /^next: seat letters never change/);
+  assert.match(r.lines.at(-1), /^next: one switch cannot move seat A to another provider .*start a new run/);
   assert.equal((await runJson(s)).seatA.model, 'model-A');
 });
 
@@ -4797,8 +5069,8 @@ test('switch-seat keeps seat letters: an OpenAI pair-review pair whose B moves t
     s.state.runAs = runAs;
     const r = await switchB(s, '--model', 'fable');
     assert.equal(r.code, 1, r.out);
-    assert.match(r.out, new RegExp(`FAILED switch-seat: seat B on fable \\(anthropic/claude, cli, effort default\\) does not fit ${runAs}`));
-    assert.match(r.lines.at(-1), /^next: seat letters never change/);
+    assert.match(r.out, /FAILED switch-seat: seat B on fable \(anthropic\/claude, cli, effort default\) would send the target to anthropic, which is not allowed by the request record of this run \(recipients: openai\)/, runAs);
+    assert.match(r.lines.at(-1), /^next: start a new run: review-config seats, then ready check/);
   }
   assert.equal((await runJson(s)).seatB.model, 'gpt-6.2-sol');
 });
@@ -4832,6 +5104,17 @@ test('switch-seat removes the replaced seat\'s git worktree and records its path
 
 const switchAs = (s, seat, ...rest) => s.rr('switch-seat', '--run-dir', s.run, '--seat', seat, '--reason', 'x', ...rest);
 const openai = (model) => ({ provider: 'openai', runtime: 'codex', model });
+
+test('a switch-seat from the other skill that is refused leaves the run with its own skill', async (t) => {
+  const s = await limitedB(t);
+  const done = path.join(s.run, 'phase1-done.json');
+  await fs.writeFile(done, '{}');
+  s.state.runAs = 'pair-review';
+  const r = await switchAs(s, 'B', '--model', 'gpt-6.2-sol');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out, /cannot be switched/);
+  assert.doesNotMatch(await fs.readFile(path.join(s.run, 'attempts.jsonl'), 'utf8'), /"adopt"/);
+});
 
 test('switch-seat is refused once Phase 1 is validated (phase1-done.json exists), in cross-review and in every pair-review mode', async (t) => {
   const make = (skill, mode) => setup(t, { skill, seatA: skill === 'pair-review' ? openai('gpt-6.2-astra') : {}, seatB: openai('gpt-6.2-sol'), auditor: skill === 'pair-review' ? openai('gpt-6.2-astra') : {}, flags: { mode } });
@@ -4933,8 +5216,8 @@ test('moving seat A of an OpenAI pair-review run to Claude says to start a new r
   s.state.runAs = 'cross-review';
   const r = await switchAs(s, 'A', '--model', 'fable');
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /FAILED switch-seat: after the switch the auditor or a verifier no longer runs on seat A's provider/);
-  assert.match(r.lines.at(-1), /^next: one switch cannot move seat A to another provider .*start a new run/);
+  assert.match(r.out, /FAILED switch-seat: seat A on fable .* would send the target to anthropic, which is not allowed by the request record of this run \(recipients: openai\)/);
+  assert.match(r.lines.at(-1), /^next: start a new run: review-config seats, then ready check/);
 });
 
 test('switch-seat removes only a worktree the dispatcher marked, and warns about the others', async (t) => {
@@ -4957,10 +5240,10 @@ test('seatStatusLines: a worker-gone record says --wait dispatches again with no
   await fs.mkdir(path.dirname(record), { recursive: true });
   for (const [child, again, stops] of [
     [{}, /; phase1 --wait dispatches it again$/, /; phase1 --wait stops \(its second failure; --redispatch starts it again\)$/],
-    [{ childPid: process.pid }, /; phase1 --wait stops it and dispatches the seat again$/, /; phase1 --wait stops it and stops the seat \(its second failure; --redispatch starts it again\)$/],
+    [{ childPid: process.pid, dispatch: { state: 'not-spawned', at: new Date().toISOString() } }, /; phase1 --wait stops it and dispatches the seat again$/, /; phase1 --wait stops it and stops the seat \(its second failure; --redispatch starts it again\)$/],
   ]) {
     await fs.rm(path.join(s.run, 'phase1', 'A', 'result.attempt-1.json'), { force: true });
-    await fs.writeFile(record, JSON.stringify({ status: 'running', workerPid: deadPid(), startedAt: new Date().toISOString(), ...child }));
+    await fs.writeFile(record, JSON.stringify({ status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: new Date().toISOString(), ...child }));
     assert.match((await seatStatusLines(desc, 'phase1'))[0], again);
     await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.attempt-1.json'), JSON.stringify({ status: 'error' }));
     assert.match((await seatStatusLines(desc, 'phase1'))[0], stops);
@@ -4984,9 +5267,30 @@ test('switch-seat refuses a kept seat with finished work but no stored brief, an
 test('status says the CLI still runs when the seat worker is gone but its recorded child is alive', async (t) => {
   const s = await setup(t);
   await fs.mkdir(path.join(s.run, 'phase1', 'A'), { recursive: true });
-  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid(), childPid: process.pid, startedAt: new Date().toISOString() }));
+  // Defensive shape (no dispatcher writes a child pid under not-spawned): the old "dispatches the seat again" answer.
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid(), childPid: process.pid, dispatch: { state: 'not-spawned', at: new Date().toISOString() }, startedAt: new Date().toISOString() }));
   const lines = await seatStatusLines(await readRunDescriptor(s.run), 'phase1');
   assert.match(lines[0], /^seat A: claude worker gone, CLI still running \(pid \d+\); phase1 --wait stops it and dispatches the seat again$/);
+});
+
+test('D7 F6: a gone worker whose recorded child is alive, in the shape the dispatcher writes (spawned), stops the seat as an unknown outcome: status says so, --wait stops the child and starts nothing', async (t) => {
+  const { processStartMs, processStartToken, processExists } = await import('../detach-utils.mjs');
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const stuck = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: process.platform !== 'win32' });
+  t.after(() => { try { stuck.kill(); } catch { /* already gone */ } });
+  await new Promise((r) => stuck.once('spawn', r));
+  const dir = path.join(s.run, 'phase1', 'A');
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid(), startedAt: new Date(Date.now() - 5000).toISOString(), dispatch: { state: 'spawned', childPid: stuck.pid, at: dispatchedAt() }, childPid: stuck.pid, childStartedAt: new Date(processStartMs(stuck.pid) ?? Date.now()).toISOString(), childStartToken: processStartToken(stuck.pid) }));
+  await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), { force: true });
+  const lines = await seatStatusLines(await readRunDescriptor(s.run), 'phase1');
+  assert.match(lines[0], /^seat A: claude worker gone, CLI still running \(pid \d+\); phase1 --wait stops it and then stops the seat \(unknown outcome: it may have been charged; --redispatch starts it again, possible duplicate charge\)$/);
+  const { r, started } = await waitForSeat(s);
+  assert.equal(started, false, r.out);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /seat A ended with an UNKNOWN OUTCOME/);
+  for (let i = 0; i < 50 && processExists(stuck.pid); i += 1) await new Promise((res) => setTimeout(res, 100));
+  assert.equal(processExists(stuck.pid), false, 'the stopped step also stopped the live CLI child');
 });
 
 test('switch-seat drops the replaced seat\'s transcript and stop-incomplete records and keeps the transcripts in replaced/', async (t) => {
@@ -5118,7 +5422,7 @@ test('a failed seat whose result.json holds a session id that is not an id is no
   await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'error', error: 'boom', sessionId: '--dangerous x', touchedFiles: [] }));
   await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'));
   const before = (await s.calls()).length;
-  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1', '--redispatch');
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /holds a session id that is not an id/);
   assert.equal((await s.calls()).slice(before).some((c) => c.argv.includes('--session')), false);
@@ -5448,7 +5752,7 @@ test('switch-seat refuses when the replaced seat\'s CLI process could not be sto
 test('hardening F1: a file-channel seat whose worker died running with its private file written stops the wait, not a dispatch', async (t) => {
   const s = await setup(t);
   assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
-  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: deadPid(), startedAt: new Date(Date.now() - 60000).toISOString() }));
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: new Date(Date.now() - 60000).toISOString() }));
   const priv = path.join(s.run, 'phase1', 'seat-A', 'A-findings.md');
   await fs.writeFile(priv, 'left by the stopped worker\n');
   await fs.rm(path.join(s.run, 'phase1', 'A-findings.md'), { force: true });
@@ -5516,4 +5820,1587 @@ test('hardening F5: finishing an interrupted seat A switch still names an audito
   assert.equal(r.code, 0, r.out + r.err);
   assert.ok(r.lines.some((l) => /^finished the switch of seat A to fable/.test(l)), r.out);
   assert.ok(r.lines.some((l) => /^warning: the auditor still runs model-A, the model seat A ran before; /.test(l)), r.out);
+});
+
+// An earlier finished run of the same target and models, 395 tokens in all, under the run's parent folder.
+async function addHistoryRun(s, name = 'earlier') {
+  const dir = path.join(s.base, name);
+  const usage = (input, output) => ({ input_tokens: input, cached_input_tokens: 0, output_tokens: output });
+  await fs.mkdir(dir);
+  await fs.writeFile(path.join(dir, 'run.json'), JSON.stringify({ targetDir: s.target }));
+  await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify({
+    reviewers: [{ role: 'A', provider: 'anthropic', model_resolved: 'model-A', usage: usage(100, 50) }, { role: 'B', provider: 'openai', model_resolved: 'gpt-5.5', usage: usage(200, 30) }],
+    actors: [{ role: 'auditor', provider: 'openai', usage: usage(10, 5) }],
+  }));
+}
+
+test('phase1 --start prints the forecast, writes estimate.json and keeps it out of manifest.json', async (t) => {
+  const s = await setup(t);
+  await addHistoryRun(s);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--forecast', '--max-tokens', '1000');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(r.lines.filter((l) => l.startsWith('forecast: about 395 new input + output tokens')).length, 1, r.out);
+  const estimate = JSON.parse(await fs.readFile(path.join(s.run, 'estimate.json'), 'utf8'));
+  assert.deepEqual({ forecast_tokens: estimate.forecast_tokens, runs: estimate.runs, cap: estimate.cap }, { forecast_tokens: 395, runs: 1, cap: 1000 });
+  assert.equal(await fs.access(path.join(s.run, 'manifest.json')).then(() => true, () => false), false);
+});
+
+test('phase1 --start without --forecast prints no forecast line, and writes no estimate.json', async (t) => {
+  const s = await setup(t);
+  await addHistoryRun(s);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(r.lines.some((l) => /forecast/.test(l)), false, r.out);
+  assert.equal(await fs.access(path.join(s.run, 'estimate.json')).then(() => true, () => false), false);
+});
+
+test('--max-tokens or --runs-root alone turns the forecast on', async (t) => {
+  const s = await setup(t);
+  await addHistoryRun(s);
+  const capped = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-tokens', '1000');
+  assert.equal(capped.code, 0, capped.out + capped.err);
+  assert.equal(capped.lines.filter((l) => l.startsWith('forecast: about 395 new input + output tokens')).length, 1, capped.out);
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'estimate.json'), 'utf8')).cap, 1000);
+  const s2 = await setup(t);
+  await addHistoryRun(s2);
+  const rooted = await s2.rr('phase1', '--run-dir', s2.run, '--start', '--runs-root', s2.base);
+  assert.equal(rooted.code, 0, rooted.out + rooted.err);
+  assert.equal(rooted.lines.filter((l) => l.startsWith('forecast: about 395')).length, 1, rooted.out);
+  assert.equal(await fs.access(path.join(s2.run, 'estimate.json')).then(() => true, () => false), true);
+});
+
+test('phase1 --start over the cap refuses and starts no seat', async (t) => {
+  const s = await setup(t);
+  await addHistoryRun(s);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-tokens', '300');
+  assert.equal(r.code, 1);
+  assert.ok(r.lines.some((l) => /refused: forecast 395 tokens is above --max-tokens 300 \(nothing was started\)\./.test(l)), r.out);
+  assert.match(r.lines.at(-1), /^next: run: review-run phase1 --run-dir .* --start --max-tokens <higher>, or review a smaller target/);
+  assert.deepEqual(await s.calls(), []);
+  assert.equal(await fs.access(path.join(s.run, 'phase1', 'seat-A', 'result.json')).then(() => true, () => false), false);
+});
+
+test('phase1 --start with --max-tokens and no history refuses; with --forecast alone the forecast is none', async (t) => {
+  const s = await setup(t);
+  const refused = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-tokens', '5000');
+  assert.equal(refused.code, 1);
+  assert.ok(refused.lines.some((l) => /refused: --max-tokens needs an earlier run to forecast from, and none was found under /.test(l)), refused.out);
+  assert.match(refused.lines.at(-1), /^next: run: review-run phase1 --run-dir .* --start --runs-root <folder with earlier runs>, or run without --max-tokens$/);
+  assert.deepEqual(await s.calls(), []);
+  const plain = await s.rr('phase1', '--run-dir', s.run, '--start', '--forecast');
+  assert.equal(plain.code, 0, plain.out + plain.err);
+  assert.ok(plain.lines.some((l) => l.startsWith('forecast: none.') && !l.includes('$')), plain.out);
+});
+
+test('phase1 --start again with every seat started prints no forecast and does not refuse', async (t) => {
+  const s = await setup(t);
+  await addHistoryRun(s);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const again = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-tokens', '1');
+  assert.equal(again.code, 0, again.out + again.err);
+  assert.equal(again.lines.some((l) => l.startsWith('forecast:')), false, again.out);
+  assert.equal(again.lines.filter((l) => /already started/.test(l)).length, 2);
+});
+
+test('--forecast is accepted by phase1 --start only', async (t) => {
+  assert.equal(parseArgs(['phase1', '--run-dir', 'r', '--start', '--forecast']).forecast, true);
+  assert.throws(() => parseArgs(['phase1', '--run-dir', 'r', '--wait', '--forecast']), /only accepted by phase1 --start/);
+  assert.throws(() => parseArgs(['phase2', '--run-dir', 'r', '--start', '--forecast']), /only accepted by phase1 --start/);
+});
+
+test('--max-tokens and --runs-root are accepted by phase1 --start only', async (t) => {
+  assert.equal(parseArgs(['phase1', '--run-dir', 'r', '--start', '--max-tokens', '12', '--runs-root', 'x']).maxTokens, 12);
+  assert.throws(() => parseArgs(['phase1', '--run-dir', 'r', '--start', '--max-tokens', '0']), /whole number of tokens/);
+  assert.throws(() => parseArgs(['phase1', '--run-dir', 'r', '--start', '--max-tokens', '1.5']), /whole number of tokens/);
+  assert.throws(() => parseArgs(['phase1', '--run-dir', 'r', '--wait', '--max-tokens', '5']), /only accepted by phase1 --start/);
+  assert.throws(() => parseArgs(['phase2', '--run-dir', 'r', '--start', '--max-tokens', '5']), /only accepted by phase1 --start/);
+  assert.throws(() => parseArgs(['audit', '--run-dir', 'r', '--prepare', '--runs-root', 'x']), /only accepted by phase1 --start/);
+  const s = await setup(t);
+  const r = await s.rr('phase2', '--run-dir', s.run, '--start', '--max-tokens', '5');
+  assert.equal(r.code, 2);
+  assert.match(r.err, /--max-tokens is only accepted by phase1 --start/);
+});
+
+test('the default forecast root also looks one folder up, never at a drive root, the home folder or the temp folder', () => {
+  const runs = path.join(os.tmpdir(), 'x', 'runs');
+  assert.equal(widerRunsRoot(path.join(runs, '2026-12-11_topic'), { home: path.join(os.tmpdir(), 'home'), tmp: path.join(os.tmpdir(), 'tmp') }), runs);
+  assert.equal(widerRunsRoot(path.join(os.tmpdir(), 'a'), { home: path.join(os.tmpdir(), 'home'), tmp: os.tmpdir() }), null);
+  assert.equal(widerRunsRoot(path.join(os.homedir(), 'topic'), { home: os.homedir(), tmp: os.tmpdir() }), null);
+  assert.equal(widerRunsRoot(path.join(path.parse(process.cwd()).root, 'topic')), null);
+});
+
+// Conservative retry: a call that may have reached its CLI is not dispatched again without --redispatch.
+const dispatchedAt = () => new Date().toISOString();
+async function seatWithRecord(t, record, attempts = {}) {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const dir = path.join(s.run, 'phase1', 'A');
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ startedAt: new Date(Date.now() - 5000).toISOString(), touchedFiles: [], ...record }));
+  for (const [n, earlier] of Object.entries(attempts)) await fs.writeFile(path.join(dir, `result.attempt-${n}.json`), JSON.stringify(earlier));
+  await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), { force: true });
+  return s;
+}
+async function waitForSeat(s, ...extra) {
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1', ...extra);
+  return { r, started: (await s.calls()).slice(before).some((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach')) };
+}
+
+test('D7 crash windows: a worker killed before the intent write is dispatched again; after it the outcome is unknown and only --redispatch starts the seat', async (t) => {
+  const running = { status: 'running', dispatchProtocol: 2, workerPid: deadPid() };
+  const windows = [
+    ['before the intent write', running, true],
+    ['after the intent, before the spawn', { ...running, dispatch: { state: 'intent', at: dispatchedAt() } }, false],
+    ['after the spawn, before the receipt', { ...running, dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } }, false],
+    ['after the receipt', { ...running, sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } }, false],
+  ];
+  for (const [name, record, dispatchedAgain] of windows) {
+    const s = await seatWithRecord(t, record);
+    const { r, started } = await waitForSeat(s);
+    assert.equal(started, dispatchedAgain, `${name}: ${r.out}`);
+    if (dispatchedAgain) {
+      assert.equal(r.code, 0, `${name}: ${r.out}`);
+      continue;
+    }
+    assert.equal(r.code, 1, `${name}: ${r.out}`);
+    assert.match(r.out, /seat A ended with an UNKNOWN OUTCOME \(status running \(its worker is gone\)\) and was not started again/, name);
+    assert.match(r.out, /may be charged again even if the first call finished \(possible duplicate charge\)/, name);
+    assert.match(r.lines.at(-1), /^next: rerun review-run phase1 --run-dir .* --wait --redispatch/, name);
+    assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'phase1', 'A', 'result.json'), 'utf8')).status, 'running', `${name}: the attempt is kept as it was`);
+  }
+  const receipt = await seatWithRecord(t, { ...running, sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } });
+  assert.match((await waitForSeat(receipt)).r.out, /\(session sess-1/, 'the stop names the receipt');
+  const timedOut = await seatWithRecord(t, { status: 'timed-out', error: 'limit', dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } });
+  const stopped = await waitForSeat(timedOut);
+  assert.equal(stopped.started, false);
+  assert.match(stopped.r.out, /seat A stopped at the run's time limit .*and was not started again; UNKNOWN OUTCOME/);
+});
+
+test('D7: --redispatch starts an attempt of unknown outcome with a duplicate-charge warning; a plain rerun after a pre-execution rejection or a never-sent call dispatches once, a second failure stops', async (t) => {
+  const unknown = await seatWithRecord(t, { status: 'error', error: 'boom', sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } });
+  assert.equal((await waitForSeat(unknown)).started, false, 'a failure after the receipt is unknown');
+  const forced = await waitForSeat(unknown, '--redispatch');
+  assert.equal(forced.started, true);
+  assert.equal(forced.r.code, 0, forced.r.out);
+  assert.ok(forced.r.lines.some((l) => /^warning: seat A: its previous attempt had an UNKNOWN OUTCOME \(error\).*possible duplicate charge.*result\.attempt-<n>\.json/.test(l)), forced.r.out);
+  const refusals = ['claude -p exited with code 1\nInvalid API key · Please run /login', 'claude reported error: unknown model "claude-x"', "error: unknown option '--bad'"];
+  for (const error of refusals) {
+    const s = await seatWithRecord(t, { status: 'error', error, dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } });
+    const { r, started } = await waitForSeat(s);
+    assert.equal(started, true, `${error}: ${r.out}`);
+    assert.equal(r.code, 0, r.out);
+  }
+  const neverSpawned = await seatWithRecord(t, { status: 'error', error: 'failed to spawn "claude": ENOENT', dispatch: { state: 'not-spawned', at: dispatchedAt() } });
+  assert.equal((await waitForSeat(neverSpawned)).started, true, 'a call the CLI never received is dispatched again');
+  const twice = await seatWithRecord(t, { status: 'error', error: refusals[0], dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } }, { 1: { status: 'error' } });
+  const second = await waitForSeat(twice);
+  assert.equal(second.started, false);
+  assert.match(second.r.out, /seat A failed twice/);
+  for (const [name, record] of [
+    ['a rejection text after a session existed', { status: 'error', error: refusals[0], sessionId: 'sess-2', dispatch: { state: 'receipt', at: dispatchedAt() } }],
+    ['another error with no session', { status: 'error', error: 'claude -p exited with code 1\nsomething else', dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } }],
+  ]) {
+    const s = await seatWithRecord(t, record);
+    const { r, started } = await waitForSeat(s);
+    assert.equal(started, false, `${name}: ${r.out}`);
+    assert.match(r.out, /UNKNOWN OUTCOME/, name);
+  }
+});
+
+test('D7 F12: a usage limit before any receipt keeps its own gate and restarts; one after a receipt stops as an unknown outcome until --redispatch', async (t) => {
+  // Defensive path: the real CLIs issue the session or thread id before any API call, so a limit record with no receipt is not expected from a dispatcher.
+  const s = await seatWithRecord(t, { status: 'rate-limited', retryAfter: null, finishedAt: dispatchedAt(), dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } });
+  const held = await waitForSeat(s);
+  assert.equal(held.started, false);
+  assert.match(held.r.out, /hit a usage limit with no reset time this script can read/);
+  assert.doesNotMatch(held.r.out, /UNKNOWN OUTCOME/);
+  const passed = await waitForSeat(s, '--limit-passed', 'A');
+  assert.equal(passed.started, true, 'no receipt: the user saying the limit is over dispatches it');
+  const receipt = await seatWithRecord(t, { status: 'rate-limited', retryAfter: null, finishedAt: dispatchedAt(), sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } });
+  const gate = await waitForSeat(receipt);
+  assert.equal(gate.started, false);
+  assert.match(gate.r.out, /hit a usage limit with no reset time this script can read/);
+  const stopped = await waitForSeat(receipt, '--limit-passed', 'A');
+  assert.equal(stopped.started, false, stopped.r.out);
+  assert.match(stopped.r.out, /UNKNOWN OUTCOME \(status rate-limited\)/);
+  assert.match(stopped.r.lines.at(-1), /^next: .*--redispatch/);
+  const forced = await waitForSeat(receipt, '--limit-passed', 'A', '--redispatch');
+  assert.equal(forced.started, true, forced.r.out);
+  assert.ok(forced.r.lines.some((l) => /^warning: seat A: its previous attempt had an UNKNOWN OUTCOME \(rate-limited\).*possible duplicate charge/.test(l)), forced.r.out);
+});
+
+test('D7: completion evidence of an unknown outcome is reported and nothing is dispatched; a header-only file is no evidence', async (t) => {
+  const record = { status: 'running', workerPid: deadPid(), sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } };
+  const done = await seatWithRecord(t, record);
+  await fs.writeFile(path.join(done.run, 'phase1', 'seat-A', 'A-findings.md'), '# findings from A\n\n## No findings\n\nBlocked: none\n');
+  const found = await waitForSeat(done);
+  assert.equal(found.started, false);
+  assert.match(found.r.out, /completion evidence exists: .*A-findings\.md holds a complete answer/);
+  assert.match(found.r.lines.at(-1), /^next: read what was found, it may be the finished answer; to start it again anyway rerun review-run phase1 .* --wait --redispatch \(possible duplicate charge\)/);
+  const bare = await seatWithRecord(t, record);
+  await fs.writeFile(path.join(bare.run, 'phase1', 'seat-A', 'A-findings.md'), '# findings from A\n');
+  const none = await waitForSeat(bare);
+  assert.equal(none.started, false);
+  assert.doesNotMatch(none.r.out, /completion evidence exists/);
+});
+
+test('D7: a CLI auditor with an unknown outcome is not dispatched again without --redispatch; one that never reached the CLI is', async (t) => {
+  const unknown = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: dispatchedAt(), dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } }, { output: false });
+  const held = await unknown.rr('audit', '--run-dir', unknown.run, '--finish');
+  assert.equal(held.code, 1, held.out);
+  assert.match(held.out, /the auditor ended with an UNKNOWN OUTCOME \(status running \(its worker is gone\)\) and was not started again/);
+  assert.match(held.lines.at(-1), /^next: rerun review-run audit --run-dir .* --finish --redispatch/);
+  assert.equal((await dispatches(unknown)).length, 0);
+  assert.equal((await unknown.rr('audit', '--run-dir', unknown.run, '--finish', '--redispatch')).code, 0);
+  assert.equal((await dispatches(unknown)).length, 1);
+  const fresh = await auditorWithBrief(t, { status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: dispatchedAt() }, { output: false });
+  assert.equal((await fresh.rr('audit', '--run-dir', fresh.run, '--finish')).code, 0);
+  assert.equal((await dispatches(fresh)).length, 1, 'no intent was recorded: the call cannot have been sent');
+});
+
+test('D7: two --wait calls at once dispatch the seat once; a live dispatch lock stops the second, a stale one is taken over', async (t) => {
+  const s = await seatWithRecord(t, { status: 'error', error: 'boom' });
+  const before = (await s.calls()).length;
+  const run = () => s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  const results = await Promise.all([run(), run()]);
+  const starts = (await s.calls()).slice(before).filter((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach'));
+  assert.equal(starts.length, 1, results.map((r) => r.out).join('\n'));
+  assert.ok(results.some((r) => r.code === 0), results.map((r) => r.out).join('\n'));
+  assert.ok(results.every((r) => r.code === 0 || r.code === 3), results.map((r) => r.out).join('\n'));
+  await assert.rejects(fs.access(path.join(s.run, 'phase1', 'A', 'dispatch.lock')), 'the lock is released');
+
+  const held = await seatWithRecord(t, { status: 'error', error: 'boom' });
+  const lock = path.join(held.run, 'phase1', 'A', 'dispatch.lock');
+  const owner = liveChild(t);
+  await fs.writeFile(lock, JSON.stringify({ owner: 'someone', pid: owner.pid, startedAt: new Date().toISOString(), at: dispatchedAt() }));
+  const busy = await waitForSeat(held);
+  assert.equal(busy.r.code, 3, busy.r.out);
+  assert.equal(busy.started, false);
+  assert.match(busy.r.out, /seat A is being dispatched by another review-run \(pid \d+, since /);
+  assert.ok(await fs.access(lock).then(() => true, () => false), 'a live owner keeps its lock');
+
+  await fs.writeFile(lock, JSON.stringify({ owner: 'someone', pid: deadPid(), startedAt: new Date(Date.now() - 60000).toISOString(), at: dispatchedAt() }));
+  const taken = await waitForSeat(held);
+  assert.equal(taken.r.code, 0, taken.r.out);
+  assert.equal(taken.started, true);
+  assert.ok(taken.r.lines.some((l) => /^seat A: took over a stale dispatch lock \(owner pid \d+ is gone\)/.test(l)), taken.r.out);
+  await assert.rejects(fs.access(lock));
+});
+
+test('D7: status shows unknown outcome for a seat whose call may have been charged, and not for one that never reached its CLI', async (t) => {
+  const descOf = async (s) => ({ ...JSON.parse(await fs.readFile(path.join(s.run, 'run.json'), 'utf8')), runDir: s.run });
+  const gone = deadPid();
+  const unknown = await seatWithRecord(t, { status: 'running', workerPid: gone, dispatch: { state: 'intent', at: dispatchedAt() } });
+  assert.match((await seatStatusLines(await descOf(unknown), 'phase1'))[0], /^seat A: claude unknown outcome: its worker \(pid \d+\) is gone without a final result and its CLI may have run and been charged; phase1 --wait stops; --redispatch starts it again \(possible duplicate charge\)$/);
+  const failed = await seatWithRecord(t, { status: 'error', sessionId: 'sess-1', durationMs: 3000, dispatch: { state: 'receipt', at: dispatchedAt() } });
+  assert.match((await seatStatusLines(await descOf(failed), 'phase1'))[0], /^seat A: claude error in 3s; unknown outcome: its CLI may have been charged, --redispatch starts it again/);
+  const never = await seatWithRecord(t, { status: 'running', dispatchProtocol: 2, workerPid: gone });
+  assert.match((await seatStatusLines(await descOf(never), 'phase1'))[0], /^seat A: claude stopped: its worker \(pid \d+\) is gone without a final result; phase1 --wait dispatches it again$/);
+});
+
+test('D7: review-run status prints the unknown outcome of a seat, through the command', async (t) => {
+  const s = await seatWithRecord(t, { status: 'running', workerPid: deadPid(), dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } });
+  const r = await s.rr('status', '--run-dir', s.run);
+  assert.match(r.out, /seat A: claude unknown outcome: its worker \(pid \d+\) is gone without a final result and its CLI may have run and been charged; phase1 --wait stops; --redispatch starts it again/, r.out);
+  assert.doesNotMatch(r.out, /seat A: claude stopped: .*dispatches it again/);
+});
+
+const staleLeftovers = async (s) => (await fs.readdir(path.join(s.run, 'phase1', 'A'))).filter((n) => /^dispatch\.lock\./.test(n));
+
+test('D7 F13: an empty, malformed or unreadable dispatch lock, or an old takeover marker, is held for a person: nothing is taken over, moved or dispatched', async (t) => {
+  const old = new Date(Date.now() - 600000);
+  for (const [name, make] of [
+    ['empty', async (lock) => fs.writeFile(lock, '')],
+    ['malformed', async (lock) => fs.writeFile(lock, '{"owner": "x", "pi')],
+    ['no pid', async (lock) => fs.writeFile(lock, JSON.stringify({ owner: 'x' }))],
+    ['unreadable (a folder)', async (lock) => fs.mkdir(lock)],
+  ]) {
+    const s = await seatWithRecord(t, { status: 'error', error: 'boom' });
+    const lock = path.join(s.run, 'phase1', 'A', 'dispatch.lock');
+    await make(lock);
+    await fs.utimes(lock, old, old);
+    const { r, started } = await waitForSeat(s);
+    assert.equal(started, false, `${name}: ${r.out}`);
+    assert.equal(r.code, 1, `${name}: ${r.out}`);
+    assert.match(r.out, /dispatch lock is empty, unreadable or malformed/, name);
+    assert.match(r.lines.at(-1), /^next: check that no review-run or dispatch worker is running for this run, then delete .*dispatch\.lock and rerun this command/, name);
+    assert.ok(await fs.access(lock).then(() => true, () => false), `${name}: the lock file is left where it was`);
+    assert.deepEqual(await staleLeftovers(s), [], `${name}: nothing was moved aside`);
+  }
+  const young = await seatWithRecord(t, { status: 'error', error: 'boom' });
+  await fs.writeFile(path.join(young.run, 'phase1', 'A', 'dispatch.lock'), '');
+  const busy = await waitForSeat(young);
+  assert.equal(busy.started, false);
+  assert.equal(busy.r.code, 3, busy.r.out);
+  const marker = await seatWithRecord(t, { status: 'error', error: 'boom' });
+  const lock = path.join(marker.run, 'phase1', 'A', 'dispatch.lock');
+  await fs.writeFile(lock, JSON.stringify({ owner: 'someone', pid: deadPid(), startedAt: new Date(Date.now() - 60000).toISOString(), at: dispatchedAt() }));
+  await fs.writeFile(`${lock}.takeover`, '');
+  await fs.utimes(`${lock}.takeover`, old, old);
+  const held = await waitForSeat(marker);
+  assert.equal(held.started, false, held.r.out);
+  assert.match(held.r.out, /left a takeover marker/);
+  assert.ok(await fs.access(lock).then(() => true, () => false), 'the stale lock stays while a takeover marker is held');
+});
+
+async function raceChildren(t, s, modes, setupLock = null) {
+  const go = path.join(s.hook, 'go');
+  if (setupLock) await setupLock(path.join(s.run, 'phase1', 'A', 'dispatch.lock'));
+  const kids = modes.map((mode) => new Promise((resolve) => {
+    const c = spawn(process.execPath, [path.join(SCRIPTS, 'tests', 'lock-child.mjs'), SCRIPTS, s.run, s.hook, go, mode, s.state.runAs], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let o = '';
+    let e = '';
+    c.stdout.on('data', (d) => { o += d; });
+    c.stderr.on('data', (d) => { e += d; });
+    c.on('close', (code) => resolve({ code, o, e }));
+  }));
+  await new Promise((r) => setTimeout(r, 1500));
+  await fs.writeFile(go, '');
+  const results = await Promise.all(kids);
+  const starts = (await fs.readFile(path.join(s.hook, 'dispatches.log'), 'utf8').catch(() => '')).split('\n').filter((l) => l.startsWith('claude-dispatch'));
+  return { results, starts, text: results.map((r) => r.o.trim() || r.e.trim().slice(0, 300)).join('\n') };
+}
+
+test('D7 F13: four review-run processes racing over a stale lock dispatch the seat once and leave no lock or takeover marker; over an empty lock none dispatches', async (t) => {
+  const stale = await seatWithRecord(t, { status: 'error', error: 'boom' });
+  const done = await raceChildren(t, stale, ['wait', 'wait', 'wait', 'wait'], (lock) => fs.writeFile(lock, JSON.stringify({ owner: 'dead', pid: deadPid(), startedAt: new Date(Date.now() - 600000).toISOString(), at: dispatchedAt() })));
+  assert.equal(done.starts.length, 1, done.text);
+  assert.deepEqual(await staleLeftovers(stale), [], done.text);
+  const empty = await seatWithRecord(t, { status: 'error', error: 'boom' });
+  const old = new Date(Date.now() - 600000);
+  const held = await raceChildren(t, empty, ['wait', 'wait', 'wait', 'wait'], async (lock) => { await fs.writeFile(lock, ''); await fs.utimes(lock, old, old); });
+  assert.equal(held.starts.length, 0, held.text);
+  assert.equal(await fs.readFile(path.join(empty.run, 'phase1', 'A', 'dispatch.lock'), 'utf8'), '', 'the empty lock is left for a person');
+  assert.deepEqual(await staleLeftovers(empty), []);
+});
+
+test('D7 F14: phase1 --start takes the dispatch lock; racing --start and --wait processes start the seat once', async (t) => {
+  const s = await setup(t);
+  const dir = path.join(s.run, 'phase1', 'A');
+  await fs.mkdir(dir, { recursive: true });
+  const owner = liveChild(t);
+  await fs.writeFile(path.join(dir, 'dispatch.lock'), JSON.stringify({ owner: 'someone', pid: owner.pid, startedAt: new Date().toISOString(), at: dispatchedAt() }));
+  const blocked = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(blocked.code, 3, blocked.out);
+  assert.match(blocked.out, /seat A is being dispatched by another review-run/);
+  assert.equal((await dispatches(s)).length, 0, 'a held lock keeps --start from dispatching');
+  const fresh = await setup(t);
+  const raced = await raceChildren(t, fresh, ['start', 'start', 'wait', 'wait']);
+  assert.equal(raced.starts.length, 1, raced.text);
+  assert.deepEqual(await staleLeftovers(fresh), [], raced.text);
+});
+
+test('D7 F15: an auditor result.json that exists but cannot be read is not treated as never dispatched', async (t) => {
+  const s = await auditorWithBrief(t, null, { output: false });
+  await fs.writeFile(path.join(auditDir(s), 'result.json'), '{"status": "runn');
+  const r = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /the auditor's .*result\.json exists but cannot be read, so whether its CLI ran is unknown/);
+  assert.match(r.lines.at(-1), /^next: check .*result\.json/);
+  assert.equal((await dispatches(s)).length, 0);
+});
+
+test('D7: an auditor result.json with no status ({}) holds like an unreadable one', async (t) => {
+  for (const body of ['{}', '{"startedAt":"2026-01-01T00:00:00Z"}']) {
+    const s = await auditorWithBrief(t, null, { output: false });
+    await fs.writeFile(path.join(auditDir(s), 'result.json'), body);
+    const r = await s.rr('audit', '--run-dir', s.run, '--finish');
+    assert.equal(r.code, 1, `${body}: ${r.out}`);
+    assert.match(r.out, /the auditor's .*result\.json exists but cannot be read, so whether its CLI ran is unknown/);
+    assert.match(r.lines.at(-1), /^next: check .*result\.json/);
+    assert.equal((await dispatches(s)).length, 0, `${body}: nothing dispatched`);
+  }
+});
+
+test('D7: a CLI seat whose result.json has no status ({}) or is unreadable holds --wait with the hold message, never dispatched again', async (t) => {
+  for (const body of ['{}', '{"startedAt":"2026-01-01T00:00:00Z"}', '{"status": "runn']) {
+    const s = await setup(t);
+    assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+    await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), body);
+    await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), { force: true });
+    await s.ctl({ claudeWait: 1 });
+    const before = (await dispatches(s)).length;
+    const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+    assert.equal(r.code, 1, `${body}: ${r.out}`);
+    assert.match(r.out, /seat A's .*result\.json exists but cannot be read, so whether its CLI ran is unknown and it is not dispatched/, body);
+    assert.match(r.lines.at(-1), /^next: check .*result\.json; a worker may still be writing it \(wait a minute, rerun review-run phase1 .* --start\)/, body);
+    assert.doesNotMatch(r.out, /dispatches seat A again/, body);
+    assert.equal((await dispatches(s)).length, before, `${body}: no second dispatch`);
+  }
+});
+
+test('D7: status says a seat result.json exists but cannot be read, not "no status record yet"', async (t) => {
+  for (const body of ['{}', '{"status": "runn']) {
+    const s = await setup(t);
+    assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+    await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), body);
+    const r = await s.rr('status', '--run-dir', s.run);
+    assert.match(r.out, /seat A: .* cli, result\.json exists but cannot be read/, `${body}: ${r.out}`);
+    assert.doesNotMatch(r.out, /seat A: .* no status record yet/, body);
+  }
+});
+
+test('D7 F17: status shows a CLI auditor whose attempt has an unknown outcome, and the finished line counts unknown outcomes', async (t) => {
+  const gone = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: dispatchedAt(), dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } }, { output: false });
+  const r = await gone.rr('status', '--run-dir', gone.run);
+  assert.match(r.out, /audit: auditor claude unknown outcome: its worker \(pid \d+\) is gone without a final result and its CLI may have run and been charged; audit --finish stops; --redispatch starts it again/, r.out);
+  const failed = await auditorWithBrief(t, { status: 'error', sessionId: 'sess-1', startedAt: dispatchedAt(), dispatch: { state: 'receipt', at: dispatchedAt() } }, { output: false });
+  assert.match((await failed.rr('status', '--run-dir', failed.run)).out, /auditor claude unknown outcome: its attempt ended with status error/);
+  const fine = await auditorWithBrief(t, { status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: dispatchedAt() }, { output: false });
+  assert.match((await fine.rr('status', '--run-dir', fine.run)).out, /audit: the auditor is working or its output waits for audit --finish/);
+  const done = await prepared(t);
+  await fs.writeFile(path.join(done.run, 'manifest.json'), JSON.stringify({ status: 'completed', unknown_outcomes: [{ actor: 'B' }] }));
+  assert.match((await done.rr('status', '--run-dir', done.run)).out, /finished: manifest\.json is written; 1 attempt\(s\) had an UNKNOWN OUTCOME and may have been charged/);
+});
+
+test('D7 F18: a seat file or auditor object that is only partly written is reported as possibly partial, never as a complete answer', async (t) => {
+  const record = { status: 'running', workerPid: deadPid(), sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() } };
+  const partial = await seatWithRecord(t, record);
+  await fs.writeFile(path.join(partial.run, 'phase1', 'seat-A', 'A-findings.md'), '# findings from A\n\n## A1 half a claim\n\nbody\n');
+  const stop = await waitForSeat(partial);
+  assert.equal(stop.started, false);
+  assert.match(stop.r.out, /a file exists that may be partial: .*A-findings\.md exists but fails the format check/);
+  assert.doesNotMatch(stop.r.out, /completion evidence exists|holds a complete answer/);
+  assert.match(stop.r.lines.at(-1), /^next: rerun review-run phase1 .* --wait --redispatch to start it again \(possible duplicate charge\)/);
+  for (const [name, body, complete] of [['empty object', '{}', false], ['no entries (a valid audit with zero findings)', '{"findings":[]}', true], ['findings is not a list', '{"findings":"none"}', false], ['empty entry', '{"findings":[{}]}', false], ['verdict entries', '{"findings":[{"id":"F1","verdict":"CONFIRMED"}]}', true]]) {
+    const a = await auditorWithBrief(t, { status: 'running', workerPid: deadPid(), startedAt: new Date(Date.now() - 5000).toISOString(), sessionId: 'sess-2', dispatch: { state: 'receipt', at: dispatchedAt() } }, { output: false });
+    await fs.mkdir(path.dirname(auditOut(a)), { recursive: true });
+    await fs.writeFile(auditOut(a), body);
+    const r = await a.rr('audit', '--run-dir', a.run, '--finish');
+    assert.equal(r.code, 1, `${name}: ${r.out}`);
+    if (complete) assert.match(r.out, /completion evidence exists: .*findings\.audit\.json holds a complete answer/, name);
+    else assert.match(r.out, /a file exists that may be partial: .*findings\.audit\.json exists but fails the format check/, name);
+  }
+});
+
+test('D7: the next: line after a refusal under --redispatch names --redispatch, so the rerun is not stopped again', async (t) => {
+  const s = await seatWithRecord(t, { status: 'running', workerPid: deadPid(), dispatch: { state: 'spawned', childPid: 4242, at: dispatchedAt() } });
+  await fs.writeFile(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), 'left by the stopped worker\n');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.lines.at(-1), /^next: read .*A-findings\.md; to dispatch seat A again \(a new paid run\) move it aside first, then rerun: review-run phase1 .* --wait --redispatch; or report/);
+});
+
+test('D7 F1: a seat result.json that exists but cannot be read holds phase1 --start and phase2 --start: nothing is dispatched, next: names the check', async (t) => {
+  for (const body of ['{"status": "runn', '', 'null', '[]', '{}', '{"startedAt":"2026-01-01T00:00:00Z"}', '{"status":7}']) {
+    const s = await setup(t);
+    await fs.mkdir(path.join(s.run, 'phase1', 'A'), { recursive: true });
+    await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), body);
+    const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+    assert.equal(r.code, 1, `${JSON.stringify(body)}: ${r.out}`);
+    assert.match(r.out, /seat A's .*result\.json exists but cannot be read, so whether its CLI ran is unknown and it is not dispatched/);
+    assert.match(r.lines.at(-1), /^next: check .*result\.json; a worker may still be writing it \(wait a minute, rerun review-run phase1 .* --start\)/);
+    assert.equal((await dispatches(s)).length, 0, `${JSON.stringify(body)}: nothing dispatched`);
+    assert.equal(await fs.readFile(path.join(s.run, 'phase1', 'A', 'result.json'), 'utf8'), body, 'the file is left as it was');
+  }
+  const p2 = await setup(t);
+  assert.equal((await p2.rr('phase1', '--run-dir', p2.run, '--start')).code, 0);
+  assert.equal((await p2.rr('phase1', '--run-dir', p2.run, '--wait')).code, 0);
+  const before = (await dispatches(p2)).length;
+  await fs.mkdir(path.join(p2.run, 'phase2', 'A'), { recursive: true });
+  await fs.writeFile(path.join(p2.run, 'phase2', 'A', 'result.json'), '{"status": "runn');
+  const r2 = await p2.rr('phase2', '--run-dir', p2.run, '--start');
+  assert.equal(r2.code, 1, r2.out);
+  assert.match(r2.out, /seat A's .*result\.json exists but cannot be read/);
+  assert.match(r2.lines.at(-1), /^next: check .*result\.json; .*rerun review-run phase2 .* --wait\)/);
+  assert.equal((await dispatches(p2)).length, before, 'phase2 --start dispatched nothing');
+});
+
+const receiptLimit = (extra = {}) => ({ status: 'rate-limited', retryAfter: null, finishedAt: dispatchedAt(), sessionId: 'sess-1', dispatch: { state: 'receipt', at: dispatchedAt() }, ...extra });
+
+// Runs the command a next: line names, as written (only --max-wait 1 is added so a started seat does not hold the test).
+async function followNext(s, r) {
+  const m = /rerun (review-run .*?)(?: to start it again|;|$)/.exec(r.lines.at(-1));
+  assert.ok(m, `no rerun command in: ${r.lines.at(-1)}`);
+  const argv = m[1].match(/"[^"]*"|\S+/g).map((w) => w.replace(/^"|"$/g, '')).slice(1);
+  const before = (await s.calls()).length;
+  const out = await s.rr(...argv, '--max-wait', '1');
+  return { out, command: m[1], started: (await s.calls()).slice(before).some((c) => c.script === 'claude-dispatch.mjs' && c.argv.includes('--detach')) };
+}
+
+test('D7 F3: for a usage limit with a receipt, following next: literally starts the seat in one step, whichever flags the earlier run had', async (t) => {
+  for (const flags of [[], ['--limit-passed', 'A'], ['--redispatch']]) {
+    const s = await seatWithRecord(t, receiptLimit());
+    const first = await waitForSeat(s, ...flags);
+    assert.equal(first.started, false, `${flags}: ${first.r.out}`);
+    assert.match(first.r.lines.at(-1), /^next: .*--limit-passed A --redispatch/, `${flags}: ${first.r.lines.at(-1)}`);
+    const followed = await followNext(s, first.r);
+    assert.equal(followed.started, true, `${flags} -> ${followed.command}: ${followed.out.out}`);
+    assert.ok(followed.out.lines.some((l) => /^warning: seat A: its previous attempt had an UNKNOWN OUTCOME \(rate-limited\)/.test(l)), followed.out.out);
+  }
+  const gone = new Date(Date.now() - 60000);
+  const pastClock = `${((gone.getHours() + 11) % 12) + 1}:${String(gone.getMinutes()).padStart(2, '0')} ${gone.getHours() >= 12 ? 'PM' : 'AM'}`;
+  const after = await seatWithRecord(t, receiptLimit({ retryAfter: pastClock, finishedAt: new Date(Date.now() - 90000).toISOString() }));
+  const stopped = await waitForSeat(after);
+  assert.equal(stopped.started, false, 'the reset time is over, but the limited call had started: --redispatch is needed');
+  assert.match(stopped.r.lines.at(-1), /^next: rerun review-run phase1 .* --wait --redispatch to start it again/);
+  assert.doesNotMatch(stopped.r.lines.at(-1), /--limit-passed/, 'the reset time is over, so --limit-passed is not needed');
+  assert.equal((await followNext(after, stopped.r)).started, true);
+});
+
+test('D7 F3: before the reset time, the wait message for a started limit says it needs --redispatch; a limit with no receipt still says it dispatches then', async (t) => {
+  const later = new Date(Date.now() + 2 * 3600 * 1000);
+  const clock = `${((later.getHours() + 11) % 12) + 1}:${String(later.getMinutes()).padStart(2, '0')} ${later.getHours() >= 12 ? 'PM' : 'AM'}`;
+  const started = await seatWithRecord(t, receiptLimit({ retryAfter: clock }));
+  const waiting = await waitForSeat(started);
+  assert.equal(waiting.r.code, 3, waiting.r.out);
+  assert.match(waiting.r.out, /its limited call had started \(it wrote no file; it recorded no token count\), so after that time it needs --redispatch/);
+  assert.match(waiting.r.out, /with --limit-passed A --redispatch, if the user says the limit is over/);
+  assert.doesNotMatch(waiting.r.out, /dispatches a new session then/);
+  const plain = await seatWithRecord(t, { status: 'rate-limited', retryAfter: clock, finishedAt: dispatchedAt() });
+  assert.match((await waitForSeat(plain)).r.out, /dispatches a new session then/);
+});
+
+test('D7 F2: a usage limit after a receipt is an unknown outcome in status (seat and auditor); one before any receipt is not', async (t) => {
+  const s = await seatWithRecord(t, receiptLimit());
+  assert.match((await s.rr('status', '--run-dir', s.run)).out, /seat A: claude rate-limited.*; unknown outcome: its CLI may have been charged, --redispatch \(with --limit-passed A before its reset time\) starts it again/);
+  const plain = await seatWithRecord(t, { status: 'rate-limited', retryAfter: null, finishedAt: dispatchedAt() });
+  assert.doesNotMatch((await plain.rr('status', '--run-dir', plain.run)).out, /seat A: claude rate-limited.*unknown outcome/);
+  const a = await auditorWithBrief(t, receiptLimit({ touchedFiles: [] }), { output: false });
+  assert.match((await a.rr('status', '--run-dir', a.run)).out, /audit: auditor claude unknown outcome: its attempt ended with status rate-limited/);
+  const fine = await auditorWithBrief(t, { status: 'rate-limited', retryAfter: null, finishedAt: dispatchedAt(), touchedFiles: [] }, { output: false });
+  assert.doesNotMatch((await fine.rr('status', '--run-dir', fine.run)).out, /unknown outcome/);
+});
+
+test('D7 F7: status counts the unknown outcomes of an INCOMPLETE run too', async (t) => {
+  const done = await prepared(t);
+  await fs.writeFile(path.join(done.run, 'manifest.json'), JSON.stringify({ status: 'incomplete', unknown_outcomes: [{ actor: 'B' }, { actor: 'A' }] }));
+  assert.match((await done.rr('status', '--run-dir', done.run)).out, /finished INCOMPLETE: manifest\.json status is "incomplete"; 2 attempt\(s\) had an UNKNOWN OUTCOME and may have been charged/);
+});
+
+const launches = async (s) => (await s.calls()).filter((c) => c.script.endsWith('dispatch.mjs') && c.argv.includes('--detach'));
+
+test('M2 phase1 --start writes auth.json before any seat starts and records each attempt (begin then launched) in attempts.jsonl', async (t) => {
+  const s = await setup(t, { authorize: false });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '4');
+  assert.equal(r.code, 0, r.out + r.err);
+  const auth = JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8'));
+  assert.equal(auth.callLimit, 4);
+  assert.equal(auth.tokenLimit, null);
+  assert.deepEqual(auth.recipients, ['anthropic', 'openai']);
+  assert.match(r.out, /request record [0-9a-f-]{36} written/);
+  assert.match(r.out, /forecast ceiling none/);
+  assert.match(r.out, /one per native prompt file/);
+  const events = await readAttempts(s.run);
+  assert.deepEqual(events.map((e) => [e.event, e.role]), [['begin', 'A'], ['launched', undefined], ['begin', 'B'], ['launched', undefined]]);
+  assert.match(events[0].key, new RegExp(`^${auth.id}:phase1:A:1$`));
+  assert.equal((await launches(s)).length, 2);
+  const again = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '1');
+  assert.equal(again.code, 0, again.out);
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8')).callLimit, 4, 'the record is write-once');
+});
+
+test('M2 a call over the call limit stops before dispatch', async (t) => {
+  const s = await setup(t, { authorize: false });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '1');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /call limit 1 of request record .* is used/);
+  assert.equal((await launches(s)).length, 1, 'seat A started, seat B did not');
+});
+
+test('M2 a run without a request record gets one, with a printed note, where phase2 --start or switch-seat admits paid work', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  await fs.rm(path.join(s.run, 'auth.json'));
+  await fs.rm(path.join(s.run, 'attempts.jsonl'));
+  await fs.writeFile(path.join(s.run, 'phase1-done.json'), '{}\n');
+  s.state.noAuthorize = true;
+  const r = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /note: this run had no request record \(auth\.json\); [0-9a-f-]{36} was written now/);
+  assert.ok((await launches(s)).length > 0, 'the run was not told to start over');
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8')).callLimit, null);
+  const early = await setup(t, { authorize: false, phase1Done: false });
+  const sw = await switchB(early, '--model', 'gpt-6.2-sol');
+  assert.equal(sw.code, 0, sw.out);
+  assert.match(sw.out, /no request record/);
+  assert.equal((await runJson(early)).seatB.model, 'gpt-6.2-sol');
+});
+
+test('M2 a late result of an older attempt (kept in result.run-<startedAt>.json) is found by the wait step and listed in the manifest', async (t) => {
+  const s = await prepared(t);
+  const dir = path.join(s.run, 'phase1', 'A');
+  await fs.mkdir(dir, { recursive: true });
+  const id = JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8')).id;
+  const at = (secondsAgo) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+  const begin = (generation, secondsAgo) => JSON.stringify({ event: 'begin', key: `${id}:phase1:A:${generation}`, phase: 'phase1', role: 'A', kind: 'start', generation, payload: 'p', dir: 'A', at: at(secondsAgo) });
+  await fs.writeFile(path.join(s.run, 'attempts.jsonl'), `${begin(1, 600)}\n${begin(2, 300)}\n`);
+  await fs.writeFile(path.join(dir, 'result.run-old.json'), JSON.stringify({ status: 'completed', startedAt: at(590), usage: { input_tokens: 5 } }));
+  await fs.writeFile(path.join(dir, 'result.run-same.json'), JSON.stringify({ status: 'completed', startedAt: at(290) }));
+  await s.ctl({ claudeWait: 1 });
+  await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  const late = (await fs.readFile(path.join(s.run, 'attempts.jsonl'), 'utf8')).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.event === 'late');
+  assert.equal(late.length, 1, 'only the result that began before the newest attempt is late');
+  assert.equal(late[0].key, `${id}:phase1:A:1`);
+  assert.ok(await fs.stat(path.join(dir, late[0].file)));
+  await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.equal((await fs.readFile(path.join(s.run, 'attempts.jsonl'), 'utf8')).split('\n').filter((l) => l.includes('"late"')).length, 1, 'a late result is kept once');
+  let err = '';
+  const code = await runInProcess(['manifest', '--run-dir', s.run], { stdout: { write: () => {} }, stderr: { write: (c) => { err += c; } } });
+  assert.equal(code, 0, err);
+  const manifest = JSON.parse(await fs.readFile(path.join(s.run, 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.late_results?.map((l) => l.actor), ['A']);
+  assert.match(err, /WARNING: LATE_RESULT: A \(phase1\/A\/result\.late-1\.json\)/);
+});
+
+test('M2 a run made by this release that lost its request record is refused at phase2 --start and gets no new record', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '4')).code, 0);
+  const file = path.join(s.run, 'run.json');
+  await fs.writeFile(file, JSON.stringify({ ...JSON.parse(await fs.readFile(file, 'utf8')), dispatchProtocol: 2 }, null, 2));
+  await fs.rm(path.join(s.run, 'auth.json'));
+  await fs.writeFile(path.join(s.run, 'phase1-done.json'), '{}\n');
+  s.state.noAuthorize = true;
+  const r = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /request record/);
+  await assert.rejects(fs.stat(path.join(s.run, 'auth.json')), { code: 'ENOENT' });
+});
+
+test('M2 read-only steps need no request record: --wait collecting finished results, status and manifest never write or refuse over auth.json', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  await fs.rm(path.join(s.run, 'auth.json'));
+  s.state.noAuthorize = true;
+  const before = (await launches(s)).length;
+  const w = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.equal(w.code, 0, w.out);
+  assert.doesNotMatch(w.out, /request record/, w.out);
+  await assert.rejects(fs.stat(path.join(s.run, 'auth.json')), { code: 'ENOENT' }, 'nothing was admitted, so no record was written');
+  assert.equal((await launches(s)).length, before);
+});
+
+test('M2 an old expiresAt in auth.json is ignored: the launch is not refused', async (t) => {
+  const s = await setup(t, { authorize: false });
+  const { auth } = await writeAuthorization({ ...(await readRunDescriptor(s.run)) }, {});
+  await fs.writeFile(path.join(s.run, 'auth.json'), JSON.stringify({ ...auth, expiresAt: new Date(Date.now() - 3 * 3600 * 1000).toISOString() }));
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.doesNotMatch(r.out, /expired/);
+  assert.equal((await launches(s)).length, 2);
+});
+
+test('M2 a native prompt file counts one attempt; issuing the same prompt again does not count twice; the call limit applies to it', async (t) => {
+  const s = await setup(t, { seatA: { transport: 'native' }, authorize: false });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '2');
+  assert.equal(r.code, 0, r.out + r.err);
+  const begins = () => readAttempts(s.run).then((e) => e.filter((x) => x.event === 'begin'));
+  assert.deepEqual((await begins()).map((e) => [e.role, e.kind]), [['A', 'native'], ['B', 'start']]);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await begins()).length, 2, 'the same prompt again is the same attempt');
+  const limited = await setup(t, { seatA: { transport: 'native' }, authorize: false });
+  const over = await limited.rr('phase1', '--run-dir', limited.run, '--start', '--max-calls', '1');
+  assert.equal(over.code, 1, over.out);
+  assert.match(over.out, /call limit 1/);
+  assert.deepEqual((await launches(limited)).length, 0, 'the native prompt used the only call, so the CLI seat did not start');
+});
+
+test('M2 a dispatcher that fails after its CLI may have run stays counted; one proven never to have spawned frees its budget', async (t) => {
+  const s = await setup(t);
+  await s.ctl({ failStart: true });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '1');
+  assert.equal(r.code, 1, r.out);
+  const events = (await readAttempts(s.run)).map((e) => e.event);
+  assert.deepEqual(events, ['begin', 'unproven'], 'exit 1 with no record proves nothing, so the attempt stays counted');
+  const again = await s.rr('phase1', '--run-dir', s.run, '--start', '--max-calls', '1');
+  assert.match(again.out, /attached to the launch recorded|call limit 1/);
+  const dir = path.join(s.run, 'phase1', 'A');
+  const began = new Date().toISOString();
+  const later = (record) => ({ ...record, startedAt: new Date(Date.now() + 5000).toISOString(), touchedFiles: [] });
+  const fail = (extra) => Object.assign(new Error('x'), extra);
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify(later({ status: 'error', error: 'boom', sessionId: 's-1', dispatch: { state: 'receipt', at: began } })));
+  assert.equal(await neverSpawned(dir, began, fail({ exitStatus: 1 })), false, 'a receipt means the CLI ran');
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify(later({ status: 'error', error: 'refused', dispatch: { state: 'not-spawned', at: began } })));
+  assert.equal(await neverSpawned(dir, began, fail({ exitStatus: 1 })), true);
+  await fs.rm(path.join(dir, 'result.json'));
+  assert.equal(await neverSpawned(dir, began, fail({ exitStatus: 2 })), true, 'a usage refusal (exit 2) wrote no record');
+  assert.equal(await neverSpawned(dir, began, fail({ notStarted: true })), true);
+  assert.equal(await neverSpawned(dir, began, fail({ exitStatus: 1 })), false);
+});
+
+test('M2 a task packet edited after the authorization stops the start', async (t) => {
+  const s = await setup(t);
+  await s.authorize();
+  await fs.writeFile(path.join(s.run, 'task-packet.md'), '# a different request\n');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /request digest/);
+  assert.equal((await launches(s)).length, 0);
+});
+
+test('M2 a launch whose confirmation is missing attaches to its recorded attempt instead of launching twice', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await launches(s)).length, 2);
+  // The launcher died after it recorded the attempt: no confirmation, no result.
+  const file = path.join(s.run, 'attempts.jsonl');
+  const kept = (await fs.readFile(file, 'utf8')).split('\n').filter(Boolean).filter((l) => !(JSON.parse(l).event === 'launched' && JSON.parse(l).key.endsWith(':phase1:A:1')));
+  await fs.writeFile(file, `${kept.join('\n')}\n`);
+  await fs.rm(path.join(s.run, 'phase1', 'A', 'result.json'));
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /A: attached to the launch recorded at .* not launched again/);
+  assert.match(r.out, /FAILED start seat A: .*never wrote .*result\.json.*outcome is unknown/);
+  assert.match(r.lines.at(-1), /^next: rerun review-run phase1 --run-dir .* --wait --redispatch .*possible duplicate charge/);
+  assert.doesNotMatch(r.out, /seat A: started|dispatched now/, 'nothing is reported started');
+  assert.equal((await launches(s)).length, 2, 'no second launch');
+  const waited = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.equal(waited.code, 1, waited.out);
+  assert.match(waited.lines.at(-1), /^next: rerun review-run phase1 --run-dir .* --wait --redispatch /);
+  assert.equal((await launches(s)).length, 2, 'a plain --wait does not launch it either');
+});
+
+test('M2 the same operation key with another payload is refused before any launch', async (t) => {
+  const s = await setup(t);
+  await s.authorize();
+  const desc = await readRunDescriptor(s.run);
+  const auth = JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8'));
+  await fs.writeFile(path.join(s.run, 'attempts.jsonl'), `${JSON.stringify({ event: 'begin', key: `${auth.id}:phase1:A:1`, phase: 'phase1', role: 'A', generation: 1, payload: 'someone else', at: new Date().toISOString() })}\n`);
+  assert.equal(desc.seatA.role, 'A');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /different payload/);
+  assert.equal((await launches(s)).length, 0);
+});
+
+test('M2 switch-seat after an unknown outcome needs --redispatch; with it the switch goes through', async (t) => {
+  const s = await limitedB(t);
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'error', error: 'boom', threadId: 't-1', startedAt: new Date().toISOString(), dispatch: { state: 'receipt', at: new Date().toISOString() }, touchedFiles: [] }));
+  const refused = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(refused.code, 1, refused.out);
+  assert.match(refused.out, /UNKNOWN OUTCOME/);
+  assert.match(refused.out, /--redispatch/);
+  assert.equal((await runJson(s)).seatB.model, 'gpt-5.5', 'nothing was changed');
+  const ok = await switchB(s, '--model', 'gpt-6.2-sol', '--redispatch');
+  assert.equal(ok.code, 0, ok.out);
+  assert.equal((await runJson(s)).seatB.model, 'gpt-6.2-sol');
+});
+
+test('M2 two-installs-two-dirs: a changed engine path of the same skill is a printed warning, not a refusal; --adopt is refused as removed; another skill is still refused', async (t) => {
+  const one = path.join(os.tmpdir(), 'engine-one');
+  const two = path.join(os.tmpdir(), 'engine-two');
+  const s = await setup(t, { owner: currentOwner('cross-review', one) });
+  s.state.engineDir = one;
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await launches(s)).length, 2);
+  s.state.engineDir = two;
+  const moved = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(moved.code, 0, moved.out + moved.err);
+  assert.match(moved.out, /warning: this run was last used by another cross-review installation/);
+  assert.doesNotMatch(moved.out, /--adopt/);
+  assert.equal((await launches(s)).length, 2, 'the same request from the second install did not launch again');
+  const quiet = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.doesNotMatch(quiet.out, /warning: this run was last used/, 'the warning is printed once per move');
+  const removed = /--adopt was removed: it no longer does anything; run the same command without it/;
+  for (const argv of [['phase1', '--run-dir', s.run, '--start', '--adopt'], ['switch-seat', '--run-dir', s.run, '--seat', 'B', '--adopt']]) {
+    const r = await s.rr(...argv);
+    assert.equal(r.code, 2, r.out + r.err);
+    assert.match(r.out + r.err, removed);
+  }
+  const attempts = path.join(s.run, 'attempts.jsonl');
+  const ledger = await fs.readFile(attempts, 'utf8');
+  await fs.appendFile(attempts, `${JSON.stringify({ event: 'adopt', owner: currentOwner('pair-review', two) })}\n`);
+  const refused = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.notEqual(refused.code, 0, refused.out);
+  assert.match(refused.out, /this run folder belongs to pair-review; this is cross-review, so nothing was dispatched/);
+  assert.match(refused.out, /run switch-seat again from pair-review's review-run/);
+  assert.equal((await launches(s)).length, 2);
+  await fs.writeFile(attempts, ledger);
+  s.state.engineDir = one;
+  const back = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.match(back.out, /warning: this run was last used by another cross-review installation/);
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'run.json'), 'utf8')).owner.engine, currentOwner('cross-review', one).engine, 'run.json is never rewritten');
+  const adopts = async () => (await fs.readFile(path.join(s.run, 'attempts.jsonl'), 'utf8')).split('\n').filter((l) => l.includes('"adopt"')).length;
+  const before = await adopts();
+  assert.match((await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1')).out, /warning: this run was last used by another cross-review installation/, 'the wait step did not adopt, so the warning stays');
+  assert.equal(await adopts(), before, 'a wait step writes no adopt line');
+});
+
+test('M2 a run folder without an owner field is accepted by any engine of its skill', async (t) => {
+  const s = await setup(t);
+  s.state.engineDir = path.join(os.tmpdir(), 'some-other-engine');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'run.json'), 'utf8')).owner, undefined);
+});
+
+test('M2 a late result after a redispatch is kept as late, not merged, and the step stops', async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const file = path.join(s.run, 'phase1', 'A', 'result.json');
+  await fs.writeFile(file, JSON.stringify({ status: 'error', error: 'boom', sessionId: 'sess-1', startedAt: new Date(Date.now() - 600000).toISOString(), dispatch: { state: 'receipt', at: new Date().toISOString() }, touchedFiles: [] }));
+  await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), { force: true });
+  const forced = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1', '--redispatch');
+  assert.equal(forced.code, 0, forced.out + forced.err);
+  const before = (await launches(s)).length;
+  assert.equal(before, 3, 'the redispatch launched seat A once more');
+  const gens = (await readAttempts(s.run)).filter((e) => e.event === 'begin' && e.role === 'A').map((e) => e.generation);
+  assert.deepEqual(gens, [1, 2]);
+  // The first attempt's worker finishes late and writes over the record.
+  await fs.writeFile(file, JSON.stringify({ status: 'completed', costUsd: 9.99, sessionId: 'sess-1', startedAt: new Date(Date.now() - 600000).toISOString(), touchedFiles: [] }));
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /late result of an earlier attempt of seat A/);
+  assert.equal(JSON.parse(await fs.readFile(path.join(s.run, 'phase1', 'A', 'result.late-1.json'), 'utf8')).costUsd, 9.99);
+  assert.equal((await readAttempts(s.run)).filter((e) => e.event === 'late').length, 1);
+  assert.equal((await launches(s)).length, before, 'no further launch');
+  const next = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.equal(next.code, 1, 'the lost record of the newest attempt is an unknown outcome: only --redispatch starts it again');
+  assert.equal((await launches(s)).length, before);
+});
+
+async function lateFixture(t, { roles = ['A'], auditor = false } = {}) {
+  const s = await prepared(t);
+  const id = JSON.parse(await fs.readFile(path.join(s.run, 'auth.json'), 'utf8')).id;
+  const at = (secondsAgo) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+  const lines = [];
+  const actors = [...roles.map((role) => ({ phase: 'phase1', role, dir: path.join(s.run, 'phase1', role) })), ...(auditor ? [{ phase: 'audit', role: 'auditor', dir: `${s.run}-audit-dispatch` }] : [])];
+  for (const a of actors) {
+    await fs.mkdir(a.dir, { recursive: true });
+    for (const [generation, secondsAgo] of [[1, 600], [2, 300]]) lines.push(JSON.stringify({ event: 'begin', key: `${id}:${a.phase}:${a.role}:${generation}`, phase: a.phase, role: a.role, kind: 'start', generation, payload: 'p', dir: path.basename(a.dir), at: at(secondsAgo) }));
+  }
+  await fs.writeFile(path.join(s.run, 'attempts.jsonl'), `${lines.join('\n')}\n`);
+  const events = async () => (await fs.readFile(path.join(s.run, 'attempts.jsonl'), 'utf8')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  return { s, id, at, actors, events };
+}
+
+test('a late result that lands after the last wait is kept and listed when the manifest is built', async (t) => {
+  const { s, at, events } = await lateFixture(t, { auditor: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.run-late.json'), JSON.stringify({ status: 'completed', startedAt: at(590) }));
+  await fs.writeFile(path.join(`${s.run}-audit-dispatch`, 'result.run-late.json'), JSON.stringify({ status: 'completed', startedAt: at(590) }));
+  let err = '';
+  const code = await runInProcess(['manifest', '--run-dir', s.run], { stdout: { write: () => {} }, stderr: { write: (c) => { err += c; } } });
+  assert.equal(code, 0, err);
+  assert.deepEqual((await events()).filter((e) => e.event === 'late').map((e) => e.role).sort(), ['A', 'auditor']);
+  const manifest = JSON.parse(await fs.readFile(path.join(s.run, 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.late_results.map((l) => l.actor).sort(), ['A', 'auditor']);
+  assert.match(manifest.late_results.find((l) => l.actor === 'auditor').file, /-audit-dispatch\/result\.late-1\.json$/);
+});
+
+test('two actors with a late result of the same start time are both kept, not collapsed on the bare file name', async (t) => {
+  const { s, at, events } = await lateFixture(t, { roles: ['A', 'B'] });
+  const same = JSON.stringify({ status: 'completed', startedAt: at(590) });
+  for (const role of ['A', 'B']) await fs.writeFile(path.join(s.run, 'phase1', role, 'result.run-same.json'), same);
+  await runInProcess(['manifest', '--run-dir', s.run], { stdout: { write: () => {} }, stderr: { write: () => {} } });
+  assert.deepEqual((await events()).filter((e) => e.event === 'late').map((e) => e.role).sort(), ['A', 'B']);
+});
+
+test('one late result found in its sidecar and in result.json is kept and logged once', async (t) => {
+  const { s, at, events } = await lateFixture(t);
+  const started = at(590);
+  const record = JSON.stringify({ status: 'completed', startedAt: started, touchedFiles: [] });
+  const dir = path.join(s.run, 'phase1', 'A');
+  await fs.writeFile(path.join(dir, `result.run-${started.replace(/[^0-9A-Za-z]/g, '')}.json`), record);
+  await fs.writeFile(path.join(dir, 'result.json'), record);
+  await s.ctl({ claudeWait: 1 });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.equal(r.code, 1, r.out);
+  assert.equal((await events()).filter((e) => e.event === 'late').length, 1, 'logged once');
+  assert.deepEqual((await fs.readdir(dir)).filter((n) => /^result\.late-/.test(n)), ['result.late-1.json']);
+});
+
+test('switch-seat before the first phase1 --start names phase1 --start, not a new run', async (t) => {
+  const s = await setup(t, { authorize: false, phase1Done: false });
+  const file = path.join(s.run, 'run.json');
+  await fs.writeFile(file, JSON.stringify({ ...JSON.parse(await fs.readFile(file, 'utf8')), dispatchProtocol: 2 }, null, 2));
+  const sw = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.notEqual(sw.code, 0);
+  assert.match(sw.out, /phase1 --run-dir .* --start/);
+  assert.doesNotMatch(sw.out, /start a new run/);
+  assert.equal(await fs.stat(path.join(s.run, 'auth.json')).then(() => true, () => false), false, 'the refusal itself is unchanged: no record written');
+});
+
+test('a Claude seat in a git target gets its worktree beside the run folder, not in the OS temp folder; a non-git target gets none', async (t) => {
+  const git = await setup(t, { git: true, phase1Done: false });
+  assert.equal((await git.rr('phase1', '--run-dir', git.run, '--start')).code, 0);
+  const call = (await git.calls()).find((c) => c.argv.includes('--detach') && c.argv.includes('--worktree'));
+  assert.ok(call, 'a seat dispatch was recorded');
+  assert.equal(git.flag(call, '--worktree'), path.join(`${git.run}-worktrees`, 'A'));
+  const plain = await setup(t, { phase1Done: false });
+  assert.equal((await plain.rr('phase1', '--run-dir', plain.run, '--start')).code, 0);
+  assert.equal((await plain.calls()).some((c) => c.argv.includes('--worktree')), false);
+});
+
+test('a started usage limit names the written files and recorded tokens, and still requires --redispatch', async (t) => {
+  const later = new Date(Date.now() + 2 * 3600 * 1000);
+  const clock = `${((later.getHours() + 11) % 12) + 1}:${String(later.getMinutes()).padStart(2, '0')} ${later.getHours() >= 12 ? 'PM' : 'AM'}`;
+  const usage = { input_tokens: 10, cached_input_tokens: 100229, cache_write_input_tokens: 24835, output_tokens: 2205, source: 'provider' };
+  const s = await setup(t);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const file = path.join(s.run, 'phase1', 'A', 'result.json');
+  const record = { status: 'rate-limited', finishedAt: new Date().toISOString(), touchedFiles: [], sessionId: 'sess-1', usage, dispatch: { state: 'receipt', at: new Date().toISOString() } };
+  await fs.writeFile(file, JSON.stringify({ ...record, retryAfter: clock }));
+  const waiting = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.match(waiting.lines.at(-1), /it wrote no file; it recorded 127279 tokens \(2205 output\).*needs --redispatch/);
+  await fs.writeFile(file, JSON.stringify({ ...record, retryAfter: null, touchedFiles: ['x.md'], usage: undefined }));
+  const held = await s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1');
+  assert.match(held.out, /it wrote 1 file\(s\); it recorded no token count\), so --redispatch is required/);
+  assert.match(held.lines.at(-1), /--limit-passed A --redispatch/);
+});
+
+test('phase1 --start warns, without refusing, when another review run has a live paid worker; an idle or gone run is not named', async (t) => {
+  const s = await setup(t, { phase1Done: false });
+  const other = path.join(s.base, 'other-run');
+  await fs.mkdir(path.join(other, 'phase1', 'A'), { recursive: true });
+  await fs.mkdir(s.activeDir, { recursive: true });
+  await fs.writeFile(path.join(s.activeDir, 'other.json'), JSON.stringify({ runDir: other }));
+  await fs.writeFile(path.join(s.activeDir, 'gone.json'), JSON.stringify({ runDir: path.join(s.base, 'deleted-run') }));
+  await fs.writeFile(path.join(other, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'completed', workerPid: process.pid }));
+  const idle = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(idle.code, 0, idle.out);
+  assert.doesNotMatch(idle.out, /another review run/);
+  assert.equal(await fs.stat(path.join(s.activeDir, 'gone.json')).then(() => true, () => false), false, 'a marker of a deleted run is pruned');
+  await fs.writeFile(path.join(other, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'running', workerPid: process.pid }));
+  const second = await setup(t, { phase1Done: false });
+  await fs.mkdir(second.activeDir, { recursive: true });
+  await fs.writeFile(path.join(second.activeDir, 'other.json'), JSON.stringify({ runDir: other }));
+  const busy = await second.rr('phase1', '--run-dir', second.run, '--start');
+  assert.equal(busy.code, 0, busy.out);
+  assert.match(busy.out, /warning: another review run on this machine is dispatching paid seats \(seat A of .*other-run\)/);
+  assert.ok((await second.calls()).some((c) => c.argv.includes('--detach')), 'the start itself went ahead');
+});
+
+// ---- Plan step 1(e): the sequencer runs every fresh Codex CLI seat under a per-run profile on Windows (R1-R6, R8, R9) ----
+// The platform seam is io.platform (setup option platform); CODEX_HOME points at a temp folder so no real profile is written.
+const WIN_ONLY = process.platform !== 'win32' && 'the profile generator and path rules are Windows-only';
+
+async function profileWorld(t, opts = {}) {
+  const codexHome = await fs.mkdtemp(path.join(os.tmpdir(), 'codex home '));
+  const saved = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codexHome;
+  t.after(async () => {
+    if (saved === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = saved;
+    await fs.rm(codexHome, { recursive: true, force: true });
+  });
+  const s = await setup(t, { platform: 'win32', ...opts });
+  t.after(() => fs.rm(`${s.run}-worktrees`, { recursive: true, force: true }));
+  const profileFiles = async () => (await fs.readdir(codexHome).catch(() => [])).filter((n) => /^skillarray-.*\.config\.toml$/.test(n)).sort();
+  const starts = async () => (await s.calls()).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
+  return { ...s, codexHome, profileFiles, starts };
+}
+
+const codeProfilePacket = (s) => fs.writeFile(path.join(s.run, 'task-packet.md'), '# packet\n\nProfile: Code. Target: the repository root.\n\nReview the target for defects.\n');
+
+test('phase1 --start on Windows: a fresh Codex seat gets --permission-profile skillarray-<run key>-<role> and no --sandbox; the auditor stays read-only [slow]', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  const starts = await s.starts();
+  assert.equal(starts.length, 2);
+  const names = starts.map((c) => s.flag(c, '--permission-profile')).sort();
+  assert.match(names[0], /^skillarray-[0-9a-f]{12}-A$/);
+  assert.match(names[1], /^skillarray-[0-9a-f]{12}-B$/);
+  assert.equal(names[0].slice(0, -2), names[1].slice(0, -2), 'one run key for both seats');
+  for (const c of starts) assert.equal(c.argv.includes('--sandbox'), false, 'no --sandbox with a profile');
+  assert.deepEqual(await s.profileFiles(), names.map((n) => `${n}.config.toml`));
+  const record = JSON.parse(await fs.readFile(path.join(s.run, 'profile-record.json'), 'utf8'));
+  assert.equal(record.codexHome, s.codexHome);
+  const prep = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  assert.equal(prep.code, 0, prep.out + prep.err);
+});
+
+// Resume evidence: a Phase 1 result that records the profile mechanism needs its profile intact before Phase 2 starts any seat.
+async function phase1UnderProfiles(t) {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
+  const record = path.join(s.run, 'profile-record.json');
+  return { ...s, record, file: (role) => path.join(s.codexHome, `${JSON.parse(fsSync.readFileSync(record, 'utf8')).profiles[role]}.config.toml`) };
+}
+
+test('phase2 --start resumes both Codex seats under their profiles when the records are healthy', { skip: WIN_ONLY }, async (t) => {
+  const s = await phase1UnderProfiles(t);
+  const before = (await s.calls()).length;
+  const start = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(start.code, 0, start.out + start.err);
+  const resumed = (await s.calls()).slice(before).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
+  assert.equal(resumed.length, 2);
+  for (const c of resumed) {
+    assert.match(s.flag(c, '--permission-profile'), /^skillarray-[0-9a-f]{12}-[AB]$/);
+    assert.equal(s.flag(c, '--cd'), s.target);
+    assert.equal(c.argv.includes('--sandbox'), false);
+  }
+});
+
+test('phase2 --start stops before any dispatch when a seat that ran under a profile has a damaged profile record or file; it never regenerates one', { skip: WIN_ONLY }, async (t) => {
+  const damages = [
+    ['malformed record', 'A', async (s) => fs.writeFile(s.record, '{ not json')],
+    ['missing record', 'A', async (s) => fs.rm(s.record)],
+    ['record without seat B', 'B', async (s) => { const r = JSON.parse(await fs.readFile(s.record, 'utf8')); delete r.profiles.B; await fs.writeFile(s.record, JSON.stringify(r)); }],
+    ['profile file of seat B deleted', 'B', async (s) => fs.rm(s.file('B'))],
+    ['profile file of seat A changed', 'A', async (s) => fs.appendFile(s.file('A'), '# edited\n')],
+  ];
+  for (const [name, role, damage] of damages) {
+    const s = await phase1UnderProfiles(t);
+    const files = await s.profileFiles();
+    await damage(s);
+    const filesAfterDamage = await s.profileFiles();
+    const before = (await s.calls()).length;
+    const start = await s.rr('phase2', '--run-dir', s.run, '--start');
+    assert.notEqual(start.code, 0, `${name}: ${start.out}`);
+    assert.match(start.out + start.err, new RegExp(`seat ${role}[^\\n]*profile`, 'i'), `${name}: names the seat`);
+    assert.match(start.out + start.err, /rerun phase1|start the review again|do not resume/i, `${name}: names the fix`);
+    assert.deepEqual((await s.calls()).slice(before).filter((c) => /dispatch\.mjs$/.test(c.script)), [], `${name}: nothing was dispatched`);
+    assert.deepEqual(await s.profileFiles(), filesAfterDamage, `${name}: no profile was regenerated`);
+    void files;
+  }
+});
+
+test('a failed Phase 1 Codex seat that ran under a profile is not continued without it: a missing record stops before the start', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const dir = path.join(s.run, 'phase1', 'B');
+  await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify({ status: 'failed', error: 'boom', threadId: 'thread-failed', mechanism: 'profile' }));
+  await fs.rm(path.join(s.run, 'profile-record.json'));
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /seat [AB] ran under its Codex permission profile/, 'every seat is checked before the first launch, so the first damaged one is named');
+  assert.deepEqual((await s.calls()).slice(before).filter((c) => c.argv.includes('--detach')), [], 'no seat was resumed without its profile');
+});
+
+test('phase2 --start keeps the legacy resume for a seat whose Phase 1 result has no profile mechanism', { skip: WIN_ONLY }, async (t) => {
+  const s = await phase1UnderProfiles(t);
+  for (const role of ['A', 'B']) {
+    const file = path.join(s.run, 'phase1', role, 'result.json');
+    const record = JSON.parse(await fs.readFile(file, 'utf8'));
+    record.mechanism = 'sandbox';
+    await fs.writeFile(file, JSON.stringify(record));
+  }
+  await fs.rm(s.record);
+  const start = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(start.code, 0, start.out + start.err);
+});
+
+test('cleanup --yes after a killed run removes the run\'s profile files and profile-record.json; a second cleanup is a no-op', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.profileFiles()).length, 2);
+  const dry = await s.rr('cleanup', '--run-dir', s.run);
+  assert.equal(dry.code, 0, dry.out + dry.err);
+  assert.equal((await s.profileFiles()).length, 2, 'a dry cleanup deletes nothing');
+  const kept = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(kept.code, 0, kept.out + kept.err);
+  assert.equal((await s.profileFiles()).length, 2, 'an unfinished run keeps its profiles');
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes', '--abandon');
+  assert.equal(done.code, 0, done.out + done.err);
+  assert.deepEqual(await s.profileFiles(), []);
+  await assert.rejects(() => fs.access(path.join(s.run, 'profile-record.json')));
+  const again = await s.rr('cleanup', '--run-dir', s.run, '--yes', '--abandon');
+  assert.equal(again.code, 0, again.out + again.err);
+});
+
+test('cleanup --yes exits non-zero and prints the line when a Codex deny ACL could not be saved or removed; the rest of cleanup still finished', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const recordFile = path.join(s.run, 'profile-record.json');
+  const record = JSON.parse(await fs.readFile(recordFile, 'utf8'));
+  for (const e of Object.values(record.entries)) e.denyAcl = [{ path: s.run, preExisting: false }];
+  await fs.writeFile(recordFile, JSON.stringify(record));
+  s.state.icacls = async () => null;
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes', '--abandon');
+  assert.equal(done.code, 1, done.out + done.err);
+  assert.match(done.out, /Codex deny ACL .*: failed \(could not save the ACL first/);
+  assert.match(done.out, /FAILED cleanup: .*Codex deny ACL/);
+  assert.match(done.lines.at(-1), /cleanup --run-dir .* --yes --abandon/);
+  assert.deepEqual(await s.profileFiles(), [], 'the profile files were still removed');
+  const left = JSON.parse(await fs.readFile(recordFile, 'utf8'));
+  for (const e of Object.values(left.entries)) assert.deepEqual(e.denyAcl.map((d) => d.path), [s.run], 'the record stays with the failed path, so a rerun can retry it');
+});
+
+test('cleanup --yes between Phase 1 and Phase 2 keeps the Codex profiles, the record and the ACLs, so phase2 --start still resumes; --abandon or a finished run removes them', { skip: WIN_ONLY }, async (t) => {
+  const s = await phase1UnderProfiles(t);
+  const kept = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(kept.code, 0, kept.out + kept.err);
+  assert.match(kept.out, /kept the Codex permission profile\(s\) .*until the report is published or --abandon is given/);
+  assert.doesNotMatch(kept.out, /next: rerun with --yes/);
+  assert.equal((await s.profileFiles()).length, 2);
+  await fs.access(s.record);
+  const start = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.equal(start.code, 0, start.out + start.err);
+  await fs.writeFile(path.join(s.run, 'manifest.json'), JSON.stringify({ status: 'completed' }));
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(done.code, 0, done.out + done.err);
+  assert.deepEqual(await s.profileFiles(), [], 'a published run drops its profiles');
+  await assert.rejects(() => fs.access(s.record));
+});
+
+test('phase1 --start on Windows refuses two Codex CLI seats (and the Codex CLI auditor) before any profile or seat is started', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  s.state.holdLayout = true;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /two Codex CLI seats.*Windows.*CodexSandboxUsers deny ACEs lock the auditor out.*Claude seat.*non-Windows host/is);
+  assert.equal((await s.starts()).length, 0, 'no seat was started');
+  assert.deepEqual(await s.profileFiles(), [], 'no profile was written');
+});
+
+// A seat copy at <run>-worktrees/B that a result file names, for cleanup --abandon.
+async function namedSeatCopy(t, make) {
+  const s = await setup(t, { git: true });
+  const copy = path.join(`${s.run}-worktrees`, 'B');
+  await fs.mkdir(path.dirname(copy), { recursive: true });
+  await make(s, copy);
+  await fs.mkdir(path.join(s.run, 'phase1', 'B'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'completed', worktreePath: copy }));
+  return { s, copy, done: await s.rr('cleanup', '--run-dir', s.run, '--yes', '--abandon') };
+}
+
+test('cleanup --abandon leaves a marked folder at a seat copy path that is not a registered worktree of the target', async (t) => {
+  const { copy, done } = await namedSeatCopy(t, async (s, at) => {
+    await fs.mkdir(at);
+    await fs.writeFile(path.join(at, 'sentinel.txt'), 'mine\n');
+    await fs.writeFile(`${at}.snapshot-complete`, 'ok');
+  });
+  assert.equal(await fs.readFile(path.join(copy, 'sentinel.txt'), 'utf8'), 'mine\n', done.out);
+  assert.ok(done.lines.some((l) => l.includes(copy) && /not a registered worktree/i.test(l)), done.out);
+});
+
+test('a run on Linux keeps --sandbox read-only for the auditor and for every seat (characterization of the non-Windows path)', async (t) => {
+  const s = await setup(t, { ...OPENAI_PAIR, platform: 'linux' });
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  for (const c of (await s.calls()).filter((x) => x.script === 'codex-dispatch.mjs' && x.argv.includes('--detach'))) {
+    assert.equal(s.flag(c, '--sandbox'), 'read-only');
+    assert.equal(c.argv.includes('--permission-profile'), false);
+  }
+});
+
+// ---- profile hardening (round 2 review) ----
+
+const profileFileOf = async (s, role) => path.join(s.codexHome, `${JSON.parse(await fs.readFile(path.join(s.run, 'profile-record.json'), 'utf8')).profiles[role]}.config.toml`);
+const failSeat = (s, role, extra = {}) => fs.writeFile(path.join(s.run, 'phase1', role, 'result.json'), JSON.stringify({ status: 'failed', error: 'boom', ...extra }));
+const seatLaunchesSince = async (s, before) => (await s.calls()).slice(before).filter((c) => c.script === 'codex-dispatch.mjs' && c.argv.includes('--detach'));
+
+test('F3: a Phase 1 seat dispatched again from its full brief refuses a profile file that changed, and launches nothing', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const file = await profileFileOf(s, 'B');
+  await fs.appendFile(file, '# edited\n');
+  const edited = await fs.readFile(file, 'utf8');
+  await failSeat(s, 'B');
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /changed since this run wrote it/);
+  assert.deepEqual(await seatLaunchesSince(s, before), [], 'no seat was launched under a changed profile');
+  assert.equal(await fs.readFile(file, 'utf8'), edited, 'the changed file was not overwritten');
+});
+
+test('F3: a resume whose earlier results do not say mechanism profile, but whose record names the seat, still checks the profile file', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  await fs.appendFile(await profileFileOf(s, 'B'), '# edited\n');
+  await failSeat(s, 'B', { threadId: 'thread-b' });
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /seat B[^\n]*profile[^\n]*(changed|cannot be used)/i);
+  assert.deepEqual(await seatLaunchesSince(s, before), []);
+});
+
+test('F2: two seats to continue and a damaged profile on the later one: no seat is launched before the damage is found', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  for (const role of ['A', 'B']) await failSeat(s, role, { threadId: `thread-${role}`, mechanism: 'profile' });
+  await fs.appendFile(await profileFileOf(s, 'B'), '# edited\n');
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /seat B ran under its Codex permission profile/);
+  assert.deepEqual(await seatLaunchesSince(s, before), [], 'seat A was not continued before seat B\'s profile was checked');
+});
+
+test('F2: a format rewrite checks every Codex seat\'s profile before the first rewrite is sent', { skip: WIN_ONLY }, async (t) => {
+  const s = await phase1UnderProfiles(t);
+  await fs.appendFile(s.file('B'), '# edited\n');
+  const before = (await s.calls()).length;
+  const sent = [];
+  for (const role of ['A', 'B']) {
+    const canonical = path.join(s.run, 'phase1', `${role}-findings.md`);
+    await fs.writeFile(canonical, 'not a findings file\n');
+    sent.push(canonical);
+  }
+  await fs.rm(path.join(s.run, 'phase1-done.json'), { force: true });
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /seat B ran under its Codex permission profile|profile/i);
+  assert.deepEqual(await seatLaunchesSince(s, before), [], 'no rewrite was launched');
+});
+
+test('F1/F6: a Codex home that differs from the recorded one stops every start and resume, naming both homes', { skip: WIN_ONLY }, async (t) => {
+  const s = await phase1UnderProfiles(t);
+  const other = await fs.mkdtemp(path.join(os.tmpdir(), 'other codex home '));
+  t.after(() => fs.rm(other, { recursive: true, force: true }));
+  process.env.CODEX_HOME = other;
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.ok((r.out + r.err).includes(s.codexHome) && (r.out + r.err).includes(other), r.out);
+  assert.deepEqual(await seatLaunchesSince(s, before), []);
+  await assert.rejects(fs.access(path.join(other, path.basename(s.file('A')))), { code: 'ENOENT' }, 'nothing was written into the other home');
+});
+
+test('F16: a target inside a folder the profile denies is refused before any profile is written or seat started', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  const denied = path.join(os.homedir(), '.claude');
+  const inside = path.join(denied, 'skills', 'x');
+  s.desc.targetDir = inside;
+  await fs.rm(path.join(s.run, 'run.json'));
+  await writeRunDescriptor(s.run, s.desc);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /the target .* equals or lies inside .*\.claude.*denies/);
+  assert.deepEqual(await s.profileFiles(), [], 'no profile was written');
+  assert.deepEqual(await seatLaunchesSince(s, 0), []);
+});
+
+test('F16: a packet path inside the run folder or the codex sessions folder only warns, naming the path and the deny, and the seats start', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  const sessions = path.join(s.codexHome, 'sessions');
+  await fs.mkdir(sessions, { recursive: true });
+  await fs.writeFile(path.join(sessions, 'a.jsonl'), 'x');
+  const evidence = path.join(sessions, 'a.jsonl');
+  await fs.writeFile(path.join(s.run, 'task-packet.md'), ['# packet', '', `Review the target. Evidence: \`${evidence}\` and nothing else.`, ''].join('\n'));
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 0, r.out + r.err);
+  const line = r.lines.find((l) => l.startsWith('warning: the packet names') && l.includes('which the Codex profile for seat'));
+  assert.ok(line && line.includes(evidence) && line.includes(sessions) && line.endsWith('the Codex seat cannot read them'), r.out);
+  assert.notDeepEqual(await seatLaunchesSince(s, 0), []);
+});
+
+test('F9: cleanup --abandon leaves a seat copy that is a link to a registered worktree, and the worktree it points to', async (t) => {
+  let real;
+  const { copy, done } = await namedSeatCopy(t, async (s, at) => {
+    real = path.join(s.base, 'someone elses worktree');
+    assert.equal(spawnSync('git', ['worktree', 'add', '--detach', real], { cwd: s.target }).status, 0);
+    await fs.writeFile(path.join(real, 'sentinel.txt'), 'mine\n');
+    await linkDir(real, at);
+    await fs.writeFile(`${at}.snapshot-complete`, 'ok');
+  });
+  assert.equal(await fs.readFile(path.join(real, 'sentinel.txt'), 'utf8'), 'mine\n', done.out);
+  assert.ok(done.lines.some((l) => l.includes(copy) && /is a link/.test(l)), done.out);
+});
+
+test('F9: the automatic cleanup keeps a marked worktree that lives in another run\'s -worktrees folder', async (t) => {
+  const s = await setup(t, { git: true, auditor: { transport: 'native' } });
+  const foreign = path.join(`${path.join(s.base, 'other-run')}-worktrees`, 'A');
+  await fs.mkdir(path.dirname(foreign), { recursive: true });
+  assert.equal(spawnSync('git', ['worktree', 'add', '--detach', foreign], { cwd: s.target }).status, 0);
+  await fs.writeFile(`${foreign}.snapshot-complete`, 'ok');
+  await fs.mkdir(path.join(s.run, 'phase1', 'A'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'completed', worktreePath: foreign }));
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  await fs.writeFile(path.join(`${s.run}-audit-input`, 'findings.audit.json'), '{}');
+  const r = await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor');
+  assert.equal(r.code, 0, r.out + r.err);
+  await fs.access(foreign);
+  assert.ok(r.lines.some((l) => l.includes(foreign) && /not this run's own seat copy/.test(l)), r.out);
+  spawnSync('git', ['worktree', 'remove', '--force', foreign], { cwd: s.target });
+});
+
+test('F4: phase1 --start refuses a run folder that is itself a junction before any profile is written or seat started, naming the path', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, { ...OPENAI_PAIR, authorize: false });
+  const link = path.join(s.base, 'linked-run');
+  fsSync.symlinkSync(s.run, link, 'junction');
+  const r = await s.rr('phase1', '--run-dir', link, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.ok((r.out + r.err).includes(link) && /junction or symlink/.test(r.out + r.err), r.out);
+  assert.deepEqual(await s.profileFiles(), []);
+  await assert.rejects(fs.access(path.join(s.run, 'auth.json')), { code: 'ENOENT' }, 'refused before the request record is written');
+  assert.deepEqual(await seatLaunchesSince(s, 0), []);
+});
+
+test('F2: a mixed pair (Claude seat A, Codex CLI seat B) resumed under another Codex home launches no seat, naming both homes', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, { seatB: { provider: 'openai', runtime: 'codex', model: 'gpt-5.6-terra' } });
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--wait')).code, 0);
+  const other = await fs.mkdtemp(path.join(os.tmpdir(), 'other codex home '));
+  t.after(() => fs.rm(other, { recursive: true, force: true }));
+  process.env.CODEX_HOME = other;
+  const before = (await s.calls()).length;
+  const r = await s.rr('phase2', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.ok((r.out + r.err).includes(s.codexHome) && (r.out + r.err).includes(other), r.out);
+  const launched = (await s.calls()).slice(before).filter((c) => /-dispatch\.mjs$/.test(c.script) && c.argv.includes('--detach'));
+  assert.deepEqual(launched, [], 'the Claude seat is not resumed before the Codex seat\'s home is compared');
+});
+
+test('F1: a relative CODEX_HOME stops phase1 --start before any profile or seat, naming an absolute path', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  process.env.CODEX_HOME = 'relative-codex-home';
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out + r.err, /absolute path/);
+  assert.deepEqual(await seatLaunchesSince(s, 0), []);
+  assert.deepEqual(await s.profileFiles(), []);
+});
+
+test('F12: the target refusal does not tell the operator to edit the packet, and the reference says a packet path there is only warned about', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  s.desc.targetDir = path.join(os.homedir(), '.claude', 'skills', 'x');
+  await fs.rm(path.join(s.run, 'run.json'));
+  await writeRunDescriptor(s.run, s.desc);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.notEqual(r.code, 0, r.out);
+  assert.doesNotMatch(r.out + r.err, /task packet/);
+  const reference = await fs.readFile(fileURLToPath(new URL('../../references/configuration.md', import.meta.url)), 'utf8');
+  assert.match(reference, /a packet path inside a folder the profile denies is warned about and the Codex seat cannot read it/);
+  assert.doesNotMatch(reference, /target, working folder or packet path inside a folder the profile denies is refused/);
+});
+
+test('F5: the automatic cleanup keeps a marked worktree outside any -worktrees folder unless a result file in this run\'s own dispatch folders names it', async (t) => {
+  const s = await setup(t, { git: true, auditor: { transport: 'native' } });
+  const mark = async (name) => {
+    const wt = path.join(s.base, name);
+    assert.equal(spawnSync('git', ['worktree', 'add', '--detach', wt], { cwd: s.target }).status, 0);
+    await fs.writeFile(`${wt}.snapshot-complete`, 'ok');
+    return wt;
+  };
+  const viaDescriptor = await mark('foreign-descriptor');
+  const viaOutside = await mark('foreign-outside-record');
+  const viaRun = await mark('own-record');
+  const outsideResult = path.join(s.base, 'elsewhere-result.json');
+  await fs.writeFile(outsideResult, JSON.stringify({ status: 'completed', worktreePath: viaOutside }));
+  s.desc.seatA.worktreePath = viaDescriptor;
+  s.desc.seatB.resultPath = outsideResult;
+  await fs.rm(path.join(s.run, 'run.json'));
+  await writeRunDescriptor(s.run, s.desc);
+  await fs.mkdir(path.join(s.run, 'phase1', 'A'), { recursive: true });
+  await fs.writeFile(path.join(s.run, 'phase1', 'A', 'result.json'), JSON.stringify({ status: 'completed', worktreePath: viaRun }));
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  await fs.writeFile(path.join(`${s.run}-audit-input`, 'findings.audit.json'), '{}');
+  const r = await s.rr('audit', '--run-dir', s.run, '--finish', '--native-done', 'auditor');
+  assert.equal(r.code, 0, r.out + r.err);
+  await fs.access(viaDescriptor);
+  await fs.access(viaOutside);
+  await assert.rejects(fs.access(viaRun), { code: 'ENOENT' });
+  for (const kept of [viaDescriptor, viaOutside]) assert.ok(r.lines.some((l) => l.includes(kept) && /not this run's own seat copy/.test(l)), r.out);
+  for (const kept of [viaDescriptor, viaOutside]) spawnSync('git', ['worktree', 'remove', '--force', kept], { cwd: s.target });
+});
+
+test('F5: switch-seat keeps a marked worktree outside any -worktrees folder that only run.json names, and removes one its result file names', async (t) => {
+  const s = await limitedB(t, { git: true, seatB: { worktreePath: path.join(os.tmpdir(), 'placeholder') } });
+  const mark = async (name) => {
+    const wt = path.join(s.base, name);
+    assert.equal(spawnSync('git', ['-C', s.target, 'worktree', 'add', '-q', '--detach', wt]).status, 0);
+    await fs.writeFile(`${wt}.snapshot-complete`, '');
+    return wt;
+  };
+  const viaDescriptor = await mark('wt-descriptor');
+  const viaRecord = await mark('wt-record');
+  const desc = await runJson(s);
+  desc.seatB.worktreePath = viaDescriptor;
+  await fs.rm(path.join(s.run, 'run.json'));
+  await writeRunDescriptor(s.run, desc);
+  await fs.writeFile(path.join(s.run, 'phase1', 'B', 'result.json'), JSON.stringify({ status: 'rate-limited', worktreePath: viaRecord, touchedFiles: [] }));
+  const r = await switchB(s, '--model', 'gpt-6.2-sol');
+  assert.equal(r.code, 0, r.out + r.err);
+  await fs.access(viaDescriptor);
+  await assert.rejects(fs.access(viaRecord), { code: 'ENOENT' });
+  assert.ok(r.lines.some((l) => l.includes(viaDescriptor) && /not this run's own seat copy/.test(l)), r.out);
+  spawnSync('git', ['-C', s.target, 'worktree', 'remove', '--force', viaDescriptor]);
+});
+
+const unknownRecord = () => ({ status: 'running', dispatchProtocol: 2, workerPid: deadPid(), startedAt: dispatchedAt(), dispatch: { state: 'intent', at: dispatchedAt() }, touchedFiles: [] });
+const seatDir = (s, role) => path.join(s.run, 'phase1', role);
+const writeResult = (s, role, record) => fs.writeFile(path.join(seatDir(s, role), 'result.json'), JSON.stringify(record));
+const detached = async (s, from = 0) => (await s.calls()).slice(from).filter((c) => c.script.endsWith('dispatch.mjs') && c.argv.includes('--detach'));
+async function startedRun(t, options) {
+  const s = await setup(t, options);
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  return s;
+}
+const wait1 = (s, ...extra) => s.rr('phase1', '--run-dir', s.run, '--wait', '--max-wait', '1', ...extra);
+
+test('two unknown seats are both named before --redispatch is offered, and nothing is started', async (t) => {
+  const s = await startedRun(t);
+  for (const role of ['A', 'B']) await writeResult(s, role, unknownRecord());
+  const before = (await s.calls()).length;
+  const r = await wait1(s);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.lines.at(-2), /seat A ended with an UNKNOWN OUTCOME.*seat B ended with an UNKNOWN OUTCOME/);
+  assert.match(r.lines.at(-1), /--redispatch.*starts every seat named above/);
+  assert.equal((await detached(s, before)).length, 0);
+});
+
+test('--redispatch is refused while a CLI that could not be killed may still run', async (t) => {
+  const s = await startedRun(t);
+  // The pid is this test process, so the real stop routine must never see it.
+  s.state.stopChild = () => false;
+  for (const flags of [{ killFailed: true, stopIncomplete: true }, { stopIncomplete: true }]) {
+    await writeResult(s, 'A', { status: 'timed-out', ...flags, childPid: process.pid, startedAt: dispatchedAt(), touchedFiles: [] });
+    const before = (await s.calls()).length;
+    const r = await wait1(s, '--redispatch');
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /process \d+ may still be running/);
+    assert.equal((await detached(s, before)).length, 0);
+  }
+});
+
+test('--redispatch is refused when the recorded CLI process cannot be stopped or checked', async (t) => {
+  const s = await startedRun(t);
+  s.state.stopChild = (record, { outcome }) => { outcome.failed = true; outcome.unknown = true; return false; };
+  await writeResult(s, 'A', { ...unknownRecord(), childPid: 4242 });
+  const before = (await s.calls()).length;
+  const r = await wait1(s, '--redispatch');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /process 4242 may still be running/);
+  assert.equal((await detached(s, before)).length, 0);
+});
+
+test('a recorded CLI pid whose identity cannot be checked stops the step, and --redispatch passes it with a warning', async (t) => {
+  const s = await startedRun(t);
+  s.state.stopChild = (record, { outcome }) => { outcome.unknown = true; return false; };
+  await writeResult(s, 'A', { ...unknownRecord(), childPid: 4242 });
+  let before = (await s.calls()).length;
+  let r = await wait1(s);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /process 4242 could not be checked/);
+  assert.equal((await detached(s, before)).length, 0);
+  before = (await s.calls()).length;
+  r = await wait1(s, '--redispatch');
+  assert.match(r.out, /warning: seat A: process 4242 could not be checked/);
+  assert.equal((await detached(s, before)).length, 1, r.out);
+});
+
+test('an unknown WMI launch (running, no worker pid, intent only) is never dispatched again without --redispatch', async (t) => {
+  const s = await startedRun(t);
+  await writeResult(s, 'A', { status: 'running', dispatchProtocol: 2, workerPid: null, startedAt: new Date(Date.now() - 600000).toISOString(), dispatch: { state: 'intent', at: dispatchedAt() }, touchedFiles: [] });
+  const before = (await s.calls()).length;
+  const r = await wait1(s);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /UNKNOWN OUTCOME/);
+  assert.equal((await detached(s, before)).length, 0);
+});
+
+test('an unconfirmed launch with a failed result says --redispatch and never claims it dispatched again', async (t) => {
+  const s = await setup(t);
+  await s.ctl({ failStart: true });
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 1);
+  await s.ctl({});
+  await fs.mkdir(seatDir(s, 'A'), { recursive: true });
+  await writeResult(s, 'A', { status: 'error', error: 'CLI not found', startedAt: dispatchedAt(), dispatch: { state: 'not-spawned' }, touchedFiles: [] });
+  const before = (await s.calls()).length;
+  const r = await wait1(s);
+  assert.equal(r.code, 1, r.out);
+  assert.doesNotMatch(r.out, /dispatched again|resumed its session/);
+  assert.match(r.lines.at(-1), /--redispatch/);
+  assert.equal((await detached(s, before)).length, 0);
+  const again = await wait1(s, '--redispatch');
+  assert.equal((await detached(s, before)).length >= 1, true, again.out);
+});
+
+test('a completed seat that wrote no findings file stops with a --redispatch next line that works', async (t) => {
+  const s = await startedRun(t);
+  await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'), { force: true });
+  await fs.rm(path.join(s.run, 'phase1', 'A-findings.md'), { force: true });
+  const before = (await s.calls()).length;
+  const r = await wait1(s);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.lines.at(-2), /seat A finished .*wrote no .*A-findings\.md/);
+  assert.match(r.lines.at(-1), /phase1 --run-dir .* --wait --redispatch/);
+  assert.equal((await detached(s, before)).length, 0);
+  const again = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.equal(again.code, 0, again.out + again.err);
+  assert.equal((await detached(s, before)).length, 1);
+});
+
+test('cross-review: two seats of one vendor that ran the same model are refused', async (t) => {
+  const s = await setup(t, { seatB: { provider: 'anthropic', runtime: 'claude', model: 'model-B' } });
+  await s.ctl({ resolved: { A: 'same-id', B: 'same-id' } });
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.lines.at(-2), /^FAILED distinct models: both seats ran same-id/);
+});
+
+test('a continuation brief for a seat without a shell carries no format-check command', async (t) => {
+  const s = await startedRun(t);
+  await writeResult(s, 'A', { status: 'error', error: 'boom', sessionId: 'sess-failed', startedAt: dispatchedAt(), touchedFiles: [] });
+  await fs.rm(path.join(s.run, 'phase1', 'seat-A', 'A-findings.md'));
+  const r = await s.rr('phase1', '--run-dir', s.run, '--wait', '--redispatch');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.doesNotMatch(await fs.readFile(path.join(seatDir(s, 'A'), 'continue-brief.txt'), 'utf8'), /seat-file\.mjs|REVIEW_STARTED_AT/);
+});
+
+test('cleanup --abandon lists and removes the run\'s recorded snapshot worktree; without it the worktree stays', async (t) => {
+  const s = await startedRun(t, { git: true });
+  const wt = path.join(`${s.run}-worktrees`, 'A');
+  t.after(() => fs.rm(`${s.run}-worktrees`, { recursive: true, force: true }));
+  assert.equal(spawnSync('git', ['-C', s.target, 'worktree', 'add', '-q', '--detach', wt]).status, 0);
+  await fs.writeFile(`${wt}.snapshot-complete`, '');
+  await writeResult(s, 'A', { status: 'error', error: 'boom', worktreePath: wt, touchedFiles: [] });
+  assert.equal((await s.rr('cleanup', '--run-dir', s.run, '--yes')).code, 0);
+  await fs.access(wt);
+  const dry = await s.rr('cleanup', '--run-dir', s.run, '--abandon');
+  assert.ok(dry.lines.some((l) => l.startsWith('would remove') && l.includes(wt)), dry.out);
+  assert.match(dry.lines.at(-1), /--yes --abandon/);
+  await fs.access(wt);
+  const done = await s.rr('cleanup', '--run-dir', s.run, '--yes', '--abandon');
+  assert.equal(done.code, 0, done.out + done.err);
+  await assert.rejects(fs.access(wt), { code: 'ENOENT' });
+});
+
+test('switch-seat on Windows refuses to create two Codex CLI seats behind a Codex CLI auditor, before anything changes', async (t) => {
+  const s = await setup(t, { platform: 'win32', auditor: { provider: 'openai', runtime: 'codex', model: 'gpt-6.1-terra' } });
+  s.state.holdLayout = true;
+  assert.equal((await s.rr('phase1', '--run-dir', s.run, '--start')).code, 0);
+  await writeResult(s, 'A', JSON.parse(LIMIT()));
+  const runBefore = await fs.readFile(path.join(s.run, 'run.json'), 'utf8');
+  const before = (await s.calls()).length;
+  const r = await switchAs(s, 'A', '--model', 'gpt-6.2-sol');
+  assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out, /two Codex CLI seats and a Codex CLI auditor/i);
+  assert.equal(await fs.readFile(path.join(s.run, 'run.json'), 'utf8'), runBefore);
+  assert.equal((await detached(s, before)).length, 0);
+});
+
+test('phase1 --start stops before any seat when a config sets sandbox_mode over the Codex permission profile', { skip: WIN_ONLY }, async (t) => {
+  const s = await profileWorld(t, OPENAI_PAIR);
+  await fs.writeFile(path.join(s.codexHome, 'config.toml'), 'sandbox_mode = "workspace-write"\n');
+  const r = await s.rr('phase1', '--run-dir', s.run, '--start');
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /config\.toml line 1 sets sandbox_mode/);
+  assert.equal((await s.starts()).length, 0, 'no seat was started');
+});
+
+test('audit --finish exits non-zero with a cleanup retry command when a deny ACL could not be removed', { skip: WIN_ONLY }, async (t) => {
+  const s = await phase1UnderProfiles(t);
+  assert.equal((await s.rr('phase2', '--run-dir', s.run, '--start')).code, 0);
+  assert.equal((await s.rr('phase2', '--run-dir', s.run, '--wait')).code, 0);
+  assert.equal((await s.rr('audit', '--run-dir', s.run, '--prepare')).code, 0);
+  const record = JSON.parse(await fs.readFile(s.record, 'utf8'));
+  for (const e of Object.values(record.entries)) e.denyAcl = [{ path: s.run, preExisting: false }];
+  await fs.writeFile(s.record, JSON.stringify(record));
+  s.state.icacls = async () => null;
+  const r = await s.rr('audit', '--run-dir', s.run, '--finish');
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.lines.at(-1), /review-run cleanup --run-dir .* --yes/);
+  s.state.icacls = undefined;
+  // The fake translate writes no JSON; the real one does, and that lets cleanup remove the profiles.
+  await fs.writeFile(path.join(s.run, 'phase3', 'findings.json'), '{"findings":[]}\n');
+  const retry = await s.rr('cleanup', '--run-dir', s.run, '--yes');
+  assert.equal(retry.code, 0, retry.out + retry.err);
+  await assert.rejects(fs.access(s.record), { code: 'ENOENT' }, 'the retry line removes what was left');
+});
+
+test('outcome --by records who decided, keeps the reason clean, and refuses another value', async () => {
+  const { notesOutcomes } = await import('../build-recheck-packet.mjs');
+  const { dir, notes } = await outcomeRun();
+  const r = await cliIn('outcome', '--run-dir', dir, '--by', 'owner', 'F1=fixed', 'F2=wrong:cap is never reached');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(await fs.readFile(notes, 'utf8'), '## Finding status\n- F1: fixed (by owner)\n- F2: wrong: cap is never reached (by owner)\n');
+  assert.equal((await cliIn('outcome', '--run-dir', dir, 'F3=pre-existing', '--by', 'agent')).code, 0);
+  const got = notesOutcomes(await fs.readFile(notes, 'utf8'));
+  assert.deepEqual(got.get('F1'), { word: 'fixed', reason: '', by: 'owner' });
+  assert.deepEqual(got.get('F2'), { word: 'wrong', reason: 'cap is never reached', by: 'owner' });
+  assert.equal(got.get('F3').by, 'agent');
+  // A new outcome without --by drops the earlier decider.
+  assert.equal((await cliIn('outcome', '--run-dir', dir, 'F1=fixed')).code, 0);
+  assert.deepEqual(notesOutcomes(await fs.readFile(notes, 'utf8')).get('F1'), { word: 'fixed', reason: '' });
+  for (const argv of [['--by', 'someone'], ['--by'], ['--by', 'owner', '--by', 'agent']]) {
+    const bad = await cliIn('outcome', '--run-dir', dir, 'F1=fixed', ...argv);
+    assert.equal(bad.code, 2, argv.join(' '));
+    assert.match(bad.err, /--by owner or --by agent/);
+  }
 });

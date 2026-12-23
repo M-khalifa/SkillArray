@@ -27,6 +27,8 @@ import {
   validateProblems,
   falsificationBreakdown,
   parseFenceLines,
+  parseRebuttalEntries,
+  rebuttalEvidence,
   spliceText,
   scorecardMarkdown,
   readTargetText,
@@ -398,11 +400,12 @@ test('scanText: third-person mention of a vendor token near "as" is not self-ide
   // (this file is byte-identical-synced into pair-review, which has no such filenames of its own).
   const withTarget = await scanText(text, path.join(FIXTURE_DIR, 'target'));
   assert.equal(withTarget.selfIdHits.length, 0);
-  assert.equal(withTarget.identityHits.length, 0);
-  assert.equal(withTarget.otherHits.length, 3);
+  // Target file names stay exempt; the bare vendor word in "seat A as Claude" is not a quotation of the target.
+  assert.deepEqual(withTarget.identityHits.map((h) => h.line), [2]);
+  assert.equal(withTarget.otherHits.length, 2);
 });
 
-test('scanText: an actual configured model/provider string passed via --tokens is exempted as target-derived when the target names it', async () => {
+test('scanText: an actual configured model/provider string passed via --tokens is exempted only inside a quotation of target text', async () => {
   const targetDir = path.join(FIXTURE_DIR, 'target-no-seat');
   const text = 'The provider catalog lists gpt-5.6-sol as a supported model.';
 
@@ -410,13 +413,11 @@ test('scanText: an actual configured model/provider string passed via --tokens i
   const noTarget = await scanText(text, undefined, ['gpt-5.6-sol']);
   assert.equal(noTarget.identityHits.length, 1);
 
-  // With --target-dir pointed at a fixture whose own references/target.md names this exact model ID,
-  // the extraTokens string is now target-derived and must not hard-stop -- proves --tokens
-  // strings share the same target-derived exemption path as the hardcoded vendor list,
-  // not only a name-based (never checked) or unconditional pass.
-  const withTarget = await scanText(text, targetDir, ['gpt-5.6-sol']);
-  assert.equal(withTarget.identityHits.length, 0);
-  assert.equal(withTarget.otherHits.length, 1);
+  // The target naming the model ID exempts only a verbatim quotation of its text, not the reviewer's own sentence.
+  assert.equal((await scanText(text, targetDir, ['gpt-5.6-sol'])).identityHits.length, 1);
+  const quoted = await scanText(text, targetDir, ['gpt-5.6-sol'], `${text}\n`);
+  assert.equal(quoted.identityHits.length, 0);
+  assert.equal(quoted.otherHits.length, 1);
 });
 
 test('scanText: seat-vocabulary exemption stays false for a target that names vendor tokens but never uses seat vocabulary itself', async () => {
@@ -950,7 +951,7 @@ test('translateFindings: with --phase1-dir, a real translated claim ID passes an
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — real claim\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: something\n'
+    '# Seat A findings\n\n## A1 — real claim\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: something\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n(no findings)\n');
   const real = JSON.stringify({ findings: [validFinding({ origins: ['X1'], peer_responses: [{ claim: 'X1', response: 'conceded' }] })] });
@@ -968,7 +969,7 @@ test('translateFindings: a claim heading appearing only inside a fenced Evidence
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — real finding\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```text\n## A99 — literal text inside evidence\n```\n'
+    '# Seat A findings\n\n## A1 — real finding\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```text\n## A99 — literal text inside evidence\n```\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n(no findings)\n');
 
@@ -987,7 +988,7 @@ test('translateFindings: with --phase1-dir, basis/evidence_strength/evidence are
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — real claim\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nran it live\n```\n'
+    '# Seat A findings\n\n## A1 — real claim\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nran it live\n```\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n(no findings)\n');
   const audit = JSON.stringify({
@@ -1023,7 +1024,7 @@ test('translateFindings: with --phase1-dir, a finding with neither title nor sum
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'translate-title-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — The parser drops the last record\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nran it\n```\n');
+    '# Seat A findings\n\n## A1 — The parser drops the last record\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nran it\n```\n');
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n(no findings)\n');
   const one = (extra) => JSON.stringify({ findings: [validFinding({ origins: ['X1'], peer_responses: [{ claim: 'X1', response: 'conceded' }], ...extra })] });
   const bare = (await translateFindings(one({ summary: undefined, title: undefined }), { A: 'X', B: 'Y' }, dir)).findings[0];
@@ -1042,7 +1043,7 @@ test('translateFindings: with --phase1-dir, a multi-origin finding takes the sin
   );
   await fs.writeFile(
     path.join(dir, 'B-findings.md'),
-    '# Seat B findings\n\n## B1 — stronger origin\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nB1 evidence text\n```\n'
+    '# Seat B findings\n\n## B1 — stronger origin\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nB1 evidence text\n```\n'
   );
   const audit = JSON.stringify({
     findings: [validFinding({
@@ -1074,7 +1075,7 @@ test('translateFindings: with --phase1-dir, basis/evidence_strength are copied a
   // EXECUTED + REPRODUCED -- independent-per-field-max would synthesize exactly that pair.
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — executed but weakly evidenced\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: SUPPORTED\nSame shape elsewhere: none found\nEvidence:\n```\nA1 evidence text\n```\n'
+    '# Seat A findings\n\n## A1 — executed but weakly evidenced\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: SUPPORTED\nSame shape elsewhere: none found\nEvidence:\n```\nA1 evidence text\n```\n'
   );
   await fs.writeFile(
     path.join(dir, 'B-findings.md'),
@@ -1103,11 +1104,11 @@ test('translateFindings: with --phase1-dir, when two origins tie on basis, evide
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — tied basis, weaker strength\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: SUPPORTED\nSame shape elsewhere: none found\nEvidence:\n```\nA1 evidence text\n```\n'
+    '# Seat A findings\n\n## A1 — tied basis, weaker strength\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: SUPPORTED\nSame shape elsewhere: none found\nEvidence:\n```\nA1 evidence text\n```\n'
   );
   await fs.writeFile(
     path.join(dir, 'B-findings.md'),
-    '# Seat B findings\n\n## B1 — tied basis, stronger strength\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nB1 evidence text\n```\n'
+    '# Seat B findings\n\n## B1 — tied basis, stronger strength\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nB1 evidence text\n```\n'
   );
   const audit = JSON.stringify({
     findings: [validFinding({
@@ -1130,7 +1131,7 @@ test('translateFindings: with --phase1-dir, an Evidence fence WITH an info strin
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — real claim\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```text\nbody line\n```\n'
+    '# Seat A findings\n\n## A1 — real claim\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```text\nbody line\n```\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n(no findings)\n');
   const audit = JSON.stringify({
@@ -1145,7 +1146,7 @@ test('translateFindings: with --phase1-dir, a bare ``` mid-fence inside a ~~~-op
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — real claim\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n~~~\nliteral ```\n~~~\n'
+    '# Seat A findings\n\n## A1 — real claim\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n~~~\nliteral ```\n~~~\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n(no findings)\n');
   const audit = JSON.stringify({
@@ -1168,7 +1169,7 @@ test('translateFindings: with --phase1-dir, refuses (does not silently trust the
   const badBasis = JSON.stringify({ findings: [validFinding({ origins: ['X1'], peer_responses: [{ claim: 'X1', response: 'conceded' }] })] });
   await assert.rejects(translateFindings(badBasis, { A: 'X', B: 'Y' }, dir), /origin "A1" has no recognized "Basis:" line/);
 
-  await fs.writeFile(path.join(dir, 'A-findings.md'), '# Seat A findings\n\n## A1 — no evidence body\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\n');
+  await fs.writeFile(path.join(dir, 'A-findings.md'), '# Seat A findings\n\n## A1 — no evidence body\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\n');
   const missingEvidence = JSON.stringify({ findings: [validFinding({ origins: ['X1'], peer_responses: [{ claim: 'X1', response: 'conceded' }] })] });
   await assert.rejects(translateFindings(missingEvidence, { A: 'X', B: 'Y' }, dir), /origin "A1" has no non-empty "Evidence:" body/);
 });
@@ -1178,7 +1179,7 @@ test('translateFindings: with --phase1-dir, a "---" thematic break between claim
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — real claim\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\nprose before\n\n```\nfenced body\n```\nprose after\n\n---\n\n## A2 — second\nSeverity: LOW\nBasis: INFERENCE\nEvidence strength: SPECULATIVE\nSame shape elsewhere: none found\nEvidence: e2\n'
+    '# Seat A findings\n\n## A1 — real claim\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\nprose before\n\n```\nfenced body\n```\nprose after\n\n---\n\n## A2 — second\nSeverity: LOW\nBasis: INFERENCE\nEvidence strength: SPECULATIVE\nSame shape elsewhere: none found\nEvidence: e2\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n(no findings)\n');
   const audit = JSON.stringify({
@@ -1217,7 +1218,7 @@ test('translateFindings: an inline-code span prefixing a heading-shaped string d
     path.join(dir, 'A-findings.md'),
     // Stripping "`prefix`" would shift "## A99..." to position 0 -- a real Markdown renderer
     // never treats this as a heading, since the backtick span still occupies that position.
-    '# Seat A findings\n\n## A1 — real finding\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n`prefix`## A99 — this is not a heading\n'
+    '# Seat A findings\n\n## A1 — real finding\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n`prefix`## A99 — this is not a heading\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n(no findings)\n');
 
@@ -1249,11 +1250,11 @@ test('translateFindings: with --phase1-dir, refuses when a real Phase 1 claim is
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — first\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n## A2 — second\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n'
+    '# Seat A findings\n\n## A1 — first\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n## A2 — second\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n'
   );
   await fs.writeFile(
     path.join(dir, 'B-findings.md'),
-    '# Seat B findings\n\n## B1 — first\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n'
+    '# Seat B findings\n\n## B1 — first\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n'
   );
 
   const missingA2 = JSON.stringify({
@@ -1277,7 +1278,7 @@ test('translateFindings: with --phase1-dir, refuses when a real Phase 1 claim is
 test('translateFindings: with --phase1-dir, a seat with zero Phase 1 claims does not force a spurious coverage failure', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'translate-coverage-zero-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  await fs.writeFile(path.join(dir, 'A-findings.md'), '# Seat A findings\n\n## A1 — only\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n');
+  await fs.writeFile(path.join(dir, 'A-findings.md'), '# Seat A findings\n\n## A1 — only\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n');
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n(no findings this pass)\n');
 
   const audit = JSON.stringify({
@@ -1955,14 +1956,14 @@ test('translateFindings: a CRLF verifier file trims the structural leading/trail
 });
 
 test('relabelText: a genuine interior \\r\\n inside a fenced Evidence block on an otherwise-LF file is preserved byte-exact, not stripped -- parseFenceLines tracks each line\'s OWN terminator instead of guessing one file-level eol from the first line, since a mixed-EOL fence (e.g. pasted Windows tool output) is real content, not a signal to normalize', () => {
-  const text = '# Seat A findings\n\n## A1 — bug\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nline-one\r\nline-two\n```\n';
+  const text = '# Seat A findings\n\n## A1 — bug\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nline-one\r\nline-two\n```\n';
   const out = relabelText(text, 'A', 'P');
   assert.ok(out.includes('line-one\r\nline-two'), 'interior \\r\\n inside the fence must survive relabel unchanged');
   assert.match(out, /^# Peer findings\n/, 'the file-level LF structure outside the fence must stay LF, not get upgraded by the fence\'s own CRLF');
 });
 
 test('extractClaimBlocks: a genuine interior \\r\\n inside a fenced Evidence block on an otherwise-LF file is preserved byte-exact in the extracted evidence string', () => {
-  const text = '# Seat A findings\n\n## A1 — bug\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nline-one\r\nline-two\n```\n';
+  const text = '# Seat A findings\n\n## A1 — bug\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nline-one\r\nline-two\n```\n';
   const { blocks } = extractClaimBlocks(text);
   assert.equal(blocks.get('A1').evidence, 'line-one\r\nline-two');
 });
@@ -1982,7 +1983,7 @@ test('translateFindings: a genuine interior \\r\\n inside a verifier file\'s mul
 });
 
 test('relabelText: a bare \\n inside a fenced Evidence block on an otherwise-CRLF file stays a bare \\n, never silently upgraded to \\r\\n by the surrounding file\'s own line ending', () => {
-  const text = '# Seat A findings\r\n\r\n## A1 — bug\r\nSeverity: HIGH\r\nBasis: EXECUTED\r\nEvidence strength: REPRODUCED\r\nSame shape elsewhere: none found\r\nEvidence:\r\n```\r\nline-one\nline-two\r\n```\r\n';
+  const text = '# Seat A findings\r\n\r\n## A1 — bug\r\nSeverity: HIGH\r\nHarm: the customer loses data\r\nTrigger: every run with a long input\r\nBasis: EXECUTED\r\nEvidence strength: REPRODUCED\r\nSame shape elsewhere: none found\r\nEvidence:\r\n```\r\nline-one\nline-two\r\n```\r\n';
   const out = relabelText(text, 'A', 'P');
   assert.ok(out.includes('line-one\nline-two'), 'bare interior \\n inside the fence must survive unchanged');
   assert.ok(!out.includes('line-one\r\nline-two'), 'the bare \\n must not be upgraded to \\r\\n just because the rest of the file is CRLF');
@@ -1990,7 +1991,7 @@ test('relabelText: a bare \\n inside a fenced Evidence block on an otherwise-CRL
 });
 
 test('relabelText: a fence closer with trailing whitespace (CommonMark-legal, e.g. an editor\'s trailing-whitespace-on-save) still closes the fence, not flagged as unterminated -- the close-fence regex\'s "\\\\s*$" must stay a real backslash-escaped whitespace class, never a literal "s*$" from an unescaped template-literal backslash', () => {
-  const text = '# Seat A findings\n\n## A1 — bug\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nsome content\n```  \n';
+  const text = '# Seat A findings\n\n## A1 — bug\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```\nsome content\n```  \n';
   const out = relabelText(text, 'A', 'P');
   assert.match(out, /^# Peer findings\n/, 'relabel must succeed, not throw "unterminated fenced code block"');
   assert.ok(out.includes('some content'), 'the fenced body must survive untouched');
@@ -2325,19 +2326,19 @@ test('CLI flip: writes a JSON file with exactly one of the two mappings', async 
 });
 
 test('claimBlockProblems: a fully complete claim block has no problems', () => {
-  const { blocks } = extractClaimBlocks('# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n');
+  const { blocks } = extractClaimBlocks('# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n');
   assert.deepEqual(claimBlockProblems(blocks.get('A1')), []);
 });
 
 test('claimBlockProblems: reports every missing/unrecognized field, not just the first (the real Phase 2 run\'s shape: no "Evidence:" label at all)', () => {
-  const { blocks } = extractClaimBlocks('# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\n\nprose with no Evidence: label\n');
+  const { blocks } = extractClaimBlocks('# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\n\nprose with no Evidence: label\n');
   const problems = claimBlockProblems(blocks.get('A1'));
   assert.deepEqual(problems, ['no non-empty "Evidence:" body']);
 });
 
 test('extractClaimBlocks: reports a bare-number malformed heading ("## 1", the exact live-run shape) rather than silently treating it as zero claims', () => {
   const { blocks, malformedHeadings, noFindingsMarker } = extractClaimBlocks(
-    '# Seat A findings\n\n## 1 — bad heading\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n'
+    '# Seat A findings\n\n## 1 — bad heading\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n'
   );
   assert.equal(blocks.size, 0);
   assert.equal(malformedHeadings.length, 1);
@@ -2347,7 +2348,7 @@ test('extractClaimBlocks: reports a bare-number malformed heading ("## 1", the e
 
 test('extractClaimBlocks: reports a duplicate real claim ID heading instead of silently letting the second block overwrite the first', () => {
   const { blocks, duplicateIds } = extractClaimBlocks(
-    '# Seat A findings\n\n## A1 — first version\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: first\n\n' +
+    '# Seat A findings\n\n## A1 — first version\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: first\n\n' +
       '## A1 — duplicate\nSeverity: LOW\nBasis: INFERENCE\nEvidence strength: SPECULATIVE\nSame shape elsewhere: none found\nEvidence: second\n'
   );
   assert.equal(blocks.size, 1);
@@ -2372,7 +2373,7 @@ test('extractClaimBlocks: an ordinary non-claim-shaped prose heading ("## Checks
 
 test('extractClaimBlocks: a CRLF claim block preserves interior \\r\\n line breaks in its Evidence body verbatim, same as parseVerificationFile does for verifier files', () => {
   const crlf =
-    '# Seat A findings\r\nSeverity: HIGH\r\n\r\n## A1 — bug\r\nSeverity: HIGH\r\nBasis: EXECUTED\r\n' +
+    '# Seat A findings\r\nSeverity: HIGH\r\n\r\n## A1 — bug\r\nSeverity: HIGH\r\nHarm: the customer loses data\r\nTrigger: every run with a long input\r\nBasis: EXECUTED\r\n' +
     'Evidence strength: REPRODUCED\r\nSame shape elsewhere: none found\r\nEvidence: first line\r\nsecond line\r\n\r\n## No findings\r\n';
   const { blocks } = extractClaimBlocks(crlf);
   assert.equal(blocks.get('A1').evidence, 'first line\r\nsecond line');
@@ -2391,7 +2392,7 @@ test('parseArgs: validate requires --phase1-dir and rejects every other flag', (
 test('CLI validate: exits 0 on two fully complete seat files, and nonzero listing every problem when a real-shaped claim block (no "Evidence:" label) is missing one', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cli-validate-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  await fs.writeFile(path.join(dir, 'A-findings.md'), '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n');
+  await fs.writeFile(path.join(dir, 'A-findings.md'), '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n');
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n## B1 — y\nSeverity: LOW\nBasis: INFERENCE\nEvidence strength: SPECULATIVE\nSame shape elsewhere: none found\nEvidence: e2\n');
 
   const clean = await runCli(['validate', '--phase1-dir', dir]);
@@ -2403,13 +2404,13 @@ test('CLI validate: exits 0 on two fully complete seat files, and nonzero listin
 
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — no evidence label\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\n\njust prose, the real Phase 2 run\'s exact shape\n'
+    '# Seat A findings\n\n## A1 — no evidence label\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\n\njust prose, the real Phase 2 run\'s exact shape\n'
   );
   const dirty = await runCli(['validate', '--phase1-dir', dir]);
   assert.notEqual(dirty.status, 0);
   assert.match(dirty.stderr, /A-findings\.md: claim "A1" has no non-empty "Evidence:" body/);
   // Step 5 (D3): a claim without "Same shape elsewhere:" is refused.
-  await fs.writeFile(path.join(dir, 'A-findings.md'), '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nEvidence: e\n');
+  await fs.writeFile(path.join(dir, 'A-findings.md'), '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nEvidence: e\n');
   const noSweep = await runCli(['validate', '--phase1-dir', dir]);
   assert.equal(noSweep.status, 1);
   assert.match(noSweep.stderr, /A-findings\.md: claim "A1" has no "Same shape elsewhere:" line \(name the other places with the same shape, or write "none found" and what you searched\)/);
@@ -2420,7 +2421,7 @@ test('CLI validate: a bare-number heading ("## 1", the exact live-run shape Chat
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## 1 — bad heading\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: something\n'
+    '# Seat A findings\n\n## 1 — bad heading\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: something\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n## No findings\n');
   const result = await runCli(['validate', '--phase1-dir', dir]);
@@ -2433,7 +2434,7 @@ test('CLI validate: two "## A1" headings in the same file are rejected as a dupl
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — first\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e1\n\n' +
+    '# Seat A findings\n\n## A1 — first\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e1\n\n' +
       '## A1 — duplicate\nSeverity: LOW\nBasis: INFERENCE\nEvidence strength: SPECULATIVE\nSame shape elsewhere: none found\nEvidence: e2\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n## No findings\n');
@@ -2447,7 +2448,7 @@ test('CLI validate: a "## B1" heading inside A-findings.md is rejected as the wr
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## B1 — wrong seat letter\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n'
+    '# Seat A findings\n\n## B1 — wrong seat letter\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n## No findings\n');
   const result = await runCli(['validate', '--phase1-dir', dir]);
@@ -2458,7 +2459,7 @@ test('CLI validate: a "## B1" heading inside A-findings.md is rejected as the wr
 test('CLI validate: an empty seat file with no "## No findings" marker is rejected, distinguishing "ignored the schema" from a genuine zero-findings pass', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cli-validate-empty-no-marker-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  await fs.writeFile(path.join(dir, 'A-findings.md'), '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n');
+  await fs.writeFile(path.join(dir, 'A-findings.md'), '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n');
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n(no findings)\n');
   const result = await runCli(['validate', '--phase1-dir', dir]);
   assert.notEqual(result.status, 0);
@@ -2474,7 +2475,7 @@ test('CLI validate: a malformed rebuttal-section heading is rejected, instead of
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n' +
+    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n' +
       '## Rebuttals from B of A claims\n\n### A1\nRebuttal text.\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n## No findings\n');
@@ -2484,7 +2485,7 @@ test('CLI validate: a malformed rebuttal-section heading is rejected, instead of
 
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n' +
+    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n' +
       '## Rebuttals (from B) of A claims\n\n### A1\nRebuttal text.\n'
   );
   const clean = await runCli(['validate', '--phase1-dir', dir]);
@@ -2496,7 +2497,7 @@ test('CLI validate: a rebuttal heading naming a claim ID instead of a bare seat 
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n' +
+    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n' +
       '## Rebuttals (from B1) of A claims\n\n### A1\nRebuttal text.\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n## No findings\n');
@@ -2510,7 +2511,7 @@ test('CLI validate: "(from A) of B" inside A-findings.md itself is ACCEPTED -- v
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n' +
+    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n' +
       '## Rebuttals (from A) of B claims\n\n### A1\nRebuttal text.\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n## No findings\n');
@@ -2523,7 +2524,7 @@ test('CLI validate: a rebuttal heading naming a seat rebutting its own claims ("
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n' +
+    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n' +
       '## Rebuttals (from A) of A claims\n\n### A1\nRebuttal text.\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n## No findings\n');
@@ -2537,7 +2538,7 @@ test('CLI validate: a rebuttal heading with trailing whitespace is rejected -- m
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n' +
+    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence: e\n\n' +
       '## Rebuttals (from B) of A claims \n\n### A1\nRebuttal text.\n'
   );
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n## No findings\n');
@@ -2551,7 +2552,7 @@ test('CLI validate: a rebuttal-shaped heading QUOTED INSIDE an Evidence fence is
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, 'A-findings.md'),
-    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\n' +
+    '# Seat A findings\n\n## A1 — x\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\n' +
       'Evidence:\n```text\n## Rebuttals junk\n```\n\n' +
       '## Rebuttals (from B) of A claims\n\n### A1\nRebuttal text.\n'
   );
@@ -2578,7 +2579,7 @@ test('CLI relabel: a CRLF-terminated file relabels the seat header and rebuttal 
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const inPath = path.join(dir, 'A-findings.md');
   const crlf =
-    '# Seat A findings\r\n\r\n## A1 — bug\r\nSeverity: HIGH\r\nBasis: EXECUTED\r\n' +
+    '# Seat A findings\r\n\r\n## A1 — bug\r\nSeverity: HIGH\r\nHarm: the customer loses data\r\nTrigger: every run with a long input\r\nBasis: EXECUTED\r\n' +
     'Evidence strength: REPRODUCED\r\nSame shape elsewhere: none found\r\nEvidence: e\r\n\r\n## Rebuttals (from A) of B claims\r\n\r\n### B1\r\ntext\r\n';
   await fs.writeFile(inPath, crlf);
   const outPath = path.join(dir, 'peer-view.md');
@@ -2596,7 +2597,7 @@ test('CLI validate: a CRLF-terminated Phase 1 file is accepted exactly like its 
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'blind-relabel-crlf-validate-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const crlfBody =
-    '# Seat A findings\r\n\r\n## A1 — bug\r\nSeverity: HIGH\r\nBasis: EXECUTED\r\n' +
+    '# Seat A findings\r\n\r\n## A1 — bug\r\nSeverity: HIGH\r\nHarm: the customer loses data\r\nTrigger: every run with a long input\r\nBasis: EXECUTED\r\n' +
     'Evidence strength: REPRODUCED\r\nSame shape elsewhere: none found\r\nEvidence: e\r\n\r\n## Rebuttals (from A) of B claims\r\n\r\n### B1\r\ntext\r\n';
   await fs.writeFile(path.join(dir, 'A-findings.md'), crlfBody);
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\r\n\r\n## No findings\r\n');
@@ -2608,7 +2609,7 @@ test('CLI scan: relabeling a CRLF file to P and scanning the result finds zero r
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'blind-relabel-crlf-scan-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const crlfBody =
-    '# Seat A findings\r\n\r\n## A1 — bug\r\nSeverity: HIGH\r\nBasis: EXECUTED\r\n' +
+    '# Seat A findings\r\n\r\n## A1 — bug\r\nSeverity: HIGH\r\nHarm: the customer loses data\r\nTrigger: every run with a long input\r\nBasis: EXECUTED\r\n' +
     'Evidence strength: REPRODUCED\r\nSame shape elsewhere: none found\r\nEvidence: e\r\n\r\n## Rebuttals (from A) of B claims\r\n\r\n### B1\r\ntext\r\n';
   const inPath = path.join(dir, 'A-findings.md');
   await fs.writeFile(inPath, crlfBody);
@@ -2663,7 +2664,7 @@ test('dogfood: double-relabeling the real findings files to X/Y (Phase 3 flow) l
   }
 });
 
-test('dogfood: scanning the real relabeled peer-views finds zero self-identification, only expected target-file mentions [slow]', async (t) => {
+test('dogfood: scanning the real relabeled peer-views finds zero self-identification and stops only the bare vendor words [slow]', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'blind-relabel-dogfood-scan-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   // The fixtures are a real self-review of a skill like this one, so their content legitimately
@@ -2685,13 +2686,10 @@ test('dogfood: scanning the real relabeled peer-views finds zero self-identifica
     // Also exercise the exact wired command phase-2-cross-examination.md now requires: the
     // known-real-claim-ID leak check, not just the vendor/model-token scan above.
     const scanResult = await runCli(['scan', '--in', outPath, '--target-dir', targetDir, '--phase1-dir', FIXTURE_DIR, '--forbid-seats', from]);
-    assert.equal(
-      scanResult.status,
-      0,
-      `expected a clean scan (no identity leak, no forbidden-seat claim ID) for ${outName}, got:\n${scanResult.stderr}`
-    );
     assert.doesNotMatch(scanResult.stderr, /SELF-IDENTIFICATION/);
-    assert.doesNotMatch(scanResult.stderr, /IDENTITY line/);
+    // Only the reviewers' own bare vendor words stop; target file names and quoted text pass.
+    const stops = [...scanResult.stderr.matchAll(/IDENTITY line (\d+) /g)].map((m) => Number(m[1]));
+    assert.deepEqual(stops, outName === 'peer-view-for-B.md' ? [62, 99, 112, 125, 138, 178, 188, 223, 258, 265] : [23, 48, 78, 80, 102, 226, 243, 249, 263, 265, 270, 291], scanResult.stderr);
   }
 });
 
@@ -2709,10 +2707,11 @@ async function tempDir(t, prefix) {
 // Every Phase 1 claim names its same-shape places; a tail with its own line replaces the default one.
 function claimBlock(id, severity = 'HIGH', tail = '') {
   const same = /Same shape elsewhere:/.test(tail) ? '' : 'Same shape elsewhere: none found\n';
-  return `## ${id} — t\nSeverity: ${severity}\nBasis: EXECUTED\nEvidence strength: REPRODUCED\n${same}Evidence:\n\`\`\`\nran it\n\`\`\`\n${tail}`;
+  const blocker = severity === 'HIGH' || severity === 'CRITICAL' ? 'Harm: a customer loses data\nTrigger: every run with a long input\n' : '';
+  return `## ${id} — t\nSeverity: ${severity}\n${blocker}Basis: EXECUTED\nEvidence strength: REPRODUCED\n${same}Evidence:\n\`\`\`\nran it\n\`\`\`\n${tail}`;
 }
 
-test('scanText: F1 -- a git target checked out on a vendor-token branch ("codex/topic") does not exempt a third-person identity mention, since exempt names come from git ls-files, never .git/refs; a tracked codex-dispatch.mjs still exempts [slow]', async (t) => {
+test('scanText: F1 -- a git target checked out on a vendor-token branch ("codex/topic") does not exempt a third-person identity mention, since exempt names come from git ls-files, never .git/refs; a tracked codex-dispatch.mjs exempts only its own name [slow]', async (t) => {
   const dir = await tempDir(t, 'f1-git-branch-');
   const git = (...a) => {
     const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, encoding: 'utf8' });
@@ -2729,8 +2728,8 @@ test('scanText: F1 -- a git target checked out on a vendor-token branch ("codex/
   await fs.writeFile(path.join(dir, 'codex-dispatch.mjs'), '');
   git('add', 'codex-dispatch.mjs');
   const exempt = await scanText('The Codex reviewer found this first.', dir);
-  assert.equal(exempt.identityHits.length, 0, 'a tracked target file name is still target-derived');
-  assert.equal(exempt.otherHits.length, 1);
+  assert.equal(exempt.identityHits.length, 1, 'a target file name does not exempt the bare word');
+  assert.equal((await scanText('See codex-dispatch.mjs:1 for it.', dir)).identityHits.length, 0, 'the file name itself is exempt');
 });
 
 test('scanText: F1 -- a non-git target walk skips .git/ and node_modules/, so an installed "openai" package or a stray .git/refs/heads/claude never exempts a third-person identity mention', async (t) => {
@@ -2877,16 +2876,16 @@ test('extractClaimBlocks: a "Trigger:" line before Evidence and a "Same shape el
   assert.equal(midLine.sameShape, 'w.js:9');
   assert.equal(midLine.evidence, 'x.js:4 returns null\nImpact: data loss. Same shape elsewhere: w.js:9', 'unfenced evidence keeps its old end');
   assert.equal(midLine.trigger, null);
-  const old = extractClaimBlocks(claimBlock('A3')).blocks.get('A3');
+  const old = extractClaimBlocks(claimBlock('A3', 'MEDIUM')).blocks.get('A3');
   assert.equal(old.trigger, null);
   assert.equal(old.sameShape, 'none found', 'the claimBlock helper writes the line every claim now needs');
 });
 
 test('translateFindings: trigger and same_shape come from the origins\' Phase 1 lines ("<origin>: <text>"), are left out when no origin has one, and an auditor-written copy is not kept', async (t) => {
   const dir = await tempDir(t, 'trigger-translate-');
-  const withLines = claimBlock('A1', 'HIGH', 'Same shape elsewhere: none found (searched parse*)\n').replace('Evidence:\n', 'Trigger: every run with an empty list\nEvidence:\n');
-  await fs.writeFile(path.join(dir, 'A-findings.md'), `${withLines}\n${claimBlock('A2')}`);
-  await fs.writeFile(path.join(dir, 'B-findings.md'), `${claimBlock('B1', 'HIGH', 'Same shape elsewhere: b.js:3\n')}`);
+  const withLines = claimBlock('A1', 'HIGH', 'Same shape elsewhere: none found (searched parse*)\n').replace('Trigger: every run with a long input', 'Trigger: every run with an empty list');
+  await fs.writeFile(path.join(dir, 'A-findings.md'), `${withLines}\n${claimBlock('A2', 'MEDIUM')}`);
+  await fs.writeFile(path.join(dir, 'B-findings.md'), `${claimBlock('B1', 'MEDIUM', 'Same shape elsewhere: b.js:3\n')}`);
   const audit = JSON.stringify({
     findings: [
       validFinding({ id: 'F1', origins: ['X1', 'Y1'], peer_responses: [{ claim: 'X1', response: 'conceded' }, { claim: 'Y1', response: 'conceded' }] }),
@@ -2919,16 +2918,31 @@ test('field run: an optional "Pre-existing:" line is read as yes, no or unknown,
   assert.equal('pre_existing' in result.findings[1], false, 'the seat line, never the auditor copy');
 });
 
-test('CLI validate: warns (exit 0) for a HIGH or CRITICAL claim with no "Trigger:" line, not for one with it or for a MEDIUM', async (t) => {
-  const dir = await tempDir(t, 'validate-trigger-');
-  const withTrigger = claimBlock('A2', 'CRITICAL').replace('Evidence:\n', 'Trigger: any restart\nEvidence:\n');
-  await fs.writeFile(path.join(dir, 'A-findings.md'), `# Seat A findings\n\n${claimBlock('A1', 'HIGH')}\n${withTrigger}\n${claimBlock('A3', 'MEDIUM')}\n`);
-  await fs.writeFile(path.join(dir, 'B-findings.md'), `# Seat B findings\n\n${claimBlock('B1', 'CRITICAL')}\n`);
+test('CLI validate: refuses a HIGH or CRITICAL claim with no "Harm:" line or no real "Trigger:", not one with both or a MEDIUM without them', async (t) => {
+  const dir = await tempDir(t, 'validate-blocker-');
+  const bare = (id, sev) => claimBlock(id, sev).replace(/Harm: .*\nTrigger: .*\n/, '');
+  const trig = (id, sev, line) => claimBlock(id, sev).replace(/Trigger: .*\n/, line);
+  const noHarm = claimBlock('A4', 'HIGH').replace(/Harm: .*\n/, '');
+  await fs.writeFile(path.join(dir, 'A-findings.md'), `# Seat A findings\n\n${bare('A1', 'HIGH')}\n${claimBlock('A2', 'CRITICAL')}\n${claimBlock('A3', 'MEDIUM')}\n${noHarm}\n${trig('A5', 'HIGH', 'Trigger: unknown\n')}\n${bare('A6', 'MEDIUM')}\n`);
+  await fs.writeFile(path.join(dir, 'B-findings.md'), `# Seat B findings\n\n${bare('B1', 'CRITICAL')}\n`);
   const r = await runCli(['validate', '--phase1-dir', dir]);
-  assert.equal(r.status, 0, r.stderr);
-  const warned = r.stderr.split('\n').filter((l) => l.includes('no "Trigger:" line')).map((l) => /seat (\w) (\w+) is (\w+)/.exec(l).slice(1));
-  assert.deepEqual(warned, [['A', 'A1', 'HIGH'], ['B', 'B1', 'CRITICAL']]);
-  assert.match(r.stdout, /validate clean/);
+  assert.equal(r.status, 1, r.stdout);
+  const problems = r.stderr.split('\n').filter((l) => /is (HIGH|CRITICAL) with/.test(l)).map((l) => /claim "(\w+)" is (\w+) with (.*?) \(/.exec(l).slice(1).join('|'));
+  assert.deepEqual(problems, ['A1|HIGH|no "Harm:" line','A1|HIGH|no "Trigger:" line', 'A4|HIGH|no "Harm:" line', 'A5|HIGH|a "Trigger:" of "unknown"', 'B1|CRITICAL|no "Harm:" line', 'B1|CRITICAL|no "Trigger:" line']);
+  const clean = await tempDir(t, 'validate-blocker-ok-');
+  await fs.writeFile(path.join(clean, 'A-findings.md'), `# Seat A findings\n\n${claimBlock('A1', 'HIGH')}\n${claimBlock('A2', 'CRITICAL')}\n${bare('A3', 'MEDIUM')}\n`);
+  await fs.writeFile(path.join(clean, 'B-findings.md'), '# Seat B findings\n\n## No findings\n');
+  const ok = await runCli(['validate', '--phase1-dir', clean]);
+  assert.equal(ok.status, 0, ok.stderr);
+});
+
+test('seatClaimProblems: the seat format check refuses a blocker without a harm and a trigger, so the seat gets its one rewrite', async () => {
+  const withBoth = claimBlock('A1', 'HIGH');
+  const noHarm = withBoth.replace(/Harm: .*\n/, '');
+  const noTrigger = withBoth.replace(/Trigger: .*\n/, '');
+  const got = await seatClaimProblems({ A: `# Seat A findings\n\n${noHarm}\n${claimBlock('A2', 'CRITICAL').replace(/Trigger: .*\n/, 'Trigger: unknown\n')}\n${noTrigger.replace('A1', 'A3')}` });
+  assert.equal(got.A.filter((p) => /is (HIGH|CRITICAL) with/.test(p)).length, 3, got.A.join('\n'));
+  assert.deepEqual((await seatClaimProblems({ A: `# Seat A findings\n\n${withBoth}` })).A, []);
 });
 
 test('relabelText: F5 -- only real claim IDs (## / ### headings and Claim: lines) are rewritten; product names A100/B200 and an A10 with no claim heading stay untouched', () => {
@@ -3135,7 +3149,7 @@ test('CLI append-rebuttals: a "# Title" or non-rebuttal "##" heading, even befor
   const { dir, aText, peerView, onto } = await f8Setup(t);
   const raw = path.join(dir, 'raw.md');
   const entries = '### P1\nClaim: P1\nAction: CONCEDE\n\n### P2\nClaim: P2\nAction: CONCEDE\n';
-  const forged = '\n## A9 — injected\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```text\nran it\n```\n';
+  const forged = '\n## A9 — injected\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n```text\nran it\n```\n';
   for (const heading of ['## Notes', '# Title']) {
     await fs.writeFile(raw, `${entries}\n${heading}\n${forged}`);
     const r = await runCli(['append-rebuttals', '--in', raw, '--onto', onto, '--rebutter', 'B', '--peer-view', peerView]);
@@ -3157,7 +3171,7 @@ test('CLI append-rebuttals: F8 -- on a real run\'s raw rebuttal files, seat A\'s
   // That run's B1 Evidence fence quotes the real claim ID A1, which validate refuses until B redacts it.
   let r = await appendA();
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /B-findings\.md:12: claim ID "A1" inside a fence .*return to seat B/);
+  assert.match(r.stderr, /B-findings\.md:14: claim ID "A1" inside a fence .*return to seat B/);
   const bFile = path.join(dir, 'B-findings.md');
   const bRedacted = (await fs.readFile(bFile, 'utf8')).replace('"A1 follows P12" after translating X1 to A1', '"<id> follows P12" after translating X1 to <id>');
   await fs.writeFile(bFile, bRedacted);
@@ -3239,6 +3253,24 @@ test('Linux round: audit-prep writes a run-folder path a seat pasted as <run-dir
     assert.match(blocked.stderr, /X-findings\.md: RUN-FOLDER PATH still named/);
     await assert.rejects(fs.access(path.join(outDir2, 'X-findings.md')));
   }
+});
+
+// Plan step 1(f) / R3, R5: a probes seat's copy path (the worktreePath in its result.json) is scrubbed from quoted lines to the repo-relative name.
+test('probes copy: audit-prep writes a quoted line holding the seat\'s copy path as the repo-relative name, and the seat file keeps its text', async (t) => {
+  const { root, p1, target, mapping, p2Ran } = await f31Setup(t);
+  const copy = path.join(`${root}-worktrees`, 'B');
+  await fs.mkdir(path.join(p1, 'B'), { recursive: true });
+  await fs.writeFile(path.join(p1, 'B', 'result.json'), JSON.stringify({ status: 'completed', worktreePath: copy, threadId: 'tB' }));
+  const quoted = `${path.join(copy, 'src', 'x.js')}:3 threw in the probe\n`;
+  await fs.writeFile(path.join(p1, 'B-findings.md'), `# Seat B findings\n\n${claimBlock('B1', 'HIGH', quoted)}`);
+  const outDir = path.join(path.dirname(root), `${path.basename(root)}-audit-input`);
+  t.after(() => fs.rm(outDir, { recursive: true, force: true }));
+  const r = await runCli(['audit-prep', '--phase1-dir', p1, '--mapping', mapping, '--out-dir', outDir, '--target-dir', target, '--phase2-dir', p2Ran]);
+  assert.equal(r.status, 0, r.stderr);
+  const x = await fs.readFile(path.join(outDir, 'X-findings.md'), 'utf8');
+  assert.equal(x.toLowerCase().includes('-worktrees'), false, 'the copy path does not reach the auditor');
+  assert.match(x, /src[\\/]x\.js:3 threw in the probe/, 'the repo-relative name stays');
+  assert.match(await fs.readFile(path.join(p1, 'B-findings.md'), 'utf8'), /-worktrees/, 'the seat file keeps its text');
 });
 
 test('closing round 3: audit-prep retries a rename Windows briefly refuses, and a rename that keeps failing leaves no staging folder', async (t) => {
@@ -3456,7 +3488,7 @@ test('CLI append-rebuttals target-derived: a fenced "P0-P4" chunk from --target-
 
 async function validateCrossRefSetup(t, fence) {
   const dir = await tempDir(t, 'validate-crossref-');
-  const a1 = `## A1 — t\nSeverity: HIGH\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n\`\`\`\n${fence}\n\`\`\`\n`;
+  const a1 = `## A1 — t\nSeverity: HIGH\nHarm: the customer loses data\nTrigger: every run with a long input\nBasis: EXECUTED\nEvidence strength: REPRODUCED\nSame shape elsewhere: none found\nEvidence:\n\`\`\`\n${fence}\n\`\`\`\n`;
   await fs.writeFile(path.join(dir, 'A-findings.md'), `# Seat A findings\n\n${a1}\n${claimBlock('A2')}`);
   await fs.writeFile(path.join(dir, 'B-findings.md'), '# Seat B findings\n\n## No findings\n');
   return dir;
@@ -3557,7 +3589,9 @@ test('--source-dir never widens the vendor-token exemption: a CLAUDE.md in a sou
   const r = await runCli(['scan', '--in', input, '--source-dir', src]);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /IDENTITY line 1/);
-  assert.equal((await runCli(['scan', '--in', input, '--target-dir', src])).status, 0, 'the same folder as --target-dir does exempt it (existing behaviour)');
+  assert.equal((await runCli(['scan', '--in', input, '--target-dir', src])).status, 1, 'a file name never exempts the bare word');
+  await fs.writeFile(input, 'See CLAUDE.md:1 for it.\n');
+  assert.equal((await runCli(['scan', '--in', input, '--target-dir', src])).status, 0, 'the target file name itself passes');
 });
 
 test('parseArgs: --source-dir repeats and is accepted only by scan/validate/append-rebuttals/audit-prep; --packet only by audit-prep', () => {
@@ -3983,6 +4017,26 @@ test('CLI validate: warns (exit 0) on a citation past the end of the cited file,
   assert.match(withPacket.stdout, /validate clean/, 'a wrong line number is a warning, not a refusal');
 });
 
+test('CLI validate: a bare name with a root-level file is not narrowed away from it by a packet that names a subfolder file', async (t) => {
+  const dir = await tempDir(t, 'validate-cite-root-');
+  const src = path.join(dir, 'src');
+  await fs.mkdir(path.join(src, 'sub'), { recursive: true });
+  await fs.writeFile(path.join(src, 'README.md'), 'a\n'.repeat(320));
+  await fs.writeFile(path.join(src, 'sub', 'README.md'), 'b\n'.repeat(10));
+  const p1 = path.join(dir, 'phase1');
+  await fs.mkdir(p1);
+  const block = (id, cite) => `## ${id} — claim\nSeverity: LOW\nBasis: STATIC_TRACE\nEvidence strength: DETERMINISTIC\nSame shape elsewhere: none found\nEvidence:\n\`\`\`text\n${cite}  states the value\n\`\`\`\n\n`;
+  await fs.writeFile(path.join(p1, 'A-findings.md'), `# Seat A findings\n\n${block('A1', 'README.md:310')}${block('A2', 'README.md:400')}`);
+  await fs.writeFile(path.join(p1, 'B-findings.md'), `# Seat B findings\n\n${block('B1', 'sub/README.md:5')}`);
+  const packet = path.join(dir, 'task-packet.md');
+  await fs.writeFile(packet, 'Review sub/README.md and the files it describes.\n');
+  const r = await runCli(['validate', '--phase1-dir', p1, '--source-dir', src, '--packet', packet]);
+  assert.equal(r.status, 0, r.stderr);
+  const warnings = r.stderr.split('\n').filter((l) => l.includes('WARNING'));
+  assert.deepEqual(warnings.map((l) => /seat (\w) (\w+) cites (\S+?),/.exec(l).slice(1)), [['A', 'A2', 'README.md:400']]);
+  assert.match(warnings[0], /but README\.md has 320 lines/);
+});
+
 test('step: an argument error is code 2 with the one error line; there is no help text', async () => {
   const r = await runCli(['audit-prep', '--audit-depth', 'full']);
   assert.equal(r.status, 2);
@@ -4018,11 +4072,12 @@ test('scanText: identity terms -- the runtime tool names and the short Claude mo
   assert.equal(selfId.selfIdHits.length, 2);
 });
 
-test('scanText: identity terms -- a term the target itself uses is reported as target-derived, never a hard stop, and a fenced mention stays exempt', async (t) => {
+test('scanText: identity terms -- a term the target itself uses is exempt only in a quotation of target text, and a fenced mention stays exempt', async (t) => {
   for (const [term, line] of RUNTIME_TERMS) {
     const dir = await tempDir(t, 'identity-term-');
     await fs.writeFile(path.join(dir, 'SKILL.md'), `This skill documents ${term} for its readers.\n`);
-    const { identityHits, otherHits } = await scanText(line, dir);
+    assert.equal((await scanText(line, dir)).identityHits.length, 1, `${term} in the reviewer's own words`);
+    const { identityHits, otherHits } = await scanText(line, dir, [], `${line}\n`);
     assert.equal(identityHits.length, 0, term);
     assert.equal(otherHits.length, 1, term);
     assert.equal(otherHits[0].targetDerived, true, term);
@@ -4049,7 +4104,8 @@ test('scanText: identity terms -- a vendor word inside a file path is a hit unle
   git('init', '-q');
   await fs.mkdir(path.join(repo, 'models', 'sonnet'), { recursive: true });
   await fs.writeFile(path.join(repo, 'models', 'sonnet', 'render.py'), '');
-  await fs.writeFile(path.join(repo, 'spawn_agent.py'), '');
+  await fs.mkdir(path.join(repo, 'tools'));
+  await fs.writeFile(path.join(repo, 'tools', 'spawn_agent.py'), '');
   git('add', '.');
   assert.equal((await scanText(line, repo)).identityHits.length, 0);
   const partial = await tempDir(t, 'identity-path-partial-');
@@ -4289,6 +4345,17 @@ test('translateFindings: a REFUTED auditor_check or verifier file with Basis INF
   assert.equal((await translateFindings(inconclusiveCited, { A: 'X', B: 'Y' }, null, dir)).findings[0].final_state, 'unresolved-high-stakes');
 });
 
+test('translateFindings: the auditor may lower a severity with a reason but never raise it', async () => {
+  const checked = (claimed, audited) => validFinding({ severity: claimed, auditor_check: { result: 'CONFIRMED', basis: 'STATIC_TRACE', evidence: 'traced it', severity: audited, severity_reason: 'only a label; no capacity depends on it' } });
+  const run = (claimed, audited) => translateFindings(JSON.stringify({ findings: [checked(claimed, audited)] }), { A: 'X', B: 'Y' }, null, null);
+  const lowered = await run('HIGH', 'LOW');
+  assert.equal(lowered.findings[0].severity, 'HIGH');
+  assert.equal(lowered.findings[0].severity_audited, 'LOW');
+  for (const [claimed, audited] of [['LOW', 'HIGH'], ['MEDIUM', 'CRITICAL'], ['LOW', 'MEDIUM']]) {
+    await assert.rejects(run(claimed, audited), /the auditor may only lower a severity/, `${claimed} to ${audited}`);
+  }
+});
+
 test('translateFindings: dropped-speculative refuses a CRITICAL claim; a HIGH or lower speculative claim may still be dropped; an auditor cannot write severity_audited itself', async () => {
   const dropped = (severity) => JSON.stringify({ findings: [validFinding({
     origins: ['X3'], severity, evidence_strength: 'SPECULATIVE', peer_responses: [{ claim: 'X3', response: 'unaddressed' }],
@@ -4399,10 +4466,158 @@ test('audit-prep without --phase2-dir also refuses a lower-case or unspaced rebu
   }
 });
 
+test('rebuttalEvidence returns the same claim ids and actions as the rebuttal entries the exchange accepted, with fenced Evidence', () => {
+  const text = `# Seat A findings\n\n${claimBlock('A1', 'HIGH')}\n${claimBlock('A2', 'LOW')}\n## Rebuttals (from B) of A claims\n\n`
+    + '### A1\nClaim: A1\nAction: CONCEDE\nEvidence:\n```text\nsrc/x.py:9 raises\n```\nSuggested fix: none\n\n'
+    + '### A2\nClaim: A2\nAction: DISPUTE\nEvidence: ran `node a.js` and it passes\n\n'
+    + '### A1\nClaim: A1\nAction: DISPUTE\nEvidence: a second entry for A1\n';
+  const got = rebuttalEvidence(text, 'A');
+  const entries = parseRebuttalEntries(parseFenceLines(text).lines, 'A');
+  const expected = new Map();
+  for (const e of entries) if (!expected.has(e.id) && (e.action === 'CONCEDE' || e.action === 'DISPUTE')) expected.set(e.id, e.action);
+  assert.deepEqual(got.map((e) => [e.claim, e.action]), [...expected]);
+  assert.deepEqual(got.map((e) => e.rebutter), ['B', 'B']);
+  assert.match(got[0].evidence, /src\/x\.py:9 raises/);
+  assert.doesNotMatch(got[0].evidence, /Suggested fix/);
+  assert.match(got[1].evidence, /node a\.js/);
+  assert.deepEqual(rebuttalEvidence(text, 'B'), []);
+});
+
 test('S2-6: scorecard title column falls through to summary when the title is blank', () => {
   const row = (title) => scorecardMarkdown({ findings: [{ id: 'F1', title, summary: 'the summary', origins: ['A1'], severity: 'LOW', basis: 'INFERENCE',
     evidence_strength: 'SUPPORTED', peer_responses: [], auditor_check: { result: 'NOT_CHECKED' }, final_state: 'unresolved-low-stakes' }] });
   assert.match(row(''), /\| F1 \| the summary \|/);
   assert.match(row('  '), /\| F1 \| the summary \|/);
   assert.match(row('own'), /\| F1 \| own \|/);
+});
+
+test('translateFindings: refuses unresolved-high-stakes when auditor_check.result is REFUTED', async () => {
+  const contradiction = JSON.stringify({
+    findings: [validFinding({
+      auditor_check: { result: 'REFUTED', basis: 'EXECUTED', evidence: 'ran it, blocked' },
+      final_state: 'unresolved-high-stakes',
+    })],
+  });
+  await assert.rejects(
+    translateFindings(contradiction, { A: 'X', B: 'Y' }, null, null),
+    /"unresolved-high-stakes" but auditor_check\.result "REFUTED" -- a claim the auditor refuted is "settled-refuted"/
+  );
+});
+
+test('scan: a target that uses seat vocabulary still hard-stops a seat-lettered header, exempting that vocabulary elsewhere', async (t) => {
+  const dir = await tempDir(t, 'blind-relabel-seatvocab-');
+  const targetDir = path.join(FIXTURE_DIR, 'target');
+  const run = async (name, text) => {
+    const p = path.join(dir, name);
+    await fs.writeFile(p, text);
+    return runCli(['scan', '--in', p, '--target-dir', targetDir]);
+  };
+  for (const header of ['# Seat A Findings', '## Seat B findings', '#Seat a notes']) {
+    const r = await run('h.md', header + '\n');
+    assert.notEqual(r.status, 0, header);
+    assert.match(r.stderr, /IDENTITY line 1 \[matched: a seat mention\]/, header);
+  }
+  const relabeled = await run('r.md', '# Seat X findings\n');
+  assert.equal(relabeled.status, 0, relabeled.stderr);
+  const prose = await run('p.md', 'The docs hardcode seat A there.\n');
+  assert.equal(prose.status, 0, prose.stderr);
+});
+
+test('scan: on a seat-vocabulary target a prose seat mention passes and a non-relabeled seat header is refused', async (t) => {
+  const dir = await tempDir(t, 'blind-relabel-seatvocab-pin-');
+  const targetDir = path.join(FIXTURE_DIR, 'target');
+  const run = async (text) => {
+    const p = path.join(dir, 'in.md');
+    await fs.writeFile(p, text);
+    return runCli(['scan', '--in', p, '--target-dir', targetDir]);
+  };
+  const prose = await run('Seat A raised this first.\n');
+  assert.equal(prose.status, 0, prose.stderr);
+  const header = await run('# Seat A findings\n');
+  assert.notEqual(header.status, 0);
+  assert.match(header.stderr, /IDENTITY line 1 \[matched: a seat mention\]/);
+});
+
+test('an OpenAI pair with a Claude auditor: a seat file naming OpenAI, Codex or GPT is refused by scan, and the staged auditor folder of a clean pair holds none of those words', async (t) => {
+  const { root, p1, target, mapping, p2Ran } = await f31Setup(t);
+  const dirty = path.join(root, 'dirty.md');
+  await fs.writeFile(dirty, `# Seat B findings\n\n${claimBlock('B1', 'HIGH', 'The OpenAI Codex reviewer (GPT-6.3) agrees.\n')}`);
+  const refused = await runCli(['scan', '--in', dirty]);
+  assert.notEqual(refused.status, 0, refused.stderr);
+  assert.match(refused.stderr, /IDENTITY/);
+  const outDir = path.join(root, 'audit-input');
+  const staged = await runCli(['audit-prep', '--phase1-dir', p1, '--mapping', mapping, '--out-dir', outDir, '--target-dir', target, '--phase2-dir', p2Ran]);
+  assert.equal(staged.status, 0, staged.stderr);
+  for (const name of await fs.readdir(outDir)) assert.doesNotMatch(await fs.readFile(path.join(outDir, name), 'utf8'), /openai|codex|gpt/i, name);
+});
+
+test('scanText: identity spellings with a space, no hyphen, Unicode hyphens, NBSP or zero-width characters are stopped', async () => {
+  for (const line of [
+    'This reviewer is GPT 5 running in a terminal.', 'Reviewed by GPT5.', 'I am ChatGPT, so I cannot run this.', 'I am a model made by Open AI.',
+    'I am GPT\u20115.', 'I am GPT\u20135.', 'I am Cla\u200Bude.', 'As GPT 5.6 I checked it.', 'I am Claude.', 'Reviewed by the Open\u00A0AI reviewer.', 'Seat\u200B A found it.',
+  ]) {
+    const r = await scanText(line, undefined);
+    assert.equal(r.selfIdHits.length + r.identityHits.length, 1, JSON.stringify(line));
+  }
+  for (const line of ['The array has a GPT 2TB disk.', 'The GPT partition table is intact.', 'An affable reader.']) {
+    const r = await scanText(line, undefined);
+    assert.equal(r.selfIdHits.length + r.identityHits.length, 0, line);
+  }
+  const quote = 'The launcher runs GPT\u20115 and\u00A0records it';
+  const quoted = await scanText(quote, FIXTURE_DIR, [], `intro\n${quote}\n`);
+  assert.equal(quoted.identityHits.length, 0, 'a verbatim target line holding the same characters stays exempt');
+});
+
+test('scanText: a vendor token from the target is exempt only in a target file name or a verbatim quotation', async (t) => {
+  const dir = await tempDir(t, 'f8-');
+  const sentence = 'The Codex launcher records the run in a result file.';
+  await fs.mkdir(path.join(dir, 'scripts'));
+  await fs.writeFile(path.join(dir, 'scripts', 'codex-dispatch.mjs'), '');
+  await fs.writeFile(path.join(dir, 'SKILL.md'), `${sentence}\n`);
+  const text = `${sentence}\n`;
+  for (const line of ['See codex-dispatch.mjs:833 for the call.', 'See `scripts/codex-dispatch.mjs:12-18`.', 'It is in scripts\\codex-dispatch.mjs.', sentence]) {
+    assert.equal((await scanText(line, dir, [], text)).identityHits.length, 0, line);
+  }
+  for (const line of ['The Codex reviewer confirmed this by running it.', 'The Codex seat could not run the shell here.', `${sentence} The Codex reviewer agrees.`, 'See codex-dispatch.mjs, which Codex skipped.']) {
+    assert.equal((await scanText(line, dir, [], text)).identityHits.length, 1, line);
+  }
+});
+
+test('scanText: a verbatim target quotation stays exempt inside a bullet, quote marks or after a file:line prefix', async () => {
+  const s = 'Every run sends the packet to Codex before the report.';
+  const targetText = `intro\n${s}\n`;
+  for (const line of [s, `\`${s}\``, `- ${s}`, `"${s}"`, `\u201C${s}\u201D`, `notes.md:1: ${s}`, `notes.md:1 \`${s}\``, `- notes.md:1-2: "${s}"`, `It says "sends the packet to Codex before" there.`, `It says \`sends the packet to Codex before\` there.`]) {
+    assert.equal((await scanText(line, FIXTURE_DIR, [], targetText)).identityHits.length, 0, line);
+  }
+  for (const line of [`"${s}" and Codex agreed.`, 'It says "to Codex" there.', '- Every run sends the packet to Codex before lunch.']) {
+    assert.equal((await scanText(line, FIXTURE_DIR, [], targetText)).identityHits.length, 1, line);
+  }
+});
+
+const exemptTarget = ['run codex-dispatch.mjs and claude-dispatch; set OPENAI_CODEX_HOME and CLAUDE* names; kind two-codex; qualify --runtime codex --mechanism',
+  "const prefix = 'gpt-'; const home = '.claude'; const flag = 'runtime codex'; // claude-opus-5-6 gpt-6.3", ''].join('\n');
+const stops = async (line) => (await scanText(line, FIXTURE_DIR, [], exemptTarget)).identityHits.length;
+
+test('scanText: a compound identifier that is in the target verbatim is exempt, with or without backticks; a model ID is not', async () => {
+  for (const line of ['The claude-dispatch step drops them.', 'It reads `OPENAI_CODEX_HOME` first.', 'It drops every CLAUDE* name.', 'The two-codex layout has no test.']) assert.equal(await stops(line), 0, line);
+  for (const line of ['It ran on claude-opus-5-6 here.', 'It ran on `claude-opus-5-6` here.', 'It ran on gpt-6.3 here.', 'The one-codex layout has no test.']) assert.equal(await stops(line), 1, line);
+});
+
+test('scanText: a code span that is in the target verbatim and holds no model ID is exempt', async () => {
+  for (const line of ['The `gpt-` family name is matched.', 'The `.claude` folder is denied.', 'Run it with `runtime codex` set.', 'It says "const flag = \'runtime codex\'; // claude..." there.', 'Run `tool qualify --runtime codex --x` first.']) assert.equal(await stops(line), 0, line);
+  for (const line of ['It said `codex agreed` there.', 'It ran on `gpt-6.3` here.']) assert.equal(await stops(line), 1, line);
+});
+
+test('scanText: a vendor word inside a URL is not an identity hit', async () => {
+  for (const line of ['Checked against https://code.claude.com/docs/en/skills: fine.', 'See http://learn.chatgpt.com.']) assert.equal(await stops(line), 0, line);
+  assert.equal(await stops('See https://example.com and ask Claude.'), 1);
+});
+
+test('scanText: a bare vendor word in reviewer prose still stops when the target holds compound names', async () => {
+  for (const line of ['Codex reproduced this.', 'The Claude seat failed.', 'See codex-dispatch.mjs, which Codex skipped.']) assert.equal(await stops(line), 1, line);
+});
+
+test('writeAtomic callers retry a busy rename', async () => {
+  const source = await fs.readFile(new URL('../blind-relabel.mjs', import.meta.url), 'utf8');
+  assert.match(source, /await renameRetry\(tmp, filePath\)/);
 });

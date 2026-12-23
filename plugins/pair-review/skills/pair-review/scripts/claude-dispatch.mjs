@@ -11,8 +11,9 @@ import { hashWriteInventory, diffInventories, DEPENDENCIES_NOTE } from './snapsh
 import { setupIsolatedWorktree } from './worktree-utils.mjs';
 import { createDetachHandlers, retryDeadline, processStartToken } from './detach-utils.mjs';
 import { RunDescriptorError, readRunDescriptor } from './run-descriptor.mjs';
-import { snapshotMatches } from './preflight.mjs';
-import { spawnCli, killTree as killTreeShared, completedRunRefusal, preserveEarlierResult, writeFinalMessage, answerGraceMs, atomicWriteJson } from './spawn-utils.mjs';
+import { GateError, gateHandLaunch, ungatedRoleRefusal } from './dispatch-gate.mjs';
+import { snapshotMatches } from './ready.mjs';
+import { spawnCli, killTree as killTreeShared, completedRunRefusal, preserveEarlierResult, writeFinalMessage, answerGraceMs, atomicWriteJson, readCliVersion } from './spawn-utils.mjs';
 import { runCli, installSignalForwarding as installSignalForwardingShared } from './cli-run.mjs';
 import { GIT_C_LOCALE, gitRepoFromProbe, isMainModule, pathSpellingsOf } from './path-utils.mjs';
 
@@ -40,7 +41,7 @@ Usage:
        [--effort <level>] [--session <id>] [--out-dir <seat output directory>]
        [--source-dir <read directory>] [--worktree <path>] [--no-isolate] [--web]
        [--timeout <seconds>] [--env-mode filtered|inherit] [--env-passthrough NAME,NAME]
-       [--use-api-key] [--final-message-out <path>] [--replace-completed] [--run-dir <review run directory>] [--detach]
+       [--evidence-only [--seat-file <name>]] [--no-shell] [--use-api-key] [--final-message-out <path>] [--replace-completed] [--run-dir <review run directory> [--redispatch]] [--detach]
   node claude-dispatch.mjs --wait <result.json> [--max-wait <seconds>]
   node claude-dispatch.mjs --wait-retry <result.json> [--max-wait <seconds>]
 
@@ -54,9 +55,15 @@ Keep worktreePath and pass --worktree on Phase 2 to reuse it; drift refuses reus
 Worktrees and their .snapshot-complete markers remain for resume and manual cleanup
 with git -C <target> worktree remove --force <worktree>, then remove the marker.
 --run-dir names a review run: the target must still match the Phase 1 fingerprint in its run.json, or the
-dispatch is refused before any worktree is built (use it for the auditor and every verifier).
+dispatch is refused before any worktree is built (use it for the auditor and every verifier; a verifier folder without it is refused). It also checks the run's
+request record auth.json and that Anthropic is an allowed vendor of the run, and records the launch in attempts.jsonl; a verifier whose earlier attempt has an
+unknown outcome is launched again only with --redispatch (a possible duplicate charge).
 Submodules require --no-isolate. Non-git targets run in the target directory.
 File-tool writes are scoped to the output directory; shell writes are prompt-only.
+--evidence-only (a Preflight seat) removes the Bash tool and the web tools; Read, Grep, Glob, Edit and Write stay.
+--seat-file <name> (with --evidence-only) limits writes to that one file in --out-dir instead of the whole folder.
+--no-shell (a review whose packet Profile does not name Code, or has no Profile line) removes the Bash tool and names it in --disallowedTools; web tools follow --web.
+--restricted ignores the user's, the project's and the local settings files, so a project hook cannot load; the seat's own --settings file turns hooks off too.
 UNC paths are refused: use a mapped drive. No UNC permission syntax is assumed.
 --timeout defaults to 3600 seconds; 0 is unlimited. Timeout and signals kill the tree.
 A claude still running 30 s after a successful result (REVIEW_ANSWER_GRACE_MS overrides) is
@@ -111,7 +118,7 @@ function parseArgs(argv) {
     brief: null, cd: null, model: null, effort: null, session: null,
     outDir: null, sourceDirs: [], worktree: null, isolate: true,
     timeout: DEFAULT_TIMEOUT_S, envMode: 'filtered', envPassthrough: [],
-    useApiKey: false, web: false, detach: false, replaceCompleted: false, finalMessageOut: null, runDir: null,
+    useApiKey: false, web: false, evidenceOnly: false, noShell: false, seatFile: null, detach: false, replaceCompleted: false, finalMessageOut: null, runDir: null,
   };
   const isolationFlags = new Set();
   for (let i = 0; i < argv.length; i++) {
@@ -145,10 +152,20 @@ function parseArgs(argv) {
       case '--env-passthrough': args.envPassthrough = takeValue().split(',').map(s => s.trim()).filter(Boolean); args.envGiven = true; break;
       case '--use-api-key': args.useApiKey = true; args.envGiven = true; break;
       case '--web': args.web = true; break;
+      case '--evidence-only': args.evidenceOnly = true; break;
+      case '--no-shell': args.noShell = true; break;
+      case '--seat-file': {
+        if (args.seatFile !== null) throw new RelayError('--seat-file may be given once');
+        const name = takeValue();
+        if (!/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(name) || name === '..') throw new RelayError('--seat-file must be a bare file name (letters, digits, dot, dash, underscore), not a path');
+        args.seatFile = name;
+        break;
+      }
       case '--detach': args.detach = true; break;
       case '--replace-completed': args.replaceCompleted = true; break;
       case '--final-message-out': args.finalMessageOut = takeValue(); break;
       case '--run-dir': args.runDir = takeValue(); break;
+      case '--redispatch': args.redispatch = true; break;
       default: throw new RelayError(`unrecognized argument: ${tok}`);
     }
   }
@@ -182,20 +199,33 @@ function buildChildEnv({ envMode, envPassthrough = [], useApiKey = false, platfo
   return env;
 }
 
-function buildClaudeArgs({ model, effort, session, outDir, sourceDirs = [], web = false }) {
+// evidenceOnly (a Preflight seat): no Bash and no web tools, whatever --web says.
+// noShell (an Architecture or Document review): no Bash, web tools as asked; Bash is also named in --disallowedTools.
+// seatFile (evidenceOnly only): the one file name the seat may write in its out folder; without it the whole folder is writable.
+// --restricted ignores the user's, the project's and the local settings files (so a project hook cannot load); --settings
+// adds the seat's own file, which also turns hooks off. --setting-sources is not passed: it contradicts --restricted.
+function buildClaudeArgs({ model, effort, session, cwd = null, outDir, sourceDirs = [], web = false, evidenceOnly = false, noShell = false, seatFile = null }) {
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', model];
   if (effort) args.push('--effort', effort);
   if (session) args.push('--resume', session);
-  args.push('--permission-mode', 'dontAsk', '--restricted', '--setting-sources', 'project', '--settings', SEAT_SETTINGS, '--strict-mcp-config', '--disable-slash-commands',
-    '--tools', 'Read,Grep,Glob,Edit,Write,Bash' + (web ? ',WebFetch,WebSearch' : ''));
+  if (evidenceOnly) web = false;
+  const shell = !evidenceOnly && !noShell;
+  args.push('--permission-mode', 'dontAsk', '--restricted', '--settings', SEAT_SETTINGS, '--strict-mcp-config', '--disable-slash-commands',
+    '--tools', evidenceOnly ? 'Read,Grep,Glob,Edit,Write' : `Read,Grep,Glob,Edit,Write${shell ? ',Bash' : ''}${web ? ',WebFetch,WebSearch' : ''}`);
   // The brief names the typed path, which an allow rule must match as written and as resolved
   // (macOS /tmp is /private/tmp), so both spellings are granted.
   // A mapped network drive resolves to a UNC path, which no permission rule can name; its drive-letter spelling is kept.
   const outSpellings = pathSpellingsOf(outDir).filter((dir) => !/^(?:\\\\|\/\/)/.test(dir));
   for (const dir of outSpellings) args.push('--add-dir', dir);
   for (const dir of sourceDirs) args.push('--add-dir', dir);
-  args.push('--allowedTools', 'Read', 'Grep', 'Glob', 'Bash', ...outSpellings.map((dir) => `Edit(${permissionPath(dir)}/**)`));
+  // A Preflight seat reads only its own folder, the source folders and the out folder (Read(path) also governs Grep and Glob).
+  const reads = evidenceOnly || noShell
+    ? [...new Set([cwd, ...sourceDirs, outDir].filter(Boolean).flatMap((dir) => pathSpellingsOf(dir)).filter((dir) => !/^(?:\\\\|\/\/)/.test(dir)))].map((dir) => `Read(${permissionPath(dir)}/**)`)
+    : ['Read', 'Grep', 'Glob'];
+  const editTarget = evidenceOnly && seatFile ? seatFile : '**';
+  args.push('--allowedTools', ...reads, ...(shell ? ['Bash'] : []), ...outSpellings.map((dir) => `Edit(${permissionPath(dir)}/${editTarget})`));
   if (web) args.push('WebFetch', 'WebSearch');
+  if (noShell) args.push('--disallowedTools', 'Bash');
   args.push('--append-system-prompt', SEAT_RULES);
   return args;
 }
@@ -248,11 +278,13 @@ function runningRecord(args, { startedAt, worker = null, sessionId = null, model
     modelRequested: args.model, effortRequested: args.effort, modelResolved, effortResolved: null,
     selectionNote: 'modelResolved comes from system/init; the stream does not verify effective effort.',
     isolated: false, worktreePath: null, isolationNote: null, ...isolation,
-    readOnly: { fileTools: 'enforced', shell: 'prompt-only', cwd: isolation.isolated ? 'worktree' : 'target' },
+    readOnly: { fileTools: 'enforced', shell: args.evidenceOnly || args.noShell ? 'none' : 'prompt-only', cwd: isolation.isolated ? 'worktree' : 'target' },
+    ...(args.evidenceOnly ? { evidenceOnly: true } : {}),
+    ...(args.noShell ? { noShell: true } : {}),
     host: null, transport: 'cli', webAccess: args.web, usageSemantics: 'per-call',
     usage: buildUsageField(null), costUsd: null, permissionDenials: null,
     status: 'running', startedAt, finishedAt: null, durationMs: null, timeoutS: args.timeout,
-    envMode: args.envMode, ...(worker ?? {}),
+    envMode: args.envMode, dispatchProtocol: 2, ...(worker ?? {}),
   };
 }
 
@@ -292,7 +324,30 @@ async function dispatch(argv, { worker = null } = {}) {
     log(error.message);
     process.exit(2);
   }
-  if (args.detach && !worker) return runDetach(args, argv);
+  if (!args.runDir && !worker) {
+    const refusal = await ungatedRoleRefusal(args.brief);
+    if (refusal) { log(refusal); process.exit(2); }
+  }
+  if (args.runDir && !worker) {
+    try {
+      const gate = await gateHandLaunch({ runDir: args.runDir, brief: args.brief, model: args.model, provider: 'anthropic', redispatch: args.redispatch === true });
+      if (gate.attached) {
+        log(`attached to the launch recorded at ${gate.since} (${gate.key}); not launched again, add --redispatch to open a new attempt`);
+        process.exit(0);
+      }
+    } catch (error) {
+      if (!(error instanceof GateError) && !(error instanceof RunDescriptorError)) throw error;
+      log(`${error.message}${error.next ? `; next: ${error.next}` : ''}`);
+      process.exit(error instanceof GateError ? 2 : 1);
+    }
+  }
+  if (args.detach && !worker) {
+    return runDetach(args, argv).catch(error => {
+      if (!(error instanceof RelayError)) throw error;
+      log(error.message);
+      process.exit(1);
+    });
+  }
   const briefDir = path.dirname(path.resolve(args.brief));
   const resultPath = path.join(briefDir, 'result.json');
   if (!worker) {
@@ -306,13 +361,17 @@ async function dispatch(argv, { worker = null } = {}) {
   let isolation = { isolated: false, worktreePath: null, isolationNote: null };
   let record = runningRecord(args, { startedAt, worker, isolation });
   let runningWrite = Promise.resolve();
+  let spawnedChild = null;
   const finish = async (status, error = null) => {
     await runningWrite;
     record.status = status;
-    delete record.childPid;
-    delete record.childStartToken;
-    delete record.childStartedAt;
-    delete record.childRunId;
+    // A CLI that may still run keeps its identity in the record, so a later step can find it.
+    if (!record.killFailed) {
+      delete record.childPid;
+      delete record.childStartToken;
+      delete record.childStartedAt;
+      delete record.childRunId;
+    }
     record.finishedAt = new Date().toISOString();
     record.durationMs = Date.now() - startedAtMs;
     if (error) { record.error = error; log(error); }
@@ -341,7 +400,10 @@ async function dispatch(argv, { worker = null } = {}) {
         throw error;
       }
       const recorded = desc.fingerprint?.snapshotHash;
-      if (recorded && !(await snapshotMatches(target, recorded))) {
+      // A Preflight seat works in its staged copy of the inputs; the staged folders are verified against their own digests, not the inputs' fingerprint.
+      const stage = await fs.readFile(path.join(path.resolve(args.runDir), 'preflight-stage.json'), 'utf8').then(JSON.parse).catch(() => null);
+      const staged = Object.values(stage?.seatDirs ?? {}).some((dir) => typeof dir === 'string' && path.resolve(dir) === target);
+      if (recorded && !staged && !(await snapshotMatches(target, recorded))) {
         throw new RelayError('the target no longer matches the fingerprint recorded for Phase 1 (HEAD, diff or untracked files changed); refusing to build a worktree for a changed target');
       }
       // A verifier started by hand with --run-dir and no environment option gets the auditor's run.json settings.
@@ -365,6 +427,7 @@ async function dispatch(argv, { worker = null } = {}) {
       isolation.isolationNote = args.isolate ? 'non-git target; running in the target directory' : '--no-isolate requested; running in the target directory';
     }
     record = runningRecord(args, { startedAt, worker, isolation });
+    record.cliVersion = await readCliVersion('claude', { cwd, env: buildChildEnv(args) });
     if (isolation.isolated) await atomicWriteJson(resultPath, { ...record });
     try {
       const baseline = await hashWriteInventory(target);
@@ -374,26 +437,32 @@ async function dispatch(argv, { worker = null } = {}) {
       record.touchedFilesNote = `baseline capture failed: ${error.message}`;
       log(record.touchedFilesNote);
     }
+    // Written and awaited before the CLI starts: a crash after this point may have sent the call, one before it cannot have.
+    record.dispatch = { state: 'intent', at: new Date().toISOString() };
+    if (worker) await atomicWriteJson(resultPath, { ...record });
     stream = await runClaude({
       ...args, cwd, outDir, sourceDirs, briefText,
       // A detached worker records its child so that a worker killed with SIGKILL does not leave the seat running unseen.
       onSpawn: child => {
+        // A spawn that failed leaves no pid; its error arrives next and the dispatch stays at intent.
+        if (Number.isInteger(child.pid)) record.dispatch = { ...record.dispatch, state: 'spawned', childPid: child.pid, at: new Date().toISOString() };
+        spawnedChild = { childPid: child.pid, childStartToken: processStartToken(child.pid), childStartedAt: new Date().toISOString(), ...(child.reviewRunId ? { childRunId: child.reviewRunId } : {}) };
         if (!worker) return;
-        record.childPid = child.pid;
-        record.childStartToken = processStartToken(child.pid);
-        record.childStartedAt = new Date().toISOString();
-        if (child.reviewRunId) record.childRunId = child.reviewRunId;
+        Object.assign(record, spawnedChild);
         runningWrite = runningWrite.then(() => atomicWriteJson(resultPath, { ...record }))
           .catch(error => log(`could not write the in-progress result.json: ${error.message}`));
       },
       onInit: state => {
         record.sessionId = state.sessionId;
         record.modelResolved = state.modelResolved;
+        record.dispatch = { ...record.dispatch, state: 'receipt', at: new Date().toISOString() };
         runningWrite = runningWrite.then(() => atomicWriteJson(resultPath, { ...record }))
           .catch(error => log(`could not write the in-progress result.json: ${error.message}`));
       },
     });
   } catch (error) {
+    // Still at intent: the CLI was never started (the spawn failed or an argument was refused first).
+    if (record.dispatch?.state === 'intent') record.dispatch = { ...record.dispatch, state: 'not-spawned' };
     return finish('error', error.message);
   }
   await runningWrite;
@@ -411,6 +480,7 @@ async function dispatch(argv, { worker = null } = {}) {
   // The Windows job object: what the CLI left running and was stopped, or why no job could be used.
   if (stream.leftoversStopped) record.leftoversStopped = stream.leftoversStopped;
   if (stream.jobRefused !== undefined) record.jobRefused = stream.jobRefused;
+  if (stream.killFailed) Object.assign(record, spawnedChild, { killFailed: true, stopIncomplete: true });
   if (stream.exitedOutputOpen) {
     record.stopIncomplete = true;
     log('WARNING: claude -p exited without a successful answer, but its output stayed open: a process it started may still be running; check the process list');

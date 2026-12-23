@@ -6,9 +6,27 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertWin32Safe, winQuote, posixKillTree, killGroupOnExit, killTree, spawnCli, preserveEarlierResult, processTable, psBinary, stopMarkedProcesses, treeGroups, watchTreeGroups, atomicWriteJson, renameRetrying, jobSpawn, readJobReport } from '../spawn-utils.mjs';
+import { PassThrough } from 'node:stream';
+import { runCli } from '../cli-run.mjs';
+import { parseCliVersion, readCliVersion, assertWin32Safe, winQuote, posixKillTree, killGroupOnExit, killTree, spawnCli, preserveEarlierResult, processTable, psBinary, stopMarkedProcesses, treeGroups, watchTreeGroups, atomicWriteJson, renameRetrying, jobSpawn, readJobReport } from '../spawn-utils.mjs';
 
 const IS_WIN32 = process.platform === 'win32';
+
+test('parseCliVersion: takes the first dotted version from a --version line, null when there is none', () => {
+  assert.equal(parseCliVersion('2.1.348 (Claude Code)\n'), '2.1.348');
+  assert.equal(parseCliVersion('codex-cli 0.46.0-beta.1\n'), '0.46.0-beta.1');
+  assert.equal(parseCliVersion('v22.4.1'), '22.4.1');
+  assert.equal(parseCliVersion('command not found'), null);
+  assert.equal(parseCliVersion(undefined), null);
+});
+
+test('readCliVersion: runs <cmd> --version once; a failing, silent or hanging CLI gives null instead of an error', async () => {
+  assert.match(await readCliVersion(process.execPath), /^\d+\.\d+\.\d+/);
+  assert.equal(await readCliVersion(process.execPath, { args: ['-e', 'process.exit(3)'] }), null);
+  assert.equal(await readCliVersion(process.execPath, { args: ['-e', 'console.log("no digits")'] }), null);
+  assert.equal(await readCliVersion(process.execPath, { args: ['-e', 'setInterval(()=>{},1000)'], timeoutMs: 300 }), null);
+  assert.equal(await readCliVersion('definitely-not-a-real-cli-xyz'), null);
+});
 
 test('preserveEarlierResult: renames result.json and result.stderr.log to the first free result.attempt-<n>.* name, and returns null when there is none', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'preserve-result-'));
@@ -172,7 +190,7 @@ test('spawnCli win32: the child env keeps the caller env and sets NoDefaultCurre
   const child = spawnCli('git', [], { cwd: 'C:\\repo', env }, { spawnFn: (shell, a, o) => { jobOpts = o; return new EventEmitter(); }, platform: 'win32', job: true, existsFn: () => true });
   t.after(() => fs.rm(child.jobDir, { recursive: true, force: true }));
   assert.equal(jobOpts.env.NoDefaultCurrentDirectoryInExePath, '1');
-  assert.equal(jobOpts.env.PREFLIGHT_EXEC_COMMAND, '"C:\\tools\\git.COM"');
+  assert.equal(jobOpts.env.READY_EXEC_COMMAND, '"C:\\tools\\git.COM"');
 });
 
 test('spawnCli win32: a git.bat in the working directory does not run instead of the one on PATH [slow]', { skip: !IS_WIN32 && 'needs cmd.exe' }, async (t) => {
@@ -499,6 +517,57 @@ test('flake fix: a rename refused every time, or refused for another reason, thr
   }
 });
 
+test('each attempt keeps its own result.run-<startedAt>.json; a late write of an older attempt never replaces the newer result.json', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'late result '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'result.json');
+  const older = '2026-12-16T10:00:00.000Z';
+  const newer = '2026-12-16T10:30:00.000Z';
+  assert.equal(await atomicWriteJson(file, { status: 'running', startedAt: older }), true);
+  assert.equal(await atomicWriteJson(file, { status: 'completed', startedAt: newer, sessionId: 'new' }), true);
+  assert.equal(await atomicWriteJson(file, { status: 'completed', startedAt: older, costUsd: 9.99 }), false, 'the late worker of the older attempt is not written over the newer result');
+  const current = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.equal(current.sessionId, 'new');
+  assert.equal(current.costUsd, undefined);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dir, 'result.current.json'), 'utf8')), { file: 'result.run-20261216T103000000Z.json', startedAt: newer });
+  assert.equal(JSON.parse(await fs.readFile(path.join(dir, 'result.run-20261216T100000000Z.json'), 'utf8')).costUsd, 9.99, 'the late record is kept in its own attempt file');
+  assert.equal(await atomicWriteJson(file, { status: 'completed', startedAt: newer, sessionId: 'new', durationMs: 5 }), true, 'the same attempt may update its own record');
+  assert.equal(JSON.parse(await fs.readFile(file, 'utf8')).durationMs, 5);
+});
+
+test('the worker record supersedes its detaching launcher record: the launcher result.run file does not stay "running" beside the real result', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'launcher sidecar '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'result.json');
+  const log = path.join(dir, 'dispatch-worker.log');
+  await atomicWriteJson(file, { status: 'running', startedAt: '2026-12-17T13:34:00.506Z', workerPid: null, workerLog: log });
+  await atomicWriteJson(file, { status: 'running', startedAt: '2026-12-17T13:34:03.588Z', workerPid: 5, workerLog: log });
+  await atomicWriteJson(file, { status: 'completed', startedAt: '2026-12-17T13:34:03.588Z', workerPid: 5, workerLog: log });
+  assert.deepEqual((await fs.readdir(dir)).filter((n) => /^result\.run-/.test(n)), ['result.run-20261217T133403588Z.json']);
+  assert.equal(JSON.parse(await fs.readFile(path.join(dir, 'result.run-20261217T133403588Z.json'), 'utf8')).status, 'completed');
+  // A "running" record of another attempt (no shared worker log) is never removed.
+  await atomicWriteJson(file, { status: 'running', startedAt: '2026-12-17T14:00:00.000Z', workerPid: null, workerLog: path.join(dir, 'other.log') });
+  await atomicWriteJson(file, { status: 'running', startedAt: '2026-12-17T14:00:03.000Z', workerPid: 6, workerLog: log });
+  assert.ok((await fs.readdir(dir)).includes('result.run-20261217T140000000Z.json'));
+});
+
+test('after a redispatch no result.run file of either attempt stays "running"', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'redispatch sidecar '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'result.json');
+  const log = path.join(dir, 'dispatch-worker.log');
+  for (const [hour, end] of [['10', 'error'], ['11', 'completed']]) {
+    await preserveEarlierResult(file);
+    await atomicWriteJson(file, { status: 'running', startedAt: `2026-12-17T${hour}:00:00.000Z`, workerPid: null, workerLog: log });
+    const worker = { startedAt: `2026-12-17T${hour}:00:03.000Z`, workerPid: 5, workerLog: log };
+    await atomicWriteJson(file, { status: 'running', ...worker });
+    await atomicWriteJson(file, { status: end, ...worker });
+  }
+  const runs = (await fs.readdir(dir)).filter((n) => /^result\.run-/.test(n)).sort();
+  const statuses = await Promise.all(runs.map(async (n) => JSON.parse(await fs.readFile(path.join(dir, n), 'utf8')).status));
+  assert.deepEqual(statuses, ['error', 'completed']);
+});
+
 test('macOS reads ps by its path, so the process checks do not depend on PATH; elsewhere ps is looked up on PATH', () => {
   assert.equal(psBinary('darwin'), '/bin/ps');
   assert.equal(psBinary('linux'), 'ps');
@@ -518,7 +587,7 @@ test('jobSpawn: the PowerShell wrapper starts with this process\'s PSModulePath,
     const shellEnv = spawned.at(-1);
     assert.deepEqual(Object.keys(shellEnv).filter((k) => k.toLowerCase() === 'psmodulepath'), ['PSModulePath'], 'one PSModulePath key');
     assert.equal(shellEnv.PSModulePath, 'own-modules', 'the wrapper starts with this process\'s value');
-    assert.equal(shellEnv.PREFLIGHT_EXEC_PSMODULEPATH, forCommand, 'the command gets the value of the env it was given');
+    assert.equal(shellEnv.READY_EXEC_PSMODULEPATH, forCommand, 'the command gets the value of the env it was given');
   }
 });
 
@@ -558,7 +627,7 @@ test('jobSpawn: the job helper DLL is built in the redirected cache folder, not 
   const run = await runInJob(cache, 'exit 3');
   assert.equal(run.code, 3);
   assert.ok(run.report.left, `the job was entered: ${JSON.stringify(run.report)}`);
-  const dlls = (await fs.readdir(cache)).filter((n) => /^review-preflight-job-.*\.dll$/.test(n));
+  const dlls = (await fs.readdir(cache)).filter((n) => /^review-ready-job-.*\.dll$/.test(n));
   assert.equal(dlls.length, 1, `one DLL and no leftover .tmp: ${dlls}`);
   assert.equal((await fs.readdir(os.tmpdir())).includes(dlls[0]), false, 'no copy in TEMP');
   const acl = spawnSync('icacls', [cache], { encoding: 'utf8' }).stdout;
@@ -604,4 +673,59 @@ test('jobSpawn: a DLL left in a cache folder before it was locked down, or one a
   const second = await runInJob(stale, 'exit 6');
   assert.equal(second.code, 6);
   assert.ok(second.report.left, `the job was entered without the writable DLL: ${JSON.stringify(second.report)}`);
+});
+
+function winKill({ code, exits = false, exited = null }) {
+  const child = new EventEmitter();
+  Object.assign(child, { pid: 999999999, exitCode: exited, signalCode: null });
+  const spawnFn = () => {
+    const killer = new EventEmitter();
+    setImmediate(() => {
+      killer.emit('close', code);
+      if (exits) setImmediate(() => { child.exitCode = 1; child.emit('exit', 1); });
+    });
+    return killer;
+  };
+  return killTree(child, { platform: 'win32', spawnFn, exitWaitMs: 200 });
+}
+
+test('killTree (win32) reports gone only when taskkill succeeded and the child exited, or there was nothing left to kill', async () => {
+  assert.deepEqual(await winKill({ code: 1 }), { gone: false });
+  assert.deepEqual(await winKill({ code: 0 }), { gone: false }, 'the child never exited');
+  assert.deepEqual(await winKill({ code: 0, exits: true }), { gone: true });
+  assert.deepEqual(await winKill({ code: 128, exited: 0 }), { gone: true });
+});
+
+test('readCliVersion does not kill a CLI that already exited with its output still open', async () => {
+  const child = new EventEmitter();
+  Object.assign(child, { pid: 999999999, exitCode: 0, signalCode: null, stdout: new EventEmitter() });
+  const killed = [];
+  assert.equal(await readCliVersion('x', { timeoutMs: 10, start: () => child, kill: (c) => killed.push(c.pid) }), null);
+  assert.deepEqual(killed, []);
+});
+
+function hungChild() {
+  const child = new EventEmitter();
+  Object.assign(child, { pid: 999999999, exitCode: null, signalCode: null, stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough() });
+  return child;
+}
+
+test('runCli: a timeout whose tree kill fails is reported as not stopped [slow]', async () => {
+  const out = await runCli({ command: 'x', args: [], cwd: '.', input: '', timeoutS: 0.05, onLine: () => false, exit: () => {}, start: () => hungChild(), kill: async () => ({ gone: false }) });
+  assert.equal(out.timedOut, true);
+  assert.equal(out.killFailed, true);
+  assert.equal(out.stopIncomplete, true);
+});
+
+test('runCli: a timed-out run whose job object was refused says so in the result and the log [slow]', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'job refused '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const jobDir = path.join(dir, 'job');
+  await fs.mkdir(jobDir);
+  await fs.writeFile(path.join(jobDir, 'job.txt'), 'nojob Add-Type refused');
+  const logged = [];
+  const start = () => Object.assign(hungChild(), { jobDir, jobReport: path.join(jobDir, 'job.txt') });
+  const out = await runCli({ command: 'x', args: [], cwd: '.', input: '', timeoutS: 0.05, onLine: () => false, exit: () => {}, log: (m) => logged.push(m), start, kill: async () => ({ gone: true }) });
+  assert.equal(out.jobRefused, 'Add-Type refused');
+  assert.match(logged.join('\n'), /a process it starts can outlive it/);
 });

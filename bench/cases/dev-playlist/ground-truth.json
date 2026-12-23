@@ -1,0 +1,30 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "Shuffle sorts with a random comparator, which is biased and not uniform.",
+      "severity": "MEDIUM",
+      "matches": [
+        "random() - 0.5",
+        "random comparator",
+        "comparator is random",
+        "not uniform"
+      ],
+      "file": "playlist.mjs",
+      "line": 15
+    },
+    {
+      "id": "D2",
+      "description": "With hours present the minutes are not reduced modulo 60, so 3725 seconds prints 1:62:05.",
+      "severity": "MEDIUM",
+      "matches": [
+        "not reduced",
+        "modulo 60",
+        "1:62:05",
+        "minutes over 59"
+      ],
+      "file": "playlist.mjs",
+      "line": 9
+    }
+  ]
+}

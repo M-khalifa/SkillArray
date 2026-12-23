@@ -9,9 +9,9 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { generatorLine, headingTags as readHeadingTags, packetCriteria } from './build-report.mjs';
+import { generatorLine, headingTags as readHeadingTags, packetCriteria, scrubCopyPaths } from './build-report.mjs';
 import { extractSection, runDirNamedIn } from './build-brief.mjs';
-import { comparablePath, foldsCase, GIT_C_LOCALE, gitRepoFromProbe, isInsidePath, pathSpellingsOf, scrubDir } from './path-utils.mjs';
+import { comparablePath, foldsCase, GIT_C_LOCALE, gitRepoFromProbe, isInsidePath, pathSpellingsOf, renameRetry, scrubDir } from './path-utils.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith, StepExit } from './step-io.mjs';
 
 class RelayError extends Error {}
@@ -419,10 +419,15 @@ function outsideChecklistLabels(text, fn, checklist = []) {
   return out + fn(text.slice(last));
 }
 
-const VENDOR_TOKENS = ['claude', 'anthropic', 'codex', 'openai', 'gpt-', 'opencode', 'fable', 'opus', 'sonnet', 'haiku', 'sendmessage', 'spawn_agent'];
+const VENDOR_TOKENS = ['claude', 'anthropic', 'codex', 'openai', 'gpt-', 'opencode', 'fable', 'opus', 'sonnet', 'haiku', 'sendmessage', 'spawn_agent', 'chatgpt'];
+// "GPT-" or "GPT 5", "GPT5"; "GPT 2TB" is a partition table and a disk size.
+const GPT_FAMILY = String.raw`\bgpt(?:-|[ \u2013]?\d+(?:\.\d+)*o?(?![A-Za-z0-9]))`;
+const TOKEN_PATTERNS = { 'gpt-': GPT_FAMILY, openai: String.raw`\bopen ?ai\b` };
+// Zero-width characters go, and Unicode spaces and hyphens read as plain ones, before identity matching.
+const foldIdentity = (s) => s.replace(/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, '').replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, ' ').replace(/[\u2010-\u2012\u2212]/g, '-');
 // A token glued to -._/ (codex-dispatch.mjs, gpt-5.6-sol) is a filename/model ID, not self-reference.
 const FIRST_PERSON = String.raw`\b(?:I|I'm|I've|I am|me|my|myself|we|our)\b`;
-const VENDOR_TOKEN_ALT = String.raw`(?:\b(?:claude|anthropic|codex|openai|opencode|fable|opus|sonnet|haiku)\b(?![-._/])|\bgpt-[\w.]+)`;
+const VENDOR_TOKEN_ALT = String.raw`(?:\b(?:claude|anthropic|codex|chatgpt|open ?ai|opencode|fable|opus|sonnet|haiku)\b(?![-_/]|\.\w)|${GPT_FAMILY}[\w.]*)`;
 // Not in VENDOR_TOKENS: that list also drives the filename scan, where "seat" false-positives.
 // [ABab]: lowercase "seat a"/"reviewer a" hard-stops too; "gives the reviewer a chance" is a
 // known, accepted false positive (one redaction round) -- see blind-relabel.test.mjs.
@@ -479,7 +484,7 @@ function parseTokensArg(raw) {
 // never hits "fable". No self-ID lookahead: "codex-dispatch.mjs" still counts as a mention.
 function buildTokenMatchers(extraTokens = []) {
   const all = [...new Set([...VENDOR_TOKENS, ...extraTokens.map((t) => t.toLowerCase())])];
-  return all.map((t) => ({ token: t, re: new RegExp(buildExtraTokenAlt([t]), 'i') }));
+  return all.map((t) => ({ token: t, re: new RegExp(TOKEN_PATTERNS[t] ?? buildExtraTokenAlt([t]), 'i') }));
 }
 
 function matchedTokens(text, matchers) {
@@ -533,8 +538,9 @@ async function walkNames(root, rel = '') {
 // way vendor tokens are. Only true when the target IS a review protocol like this one -- for
 // any other target, a seat mention has no legitimate reason to appear and always hard-stops.
 async function targetDerivedTokens(targetDir, extraTokens = []) {
-  if (!targetDir) return { tokens: new Set(), seatVocabulary: false };
+  if (!targetDir) return { tokens: new Set(), seatVocabulary: false, paths: new Set() };
   const found = new Set();
+  const paths = new Set();
   const matchers = buildTokenMatchers(extraTokens);
   const check = (name) => {
     for (const t of matchedTokens(name, matchers)) found.add(t);
@@ -545,9 +551,17 @@ async function targetDerivedTokens(targetDir, extraTokens = []) {
   } catch (err) {
     if (err instanceof RelayError) throw err;
     log(`--target-dir: could not list ${targetDir} (${err.message}); no token is target-derived`);
-    return { tokens: found, seatVocabulary: false };
+    return { tokens: found, seatVocabulary: false, paths };
   }
-  for (const e of entries) check(e);
+  for (const e of entries) {
+    check(e);
+    // Every trailing part of a path that reads as one ("dispatch.mjs", "scripts/dispatch.mjs"), never a bare word.
+    const parts = e.split(/[\\/]/);
+    parts.forEach((_, i) => {
+      const tail = parts.slice(i).join('/');
+      if (/[./]/.test(tail)) paths.add(foldIdentity(tail).toLowerCase());
+    });
+  }
   let seatVocabulary = false;
   const docPaths = entries.filter((e) => /(^|[\\/])(SKILL\.md|references[\\/].*\.md)$/i.test(e));
   for (const docPath of docPaths) {
@@ -561,7 +575,7 @@ async function targetDerivedTokens(targetDir, extraTokens = []) {
       log(`--target-dir: skipped unreadable ${docPath}: ${err.message}`);
     }
   }
-  return { tokens: found, seatVocabulary };
+  return { tokens: found, seatVocabulary, paths };
 }
 
 const TARGET_TEXT_MAX_BYTES = 2 * 1024 * 1024;
@@ -762,9 +776,19 @@ function targetDerivedOccurrence(line, index, len, targetText) {
   while (start > 0 && !/\s/.test(line[start - 1])) start--;
   while (end < line.length && !/\s/.test(line[end])) end++;
   const chunk = line.slice(start, end).replace(CHUNK_TRIM_RE, '');
-  if (chunk.length > len && targetText.includes(chunk)) return true;
-  const stripped = line.replace(/^[\s>]+/, '').replace(/^`+|`+$/g, '').trim();
-  return stripped.length >= 20 && targetText.includes(stripped);
+  if (chunk.replace(/['\u2019]s$/, '').length > len && targetText.includes(chunk)) return true;
+  // A quotation cut off with an ellipsis is still a quotation of what it shows.
+  const quoted = (s) => {
+    const q = s.replace(/(?:\.{3}|\u2026)$/, '');
+    return q.length >= 20 && targetText.includes(q);
+  };
+  // The line without its quote, bullet and "file:line:" prefixes, then without the marks around it.
+  const bare = line.replace(/^[\s>]*(?:(?:[-*+]|\d{1,9}[.)])\s+)?/, '').replace(/^`?[\w./\\-]+:\d+(?:-\d+)?`?:?\s+/, '').trim();
+  if (quoted(bare.replace(/^`+|`+$/g, '').trim()) || quoted(bare.replace(/^["\u201C]|["\u201D]\.?$/g, ''))) return true;
+  for (const m of line.matchAll(/`([^`]+)`|"([^"]+)"|\u201C([^\u201D]+)\u201D/g)) {
+    if (m.index < index && index + len <= m.index + m[0].length && quoted((m[1] ?? m[2] ?? m[3]).trim())) return true;
+  }
+  return false;
 }
 
 // A hit on `id` in `line` is target-derived only when EVERY occurrence of it on that line is.
@@ -964,7 +988,8 @@ async function scanText(text, targetDir, extraTokens = [], targetText = null, ma
   const matchers = buildTokenMatchers(extraTokens);
   const maskNames = folderNameMasker([targetDir, ...sourceDirs].filter(Boolean), matchers,
     maskDirs.filter((d) => d && !sourceDirs.some((s) => s && path.resolve(s) === path.resolve(d))));
-  const lines = fenceLines.map(({ text: line, inFence }) => (inFence ? '' : maskNames(mask(line))));
+  const lines = fenceLines.map(({ text: line, inFence }) => (inFence ? '' : foldIdentity(maskNames(mask(line)))));
+  const quotable = targetText && foldIdentity(targetText);
   const selfIdRe = buildSelfIdRe(extraTokens);
   const selfIdHits = [];
   const identityHits = [];
@@ -978,12 +1003,8 @@ async function scanText(text, targetDir, extraTokens = [], targetText = null, ma
       selfIdHits.push({ line: i + 1, text: line.trim() });
       return;
     }
-    const undeclared = lineTokens.filter((t) => !derived.tokens.has(t));
-    const seatLeak = hasSeatMention && !derived.seatVocabulary;
-    if (undeclared.length > 0 && !seatLeak && targetText && undeclared.every((t) => vendorTokenQuoted(line, t, matchers, targetText))) {
-      otherHits.push({ line: i + 1, text: line.trim(), targetDerived: true, quotedFromTarget: true });
-      return;
-    }
+    const undeclared = lineTokens.filter((t) => !vendorTokenQuoted(line, t, matchers, quotable, derived.paths));
+    const seatLeak = hasSeatMention && !(derived.seatVocabulary && (!SEAT_HEADER_RE.test(line) || seatMentionsQuoted(line, quotable)));
     if (undeclared.length > 0 || seatLeak) {
       identityHits.push({ line: i + 1, text: line.trim(), tokens: undeclared, seatMention: seatLeak });
       return;
@@ -993,19 +1014,60 @@ async function scanText(text, targetDir, extraTokens = [], targetText = null, ma
   return { selfIdHits, identityHits, otherHits };
 }
 
-function vendorTokenQuoted(line, token, matchers, targetText) {
+// A seat-lettered header line ("# Seat A findings") is relabeled to "# Seat X findings"; any other form is a leak unless quoted from the target.
+const SEAT_HEADER_RE = /^\s{0,3}#{1,6}\s*Seat[\s-]*[ABab]\b/;
+// True when every seat mention on the line is an exact quote from the target.
+function seatMentionsQuoted(line, targetText) {
+  if (!targetText) return false;
+  const re = new RegExp(SEAT_TOKEN_RE, 'g');
+  let any = false;
+  for (const m of line.matchAll(re)) {
+    any = true;
+    if (!targetDerivedOccurrence(line, m.index, m[0].length, targetText)) return false;
+  }
+  return any;
+}
+
+// A vendor or model name followed by a version number.
+const MODEL_ID_RE = /(?:claude|chatgpt|gpt|openai|opencode|codex|opus|sonnet|haiku|fable)(?:[-_ ]?(?:opus|sonnet|haiku|fable|codex|mini))*[-_ ]?v?\d/i;
+
+// True when the hit sits in a name or code span the target holds verbatim: a reference, not an attribution.
+function namesTargetCode(line, index, compound, targetText) {
+  if (!targetText) return false;
+  const inTarget = (s) => !MODEL_ID_RE.test(s) && new RegExp(`(?<!\\w)${escapeRegExp(s)}(?!\\w)`).test(targetText);
+  if (/\w[-_.\\/]+\w/.test(compound) && inTarget(compound)) return true;
+  // An option and its value ("--runtime codex"), as the target's commands write it.
+  const option = /--[\w-]+[ =]$/.exec(line.slice(0, index));
+  if (option && inTarget(option[0] + compound)) return true;
+  // An environment-name prefix ("CLAUDE*"), not the closing mark of bold text.
+  const glob = line[index - 1] === '*' ? null : /^[A-Z]+_?\*(?![\w*])/.exec(line.slice(index));
+  if (glob && inTarget(glob[0])) return true;
+  return [...line.matchAll(/`([^`]+)`/g)].some((m) => m.index < index && index < m.index + m[0].length && inTarget(m[1]));
+}
+
+// True when every occurrence of the token on the line is in a URL, names target code, or quotes the target verbatim.
+function vendorTokenQuoted(line, token, matchers, targetText, paths) {
   const m = matchers.find((x) => x.token === token);
   if (!m) return false;
   const re = new RegExp(m.re.source, 'gi');
   let any = false;
+  const urls = [...line.matchAll(/https?:\/\/[^\s<>"'`]+/gi)];
   for (const hit of line.matchAll(re)) {
     any = true;
+    if (urls.some((u) => hit.index >= u.index && hit.index < u.index + u[0].length)) continue;
     // Widen to the whole model word ("GPT-5.4", not just "GPT-"), so the bare name never counts as a
     // longer quoted chunk merely because the target contains it; only "GPT-5.4/5.5 calls" style quotes do.
     let start = hit.index;
     let end = hit.index + hit[0].length;
     while (start > 0 && /[\w.-]/.test(line[start - 1])) start--;
     while (end < line.length && /^(?:[\w-]|\.\w)/.test(line.slice(end, end + 2))) end++;
+    let from = start;
+    let to = end;
+    while (from > 0 && /[\w.\\/-]/.test(line[from - 1])) from--;
+    while (to < line.length && /^(?:[\w\\/-]|\.\w)/.test(line.slice(to, to + 2))) to++;
+    if (paths.has(line.slice(from, to).replace(/\\/g, '/').replace(/^\.?\//, '').toLowerCase())) continue;
+    const compound = line.slice(from, to).replace(/^[.\\/-]+|[.\\/-]+$/g, '');
+    if (namesTargetCode(line, hit.index, compound, targetText)) continue;
     if (!targetDerivedOccurrence(line, start, end - start, targetText)) return false;
   }
   return any;
@@ -1139,7 +1201,54 @@ function assertEnum(value, allowed, field, findingId) {
 // Column-0 strict on purpose, unlike the fence regex above: CommonMark also permits <=3 leading
 // spaces on an ATX heading, but an indented "## A1" failing to register as a claim heading is
 // fail-closed (missing claim -> refused, not a leak), so schema strictness here is safe.
-const CLAIM_HEADING_RE = /^##\s+([AB]\d+)\b/;
+const CLAIM_HEADING_RE = /^##[ \t]+([AB]\d+)\b/;
+// An ATX or HTML heading's text, then the claim ID it starts with, past marks, a number or "Claim"/"Finding".
+const HEADING_TEXT_RE = /^ {0,3}(?:(#{1,6})(?!#)\s*|<[hH]([1-6])\b[^>]*>)(.*)$/;
+const HEADING_ID_RE = /^[\s*_[(`]*(?:\d{1,3}[.)]\s+)?[*_[(`]*(?:(?:[Cc]laim|[Ff]inding|[Ii]ssue)\s+[*_[(`#]*)?([AB]-?\d+[a-z]?|[ab]\d+)\b/;
+const BOLD_ID_RE = /^ {0,3}[*_]+([AB]\d+)\b/;
+
+// Unfenced line: { id, rest } for "## A1 ...", { attempted, level } for a claim shaped another way (0: bold), else null.
+export function readClaimHeading(line) {
+  const real = CLAIM_HEADING_RE.exec(line);
+  if (real) return { id: real[1], rest: line.slice(real[0].length) };
+  const h = HEADING_TEXT_RE.exec(line);
+  if (!h) {
+    const bold = BOLD_ID_RE.exec(line);
+    return bold ? { attempted: bold[1], level: 0 } : null;
+  }
+  const level = h[1] ? h[1].length : Number(h[2]);
+  // At level 2 any short letter prefix, or none ("## 1"), is an attempted claim too.
+  const m = HEADING_ID_RE.exec(h[3]) ?? (h[1] && level === 2 ? /^([A-Za-z]{0,2}\d+)\b/.exec(h[3]) : null);
+  return m ? { attempted: m[1], level } : null;
+}
+
+const LIST_FENCE_RE = /^ {0,3}(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+(`{3,}|~{3,})(.*)$/;
+const SINGLE_FIELDS = [['Severity', /^Severity:\s*\S/], ['Basis', /^Basis:\s*\S/], ['Evidence strength', /^Evidence strength:\s*\S/]];
+
+// Problems both gates refuse, [{ line, message, fence }]: repeated or orphaned claim fields, fences opened on list lines.
+export function claimFieldProblems(fenceLines) {
+  const problems = [];
+  let claim = null;
+  const seen = new Set();
+  fenceLines.forEach(({ text: line, inFence }, i) => {
+    if (inFence) return;
+    const list = LIST_FENCE_RE.exec(line);
+    if (list && !(list[1][0] === '`' && list[2].includes('`'))) {
+      problems.push({ line: i + 1, fence: true, message: 'a code fence opens on a list-item line; put the opening fence on its own line' });
+    }
+    if (/^##\s/.test(line) || THEMATIC_BREAK_RE.test(line)) {
+      claim = readClaimHeading(line)?.id ?? null;
+      seen.clear();
+      return;
+    }
+    const field = SINGLE_FIELDS.find(([, re]) => re.test(line))?.[0];
+    if (!field) return;
+    if (claim === null) problems.push({ line: i + 1, message: `a "${field}:" line is not inside a claim; start its claim with a "## <seat letter><n>" heading, or quote the line inside a code fence` });
+    else if (seen.has(field)) problems.push({ line: i + 1, message: `claim ${claim} has a second "${field}:" line; keep one, give a second defect its own claim, or quote target text inside a code fence` });
+    else seen.add(field);
+  });
+  return problems;
+}
 
 // Fence/inline-code-aware, unlike a raw regex over the whole file: a "## A99" sitting inside a
 // fenced Evidence block (real content, e.g. a captured log excerpt) or an inline code span must
@@ -1179,6 +1288,7 @@ function levelWord(raw, allowed) {
 const CLAIM_EVIDENCE_LINE_RE = /^Evidence:\s*(.*)$/;
 const SUGGESTED_FIX_LINE_RE = /^Suggested fix:\s*(.*?)\s*$/;
 const CLAIM_TRIGGER_LINE_RE = /^Trigger:\s*(.*?)\s*$/;
+const CLAIM_HARM_LINE_RE = /^Harm:\s*(.*?)\s*$/;
 // Optional: whether the defect was already in the code before the change under review. Any other word is not kept.
 const CLAIM_PRE_EXISTING_LINE_RE = /^Pre-existing:\s*(yes|no|unknown)\b/i;
 // Seats often write the class-sweep line after other text ("Impact: ... Same shape elsewhere: ..."), so it matches anywhere in an unfenced line.
@@ -1189,15 +1299,6 @@ const SAME_SHAPE_RE = /(?:^|[^A-Za-z])Same shape elsewhere:\s*(.*?)\s*$/;
 // claim ID on a thematic break) -- so a "---" between "## A1" and "## A2" must not leak into A1's
 // evidence, and must not be misread as itself beginning a claim.
 const THEMATIC_BREAK_RE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
-
-// Matches a "## "-heading whose text is CLAIM-ID-SHAPED (one or two letters immediately followed
-// by digits, e.g. "A1", "B12", "a1", "A01") but did NOT match CLAIM_HEADING_RE's stricter
-// exactly-[AB]-then-digits pattern -- catches the exact live-run shape ("## 1 -- bad heading",
-// a bare number with NO seat letter at all) plus adjacent malformed variants (wrong seat letter,
-// lowercase, leading zero) a model could plausibly emit while still clearly attempting the claim
-// schema. Deliberately narrower than "any heading": an ordinary prose heading like
-// "## Checks performed" must never be flagged as a malformed claim attempt.
-const CLAIM_LIKE_HEADING_RE = /^##\s+([A-Za-z]{0,2}\d+)\b/;
 
 // The fixed, literal marker a seat with GENUINELY zero findings must emit under its own seat
 // header, distinct from merely having no recognized "## A<n>" headings (which is indistinguishable
@@ -1227,7 +1328,8 @@ const NO_FINDINGS_MARKER_RE = /^##\s+No findings\s*$/;
 function extractClaimBlocks(text) {
   const { lines, unterminated } = parseFenceLines(text);
   if (unterminated) {
-    throw new RelayError('unterminated fenced code block: cannot safely parse claim blocks past it, fix the file and re-run');
+    const list = claimFieldProblems(lines).find((p) => p.fence);
+    throw new RelayError(`unterminated fenced code block: cannot safely parse claim blocks past it, fix the file and re-run${list ? ` (line ${list.line}: ${list.message})` : ''}`);
   }
   const blocks = new Map();
   const malformedHeadings = [];
@@ -1252,6 +1354,8 @@ function extractClaimBlocks(text) {
   lines.forEach(({ text: line, inFence, eol, isOpen, isClose }, idx) => {
     const headingMatch = !inFence ? CLAIM_HEADING_RE.exec(line) : null;
     const isHeading = !inFence && /^##\s+/.test(line);
+    const shaped = inFence ? null : readClaimHeading(line);
+    if (shaped?.attempted !== undefined) malformedHeadings.push({ line: idx + 1, text: line.trim(), attempted: shaped.attempted, level: shaped.level });
     if (isHeading) {
       finishEvidence();
       if (!headingMatch && NO_FINDINGS_MARKER_RE.test(line)) {
@@ -1260,8 +1364,6 @@ function extractClaimBlocks(text) {
         return;
       }
       if (!headingMatch) {
-        const claimLike = CLAIM_LIKE_HEADING_RE.exec(line);
-        if (claimLike) malformedHeadings.push({ line: idx + 1, text: line.trim(), attempted: claimLike[1] });
         current = null;
         return;
       }
@@ -1272,7 +1374,7 @@ function extractClaimBlocks(text) {
       }
       current = {
         id: headingMatch[1], line: idx + 1, heading: line.trim(), severity: null, basis: null, evidenceStrength: null,
-        evidence: null, suggestedFix: null, trigger: null, sameShape: null, preExisting: null,
+        evidence: null, suggestedFix: null, trigger: null, harm: null, sameShape: null, preExisting: null,
       };
       blocks.set(current.id, current);
       return;
@@ -1323,6 +1425,11 @@ function extractClaimBlocks(text) {
     const trMatch = CLAIM_TRIGGER_LINE_RE.exec(line);
     if (trMatch) {
       if (current.trigger === null && trMatch[1].length > 0) current.trigger = trMatch[1];
+      return;
+    }
+    const harmMatch = CLAIM_HARM_LINE_RE.exec(line);
+    if (harmMatch) {
+      if (current.harm === null && harmMatch[1].length > 0) current.harm = harmMatch[1];
       return;
     }
     const sevMatch = CLAIM_SEVERITY_LINE_RE.exec(line);
@@ -1708,6 +1815,38 @@ function ownFileActions(text, seat) {
   return { actions, sections: sections.length };
 }
 
+const REBUTTAL_FIELD_RE = /^(?:Severity|Basis|Evidence strength|Evidence|Suggested fix|Trigger|Pre-existing|Same shape elsewhere|Claim|Action):/;
+
+// Each seat's first CONCEDE/DISPUTE entry per claim in the owner's file, with its Evidence field text (fenced lines included).
+function rebuttalEvidence(text, owner) {
+  const out = [];
+  const { lines } = parseFenceLines(text ?? '');
+  for (const s of rebuttalSections(lines).filter((sec) => sec.of === owner)) {
+    const entries = parseRebuttalEntries(lines, owner, s.start, s.end);
+    const seen = new Set();
+    entries.forEach((e, n) => {
+      if (seen.has(e.id) || (e.action !== 'CONCEDE' && e.action !== 'DISPUTE')) return;
+      seen.add(e.id);
+      const last = Math.min(entries[n + 1]?.line ?? Infinity, s.end + 1, lines.length + 1);
+      const evidence = [];
+      let inEvidence = false;
+      let closed = false;
+      for (let i = e.line; i < last; i += 1) {
+        const { text: line, inFence, isOpen, isClose } = lines[i - 1];
+        if (closed && line.trim() !== '') {
+          closed = false;
+          if (!isOpen) inEvidence = false;
+        }
+        if (inEvidence && isClose) closed = true;
+        if (!inFence && REBUTTAL_FIELD_RE.test(line)) inEvidence = /^Evidence:/.test(line);
+        if (inEvidence) evidence.push(line);
+      }
+      out.push({ claim: e.id, rebutter: s.rebutter, action: e.action, evidence: evidence.join('\n') });
+    });
+  }
+  return out;
+}
+
 // The peer's Action line decides the response; a claim with no CONCEDE/DISPUTE entry is unaddressed. Ids are already A<n>/B<n>.
 function assertResponseMatchesAction(findingId, pr, actions) {
   const action = actions.get(pr.claim) ?? null;
@@ -1862,6 +2001,12 @@ async function translateFindings(auditJson, mapping, phase1Dir, verificationDir,
             'give one sentence a ticket writer can read on its own'
         );
       }
+      if (SEVERITY_RANK.indexOf(finding.auditor_check.severity) < SEVERITY_RANK.indexOf(finding.severity)) {
+        throw new RelayError(
+          `finding "${finding.id}" has auditor_check.severity ${finding.auditor_check.severity}, higher than the claims' own ${finding.severity}; ` +
+            'the auditor may only lower a severity (with its reason), never raise it'
+        );
+      }
       if (finding.auditor_check.severity !== finding.severity) finding.severity_audited = finding.auditor_check.severity;
     }
     if (!Array.isArray(finding.peer_responses)) {
@@ -2013,6 +2158,12 @@ async function translateFindings(auditJson, mapping, phase1Dir, verificationDir,
       throw new RelayError(
         `finding "${finding.id}" has final_state "settled-refuted" but auditor_check.result ` +
           '"CONFIRMED" -- the auditor cannot both independently confirm a claim and settle it as refuted'
+      );
+    }
+    if (finding.final_state === 'unresolved-high-stakes' && finding.auditor_check.result === 'REFUTED') {
+      throw new RelayError(
+        `finding "${finding.id}" has final_state "unresolved-high-stakes" but auditor_check.result ` +
+          '"REFUTED" -- a claim the auditor refuted is "settled-refuted", not an unresolved blocker'
       );
     }
     // dropped-speculative means "SPECULATIVE, neither corroborated nor attacked" per
@@ -2255,7 +2406,7 @@ function rebuttalSections(fenceLines) {
       open = { start: i + 1, end: Infinity, rebutter: ex ? ex[1] : null, of: ex ? ex[2] : null, heading: line.trim() };
       return;
     }
-    if (open && !CLAIM_LIKE_HEADING_RE.test(line)) {
+    if (open && readClaimHeading(line) === null) {
       open.end = i;
       sections.push(open);
       open = null;
@@ -2286,6 +2437,9 @@ function validateProblems(textsBySeat, targetText = null, seats = ['A', 'B']) {
     const sections = rebuttalSections(fenceLines);
     const add = (problemText) => problems.push({ text: problemText, returnTo: seat });
     const sectionAt = (line) => sections.find((s) => line >= s.start && line <= s.end) ?? null;
+    // Also below a rebuttal heading in another case or spacing, which the other checks refuse by name.
+    const loose = fenceLines.findIndex(({ text: line, inFence }) => !inFence && /^##\s*rebuttals\b/i.test(line));
+    const inRebuttals = (line) => sectionAt(line) !== null || (loose >= 0 && line > loose);
     // A claim-shaped "##" heading inside a rebuttal section was written by the rebutting seat.
     const rebuttalEntryProblem = (line, text) => {
       const s = sectionAt(line);
@@ -2363,8 +2517,21 @@ function validateProblems(textsBySeat, targetText = null, seats = ['A', 'B']) {
         add(`${seat}-findings.md: claim "${id}" has ${p}`);
       }
       if (block.sameShape === null) add(`${seat}-findings.md: claim "${id}" has no "Same shape elsewhere:" line (name the other places with the same shape, or write "none found" and what you searched)`);
+      // A blocker (HIGH or CRITICAL) names a concrete harm and a likely trigger.
+      if (block.severity === 'HIGH' || block.severity === 'CRITICAL') {
+        if (block.harm === null) add(`${seat}-findings.md: claim "${id}" is ${block.severity} with no "Harm:" line (name what breaks and for whom; a claim without a concrete harm is MEDIUM or lower)`);
+        if (block.trigger === null || /^unknown\b\W*$/i.test(block.trigger)) add(`${seat}-findings.md: claim "${id}" is ${block.severity} with ${block.trigger === null ? 'no "Trigger:" line' : 'a "Trigger:" of "unknown"'} (name the input or state that makes it happen and how often; a claim whose trigger is unknown is MEDIUM or lower)`);
+      }
+    }
+    for (const p of claimFieldProblems(fenceLines)) {
+      const s = sectionAt(p.line);
+      // A rebuttal entry has its own Basis and Evidence strength lines.
+      if (inRebuttals(p.line) && !p.fence) continue;
+      problems.push({ text: `${seat}-findings.md:${p.line}: ${p.message}`, returnTo: s ? s.rebutter ?? 'rebutter' : seat });
     }
     for (const m of malformedHeadings) {
+      // Below level 2, a heading in a rebuttal section is a rebuttal entry.
+      if (m.level !== 2 && inRebuttals(m.line)) continue;
       const inRebuttal = rebuttalEntryProblem(m.line, m.text);
       if (inRebuttal) { problems.push(inRebuttal); continue; }
       add(
@@ -2446,7 +2613,8 @@ async function citationWarnings(texts, dirs, packetText = '') {
         let matches = listed.filter(({ rel }) => rel === cited || rel.endsWith(`/${cited}`));
         const named = packetPaths.filter((p) => p === cited || p.endsWith(`/${cited}`));
         const narrowed = matches.filter(({ rel }) => named.some((p) => rel === p || rel.endsWith(`/${p}`)));
-        if (narrowed.length > 0) matches = narrowed;
+        // A packet path always has a folder, so narrowing must not drop the root-level file a bare name may mean.
+        if (narrowed.length > 0) matches = matches.filter((f) => f.rel === cited || narrowed.includes(f));
         const sizes = [];
         for (const { root, rel } of matches) {
           const n = await countLines(path.join(root, rel));
@@ -2561,7 +2729,7 @@ async function writeFileAtomic(filePath, content, mode = undefined) {
   const tmp = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${crypto.randomBytes(6).toString('hex')}.tmp`);
   await fs.writeFile(tmp, content, mode === undefined ? undefined : { mode, flag: 'wx' });
   try {
-    await fs.rename(tmp, filePath);
+    await renameRetry(tmp, filePath);
   } catch (err) {
     await fs.rm(tmp, { force: true });
     throw err;
@@ -2726,6 +2894,20 @@ function requireNoRebuttals(texts) {
   }
 }
 
+// The seats' own copies of the target (worktreePath in each dispatcher result): a quoted path into one is cited by its repo-relative name.
+async function seatCopies(phase1Dir) {
+  const copies = [];
+  for (const seat of ['A', 'B']) {
+    try {
+      const copy = JSON.parse(await fs.readFile(path.join(phase1Dir, seat, 'result.json'), 'utf8')).worktreePath;
+      if (typeof copy === 'string' && copy !== '') copies.push(copy);
+    } catch {
+      // a native seat or a seat with no readable result has no copy
+    }
+  }
+  return copies;
+}
+
 async function runAuditPrep(args, { renameFn = fs.rename } = {}) {
   let mapping;
   try {
@@ -2778,6 +2960,7 @@ async function runAuditPrep(args, { renameFn = fs.rename } = {}) {
   else requireNoRebuttals(texts);
   const peerIds = args.phase2Dir ? await readPhase2PeerIds(args.phase2Dir) : null;
   const finals = {};
+  const copies = await seatCopies(args.phase1Dir);
   let blocked = 0;
   for (const seat of ['A', 'B']) {
     const peer = seat === 'A' ? 'B' : 'A';
@@ -2786,7 +2969,7 @@ async function runAuditPrep(args, { renameFn = fs.rename } = {}) {
     const relabeled = relabelText(pass1, peer, mapping[peer], [...realClaimIds(texts[peer], peer)]);
     const name = `${mapping[seat]}-findings.md`;
     // A run-folder path a seat pasted must not show the auditor where the run's records are.
-    const { text: pass2, count: runPaths } = scrubDir(relabeled, path.dirname(path.resolve(args.phase1Dir)));
+    const { text: pass2, count: runPaths } = scrubDir(scrubCopyPaths(relabeled, copies), path.dirname(path.resolve(args.phase1Dir)));
     if (runPaths > 0) log(`${name}: ${runPaths} run-folder path(s) written as <run-dir>`);
     // The run-folder guard reads every other spelling (~, variables, a drive-less or short name, a link): one left blocks.
     const runPathLeft = runDirNamedIn(pass2, path.dirname(path.resolve(args.phase1Dir)), args.targetDir ?? null);
@@ -3173,6 +3356,10 @@ export {
   parseTokensArg,
   RelayError,
   VENDOR_TOKENS,
+  buildTokenMatchers,
+  gitListedNames,
+  walkNames,
+  targetDerivedTokens,
   realClaimIds,
   peerViewClaimIds,
   scanForPeerLabelLeaks,
@@ -3181,6 +3368,7 @@ export {
   validateProblems,
   falsificationBreakdown,
   parseRebuttalEntries,
+  rebuttalEvidence,
   parseFenceLines,
   splitLineSpans,
   spliceText,

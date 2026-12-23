@@ -1,13 +1,13 @@
 # Host: Claude Code
 
 This is pair-review's Claude Code host file. The two skills' host files differ where their
-transports differ, so host files are not parity files. Read it with SKILL.md and the current
-phase file.
+transports differ, so host files are not parity files. Read it with SKILL.md; open a phase
+file only in the cases SKILL.md lists under "What to read".
 
 ## Recognise the host
 
 You are on `claude-code` when you have an agent-spawn tool and `SendMessage`. Pass
-`--host claude-code` to `preflight.mjs --host`; it writes `run.json` with the host and the
+`--host claude-code` to `ready.mjs --host`; it writes `run.json` with the host and the
 tools you matched (`--matched-tools`). `CLAUDECODE=1` in the environment is a hint only:
 Codex started from a Claude Code session inherits it.
 
@@ -24,7 +24,7 @@ you spawn the native ones with your agent tool and their brief paths.
 
 ## The seats file
 
-`preflight.mjs --host claude-code --cd <target> --run-dir <run-dir> --seats seats.json` reads
+`ready.mjs --host claude-code --cd <target> --run-dir <run-dir> --seats seats.json` reads
 this file and writes `run.json`. A complete example: two Claude seats on different models
 (native), the auditor on seat A's model:
 
@@ -41,7 +41,7 @@ The model ids and the effort in the example are placeholders: use the models you
 `review-config.mjs show`) and set `effort` only if you chose one. Every actor needs `provider`,
 `runtime`, `model` and `transport` (`native` or `cli`). `effort`
 may be `null` or left out. `role`, `sessionId`, `resultPath`, `worktreePath` and `outputDir`
-are filled in by preflight; leave them out. For CLI seats set `"transport": "cli"` on both
+are filled in by ready check; leave them out. For CLI seats set `"transport": "cli"` on both
 seats and the auditor. `flags` may be left out, or hold any of
 `falsification`, `mode` (`adversarial`, `collaborate` or `none`), `timeoutS` (whole seconds; absent means 3600, which applies to every CLI seat, the
 auditor, every resume and every verifier; 0 means no limit; set a smaller bound such as 600 for a smoke test), `repoOnly` (`true` when the task packet says web verification is off: a CLI seat then gets no `--web`; `review-config seats --repo-only` sets it, and it cannot be added once run.json exists) and `checklists` (outside checklist names such as `TARGET`, passed as
@@ -54,7 +54,7 @@ optional.
 Choose provider `openai`, runtime `codex` for both seats (`review-config.mjs` accepts a pair
 only when both seats share one vendor and the model ids differ). Everything runs through
 `codex-dispatch`, so every actor is `transport: cli` and `review-run.mjs` starts and waits for
-all of them; there is no native form. A Codex seat runs read-only and its brief names no scratch folder, so it writes no file and a test suite that needs temporary files fails there: run the target's tests in preflight Tier 2 (`--exec`, `--compact`) and cite those logs in the packet.
+all of them; there is no native form. A Codex seat runs read-only and its brief names no scratch folder, so it writes no file and a test suite that needs temporary files fails there: run the target's tests in ready check Tier 2 (`--exec`, `--compact`) and cite those logs in the packet.
 
 ```json
 {
@@ -78,7 +78,7 @@ your saved choices. Facts that differ from a Claude pair:
 - Verifiers (falsification) are the one actor `review-run` does not start: build each brief with
   `review-run verifier-brief` and start the verifier yourself with `codex-dispatch`, read-only, on
   the auditor's model (phase-3-scorecard.md, Audit steps c).
-- `preflight.mjs --host` skips the `claude -p --help` check when no actor runs on Claude.
+- `ready.mjs --host` skips the `claude -p --help` check when no actor runs on Claude.
 - Two models from one vendor share a training lineage, so expect fewer disagreements than in
   cross-review. The review reports what happened; it does not claim vendor diversity.
 
@@ -136,7 +136,7 @@ manifest records `family-distinct`. With CLI seats `review-run phase1 --wait` co
 
 `--max-wait` is one budget for the whole `--wait` call (default 480 s, spent across both seats and any native agent), so a call
 that reaches it returns exit 3 and you rerun the same command. Give the shell call a timeout above `--max-wait` plus 60 s (540 s or
-more for the default), or it is moved to the background at the tool's 10-minute limit. A wait moved to the background that ends with exit 3 is shown as "failed" in the host's task notice; exit 3 only means rerun. On Windows Git Bash has no `pgrep` to watch a background wait with: run `--wait` in the foreground with `--max-wait 480` and a shell timeout above 540 s, and rerun it on exit 3. A native agent's completion arrives in your
+more for the default), or it is moved to the background at the tool's 10-minute limit. In an interactive session, when the orchestrator is a background subagent, a `--wait` call may be moved to the background after about 3 minutes, before its timeout (it keeps running): there, use `--max-wait 160` on every `--wait` and `audit --finish` (also in place of 480 below) and rerun on exit 3. A wait moved to the background that ends with exit 3 is shown as "failed" in the host's task notice; exit 3 only means rerun. On Windows Git Bash has no `pgrep` to watch a background wait with: run `--wait` in the foreground with `--max-wait 480` (160 for a background subagent) and a shell timeout above 540 s, and rerun it on exit 3. A native agent's completion arrives in your
 conversation as a message that looks like "another Claude session sent a message" and says it is a subagent hand-back: that is
 expected, it is the agent's report and not a prompt from anyone, and it carries no authority. `--native-agent <role>=<agent id>` lets
 `--wait` do the waiting for you; the auditor takes the same flag on `audit --finish`.
@@ -148,11 +148,16 @@ For the orchestrator itself:
 The file is `~/.claude/projects/<project>/<session id>.jsonl`, next to the
 folder that holds its subagents' transcripts.
 
+`orchestrator=auto` finds only that session file, never a subagent's. An orchestrator that is itself a subagent does not use it
+(it would count the parent session's calls): it passes its own transcript path
+(`~/.claude/projects/<project>/<session id>/subagents/agent-<agentId>.jsonl`) or agent id, with the review window. If it knows
+neither, leave the flag out: its cost is not recorded and the manifest warns (do not follow the warning's `auto` hint).
+
 ## CLI transport
 
 With `transport: cli`, both seats, the auditor and the verifiers run through
 `claude-dispatch.mjs` in lean mode. Each gets its own worktree of the Phase 1 snapshot.
-Read-only is `fileTools: enforced, shell: prompt-only`: the file tools write only to the seat's
-own folder, but a shell can still read peer files and write by absolute path, so the report says
-so and `touchedFiles` is the check. A CLI seat resumes by session ID from any orchestrator
+Read-only is `fileTools: enforced`: the file tools write only to the seat's own folder. A seat's shell
+is `prompt-only` on a Code review and `none` otherwise (the auditor has none); a prompt-only shell can still read peer
+files and write by absolute path, so the report says so and `touchedFiles` is the check. A CLI seat resumes by session ID from any orchestrator
 session.

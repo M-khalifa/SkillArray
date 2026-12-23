@@ -71,12 +71,12 @@ test('findingHypothesis: a suspected defect (CONFIRMED = still there) with the w
   assert.match(urlFirst, /is still present: Does it leak\? It was at C:\\repo\\src\\Contoso\.py:358\.$/);
   assert.match(findingHypothesis({ id: 'F5', summary: '', title: 'Title only.' }, 5), /is still present: Title only\.$/);
   // Round 6: a location in a changed file wins over a test input quoted first in the evidence.
-  const quoted = { id: 'F6', summary: 'Scan drops the folder.', evidence: ['Input: Evidence: /x/ev Reporter/Reporter.py:40\npreflight.mjs:1323 breaks only for a file'] };
-  assert.match(findingHypothesis(quoted, 6, false, ['plugins/p/scripts/preflight.mjs']), /It was at preflight\.mjs:1323\.$/);
+  const quoted = { id: 'F6', summary: 'Scan drops the folder.', evidence: ['Input: Evidence: /x/ev Reporter/Reporter.py:40\nready.mjs:1323 breaks only for a file'] };
+  assert.match(findingHypothesis(quoted, 6, false, ['plugins/p/scripts/ready.mjs']), /It was at ready\.mjs:1323\.$/);
   assert.match(findingHypothesis(quoted, 6), /It was at Reporter\/Reporter\.py:40\.$/, 'with no diff the first location is kept');
   // Round 7 F6: the changed file cited by an absolute path wins too.
-  const absolute = { id: 'F7', summary: 'x.', evidence: ['Input: Reporter/Reporter.py:40\nC:\\repo\\plugins\\p\\scripts\\preflight.mjs:1323 breaks'] };
-  assert.match(findingHypothesis(absolute, 7, false, ['plugins/p/scripts/preflight.mjs']), /It was at C:\\repo\\plugins\\p\\scripts\\preflight\.mjs:1323\.$/);
+  const absolute = { id: 'F7', summary: 'x.', evidence: ['Input: Reporter/Reporter.py:40\nC:\\repo\\plugins\\p\\scripts\\ready.mjs:1323 breaks'] };
+  assert.match(findingHypothesis(absolute, 7, false, ['plugins/p/scripts/ready.mjs']), /It was at C:\\repo\\plugins\\p\\scripts\\ready\.mjs:1323\.$/);
   assert.doesNotMatch(located, /Confirm it is fixed/);
 });
 
@@ -402,7 +402,7 @@ test('field r4: --since-dirs ignores line-ending-only changes, repeats for a sec
   assert.match(none.stderr, /--since-only nothing\.py matched no changed file/);
 });
 
-test('field: --since-commit lists committed work with line counts, and --preflight fills the evidence section from the evidence preflight', async (t) => {
+test('field: --since-commit lists committed work with line counts, and --ready fills the evidence section from the evidence ready check', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'recheck since commit '));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const target = path.join(root, 'repo');
@@ -424,12 +424,12 @@ test('field: --since-commit lists committed work with line counts, and --preflig
   await fs.writeFile(path.join(run, 'task-packet.md'), '# Task packet: X\n\n## Scope\ns\n\n## Evidence both seats may cite\nold\n');
   await fs.writeFile(path.join(run, 'phase3', 'findings.json'), JSON.stringify({ findings: [] }));
   await fs.writeFile(path.join(run, 'run.json'), JSON.stringify({ targetDir: target }));
-  const pf = path.join(root, 'preflight.json');
+  const pf = path.join(root, 'ready.json');
   await fs.writeFile(pf, JSON.stringify({ snapshotHash: 'abc123', tier1: { changedFiles: ['x.py', 'y.py'], base },
     repos: [{ path: target, branch: 'main', head: 'f00d', dirty: false }],
     tier2: { results: [{ command: 'npm test', exitCode: 0, timedOut: false, stdout: { summary: ['# pass 12'], tail: ['done'], log: '/ev/command-1.stdout.log' } }] } }));
   await fs.mkdir(path.join(root, 'newrun'));
-  const r = await runCli(['--from-run', run, '--out', path.join(root, 'newrun', 'task-packet.md'), '--since-commit', base.slice(0, 7), '--preflight', pf]);
+  const r = await runCli(['--from-run', run, '--out', path.join(root, 'newrun', 'task-packet.md'), '--since-commit', base.slice(0, 7), '--ready', pf]);
   assert.equal(r.status, 0, r.stderr);
   const packet = await fs.readFile(path.join(root, 'newrun', 'task-packet.md'), 'utf8');
   assert.match(packet, /^- x\.py \(\+1 -0\)$/m);
@@ -437,7 +437,7 @@ test('field: --since-commit lists committed work with line counts, and --preflig
   assert.match(packet, /^- snapshotHash abc123; 2 changed file\(s\) since /m);
   assert.match(packet, /^- .*repo: main at f00d$/m);
   assert.match(packet, /^- `npm test`: exit 0 \(# pass 12\); log \/ev\/command-1\.stdout\.log$/m);
-  assert.doesNotMatch(packet, /pre-flight summary \(HEAD, snapshotHash/);
+  assert.doesNotMatch(packet, /ready check summary \(HEAD, snapshotHash/);
   const both = await runCli(['--from-run', run, '--out', path.join(root, 'newrun', 'p2.md'), '--since-commit', base, '--since-diff', pf]);
   assert.match(both.stderr, /give one/);
   const bad = await runCli(['--from-run', run, '--out', path.join(root, 'newrun', 'p3.md'), '--since-commit', 'no-such-rev']);
@@ -487,6 +487,31 @@ test('overnight r1 F7: when every previous finding was settled, the hypotheses s
   assert.doesNotMatch(text, /had no findings/);
   assert.match(text, /- Previous finding F1 of round 3 \(decided/);
   assert.match(buildRecheckPacket({ oldPacket, findingsDoc: { findings: [] } }).text, /the previous review had no findings/);
+});
+
+test('an unverified earlier result puts a "Not verified" line in the hypotheses, also when every finding was skipped', () => {
+  const oldPacket = '# Task packet: X\n\n## Scope\ns\n';
+  const findingsDoc = { findings: [{ id: 'F1', title: 'One.' }] };
+  assert.match(buildRecheckPacket({ oldPacket, findingsDoc, unverifiedSource: true }).text, /## Hypotheses to test\nNot verified: /);
+  assert.match(buildRecheckPacket({ oldPacket, findingsDoc, skip: ['F1'], unverifiedSource: true }).text, /## Hypotheses to test\nNot verified: /);
+  assert.doesNotMatch(buildRecheckPacket({ oldPacket, findingsDoc }).text, /Not verified/);
+});
+
+test('CLI: a Preflight run with only audit-result.json is labelled not verified; with result.json it is not', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcp-nv-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const make = async (name, file) => {
+    const run = path.join(root, name);
+    await fs.mkdir(path.join(run, 'preflight'), { recursive: true });
+    await fs.writeFile(path.join(run, 'task-packet.md'), '# Task packet: X\n\n## Scope\ns\n');
+    await fs.writeFile(path.join(run, 'preflight', file), JSON.stringify({ findings: [{ id: 'F1', severity: 'HIGH', effect: 'defect', summary: 'Step 3 has no abort check.' }] }));
+    const out = path.join(root, `${name}-out`, 'task-packet.md');
+    const r = await runCli(['--from-run', run, '--out', out]);
+    assert.equal(r.status, 0, r.stderr);
+    return fs.readFile(out, 'utf8');
+  };
+  assert.match(await make('a', 'audit-result.json'), /Not verified: /);
+  assert.doesNotMatch(await make('b', 'result.json'), /Not verified/);
 });
 
 test('review round: the line under the title counts up across rechecks (2 when the old packet has none), --round sets it, and the old line is not kept', () => {
@@ -679,7 +704,7 @@ test('closing round 5 F5: rewritePaths rewrites a folder only where its path sta
 });
 
 test('field run: with no --since-diff, the previous run snapshot names the files changed since (an uncommitted worktree)', async (t) => {
-  const { fingerprintFiles } = await import('../preflight.mjs');
+  const { fingerprintFiles } = await import('../ready.mjs');
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'recheck-drift-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const target = path.join(dir, 'target');
@@ -742,22 +767,25 @@ test('--drop-tag with a hypothesis tag is refused (H1..Hn are the previous findi
   }
   const built = buildRecheckPacket({ oldPacket, findingsDoc, skip: ['F2'], dropTags: ['AC-1'] });
   assert.deepEqual(built.counts, { total: 3, carried: 2, decided: 1 });
-  assert.match(built.text, /^The previous review had 3 finding\(s\): 2 are the hypotheses below, 1 were decided and are listed under Known deviations\. The last hypothesis is a check on input edge values, not a previous finding\.$/m);
+  assert.match(built.text, /^The previous review had 3 finding\(s\): 2 are the hypotheses below, 1 were decided and are listed under Known deviations\. The last two hypotheses are checks on input edge values and on the cheapest passing fix, not previous findings\.$/m);
+  assert.match(built.text, /- \[H3\] Not a previous finding: some field.*\n- \[H4\] Not a previous finding: a fix passes its own reproducer while the same defect survives on another input or another call site of the same shape \(the cheapest passing fix\)\. CONFIRMED names the fix, the input or call site and the result; REFUTED means each fix covers the defect class, not only the reported input\.$/m);
   assert.match(built.text, /- \[H1\] Previous finding F1/);
   assert.match(built.text, /- \[H2\] Previous finding F3/);
   // From round 2, one falsifiable hypothesis on the edge values of every field the change reads, after the previous findings.
   assert.match(built.text, /- \[H2\] Previous finding F3.*\n- \[H3\] Not a previous finding: some field the changed code reads is handled wrongly when it is null, missing, empty, zero or negative, or an invariant .*CONFIRMED names the field and value that break it, REFUTED means all of them hold\.$/m);
   const roundOne = buildRecheckPacket({ oldPacket, findingsDoc, round: 1 });
-  assert.doesNotMatch(roundOne.text, /\[H4\]|Not a previous finding|input edge values/);
+  assert.doesNotMatch(roundOne.text, /\[H4\]|Not a previous finding|input edge values|cheapest passing fix/);
+  const doc = buildRecheckPacket({ oldPacket: oldPacket.replace('# Task packet: X', '# Task packet: X\n\nProfile: Document. Target: x.md'), findingsDoc, round: 2 });
+  assert.doesNotMatch(doc.text, /Not a previous finding|cheapest passing fix/);
   assert.doesNotMatch(built.text, /\[AC-1\]/);
 });
 
-test('preflightEvidence: the last summary line, the stderr log, and a warning when a command changed the target', async () => {
-  const { preflightEvidence } = await import('../build-recheck-packet.mjs');
+test('readyEvidence: the last summary line, the stderr log, and a warning when a command changed the target', async () => {
+  const { readyEvidence } = await import('../build-recheck-packet.mjs');
   const command = (name, n, stderrBytes) => ({ command: name, exitCode: 1, timedOut: false,
     stdout: { summary: ['# tests 3', '# pass 2', '# fail 1'], tail: ['done'], log: `/ev/command-${n}.stdout.log` },
     stderr: { bytes: stderrBytes, tail: stderrBytes ? ['boom'] : [], summary: [], log: `/ev/command-${n}.stderr.log` } });
-  const text = preflightEvidence({ snapshotHash: 'before', execInChangedTarget: true,
+  const text = readyEvidence({ snapshotHash: 'before', execInChangedTarget: true,
     tier2: { snapshotHash: 'before', snapshotHashAfter: 'after', targetChanged: true, results: [command('npm test', 1, 4)] },
     tier2Repos: [{ path: '/other', snapshotHash: 'o1', snapshotHashAfter: 'o2', targetChanged: true, results: [command('make', 2, 0)] }] }, '/ev/pf.json');
   assert.match(text, /^- `npm test`: exit 1 \(# fail 1\); log \/ev\/command-1\.stdout\.log; stderr log \/ev\/command-1\.stderr\.log$/m);
@@ -765,17 +793,17 @@ test('preflightEvidence: the last summary line, the stderr log, and a warning wh
   assert.match(text, /^- WARNING: a command changed the target during the run \(snapshotHash before -> after\); these results are not of the reviewed snapshot$/m);
   assert.match(text, /^- WARNING: a command changed the target \/other during the run \(snapshotHash o1 -> o2\)/m);
   assert.match(text, /^- WARNING: an --exec-in command changed files of the target; its snapshotHash above is stale/m);
-  const clean = preflightEvidence({ snapshotHash: 'h', tier2: { snapshotHash: 'h', snapshotHashAfter: 'h', targetChanged: false, results: [] } }, '/ev/pf.json');
+  const clean = readyEvidence({ snapshotHash: 'h', tier2: { snapshotHash: 'h', snapshotHashAfter: 'h', targetChanged: false, results: [] } }, '/ev/pf.json');
   assert.doesNotMatch(clean, /WARNING/);
 });
 
-test('preflightEvidence: a command that left processes running, or one holding its output open, gets a WARNING line each', async () => {
-  const { preflightEvidence } = await import('../build-recheck-packet.mjs');
+test('readyEvidence: a command that left processes running, or one holding its output open, gets a WARNING line each', async () => {
+  const { readyEvidence } = await import('../build-recheck-packet.mjs');
   const command = (name, flags) => ({ command: name, exitCode: 0, timedOut: false, stdout: { summary: [], tail: [] }, stderr: { bytes: 0, tail: [], summary: [] }, ...flags });
-  const text = preflightEvidence({ snapshotHash: 'h', tier2: { snapshotHash: 'h', snapshotHashAfter: 'h', targetChanged: false, results: [
+  const text = readyEvidence({ snapshotHash: 'h', tier2: { snapshotHash: 'h', snapshotHashAfter: 'h', targetChanged: false, results: [
     command('group', { leftoverGroupStopped: true }), command('pids', { leftoversStopped: [424242] }), command('held', { outputHeldOpen: true, leftoverGroupStopped: true }), command('none', { leftoversStopped: [] }),
   ] } }, '/ev/pf.json');
-  for (const name of ['group', 'pids', 'held']) assert.match(text, new RegExp(`^- WARNING: \`${name}\` left process\\(es\\) running; preflight stopped them$`, 'm'), name);
+  for (const name of ['group', 'pids', 'held']) assert.match(text, new RegExp(`^- WARNING: \`${name}\` left process\\(es\\) running; ready check stopped them$`, 'm'), name);
   assert.match(text, /^- WARNING: `held` left a process holding its output open; it may still be running$/m);
   assert.equal(text.match(/WARNING/g).length, 4, text);
 });
@@ -898,9 +926,9 @@ test('--since-commit lists a submodule pointer change when the user Git config s
 });
 
 test('S2-4: a second repository\'s command line says where it ran; the target\'s own line is unchanged', async () => {
-  const { preflightEvidence } = await import('../build-recheck-packet.mjs');
+  const { readyEvidence } = await import('../build-recheck-packet.mjs');
   const command = (name) => ({ command: name, exitCode: 0, timedOut: false, stdout: { summary: ['ok'], tail: [] }, stderr: { bytes: 0 } });
-  const text = preflightEvidence({ snapshotHash: 'h', tier2: { path: '/target', results: [command('npm test')] }, tier2Repos: [{ path: '/other', results: [command('make')] }] }, '/ev/pf.json');
+  const text = readyEvidence({ snapshotHash: 'h', tier2: { path: '/target', results: [command('npm test')] }, tier2Repos: [{ path: '/other', results: [command('make')] }] }, '/ev/pf.json');
   assert.match(text, /^- `npm test`: exit 0/m);
   assert.match(text, /^- `make` \(in \/other\): exit 0/m);
 });

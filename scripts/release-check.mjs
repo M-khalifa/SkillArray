@@ -5,7 +5,7 @@
 // at the first failure instead of reporting several separately-green commands.
 
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -14,6 +14,22 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const node = process.execPath;
 
+// Every *.test.mjs under plugins/skillarray except the generated engine copy, sorted.
+function skillarrayTestFiles() {
+  const base = path.join(root, "plugins/skillarray");
+  const out = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name !== "engine" && entry.name !== "fixtures") walk(full);
+      } else if (entry.name.endsWith(".test.mjs")) out.push(path.relative(root, full).split(path.sep).join("/"));
+    }
+  };
+  walk(base);
+  return out.sort();
+}
+
 const steps = [
   { label: "repository parity validation", cwd: root, cmd: node, args: ["scripts/validate-repository.mjs"] },
   { label: "install check (Claude Code and Codex layouts)", cwd: root, cmd: node, args: ["scripts/install-check.mjs"] },
@@ -21,8 +37,11 @@ const steps = [
     label: "repository script test suite",
     cwd: root,
     cmd: node,
-    args: ["--test", "scripts/tests/compare-baseline.test.mjs", "scripts/tests/install-check.test.mjs"],
+    args: ["--test", "scripts/tests/compare-baseline.test.mjs", "scripts/tests/install-check.test.mjs", "scripts/tests/build-packages.test.mjs"],
   },
+  { label: "bundled engine is in sync with the shared engine", cwd: root, cmd: node, args: ["scripts/build-packages.mjs", "--check"] },
+  // One node --test per file, serial: the Logtop files share fixtures and timing-sensitive checks.
+  { label: "skillarray plugin test suite", cwd: root, files: skillarrayTestFiles() },
   {
     label: "pair-review package validation",
     cwd: path.join(root, "plugins/pair-review/skills/pair-review"),
@@ -80,6 +99,21 @@ const steps = [
 
 function runStep(step) {
   process.stdout.write(`\n==> ${step.label}\n`);
+  if (step.files) {
+    if (step.files.length === 0) {
+      process.stderr.write(`release-check: "${step.label}" found no test files\n`);
+      return false;
+    }
+    for (const file of step.files) {
+      const one = spawnSync(node, ["--test", file], { cwd: step.cwd, stdio: "inherit" });
+      if (one.error || one.status !== 0) {
+        process.stderr.write(`release-check: ${file} failed\n`);
+        return false;
+      }
+    }
+    process.stdout.write(`${step.files.length} test file(s) passed, one at a time\n`);
+    return true;
+  }
   const result = spawnSync(step.cmd, step.args, { cwd: step.cwd, stdio: "inherit" });
   if (result.error) {
     process.stderr.write(`release-check: failed to start "${step.label}": ${result.error.message}\n`);

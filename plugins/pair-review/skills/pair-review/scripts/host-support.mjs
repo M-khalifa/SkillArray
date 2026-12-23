@@ -1,5 +1,5 @@
 // Which (host, actor runtime, transport) combinations a review may use, and how far each is trusted.
-// supported: runs end to end and is tested. trial: runs but is not proven; needs preflight --allow-trial.
+// supported: runs end to end and is tested. trial: runs but is not proven; needs ready.mjs --allow-trial.
 // unsupported: refused, no override.
 
 import { RUNTIMES } from './provider-catalog.mjs';
@@ -9,11 +9,11 @@ export const HOSTS = Object.freeze(['claude-code', 'codex']);
 const NATIVE_CODEX_TRIAL = 'a native Codex agent works from a Codex orchestrator but the sequencer route has not completed a full run yet';
 
 const CLAUDE_CLI_TRIAL = 'WMI is refused inside a Codex sandbox, so the worker starts as a plain detached process; a single call completed from codex exec, a long one has not been run';
-const CLAUDE_SEAT_NEEDS_PROBE = 'whether a Claude CLI session survives a call depends on how Codex was launched (two `codex exec` runs left no session file and the resume failed with "No conversation found"; another live Codex run kept and resumed it), so preflight must prove it here: pass --probe-claude-session --yes-paid (two small Claude Haiku calls)';
+const CLAUDE_SEAT_NEEDS_PROBE = 'whether a Claude CLI session survives a call depends on how Codex was launched (two `codex exec` runs left no session file and the resume failed with "No conversation found"; another live Codex run kept and resumed it), so ready check must prove it here: pass --probe-claude-session --yes-paid (two small Claude Haiku calls)';
 const SEAT_ROLE = /^[AB]$/;
 
 // Rows: [runtime, transport, status, reason, optional role pattern]; the first matching row wins.
-// probe: usable as a trial route only when preflight proved it for this launch (the run.json support row then carries probe.ok).
+// probe: usable as a trial route only when ready check proved it for this launch (the run.json support row then carries probe.ok).
 const TABLE = Object.freeze({
   'claude-code': [
     ['claude', 'native', 'supported', ''],
@@ -60,7 +60,7 @@ export function validateSupport(descriptor) {
       throw new Error(`actor "${row.role}" (${row.runtime}, ${row.transport}) needs a session probe on host ${descriptor.host}: ${row.reason}`);
     }
     if (row.status === 'trial' && !recorded?.some((r) => r?.role === row.role && r.status === 'trial')) {
-      throw new Error(`actor "${row.role}" (${row.runtime}, ${row.transport}) is a trial route on host ${descriptor.host}: ${row.reason}; run preflight --host with --allow-trial`);
+      throw new Error(`actor "${row.role}" (${row.runtime}, ${row.transport}) is a trial route on host ${descriptor.host}: ${row.reason}; run ready.mjs --host with --allow-trial`);
     }
   }
 }

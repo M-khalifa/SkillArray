@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -93,6 +93,26 @@ test('the scratch folder is removed by default and kept, and named, with --keep'
   assert.equal(path.dirname(folder), path.resolve(scratch));
   assert.ok(existsSync(path.join(folder, 'codex-cross-review', '.agents', 'skills', 'cross-review', 'SKILL.md')));
   assert.ok(existsSync(path.join(folder, 'claude-code-pair-review', '.claude', 'skills', 'pair-review', 'SKILL.md')));
+});
+
+test('skillarray alone: the real plugin copied by itself finds its bundled engine and runs Blueprint, SnapTrail and Logtop', (t) => {
+  const home = tempDir(t, 'install-check-home-');
+  const r = spawnSync(process.execPath, [tool, '--keep'], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home, SKILLARRAY_ENGINE_DIR: '' } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /PASS skillarray only \(plugin copied alone: bundled engine, blueprint, snaptrail, logtop\)/);
+  const folder = /install-check: kept (.+)/.exec(r.stdout)[1].trim();
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  assert.ok(existsSync(path.join(folder, 'skillarray-only', 'plugins', 'skillarray', 'engine', 'MANIFEST.json')));
+  assert.equal(existsSync(path.join(folder, 'skillarray-only', 'plugins', 'cross-review')), false);
+});
+
+test('skillarray alone: a damaged bundled engine fails the case', (t) => {
+  const root = tempDir(t, 'install-check-fake-');
+  cpSync(path.join(path.dirname(tool), '..', 'plugins'), path.join(root, 'plugins'), { recursive: true });
+  writeFileSync(path.join(root, 'plugins', 'skillarray', 'engine', 'scripts', 'blueprint.mjs'), '// tampered\n');
+  const r = spawnSync(process.execPath, [tool, '--root', root], { encoding: 'utf8' });
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /FAIL skillarray only .*blueprint\.mjs/);
 });
 
 test('the check never writes into the user home folders', (t) => {

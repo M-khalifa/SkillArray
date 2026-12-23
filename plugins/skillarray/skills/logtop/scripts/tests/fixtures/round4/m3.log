@@ -1,0 +1,12 @@
+web_1    | 2026-03-01T10:00:00Z ERROR compose prefixed failure
+web-1  | 2026-03-01T10:00:01Z ERROR compose v2 failure
+2026-03-01T10:00:02Z | ERROR | pipe separated failure
+ERROR | 2026-03-01T10:00:03Z | level first pipe failure
+2026-03-01 10:00:04,123 | ERROR | logback pipe failure
+app[123]: 2026-03-01T10:00:05Z ERROR tag pid failure
+worker_1 | Traceback (most recent call last):
+worker_1 |   File "/app/x.py", line 3, in <module>
+worker_1 | ValueError: compose trace
+db_1     | ERROR:  relation "users" does not exist
+api_1    | {"ts":"2026-03-01T10:00:07Z","level":"error","msg":"json compose"}
+a | b | ERROR something

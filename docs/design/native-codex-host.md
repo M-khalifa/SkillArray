@@ -8,7 +8,7 @@ Nothing is built yet. Version stays 1.1.0. Inputs: the 1.1.0 end-to-end cross-re
 
 ## 1. Principle
 
-Support is decided per (host, actor runtime, transport), never per host. Today preflight asks "which
+Support is decided per (host, actor runtime, transport), never per host. Today ready check asks "which
 host?" and refuses the whole Codex host. The evidence shows some cells work and some cannot.
 
 | Evidence | Cell it proves |
@@ -25,7 +25,7 @@ host?" and refuses the whole Codex host. The evidence shows some cells work and 
 - **pair-review, two OpenAI models, on a Codex host:** reachable now as a **trial**, with native
   Codex agents for both seats and the auditor. This is the only Codex-host cell this design opens.
 - **cross-review on a Codex host:** a trial **when the session probe passes** (section 7): the Claude CLI seat's session may or may not
-  survive on a given Codex launch, so preflight proves it with two small calls instead of assuming either way.
+  survive on a given Codex launch, so ready check proves it with two small calls instead of assuming either way.
 - **pair-review, two Claude models, on a Codex host:** the same, probe-gated.
 - Claude Code host: all current cells stay as they are; the OpenCode seat is a behaviour change (below).
 
@@ -33,7 +33,7 @@ host?" and refuses the whole Codex host. The evidence shows some cells work and 
 
 New parity file `scripts/host-support.mjs` holds the table and `validateSupport(descriptor)`.
 `run-descriptor.mjs` calls it on every read and write (as it does for F14's native-runtime check), so
-a hand-edited `run.json` is caught by the sequencer, not only by preflight. `preflight --host` calls
+a hand-edited `run.json` is caught by the sequencer, not only by ready check. `ready.mjs --host` calls
 the same function and reports per actor.
 
 | Host | Runtime | Transport | Status |
@@ -45,17 +45,17 @@ the same function and reports per actor.
 | claude-code | codex, opencode | native | unsupported |
 | codex | codex | native | trial |
 | codex | claude (auditor, verifiers) | cli | **trial** (single call; the detached start falls back to a plain detached process when WMI is refused) |
-| codex | claude (seats A, B) | cli | **probe**: a trial only when `preflight --probe-claude-session --yes-paid` proves the session survives a call on this launch (it did not in two `codex exec` runs and did in another Codex launch path); refused otherwise |
+| codex | claude (seats A, B) | cli | **probe**: a trial only when `ready.mjs --probe-claude-session --yes-paid` proves the session survives a call on this launch (it did not in two `codex exec` runs and did in another Codex launch path); refused otherwise |
 | codex | codex, opencode | cli | unsupported (nested CLI is blocked by the sandbox) |
 | codex | claude, opencode | native | unsupported |
 
 Mechanism (how "enforced on every read" and "needs `--allow-trial`" fit together): the descriptor reader
-has no flags, so the flag acts at write time. `preflight --host` evaluates every actor; an unsupported actor
-refuses the run with no override; a trial actor is accepted only with `--allow-trial`, and preflight then writes
+has no flags, so the flag acts at write time. `ready.mjs --host` evaluates every actor; an unsupported actor
+refuses the run with no override; a trial actor is accepted only with `--allow-trial`, and ready check then writes
 `support: [{role, runtime, transport, status}]` and `hostStatus: supported | trial` into `run.json`.
 `validateSupport` runs on every read and write: it refuses any unsupported actor outright, and accepts a trial
 actor only when `support[]` is present and names that actor as trial; a trial actor without `support[]` fails with
-"run preflight --host with --allow-trial". `build-manifest` reads `support[]` from `<run-dir>/run.json`, found from
+"run ready.mjs --host with --allow-trial". `build-manifest` reads `support[]` from `<run-dir>/run.json`, found from
 a new `--run-dir` argument (the existing `skill-versions.jsonl` lookup stays folder-relative to `--out`), and
 copies it, so a report reader sees the label.
 
@@ -67,7 +67,7 @@ refused" test becomes "native Codex seats need `--allow-trial`; without it refus
 
 `--allow-unsupported-host` is **removed, with no alias**: it was added during 1.1.0 and 1.1.0 is not
 released, so nothing shipped with it, and its meaning splits under this table (trial cells open with
-`--allow-trial`, unsupported cells have no override). Consumers found by search: `preflight.mjs`, its
+`--allow-trial`, unsupported cells have no override). Consumers found by search: `ready.mjs`, its
 test, both Codex host files and CHANGELOG; the Codex review run's temporary launch files are not part of
 the repository.
 
@@ -140,7 +140,7 @@ warned that the thread was recorded with `gpt-5.6-terra` and resumed with `gpt-6
 First-time proof only: one tiny agent, one follow-up.
 
 Result of the trial, 2026-10-07 (folder `live/P4`): a `codex exec -s workspace-write -m gpt-5.6-sol` orchestrator, started with a
-detached `Start-Process`, ran the whole sequence through the installed skill in about 11 minutes: `preflight --host codex --allow-trial`
+detached `Start-Process`, ran the whole sequence through the installed skill in about 11 minutes: `ready.mjs --host codex --allow-trial`
 (`hostStatus: trial`), `phase1 --start`, two native agents (`gpt-5.6-luna`, `gpt-5.6-terra`) spawned with `fork_turns: none`,
 `phase1 --wait --native-done A,B` (validate clean), `phase2` (concede 2, the all-concede warning and the audit-depth `next:` line appeared),
 a fresh native auditor, `audit --finish --native-done auditor`, scorecard: 1 finding settled-agree (MEDIUM, EXECUTED), the seeded off-by-one,
@@ -166,7 +166,7 @@ on a Codex host through `codex exec` (`live/P6`: Claude CLI seat A and auditor, 
 Phase 2: resuming seat A returned `No conversation found with session ID`, and `~/.claude/projects` held no session file for any of the three
 Claude CLI calls. A later live Codex run on its file-tool launch path (reported by that session, `review-live-4e85554a`) saw the Claude CLI write
 its session and resume it, and passed a manual cross-review, while the sequencer's host gate refused it. Two launch paths, opposite results: an
-unconditional "unsupported" was as wrong as an unconditional "supported". So the Claude CLI **seat** is gated by a **probe**: `preflight --host codex
+unconditional "unsupported" was as wrong as an unconditional "supported". So the Claude CLI **seat** is gated by a **probe**: `ready.mjs --host codex
 --allow-trial --probe-claude-session --yes-paid` makes two small Claude Haiku calls (remember a nonce, resume and recall it), refuses the run with the
 failure text when the recall fails, and records `support[].probe` in `run.json`; the descriptor refuses a probe-gated seat without that evidence on every read.
 A single-call auditor or verifier needs no probe. The plain-detach fallback stays: it is what makes those actors startable there.
@@ -188,7 +188,7 @@ Built: the per-host Quickstart in SKILL.md and a read-this-only-on-failure note 
 | The scorecard has no per-ticket or per-acceptance-criterion table; concession rate is not shown (app-client-26: 17 of 17 conceded on both sides) | A header figure for conceded versus disputed claims; a second table keyed by the packet's acceptance-criterion ids needs a schema field and a packet convention, deferred. Step 5 for the header |
 | Reading cost: SKILL.md sends the orchestrator through the phase files (545 lines for phase 1) plus the host file, configuration and profiles before about 6 commands (app-client-26, run 2026-10-07) | A 15-line quickstart per host at the top of SKILL.md that names only the commands and says which file to open when something fails; the recovery text stays in the phase files. Step 5 |
 | `seats.json` is hand-built from `review-config show` | `review-config seats --host <host> [--transport ...]` writes it from the saved choices, so model ids and transport fields are not retyped. Step 5 |
-| The task packet is assembled by hand (scope, ticket text, pre-flight summary, hypotheses; about 16 KB) | A packet skeleton in `references/` with named slots (scope files, out of scope, acceptance source, declared deviations, start-here list); a Windows note (a `C:\Users` path in a Python string, `az` needing a shell) in the packet step. Step 5 |
+| The task packet is assembled by hand (scope, ticket text, ready check summary, hypotheses; about 16 KB) | A packet skeleton in `references/` with named slots (scope files, out of scope, acceptance source, declared deviations, start-here list); a Windows note (a `C:\Users` path in a Python string, `az` needing a shell) in the packet step. Step 5 |
 | The native seat prompt is written by the orchestrator each time, including the blinding rule | `review-run phase1 --start` and `phase2 --start` print a ready-to-paste prompt for each native seat (brief path, output path, the blinding rule, the reply word). Step 5 |
 | Manifest `usage: null` on reviewers while usage sits in `seat_usage` | Documented in the manifest section of the protocol; step 5 |
 
@@ -197,7 +197,7 @@ Built: the per-host Quickstart in SKILL.md and a read-this-only-on-failure note 
 | Step | Change | Risk | Gate |
 |---|---|---|---|
 | 2a | `channelFor` by transport; native Codex fixtures | shared code, both skills | Claude Code native tests unchanged and green |
-| 2b | `host-support.mjs`, `validateSupport` in the descriptor, preflight per actor, `--allow-trial`, `support` in run.json, remove the old flag | a flag removed, OpenCode behaviour change | descriptor, preflight and review-run tests; manifest copies `support` |
+| 2b | `host-support.mjs`, `validateSupport` in the descriptor, ready check per actor, `--allow-trial`, `support` in run.json, remove the old flag | a flag removed, OpenCode behaviour change | descriptor, ready check and review-run tests; manifest copies `support` |
 | 3a | Codex host file: native sequence and labels; `build-manifest` native rollout seats and `--run-dir` for `support[]`. Docs the table replaces: both `SKILL.md` host tables ("A Codex-host review is not supported in 1.1.0"), README and CHANGELOG "Known unsupported cells", both `codex.md` status lines, the `review-run.mjs` USAGE text about the native auditor (it still says to rerun `--finish` once the file exists; it needs `--native-done auditor`) | docs and manifest | host-file sample test; manifest test with a real rollout fixture; a grep test that no doc still says the whole Codex host is unsupported |
 | 3b | Native Codex trial through the sequencer, run by the maintainer | needs `codex exec` to expose the spawn tools | one complete run, evidence folder |
 | 4 | Detach fallback to a plain detached process (section 7); no foreground transport, no executable path | one launcher change | done: probes, unit tests, a mixed-layout sequencer test; the live cross-review trial (P6) showed the Claude CLI seat cannot be resumed from the Codex sandbox, so the Claude CLI seat became probe-gated (a later live Codex run on another launch path kept the session) |

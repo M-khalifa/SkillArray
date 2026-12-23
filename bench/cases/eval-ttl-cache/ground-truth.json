@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "A failed loader leaves its rejected promise in inflight forever, so every later getOrLoad for the key returns the same failure and never retries.",
+      "severity": "HIGH",
+      "matches": [
+        "in inflight",
+        "inflight entry",
+        "rejected promise",
+        "pending map"
+      ],
+      "file": "cache.mjs",
+      "line": 64
+    },
+    {
+      "id": "D2",
+      "description": "has() ignores expiry and reports true for expired entries.",
+      "severity": "MEDIUM",
+      "matches": [
+        "has() ignores",
+        "has() returns true",
+        "has() reports true",
+        "entries.has(key)"
+      ],
+      "file": "cache.mjs",
+      "line": 38
+    },
+    {
+      "id": "D3",
+      "description": "An expired lookup returns undefined without counting a miss, so stats().misses and hitRate are wrong.",
+      "severity": "LOW",
+      "matches": [
+        "without counting a miss",
+        "miss counter",
+        "not counted as a miss",
+        "misses is not incremented"
+      ],
+      "file": "cache.mjs",
+      "line": 27
+    }
+  ]
+}

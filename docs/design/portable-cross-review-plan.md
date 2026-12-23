@@ -123,7 +123,7 @@ models; cache sharing across seats.
    as before. A Claude result carries `sessionId`, and `host`/`transport` are set by the
    dispatcher and by the orchestrator for native seats.
 10. **Run descriptor.** `run.json` in the run directory is the "seat table" the design
-    mentions. Created by `preflight.mjs --host` (M2). Fields: `skill`, `skillDir`,
+    mentions. Created by `ready.mjs --host` (M2). Fields: `skill`, `skillDir`,
     `targetDir`, `host`, `flags` (audit depth, falsification, mode), `fingerprint`, and per
     actor (`seatA`, `seatB`, `auditor`, verifiers): `role`, `provider`, `runtime`, `model`,
     `effort`, `transport`, `sessionId`, `outputDir`, `resultPath`, `worktreePath`. Read by
@@ -246,7 +246,7 @@ exit 0; the Claude Code regression cell (C1) completes.
    first failed step; calls only scripts the phase files name, in their order. Tests with
    fake dispatchers: success, first-failure stop, pair-review same-model stop, mode `none`,
    requested falsification and full audit reaching the auditor's input.
-5. `preflight.mjs --host`: writes `run.json` (section 3 item 10), checks `claude -p --help`
+5. `ready.mjs --host`: writes `run.json` (section 3 item 10), checks `claude -p --help`
    for each lean flag, refuses a host whose dispatchers are missing. A paid probe dispatch
    is opt-in (`--probe-dispatch`), uses the cheapest model with lean flags, and records its
    cost in the run directory; the default check is free.
@@ -320,7 +320,7 @@ holds `.agents/skills/<skill>` copied from the working tree.
 |---|---|
 | No route for the Claude seat to persist sessions inside the Codex sandbox | L0; C5 and C6 named unsupported with evidence; never a bypass |
 | A Codex delegate times out on a milestone | Split by task number; every task is independently testable |
-| `claude -p` flag drift | `preflight` flag check stops the run before dispatch |
+| `claude -p` flag drift | `ready.mjs` flag check stops the run before dispatch |
 | Shell reads and absolute writes by a CLI Claude seat | Stated as prompt-only; `touchedFiles` check; worktree default |
 | Host cannot be told apart | Section 3 item 2; ambiguous fails with "pass --host" |
 | Quota with several concurrent seats | A rate limit is a failed dispatch, reported; never a silent model switch |

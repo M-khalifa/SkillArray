@@ -26,8 +26,13 @@ import {
   writeFinalMessage,
   answerGraceMs,
   atomicWriteJson,
+  readCliVersion,
+  hasExited,
 } from './spawn-utils.mjs';
+import { ProfileError, codexHomeFor, legacySandboxProblem } from './codex-profile.mjs';
 import { runCli, installSignalForwarding as installSignalForwardingShared } from './cli-run.mjs';
+import { GateError, gateHandLaunch, ungatedRoleRefusal } from './dispatch-gate.mjs';
+import { RunDescriptorError } from './run-descriptor.mjs';
 
 const DEFAULT_TIMEOUT_S = 3600;
 
@@ -93,6 +98,9 @@ Optional:
   --sandbox <mode>       Sandbox policy passed to "codex exec -s/--sandbox". One of:
                          read-only, workspace-write, danger-full-access.
                          Default: read-only. Ignored when --session is given.
+  --permission-profile <name>  Start the seat under the Codex permission profile <name> ("codex -p <name> exec ...",
+                         also on "exec resume") and pass no --sandbox; refused together with --sandbox.
+                         The profile file is written by the sequencer (codex-profile.mjs).
   --skip-git-repo-check  Pass through to codex exec as --skip-git-repo-check. Note:
                          codex-dispatch.mjs also auto-detects whether --cd is a git repo on
                          its own (for touchedFiles tracking), and forwards
@@ -167,6 +175,11 @@ Optional:
   --replace-completed    Run even though the --final-message-out file already exists. Without
                          it the dispatcher refuses (exit 2) before starting, so a duplicate
                          call never replaces a seat's finished answer.
+  --run-dir <dir>        A launch made by hand for a review run (a verifier; a verifier folder
+                         without it is refused): checks the run's request record auth.json and
+                         that OpenAI is an allowed vendor of the run, is recorded in attempts.jsonl before it starts, and an earlier
+                         attempt of the same actor with an unknown outcome is launched again only
+                         with --redispatch (a possible duplicate charge).
   --keep-user-extensions Start the seat with the user's Codex sub-agents, plugins, apps,
                          skills catalog and MCP servers (outside the read-only sandbox). By default every call (fresh and resumed) passes
                          -c agents.enabled=false, features.multi_agent=false,
@@ -180,7 +193,7 @@ Optional:
                          cua_repl) runs outside the read-only sandbox. If that list cannot
                          be read, nothing is started. The user's config.toml still loads,
                          so its sandbox settings keep working.
-                         result.json "configOverrides" lists what was passed ([] with this flag).
+                         result.json "configOverrides" lists what was passed (only approval_policy=never with this flag).
                          "childThreads" lists every agent thread this call spawned, found in
                          CODEX_HOME/sessions ([] when none; null when the scan failed), each
                          with its own usage; a non-empty list is also printed as a WARNING.
@@ -231,7 +244,9 @@ Output:
     isolated       false        Always false: Codex's read-only guarantee is its own
                                  --sandbox flag, not a worktree. Present so this shares a
                                  schema with claude-dispatch.mjs's result.json.
-    worktreePath   null         Always null, same reason as isolated.
+    worktreePath   null        A Codex seat has no worktree copy. Present for the shared schema.
+    mechanism      "profile"|"sandbox"  How the seat was confined: --permission-profile, else --sandbox.
+    permissionProfile string|null  The profile name, else null.
     isolationNote  null         Always null, same reason as isolated.
     webAccess      boolean      true when --web was passed (codex was launched with the
                                  global --search flag ahead of "exec"), false otherwise.
@@ -296,6 +311,8 @@ function parseArgs(argv) {
     model: null,
     effort: null,
     sandbox: 'read-only',
+    sandboxExplicit: false,
+    permissionProfile: null,
     skipGitRepoCheck: false,
     timeout: null,
     envMode: 'filtered',
@@ -343,6 +360,10 @@ function parseArgs(argv) {
         break;
       case '--sandbox':
         args.sandbox = takeValue();
+        args.sandboxExplicit = true;
+        break;
+      case '--permission-profile':
+        args.permissionProfile = takeValue();
         break;
       case '--timeout':
         args.timeout = takeValue();
@@ -368,6 +389,12 @@ function parseArgs(argv) {
       case '--replace-completed':
         args.replaceCompleted = true;
         break;
+      case '--run-dir':
+        args.runDir = takeValue();
+        break;
+      case '--redispatch':
+        args.redispatch = true;
+        break;
       case '--isolate':
         throw new RelayError(
           '--isolate is not a codex-dispatch option; Codex has its own real read-only ' +
@@ -380,7 +407,11 @@ function parseArgs(argv) {
   if (!args.brief) throw new RelayError('--brief <path> is required');
   if (!args.cd) throw new RelayError('--cd <path> is required');
   const validSandboxModes = ['read-only', 'workspace-write', 'danger-full-access'];
-  if (!validSandboxModes.includes(args.sandbox)) {
+  if (args.permissionProfile !== null) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(args.permissionProfile)) throw new RelayError('--permission-profile must be a profile name (letters, digits, _, . and -)');
+    if (args.sandboxExplicit) throw new RelayError('--permission-profile cannot be combined with --sandbox: the profile is the sandbox');
+    args.sandbox = null;
+  } else if (!validSandboxModes.includes(args.sandbox)) {
     throw new RelayError(
       `--sandbox must be one of ${validSandboxModes.join(', ')}, got "${args.sandbox}"`
     );
@@ -419,9 +450,9 @@ function log(msg) {
 }
 
 // For the small git probes below; the codex exec run itself streams via spawnCli too (see runCodex).
-function runCapture(cmd, args, cwd, env = process.env, timeoutMs = Number(process.env.REVIEW_PROBE_TIMEOUT_MS) || 120000) {
+function runCapture(cmd, args, cwd, env = process.env, timeoutMs = Number(process.env.REVIEW_PROBE_TIMEOUT_MS) || 120000, { start = spawnCli, kill = killTreeShared } = {}) {
   return new Promise((resolve) => {
-    const child = spawnCli(cmd, args, { cwd, env });
+    const child = start(cmd, args, { cwd, env });
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -430,7 +461,7 @@ function runCapture(cmd, args, cwd, env = process.env, timeoutMs = Number(proces
     // A probe that never answers (a hung "codex mcp list") would keep this process, and a detached worker, alive forever.
     const timer = setTimeout(() => {
       timedOut = true;
-      Promise.resolve(killTreeShared(child)).finally(() => done({ code: -1, stdout, stderr: `${stderr}${cmd} ${args.slice(-3).join(' ')} did not finish in ${Math.round(timeoutMs / 1000)} s; it was stopped`, timedOut: true }));
+      Promise.resolve(hasExited(child) ? null : kill(child)).finally(() => done({ code: -1, stdout, stderr: `${stderr}${cmd} ${args.slice(-3).join(' ')} did not finish in ${Math.round(timeoutMs / 1000)} s; it was stopped`, timedOut: true }));
     }, timeoutMs);
     child.stdout.on('data', (d) => (stdout += d.toString('utf8')));
     child.stderr.on('data', (d) => (stderr += d.toString('utf8')));
@@ -552,7 +583,10 @@ export function resolvedEffort(rolloutText, effortRequested) {
   return rolloutEffort(rolloutText) ?? (effortRequested ? null : CODEX_DEFAULT_EFFORT);
 }
 
+// approval_policy "never" makes a sandbox denial final: no escalation request, whatever approvals_reviewer the user's config sets.
+const APPROVAL_OVERRIDE = 'approval_policy=never';
 const SEAT_CONFIG_OVERRIDES = [
+  APPROVAL_OVERRIDE,
   'agents.enabled=false',
   'features.multi_agent=false',
   'features.plugins=false',
@@ -586,18 +620,24 @@ async function listMcpOverrides(cd) {
   return mcpOffOverrides(r.stdout);
 }
 
-function buildCodexArgs({ cd, session, sandbox, skipGitRepoCheck, forceSkipGitCheck, model, effort, web, userExtensions = false, mcpOverrides = [] }) {
+function buildCodexArgs({ cd, session, sandbox, permissionProfile = null, skipGitRepoCheck, forceSkipGitCheck, model, effort, web, userExtensions = false, mcpOverrides = [] }) {
   const args = [];
+  // -p is a top-level option, so it precedes exec (and "exec resume"); a profile seat passes no -s.
+  if (permissionProfile) args.push('-p', permissionProfile);
   if (web) args.push('--search');
   args.push('exec');
   if (session) {
     args.push('resume', session);
   } else {
-    args.push('-C', cd, '-s', sandbox);
+    args.push('-C', cd);
+    if (!permissionProfile) args.push('-s', sandbox);
   }
   if (model) args.push('--model', model);
   if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
-  if (!userExtensions) for (const o of [...SEAT_CONFIG_OVERRIDES, ...mcpOverrides]) args.push('-c', o);
+  // Hosted web search stays off unless the run asked for web (--search above). The installed CLI validates this key: web_search = disabled | cached | indexed | live.
+  if (!web) args.push('-c', 'web_search=disabled');
+  // --keep-user-extensions keeps the user's agents, plugins and servers; approvals stay off either way.
+  for (const o of userExtensions ? [APPROVAL_OVERRIDE] : [...SEAT_CONFIG_OVERRIDES, ...mcpOverrides]) args.push('-c', o);
   if (skipGitRepoCheck || forceSkipGitCheck) args.push('--skip-git-repo-check');
   args.push('--json', '-');
   return args;
@@ -775,7 +815,17 @@ function checkSessionIdentity({ session, observedThreadId }) {
 // buildUsageField() above and docs/design/structured-artifacts.md.
 // Codex enforces its own sandbox, so a read-only run is read-only for file tools and the shell alike.
 function codexReadOnly(args) {
-  return args.sandbox === 'read-only' ? { fileTools: 'enforced', shell: 'enforced', cwd: 'target' } : null;
+  const readOnly = Boolean(args.permissionProfile) || args.sandbox === 'read-only';
+  return readOnly ? { fileTools: 'enforced', shell: 'enforced', cwd: 'target' } : null;
+}
+
+// The fields every result file carries about how the seat was confined.
+function confinementFields(args) {
+  return {
+    worktreePath: null,
+    mechanism: args.permissionProfile ? 'profile' : 'sandbox',
+    permissionProfile: args.permissionProfile ?? null,
+  };
 }
 
 const RESULT_REQUIRED_KEYS = [
@@ -789,21 +839,22 @@ const RESULT_REQUIRED_KEYS = [
 ];
 
 // Provider fields for both foreground and detached in-progress records.
-function runningRecord(args, { startedAt, threadId = null, worker = null, child = null }) {
+function runningRecord(args, { startedAt, threadId = null, worker = null, child = null, dispatch = null }) {
   return {
     threadId, finalMessage: '', touchedFiles: null,
     touchedFilesNote: 'run still in progress; touchedFiles is computed when codex exits',
     modelRequested: args.model, effortRequested: args.effort,
     modelResolved: null, effortResolved: null,
     selectionNote: 'Requested flags are recorded; the JSON event stream does not verify effective model or effort.',
-    isolated: false, worktreePath: null, isolationNote: null,
+    isolated: false, isolationNote: null, ...confinementFields(args),
     webAccess: args.web,
     host: null, transport: 'cli', readOnly: codexReadOnly(args),
     status: 'running',
     startedAt, finishedAt: null, durationMs: null, timeoutS: args.timeout,
-    usage: buildUsageField(null), envMode: args.envMode,
+    usage: buildUsageField(null), envMode: args.envMode, dispatchProtocol: 2,
     ...(worker ?? {}),
     ...(child ?? {}),
+    ...(dispatch ? { dispatch } : {}),
   };
 }
 
@@ -829,6 +880,21 @@ async function main() {
   return dispatch(argv);
 }
 
+// Why a seat must not start for its Codex configuration, or null.
+async function seatConfigProblem(args) {
+  if (process.platform !== 'win32' && args.permissionProfile === null) return null;
+  try {
+    codexHomeFor({ env: process.env });
+    if (args.permissionProfile === null) return null;
+    const problem = await legacySandboxProblem({ env: process.env, cwd: args.cd });
+    if (problem) return problem;
+  } catch (err) {
+    if (!(err instanceof ProfileError)) throw err;
+    return err.message;
+  }
+  return null;
+}
+
 async function dispatch(argv, { worker = null } = {}) {
   const startedAt = new Date().toISOString();
   const startedAtMs = Date.now();
@@ -844,6 +910,33 @@ async function dispatch(argv, { worker = null } = {}) {
       process.exit(2);
     }
     throw err;
+  }
+  const configProblem = await seatConfigProblem(args);
+  if (configProblem) {
+    log(configProblem);
+    if (worker) {
+      await atomicWriteJson(path.join(path.dirname(path.resolve(args.brief)), 'result.json'), {
+        ...runningRecord(args, { startedAt, worker, dispatch: { state: 'not-spawned' } }), status: 'error', error: configProblem, finishedAt: new Date().toISOString(),
+      });
+    }
+    process.exit(2);
+  }
+  if (!args.runDir && !worker) {
+    const refusal = await ungatedRoleRefusal(args.brief);
+    if (refusal) { log(refusal); process.exit(2); }
+  }
+  if (args.runDir && !worker) {
+    try {
+      const gate = await gateHandLaunch({ runDir: args.runDir, brief: args.brief, model: args.model, provider: 'openai', redispatch: args.redispatch === true });
+      if (gate.attached) {
+        log(`attached to the launch recorded at ${gate.since} (${gate.key}); not launched again, add --redispatch to open a new attempt`);
+        process.exit(0);
+      }
+    } catch (err) {
+      if (!(err instanceof GateError) && !(err instanceof RunDescriptorError)) throw err;
+      log(`${err.message}${err.next ? `; next: ${err.next}` : ''}`);
+      process.exit(2);
+    }
   }
   if (args.detach && !worker) {
     try {
@@ -881,6 +974,8 @@ async function dispatch(argv, { worker = null } = {}) {
     const kept = await preserveEarlierResult(resultPath);
     if (kept) log(`kept the earlier result.json as ${path.basename(kept)}`);
   }
+  // How far the call got: intent (written before the CLI starts), spawned, receipt (a thread id was seen), not-spawned.
+  let dispatchState = null;
   const timingFields = (usage = null) => {
     const finishedAt = new Date().toISOString();
     return {
@@ -901,10 +996,11 @@ async function dispatch(argv, { worker = null } = {}) {
         modelRequested: args.model, effortRequested: args.effort,
         modelResolved: null, effortResolved: null,
         selectionNote: 'Requested flags are recorded; the JSON event stream does not verify effective model or effort.',
-        isolated: false, worktreePath: null, isolationNote: null,
+        isolated: false, isolationNote: null, ...confinementFields(args),
         webAccess: args.web,
         host: null, transport: 'cli', readOnly: codexReadOnly(args),
         ...(worker ?? {}),
+        ...(dispatchState ? { dispatch: dispatchState } : {}),
         status: 'error',
         error: message,
         ...timingFields(),
@@ -965,28 +1061,40 @@ async function dispatch(argv, { worker = null } = {}) {
   let runningWrite = Promise.resolve();
   // A detached worker records the codex child's pid, so a worker killed with SIGKILL does not leave the seat running unseen.
   let child = null;
+  let spawnedChild = null;
   let lastThreadId = null;
   const writeRunningResult = (threadId) => {
     lastThreadId = threadId;
     // Chained: the spawn and thread-start writes share one temp file, so two at once collide on its rename.
-    runningWrite = runningWrite.then(() => atomicWriteJson(resultPath, runningRecord(args, { startedAt, threadId, worker, child })))
+    runningWrite = runningWrite.then(() => atomicWriteJson(resultPath, runningRecord(args, { startedAt, threadId, worker, child, dispatch: dispatchState })))
       .catch((err) => log(`could not write the in-progress result.json: ${err.message}`));
   };
 
   let codexResult;
   let mcpOverrides = [];
+  let cliVersion = null;
   try {
     if (!args.userExtensions) {
       mcpOverrides = await listMcpOverrides(cdAbs).catch((err) => {
         throw new RelayError(`${err.message}; a seat runs with every MCP server off, so nothing was started (update the Codex CLI until "codex mcp list --json" works)`);
       });
     }
+    cliVersion = await readCliVersion('codex', { cwd: cdAbs, env: buildChildEnv({ envMode: args.envMode, envPassthrough: args.envPassthrough }) });
+    // Written and awaited before the CLI starts: a crash after this point may have sent the call, one before it cannot have.
+    dispatchState = { state: 'intent', at: new Date().toISOString() };
+    if (worker) await atomicWriteJson(resultPath, runningRecord(args, { startedAt, threadId: null, worker, dispatch: dispatchState }));
     codexResult = await runCodex({
       mcpOverrides,
-      onThreadStarted: writeRunningResult,
+      onThreadStarted: (threadId) => {
+        dispatchState = { ...dispatchState, state: 'receipt', at: new Date().toISOString() };
+        writeRunningResult(threadId);
+      },
       onSpawn: (spawned) => {
+        // A spawn that failed leaves no pid; its error arrives next and the dispatch stays at intent.
+        if (Number.isInteger(spawned.pid)) dispatchState = { ...dispatchState, state: 'spawned', childPid: spawned.pid, at: new Date().toISOString() };
+        spawnedChild = { childPid: spawned.pid, childStartToken: processStartToken(spawned.pid), childStartedAt: new Date().toISOString(), ...(spawned.reviewRunId ? { childRunId: spawned.reviewRunId } : {}) };
         if (!worker) return;
-        child = { childPid: spawned.pid, childStartToken: processStartToken(spawned.pid), childStartedAt: new Date().toISOString(), ...(spawned.reviewRunId ? { childRunId: spawned.reviewRunId } : {}) };
+        child = spawnedChild;
         writeRunningResult(lastThreadId);
       },
       liveStderrPath: path.join(briefDir, 'result.stderr.live.log'),
@@ -996,6 +1104,7 @@ async function dispatch(argv, { worker = null } = {}) {
       model: args.model,
       effort: args.effort,
       sandbox: args.sandbox,
+      permissionProfile: args.permissionProfile,
       skipGitRepoCheck: args.skipGitRepoCheck,
       forceSkipGitCheck: !gitTracked, // --cd already known not to be a git repo
       web: args.web,
@@ -1008,6 +1117,8 @@ async function dispatch(argv, { worker = null } = {}) {
     const msg = err instanceof RelayError ? err.message : String(err);
     log(msg);
     await runningWrite;
+    // Still at intent: the CLI was never started (the spawn failed or an argument was refused first).
+    if (dispatchState?.state === 'intent') dispatchState = { ...dispatchState, state: 'not-spawned' };
     await writeErrorResult(msg);
     process.exit(1);
   }
@@ -1042,16 +1153,16 @@ async function dispatch(argv, { worker = null } = {}) {
   }
 
   const baseFields = {
-    threadId: codexResult.threadId, touchedFiles,
+    threadId: codexResult.threadId, touchedFiles, cliVersion,
     modelRequested: args.model, effortRequested: args.effort,
     modelResolved: null, effortResolved: null,
     selectionNote: 'modelResolved and effortResolved come from the thread rollout (turn_context), null when it is missing.',
-    // Codex's read-only guarantee is its own --sandbox flag, not a worktree;
-    // these stay constant so both dispatchers' result.json feed the same manifest fields.
-    isolated: false, worktreePath: null, isolationNote: null,
+    // Codex's read-only guarantee is its own sandbox or profile, not a worktree.
+    isolated: false, isolationNote: null, ...confinementFields(args),
     webAccess: args.web,
     host: null, transport: 'cli', readOnly: codexReadOnly(args),
     ...(worker ?? {}),
+    ...(dispatchState ? { dispatch: dispatchState } : {}),
     ...timingFields(codexResult.usage),
   };
   if (touchedFiles === null && touchedFilesNote) {
@@ -1071,7 +1182,7 @@ async function dispatch(argv, { worker = null } = {}) {
   baseFields.usage_delta = buildUsageDelta(baseFields.usage, {
     session: args.session, threadId: codexResult.threadId, previous,
   });
-  baseFields.configOverrides = args.userExtensions ? [] : [...SEAT_CONFIG_OVERRIDES, ...mcpOverrides];
+  baseFields.configOverrides = args.userExtensions ? [APPROVAL_OVERRIDE] : [...SEAT_CONFIG_OVERRIDES, ...mcpOverrides];
   // Spawned agents bill the same account but are not in "usage"; list them so the cost is not hidden.
   const sessionsDir = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions');
   baseFields.childThreads = await findChildThreads(codexResult.threadId, startedAtMs, sessionsDir).catch((err) => {
@@ -1095,6 +1206,8 @@ async function dispatch(argv, { worker = null } = {}) {
   // The Windows job object: what the CLI left running and was stopped, or why no job could be used.
   if (codexResult.leftoversStopped) baseFields.leftoversStopped = codexResult.leftoversStopped;
   if (codexResult.jobRefused !== undefined) baseFields.jobRefused = codexResult.jobRefused;
+  // A CLI that may still run keeps its identity in the record, so a later step can find it.
+  if (codexResult.killFailed) Object.assign(baseFields, spawnedChild, { killFailed: true, stopIncomplete: true });
   if (codexResult.exitedOutputOpen) {
     baseFields.stopIncomplete = true;
     log('WARNING: codex exec exited without an answer, but its output stayed open: a process it started may still be running; check the process list');
@@ -1239,6 +1352,7 @@ if (isDirectRun) {
 }
 
 export {
+  runCapture,
   buildCodexArgs,
   SEAT_CONFIG_OVERRIDES,
   findChildThreads,

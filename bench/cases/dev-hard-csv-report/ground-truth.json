@@ -1,0 +1,43 @@
+{
+  "defects": [
+    {
+      "id": "D1",
+      "description": "The last record is dropped when the text has no trailing line break and the record has a single field, because the end-of-input flush tests only row.length.",
+      "severity": "HIGH",
+      "matches": [
+        "final record",
+        "last row",
+        "no trailing newline",
+        "single column"
+      ],
+      "file": "csv.mjs",
+      "line": 50
+    },
+    {
+      "id": "D2",
+      "description": "averageCents returns 0 for a group with no counted rows instead of null, so the report shows $0.00 rather than - for its average.",
+      "severity": "MEDIUM",
+      "matches": [
+        "avgcents",
+        "zero average",
+        "null average",
+        "empty group"
+      ],
+      "file": "aggregate.mjs",
+      "line": 16
+    },
+    {
+      "id": "D3",
+      "description": "Ties on total are broken with localeCompare instead of plain code unit order, so a lowercase key can sort before an uppercase one.",
+      "severity": "LOW",
+      "matches": [
+        "localecompare",
+        "tie break",
+        "code unit",
+        "case order"
+      ],
+      "file": "report.mjs",
+      "line": 18
+    }
+  ]
+}

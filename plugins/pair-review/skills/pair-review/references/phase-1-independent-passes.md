@@ -6,7 +6,7 @@
 ## Contents
 
 - Run directory and task packet
-- Pre-flight evidence
+- Ready-check evidence
 - Start both seats
 - Completion gate
 - Stalled or unavailable seats
@@ -18,18 +18,18 @@ before this phase.
 
 Read the target. Give both seats the same task packet: scope,
 current source snapshot, actual test commands, constraints, and expected
-output, with the pre-flight output (Pre-flight evidence, below). Pick a lens from
+output, with the ready check output (Ready-check evidence, below). Pick a lens from
 [review-profiles.md](review-profiles.md) (Code,
 Architecture, or Document — inferred from the target, not asked of the user
 unless genuinely ambiguous) and give both seats the same choice.
 
 Create a unique run directory under the harness scratchpad or OS temporary
-directory; for a run that may last more than a day, put it and any source
+directory (on a Codex host: inside the folder Codex was started in, see the host file); for a run that may last more than a day, put it and any source
 snapshot outside the temporary directory, since a temp cleaner such as
 Windows Storage Sense can delete files older than a day. Assign `<run-dir>/phase1/A-findings.md` and
 `<run-dir>/phase1/B-findings.md`; keep artifacts outside the reviewed
-source (preflight refuses a run folder inside the target, also in a git-ignored folder), and outside its git
-repository unless they sit in a git-ignored folder (preflight refuses that layout with a Claude CLI seat). Include a run ID in both agent names.
+source (ready check refuses a run folder inside the target, also in a git-ignored folder), and outside its git
+repository unless they sit in a git-ignored folder (ready check refuses that layout with a Claude CLI seat). Include a run ID in both agent names.
 
 When the target is your own change against a ticket, list in the packet the
 known deviations from its acceptance criteria, or write "none": an undisclosed
@@ -56,14 +56,14 @@ document and each cited repository in the target (an export per repository with
 must answer as numbered hypotheses `H1, H2, ...` tagged in claim titles as
 `[H1]`, so the scorecard's Hypotheses column maps findings to them.
 
-## Pre-flight evidence
+## Ready-check evidence
 
-Pre-flight prints its WARNING lines on stderr: Windows PowerShell 5.1 shows
+Ready check prints its WARNING lines on stderr: Windows PowerShell 5.1 shows
 them as a NativeCommandError even when the exit code is 0, so judge the run by
 its exit code.
 
-**Pre-flight evidence.** Before dispatching either seat, run
-`scripts/preflight.mjs` against the target directory and include its output
+**Ready-check evidence.** Before dispatching either seat, run
+`scripts/ready.mjs` against the target directory and include its output
 in the task packet as a citable evidence source both seats may reference. By
 default (no `--exec`) this runs Tier 1 only: `git diff`, `git status`, and the
 changed-file list — git read commands only; git applies the target's own
@@ -74,13 +74,13 @@ enabled silently. Every Tier 2 result is bound to a `snapshotHash` of the
 target's exact state at capture time (git HEAD + diff + untracked contents for
 a repository; a content-hash inventory of every file for a plain directory) —
 before either seat cites Tier 2 output as `Basis: EXECUTED` evidence, re-run
-`preflight.mjs --cd <target> --check-stale <snapshotHash>` and treat a
-`stale: true` result as stale evidence, never citable as current. Pre-flight
+`ready.mjs --cd <target> --check-stale <snapshotHash>` and treat a
+`stale: true` result as stale evidence, never citable as current. Ready check
 output is raw fact only (command text, exit status, stdout/stderr verbatim) —
 never interpretive text.
 
 When Tier 2 runs a command with a large output (a full test suite), run
-preflight with `--compact --out <evidence-dir>/preflight.json`, where
+ready check with `--compact --out <evidence-dir>/ready.json`, where
 `<evidence-dir>` is a folder NEXT TO the run directory (for example
 `<run-dir>-evidence`; never `<run-dir> 2`, which the auditor guard refuses
 because a name continued by a space cannot be told apart from a path back into
@@ -92,7 +92,7 @@ JSON keeps each stream's byte count, sha256, last lines, the test-runner total
 line (`summary`), and every fail/error/not-ok line that is not a passing test.
 Inline that compact JSON in the task packet and give seats the log paths to
 cite for `Basis: EXECUTED`; the sha256 proves a log was not edited. After a
-wrong `--exec`, rerun into the same folder: pre-flight first deletes its own
+wrong `--exec`, rerun into the same folder: ready check first deletes its own
 earlier logs there (listed in `clearedEarlierLogs`) and leaves other files. Pasting
 full test output into every brief costs roughly 12k-17k tokens per seat per
 phase for lines that say "pass".
@@ -106,28 +106,28 @@ caches) is visible there before any seat starts; clean it up or record it in
 the packet, or a seat can be blamed for a file the tests wrote. Gitignored
 output is not covered.
 
-A command with inner quotes or a path with spaces can be broken by the calling shell before pre-flight sees it
+A command with inner quotes or a path with spaces can be broken by the calling shell before ready check sees it
 (Windows PowerShell 5.1 drops the inner quotes of a native argument). Put such commands in a file, one per line,
 and pass `--exec-file <file>`: each line reaches the shell exactly as written. For another repository use `--exec-in-file <path> <file>` the same way.
-On Linux and macOS, pre-flight kills an `--exec` command's process group when the command exits, so a job it left running in
+On Linux and macOS, ready check kills an `--exec` command's process group when the command exits, so a job it left running in
 the background stops with it; a process that left the group (`setsid`) is found by the run id it inherits and stopped too. On macOS the run id finds a job that is a non-Apple program (node, Homebrew python); an Apple system program (`/bin/sh`, `/bin/sleep`, `/usr/bin/perl`) hides its environment and is not found, and a process whose arguments hold the run id is matched too. On Windows each command runs in a job object: a background process it started, also one
 whose launcher has exited, is stopped when the command ends, named in a WARNING and listed as `leftoversStopped`. Still
 end such jobs inside the command itself. The job wrapper starts PowerShell first, which adds seconds to each command
 (5 to 7 on a busy machine); `--timeout` counts that time.
 
-With `--out`, pre-flight writes the JSON to the file and prints one summary line (hash, per-command exit codes,
+With `--out`, ready check writes the JSON to the file and prints one summary line (hash, per-command exit codes,
 `targetChanged`). The commands are under `tier2.results[]` (`command`, `exitCode`, `timedOut`, `timeoutS`, `touchedFiles`, and
 `stdout`/`stderr` with `log`, `sha256`, `tail`, `summary`, `matches` under `--compact`), next to `tier2.snapshotHash`.
 
 **Tests in a second repository.** `--exec-in <path> "<command>"` (repeatable) runs a Tier 2 command with `<path>` as
 the working directory. Results for each path are listed under `tier2Repos`, with that repository's own
 `snapshotHash`, `snapshotHashAfter`, `targetChanged` and per-command `touchedFiles`. Check each repository for
-staleness with its own `preflight.mjs --cd <path> --check-stale <snapshotHash>`; `--exec` results stay bound to `--cd`.
+staleness with its own `ready.mjs --cd <path> --check-stale <snapshotHash>`; `--exec` results stay bound to `--cd`.
 With `--compact`, the command logs continue the `command-N` numbering after `--exec`'s.
 
 **Repository freshness.** A local clone can be far behind its remote: in one
 live run a HIGH security finding described code already fixed upstream, and
-the clones were 72, 143 and 244 commits behind. Run pre-flight with
+the clones were 72, 143 and 244 commits behind. Run ready check with
 `--repo <path>` for every other repository the packet names by path, and
 `--fetch` when network access is allowed (without it, the behind counts use
 the last fetch; `lastFetchedAt` says when). The `repos` array gives, for
@@ -150,17 +150,17 @@ there with `-B` so none are written. `py_compile` and `compileall` write `__pyca
 even with `-B`, so a compile check run with `--exec` reports `targetChanged: true`:
 remove that folder before dispatch, or record it in the packet.
 
-Pre-flight also reports `reviewArtifactFiles` for `--cd` and each `--repo`:
+Ready check also reports `reviewArtifactFiles` for `--cd` and each `--repo`:
 files that hold review output with real claim IDs (a past run's findings file
 or findings.json). The scan treats target text as safe, so such a file could
 hide a real claim-ID leak. Move it out of the target, or list it in the packet
 and expect more hard stops to be checked by hand. This check reads every text
-file in `--cd` and each `--repo`, so a pre-flight over several large
+file in `--cd` and each `--repo`, so a ready check over several large
 repositories takes longer (reading six repositories, about 1.2 GB, took 18 s).
 
 **Compute heavy evidence once.** When both seats would otherwise run the same
 expensive work (a full test suite, replays over recorded real inputs, an
-end-to-end harness), run it once as pre-flight Tier 2 (`--exec`, repeatable,
+end-to-end harness), run it once as ready check Tier 2 (`--exec`, repeatable,
 with `--compact`) and give both seats the log paths as `Basis: EXECUTED`
 evidence. Tell the seats in the packet that these results exist and that
 re-running them is not needed unless they doubt a result. In one live run this,
@@ -169,7 +169,7 @@ and the whole run from about 55 to 25 minutes. Seats still run their own
 targeted checks.
 
 **Static analysis tools.** A linter, type checker or secret scanner the target already uses runs the same
-way, as a Tier 2 command (`--exec`): pre-flight never installs a tool, so name only tools on this host. Run a
+way, as a Tier 2 command (`--exec`): ready check never installs a tool, so name only tools on this host. Run a
 secret scanner only in its redacting mode (for example `gitleaks detect --redact`): its log goes into the packet
 and every brief, so an unredacted hit would copy the secret there. Tool output is a lead for the seats, not a
 finding: a seat still confirms each hit in the code.
@@ -203,14 +203,17 @@ the protocol and task explicitly; do not assume subagents inherit this conversat
 `node "<skill-dir>/scripts/review-run.mjs" phase1 --run-dir "<run-dir>" --start` builds both
 briefs from `run.json` and the task packet. Each brief copies review-protocol.md's seat rules,
 findings schema and web reviewer rules verbatim (plus the repository's REVIEW.md rules when
-preflight wrote `<run-dir>/review-rules.md`), and tells the seat to write its findings to its own
+ready check wrote `<run-dir>/review-rules.md`), and tells the seat to write its findings to its own
 file and reply only with counts; the orchestrator never retypes a seat's findings from a reply.
 The brief step refuses a packet that points into the run folder. Tell each seat to read its brief
 from the file. In Phase 1, neither seat may read the peer's file. Review only; no source edits or
-commits. Do not set a time or token limit on a seat: a seat stopped part-way is a failed pass
-that has to be rerun, which costs more than letting it finish. Apply a limit only when the user
-asks for one, and then treat an exceeded limit as an incomplete review for that seat, never as a
+commits. A CLI seat runs under `run.json` `flags.timeoutS` (absent = 3600 s, 0 = no limit; a seat
+stopped by it writes `status: "timed-out"`). Set no other time or token limit unless the user asks: a
+seat stopped part-way is a failed pass that has to be rerun, which costs more than letting it finish.
+When a limit applies, treat an exceeded limit as an incomplete review for that seat, never as a
 completed one.
+
+`phase1 --start` prints nothing about a forecast and writes no `estimate.json` unless asked with `--forecast`; `--max-tokens` or `--runs-root` alone also asks for it. With it, `--start` first prints one `forecast:` line and writes `<run-dir>/estimate.json` (never `manifest.json`): the median and range of new input plus output tokens of seats A, B and the auditor over the newest 5 finished runs of this repository whose seat A and B models equal this run's, read from the manifests under `--runs-root <dir>` (default: the folder that holds the run folder; when it has no match, one folder up, as in runs/<topic>/run, but never a drive root, the home folder or the temp folder). Cache reads, verifiers (deep verify), the orchestrator and re-review rounds are not counted; a run with a seat that has no input figure, or a file that cannot be read, is skipped; native agents record no output, so the forecast is then a lower bound. It is a forecast, not a measurement, and shows no dollar figure. `--max-tokens <n>` is a start gate only: `--start` starts nothing and exits 1 when the forecast is above n or when there is no earlier run to forecast from; it does not stop a review that is running. A repeated `--start` with every CLI seat already started prints and checks nothing.
 
 `phase1 --start` starts each CLI seat detached (a Claude seat writes only into its own
 `phase1/seat-<role>/` folder, except on a Codex host, where it answers in its final message because Claude
@@ -220,9 +223,11 @@ the host file names, with full tools so it keeps web access. `--wait` waits for 
 file-channel CLI seat's file to `phase1/<role>-findings.md`, compares the two resolved model IDs
 (Claude: `init`; Codex: the thread rollout; native seats: the requested IDs, recorded as
 `family-distinct`) and stops if they are equal, then runs the completion gate below. When a CLI
-seat ended badly (an error, or a detached worker that died), the next `--wait` resumes the failed
+seat ended badly (an error, or a detached worker that died), a call that never reached its CLI, or that the CLI refused before running (login, model, flag), is dispatched again by the next `--wait`; any other ending has an UNKNOWN OUTCOME (the call may have been charged), so `--wait` stops and `--redispatch` (a possible duplicate charge) resumes the failed
 session in the same worktree with a short continuation brief (`continue-brief.txt`), or dispatches the
-seat again as a new session when the failed call recorded no session id. A time-out stops the step, and a second failure of any kind stops it too;
+seat again as a new session when the failed call recorded no session id. Real Claude or Codex login or
+model errors usually arrive after a session or thread id, so they count as an UNKNOWN OUTCOME (the safe
+side) and need `--redispatch`; a usage limit after such an id does too, once its reset time has passed. The real CLIs issue the id before any API call, so practically every usage limit needs `--redispatch` after the reset (`--wait --limit-passed <seat> --redispatch` while the time is unknown or ahead; the `next:` line names the flags). A time-out stops the step, and a second failure of any kind stops it too;
 `--redispatch` starts the seat again. Both briefs carry review-protocol.md's "Web verification: reviewer
 rules" subsection unless `run.json` `flags.repoOnly` is true (`review-config seats --repo-only`) —
 both pair-review seats come from one vendor, so this capability is symmetric between seats by
@@ -265,11 +270,11 @@ indefinitely for a peer that has not been released by the orchestrator.
 Missing files may be recovered verbatim from a valid final response.
 
 In a Claude pair both seats are Claude subagents with file-writing tools, so no sandbox
-stops a source edit. In an OpenAI pair both seats run in Codex's `read-only` sandbox, which is enforced, and `touchedFiles` is still checked. For a Claude CLI seat `fileTools` are enforced and `shell` is prompt-only: a shell can
+stops a source edit. In an OpenAI pair both seats run in Codex's `read-only` sandbox, which is enforced, and `touchedFiles` is still checked. For a Claude CLI seat `fileTools` are enforced and `shell` is prompt-only on a Code review (`none` otherwise): a prompt-only shell can
 still read the peer's files and write by absolute path, so the report says so and `touchedFiles` in
 each `result.json` is the check. After each phase (Phase 1, the exchange, and the
 auditor), `review-run` checks the target against its Phase 1 fingerprint; to check it yourself, run
-`scripts/preflight.mjs --cd <target-dir> --check-stale <snapshotHash>` with the hash from pre-flight. `stale: true` means something
+`scripts/ready.mjs --cd <target-dir> --check-stale <snapshotHash>` with the hash from ready check. `stale: true` means something
 changed the target during the review: stop, find the changed files, and
 report the run as incomplete; never continue on a changed target.
 
@@ -324,11 +329,11 @@ Run one `review-run` command at a time per run folder. Rules:
 - Seat letters never change, because claim IDs carry them. A pair-review OpenAI
   pair whose seat B moves to Claude is refused by both skills.
 - Run the command with the `review-run.mjs` of the skill that will run the
-  review after the switch (two models of one vendor: pair-review; two vendors:
-  cross-review). It is the only command that accepts a run made by the other
+  review after the switch (two vendors: cross-review; two models of one vendor:
+  cross-review or pair-review). It is the only command that accepts a run made by the other
   skill, and it then rewrites `skill` and `skillDir` in `run.json`. If the new
   pairing fits only the other skill, it refuses and names that skill. Moving to
-  cross-review sets the mode to `adversarial`.
+  cross-review keeps mode `none` and sets any other mode to `adversarial`.
 - The finished seat is kept. The switched seat always starts over. The command
   moves, and never deletes, that seat's dispatch folder, `seat-<role>` folder,
   findings file, brief and its warning records into `<run-dir>/replaced/<n>-<role>/`.
@@ -346,7 +351,7 @@ Run one `review-run` command at a time per run folder. Rules:
   can be switched as it is);
   the target changed since the Phase 1 snapshot; the new table fails the pairing
   or host rules (auditor and verifiers included). A Codex seat in a run that
-  never probed Codex gets a warning: run `preflight` with `--run-dir` to
+  never probed Codex gets a warning: run `ready.mjs` with `--run-dir` to
   check sandbox tools and codex doctor.
 - A switch that stopped half way is finished by the same command; `phase1 --start`,
   `phase1 --wait` and `status` name it and print the command with every route flag.
