@@ -30,7 +30,9 @@ export function parseCitations(text) {
       const before = line[m.index - 1];
       if ((before === '`' || before === '"') && rest[0] === before) rest = rest.slice(1);
       const q = QUOTE_RE.exec(rest);
-      const quote = q ? squash(q[1] ?? q[2] ?? q[3]) : '';
+      let quote = q ? squash(q[1] ?? q[2] ?? q[3]) : '';
+      // Nothing left without backticks would match any span, so it counts as no quote.
+      if (squash(quote.replace(/`/g, '')) === '') quote = '';
       const start = Number(m[2]);
       found.push({ file: m[1].replace(/\\/g, '/').replace(/^\.\//, ''), startLine: start, endLine: m[3] === undefined ? start : Number(m[3]), quote: quote === '' ? null : quote, line: index + 1 });
     });
@@ -105,7 +107,8 @@ export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk =
   for (const role of roles) {
     roleRanges[role] = new Map();
     roleChecked[role] = new Map();
-    perRole[role] = { cited: 0, accepted: 0, rejected: 0, unchecked: 0, files: 0, quoteChecked: 0 };
+    // quotesMatched, quotesMismatched, quoteTooLong and unquoted count only citations that resolve to a span.
+    perRole[role] = { cited: 0, accepted: 0, rejected: 0, unchecked: 0, files: 0, quoteChecked: 0, quotesMatched: 0, quotesMismatched: 0, unquoted: 0, quoteTooLong: 0 };
     spans[role] = [];
     for (const c of parseCitations(seatTexts[role] ?? '')) {
       perRole[role].cited += 1;
@@ -126,11 +129,15 @@ export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk =
       const { byteStart, byteEnd } = byteRange(buf, starts, c.startLine, c.endLine);
       let quoteChecked = null;
       if (c.quote !== null && c.quote.length <= QUOTE_MAX) {
-        if (!quoteFound(squash(buf.subarray(byteStart, byteEnd).toString('utf8')), c.quote)) { reject('quote does not match', `quote does not match the bytes at ${name}:${c.startLine}${c.endLine === c.startLine ? '' : `-${c.endLine}`}`); continue; }
+        if (!quoteFound(squash(buf.subarray(byteStart, byteEnd).toString('utf8')), c.quote)) { perRole[role].quotesMismatched += 1; reject('quote does not match', `quote does not match the bytes at ${name}:${c.startLine}${c.endLine === c.startLine ? '' : `-${c.endLine}`}`); continue; }
         quoteChecked = true;
+        perRole[role].quotesMatched += 1;
       } else if (c.quote !== null) {
         quoteChecked = false;
         perRole[role].unchecked += 1;
+        perRole[role].quoteTooLong += 1;
+      } else {
+        perRole[role].unquoted += 1;
       }
       perRole[role].accepted += 1;
       covered.get(role).add(name);
@@ -181,20 +188,26 @@ export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk =
     const inSnapshot = new Set(changed.filter((name) => Object.hasOwn(files, name)));
     diff = { ...measure(inSnapshot), listed: new Set(changed).size, notInSnapshot: [...new Set(changed)].filter((name) => !Object.hasOwn(files, name)).slice(0, KEEP.uncovered) };
   }
+  const quotes = Object.fromEntries(['quotesMatched', 'quotesMismatched', 'unquoted', 'quoteTooLong'].map((k) => [k, roles.reduce((n, role) => n + perRole[role][k], 0)]));
   const status = requiredCells === 0 || coveredCells === 0 ? 'UNKNOWN' : 'NUMBERS';
   return {
     version: 2, status, verdict: status, failure, reasons, roles, files: names.length, requiredCells, coveredCells, floor: requiredCells,
     scope: diff ? 'changed files and whole target' : 'whole target', diff,
-    bytes: whole.bytes, filesCitedByRole: Object.fromEntries(roles.map((role) => [role, whole.perRole[role].filesCited])),
+    bytes: whole.bytes, quotes, filesCitedByRole: Object.fromEntries(roles.map((role) => [role, whole.perRole[role].filesCited])),
     perRole: Object.fromEntries(roles.map((role) => [role, { ...perRole[role], bytesCited: whole.perRole[role].bytesCited, bytesQuoteChecked: whole.perRole[role].bytesQuoteChecked }])),
     rolesWithoutCitation, plannerFailure: rolesWithoutCitation, rejected, rejectedTotal, rejectedByKind, spans, uncovered, snapshotMatches: snapshotOk,
   };
 }
 
-// The numbers of one scope as text: files cited per role (x/y), bytes cited, bytes whose quoted text was found in the file.
-function numbersText(roles, filesTotal, byRole, bytes) {
+// The numbers of one scope as text: files cited per role (x/y), bytes cited, quote counts if given, bytes of citations whose quote matched.
+function numbersText(roles, filesTotal, byRole, bytes, counts = '') {
   const cited = roles.map((role) => `${role} ${byRole[role]?.filesCited ?? 0}/${filesTotal}`).join(', ');
-  return `files cited ${cited}; bytes cited ${bytes.covered} of ${bytes.total} (${pct(bytes.covered, bytes.total)}); quote-checked ${bytes.quoteChecked ?? 0} (${pct(bytes.quoteChecked ?? 0, bytes.total)})`;
+  return `files cited ${cited}; bytes cited ${bytes.covered} of ${bytes.total} (${pct(bytes.covered, bytes.total)}); ${counts}bytes in citations whose quote matched ${bytes.quoteChecked ?? 0} (${pct(bytes.quoteChecked ?? 0, bytes.total)})`;
+}
+
+function quotesText(q) {
+  if (!q) return 'quote counts not recorded; ';
+  return `quotes matched ${q.quotesMatched} of ${q.quotesMatched + q.quotesMismatched + q.quoteTooLong} quoted citations (${q.unquoted} unquoted, ${q.quoteTooLong} too long); `;
 }
 
 // What the manifest and the report carry: the numbers and one line. A ledger of an older run (version 1) is shown by its numbers only.
@@ -207,7 +220,7 @@ export function summarizeCoverage(doc) {
   const snapshot = doc.snapshotMatches === true ? 'matches' : doc.snapshotMatches === false ? 'changed' : 'unknown';
   const whole = legacy
     ? `files cited ${roles.map((role) => `${role} ${byRole[role].filesCited}/${doc.files ?? 0}`).join(', ')}; bytes cited ${bytes.covered} of ${bytes.total} (${pct(bytes.covered, bytes.total)}); quote-checked not recorded`
-    : numbersText(roles, doc.files ?? 0, byRole, bytes);
+    : numbersText(roles, doc.files ?? 0, byRole, bytes, quotesText(doc.quotes));
   const diff = doc.diff && typeof doc.diff === 'object'
     ? `changed files (${doc.diff.files} in snapshot): ${numbersText(roles, doc.diff.files, doc.diff.perRole ?? {}, { total: doc.diff.bytes?.total ?? 0, covered: doc.diff.bytes?.covered ?? 0, quoteChecked: doc.diff.bytes?.quoteChecked ?? 0 })}`
     : 'changed-file scope not available (whole target)';

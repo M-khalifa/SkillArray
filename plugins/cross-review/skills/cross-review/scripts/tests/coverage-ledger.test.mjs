@@ -149,7 +149,7 @@ test('one quote-less line-1 citation per file and role is numbers, never a verdi
   assert.equal(cov.bytes.total, 97778);
   assert.equal(cov.bytes.quoteChecked, 0);
   for (const word of ['COMPLETE', 'PARTIAL']) assert.ok(!JSON.stringify(cov).includes(word) && !summarizeCoverage(cov).line.includes(word), word);
-  assert.match(summarizeCoverage(cov).line, /files cited A 2\/2, B 2\/2; bytes cited 12 of 97778 \(0\.0%\); quote-checked 0 \(0\.0%\)/);
+  assert.match(summarizeCoverage(cov).line, /files cited A 2\/2, B 2\/2; bytes cited 12 of 97778 \(0\.0%\); quotes matched 0 of 0 quoted citations \(4 unquoted, 0 too long\); bytes in citations whose quote matched 0 \(0\.0%\)/);
 });
 
 test('a missing snapshot hash is unknown, never a match; a matching and a changed one are named', async () => {
@@ -191,7 +191,7 @@ test('with changed files the same numbers are given over the diff; without them 
   assert.deepEqual(cov.diff.perRole, { A: { filesCited: 1, bytesCited: 1, bytesQuoteChecked: 0 }, B: { filesCited: 1, bytesCited: 1, bytesQuoteChecked: 0 } });
   assert.deepEqual(cov.diff.bytes, { total: 'x\ny\n'.length + 'c\n'.length, covered: 1, quoteChecked: 0 });
   const line = summarizeCoverage(cov).line;
-  assert.match(line, /changed files \(2 in snapshot\): files cited A 1\/2, B 1\/2; bytes cited 1 of 6 \(16\.7%\); quote-checked 0 \(0\.0%\)/);
+  assert.match(line, /changed files \(2 in snapshot\): files cited A 1\/2, B 1\/2; bytes cited 1 of 6 \(16\.7%\); bytes in citations whose quote matched 0 \(0\.0%\)/);
   assert.match(line, /Whole target: files cited A 2\/3, B 1\/3/);
 });
 
@@ -205,6 +205,31 @@ test('spans carry exact byte offsets (UTF-8, CRLF) and the byte total counts eac
   assert.equal(bytes.subarray(span.byteStart, span.byteEnd).toString('utf8'), 'second\nthird');
   assert.equal(cov.bytes.total, bytes.length);
   assert.equal(cov.bytes.covered, 'second\nthird'.length, 'the overlap of the two roles is one set of bytes');
+});
+
+test('a quote that is empty once backticks and whitespace are removed is no quote: unquoted, never matched', async () => {
+  assert.deepEqual(parseCitations(['a.js:1 "`"', 'a.js:2 "``  `"', 'a.js:3 "   "'].join('\n')).map((c) => c.quote), [null, null, null]);
+  const cov = await buildCoverage({ files: memoryFiles({ 'a.js': A_JS }), roles: ['A'], seatTexts: { A: seat('a.js:1 "`"', 'a.js:1-2 "   "') } });
+  assert.equal(cov.perRole.A.accepted, 2);
+  assert.equal(cov.perRole.A.quoteChecked, 0);
+  assert.equal(cov.bytes.quoteChecked, 0);
+  assert.deepEqual(cov.spans.A.map((s) => s.quoteChecked), [null, null]);
+});
+
+test('quote counts are given per role and in total, and the line says how many citations matched rather than how many bytes were checked', async () => {
+  const files = memoryFiles({ 'a.js': A_JS });
+  const cov = await buildCoverage({ files, roles: ['A', 'B'], snapshotOk: true, seatTexts: {
+    A: seat('a.js:1-4 "return 1;"', 'a.js:1 "nope"', 'a.js:2', `a.js:3 "${'z'.repeat(QUOTE_MAX + 1)}"`, 'gone.js:1 "x"'),
+    B: seat('a.js:1'),
+  } });
+  const counts = (r) => [r.quotesMatched, r.quotesMismatched, r.unquoted, r.quoteTooLong];
+  assert.deepEqual(counts(cov.perRole.A), [1, 1, 1, 1]);
+  assert.deepEqual(counts(cov.perRole.B), [0, 0, 1, 0]);
+  assert.deepEqual(cov.quotes, { quotesMatched: 1, quotesMismatched: 1, unquoted: 2, quoteTooLong: 1 });
+  const line = summarizeCoverage(cov).line;
+  assert.ok(line.includes('; quotes matched 1 of 3 quoted citations (2 unquoted, 1 too long); bytes in citations whose quote matched '), line);
+  const before = summarizeCoverage({ ...cov, quotes: undefined }).line;
+  assert.ok(before.includes('; quote counts not recorded; bytes in citations whose quote matched '), before);
 });
 
 test('summarizeCoverage gives the one line the manifest and the report use', async () => {

@@ -8,7 +8,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { scoreRun, SEVERITY_WEIGHT } from './score.mjs';
+import { scoreRun, truthDigest, unconfirmed, SEVERITY_WEIGHT } from './score.mjs';
 import { looksRateLimited } from './tokens.mjs';
 
 const REPO_CASES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'cases');
@@ -140,15 +140,25 @@ export function signTest(wins, losses) {
   return Math.min(1, 2 * tail);
 }
 
+const parseJson = (text) => JSON.parse(text.replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
+
 async function readJson(file) {
   try {
-    return JSON.parse((await readFile(file, 'utf8')).replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), ''));
+    return parseJson(await readFile(file, 'utf8'));
   } catch (err) {
     throw new AggregateError(`failed to read/parse "${file}": ${err.message}`);
   }
 }
 
-const readOptionalJson = (file) => readFile(file, 'utf8').then(() => readJson(file), () => null);
+// null only when the file does not exist; any other read or parse error is thrown.
+async function readOptionalJson(file) {
+  try {
+    return parseJson(await readFile(file, 'utf8'));
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw new AggregateError(`failed to read/parse "${file}": ${err.message}`);
+  }
+}
 
 // Every <...>/trial-<n>/<arm>/result.json under the run folder (single-case or multi-case layout).
 async function findResultFiles(dir, depth = 0) {
@@ -179,25 +189,33 @@ async function statusOf(result, armDir) {
   return looksRateLimited({ error: result.error ?? '' }) ? 'rate_limited' : 'failed';
 }
 
+const cellOf = (r) => JSON.stringify([r.case_id, r.trial, r.arm]);
+const cellName = (r) => `case "${r.case_id}" trial ${r.trial} arm "${r.arm}"`;
+
 // One record per (case, trial, arm), scored against the case's ground truth.
 export async function loadRuns(runDir, casesDir = REPO_CASES) {
   const files = (await findResultFiles(path.resolve(runDir))).sort();
   if (files.length === 0) throw new AggregateError(`no trial-<n>/<arm>/result.json found under "${runDir}"`);
   const truths = new Map();
   const runs = [];
+  const cells = new Map();
   for (const file of files) {
     const armDir = path.dirname(file);
     const trialDir = path.dirname(armDir);
     const result = await readJson(file);
     const caseId = result.case_id ?? path.basename(path.dirname(trialDir));
-    if (!truths.has(caseId)) truths.set(caseId, (await readJson(path.join(casesDir, caseId, 'ground-truth.json'))).defects ?? []);
-    const defects = truths.get(caseId);
+    if (!truths.has(caseId)) truths.set(caseId, await readJson(path.join(casesDir, caseId, 'ground-truth.json')));
+    const truth = truths.get(caseId);
+    const defects = truth.defects ?? [];
     const kind = result.kind ?? (defects.length === 0 ? 'clean' : 'defect');
     const run = {
       case_id: caseId, kind, split: result.split ?? null, trial: Number(path.basename(trialDir).slice(6)),
       arm: path.basename(armDir), status: await statusOf(result, armDir),
-      defects, findings: Array.isArray(result.findings) ? result.findings : [], score: null, score_error: null, cost_usd: costOf(result.usage),
+      unconfirmed: unconfirmed(truth), truth_pin: result.truth_digest ? (result.truth_digest === truthDigest(defects) ? 'same' : 'changed') : 'unpinned', defects, findings: Array.isArray(result.findings) ? result.findings : [], score: null, score_error: null, cost_usd: costOf(result.usage),
     };
+    const cell = cellOf(run);
+    if (cells.has(cell)) throw new AggregateError(`two runs of ${cellName(run)}: "${cells.get(cell)}" and "${file}"`);
+    cells.set(cell, file);
     if (run.status === 'completed') {
       try {
         run.score = scoreRun({ findings: result.findings, defects, mapping: (await readOptionalJson(path.join(armDir, 'mapping.json'))) ?? {}, costUsd: run.cost_usd });
@@ -222,15 +240,18 @@ const weightOf = (d) => SEVERITY_WEIGHT[d.severity] ?? 0;
 function armMetrics(runs) {
   const m = { runs: runs.length, completed: 0, failed: 0, timed_out: 0, malformed: 0, rate_limited: 0, score_errors: 0 };
   let found = 0, total = 0, foundW = 0, totalW = 0, missedDefectRuns = 0;
-  let cleanRuns = 0, falseAlarms = 0, realUnplanted = 0, cost = 0, costRuns = 0, foundWithCost = 0;
+  let cleanRuns = 0, falseAlarms = 0, realUnplanted = 0, locationOnly = 0,cost = 0, costRuns = 0, foundWithCost = 0;
   for (const r of runs) {
     if (r.score_error) m.score_errors += 1;
     else m[r.status] += 1;
     if (r.cost_usd !== null) { cost += r.cost_usd; costRuns += 1; }
     if (!r.score) continue;
     realUnplanted += r.score.counts.real_unplanted ?? 0;
+    locationOnly += r.score.location_only_defects.length;
     // False alarms exclude real unplanted bugs and refuted findings (scoreRun does not count either).
     if (r.kind === 'clean') {
+      // An unconfirmed key does not show that the case is clean.
+      if (r.unconfirmed) continue;
       cleanRuns += 1;
       falseAlarms += r.score.counts.false_positives;
       continue;
@@ -246,6 +267,7 @@ function armMetrics(runs) {
     defects: total, found, recall: total > 0 ? found / total : null,
     recall_failures_as_misses: total + missedDefectRuns > 0 ? found / (total + missedDefectRuns) : null,
     severity_weighted_recall: totalW > 0 ? foundW / totalW : null,
+    location_only_found: locationOnly,
     clean_runs: cleanRuns, false_alarms: falseAlarms, false_alarms_per_clean_case: cleanRuns > 0 ? falseAlarms / cleanRuns : null, real_unplanted: realUnplanted,
     cost_usd: costRuns > 0 ? cost : null, cost_metered_runs: costRuns,
     cost_per_found_defect: costRuns > 0 && foundWithCost > 0 ? cost / foundWithCost : null,
@@ -255,7 +277,13 @@ function armMetrics(runs) {
 // Per defect case: mean over trials where both arms completed of (skillarray found - baseline found); the statistic is
 // the defect-weighted difference, sum of those over sum of the cases' defects.
 export function pairedDifference(runs, baseline, { seed = 1, resamples = RESAMPLES, minCases = MIN_CASES, minDiff = MIN_DIFF, confidence = CONFIDENCE } = {}) {
-  const at = (caseId, trial, arm) => runs.find((r) => r.case_id === caseId && r.trial === trial && r.arm === arm);
+  const cells = new Map();
+  for (const r of runs) {
+    if (r.arm !== 'skillarray' && r.arm !== baseline) continue;
+    if (cells.has(cellOf(r))) throw new AggregateError(`two runs of ${cellName(r)}`);
+    cells.set(cellOf(r), r);
+  }
+  const at = (caseId, trial, arm) => cells.get(cellOf({ case_id: caseId, trial, arm }));
   const caseIds = [...new Set(runs.filter((r) => r.kind !== 'clean').map((r) => r.case_id))].sort();
   const perCase = [];
   const excluded = [];
@@ -328,10 +356,17 @@ export async function aggregate({ run, split = 'eval', baseline = 'union', basel
   const armNames = [...new Set(runs.map((r) => r.arm))].sort();
   const missing = ['skillarray', baseline].filter((needed) => !armNames.includes(needed));
   const opts = { seed, minCases, minDiff, confidence };
+  const paired = missing.length > 0 ? missingArmsPaired(baseline, missing, split, opts) : pairedDifference(runs, baseline, opts);
+  const unconfirmedCases = [...new Set(runs.filter((r) => r.unconfirmed).map((r) => r.case_id))].sort();
+  if (unconfirmedCases.length > 0) Object.assign(paired, { verdict: 'not shown', reason: 'unconfirmed ground truth' });
   return {
     run, split, baseline, baseline_run: baselineRun,
+    score_version: [...new Set(runs.filter((r) => r.score).map((r) => r.score.score_version ?? 1))].sort(),
     arms: Object.fromEntries(armNames.map((a) => [a, armMetrics(runs.filter((r) => r.arm === a))])),
-    paired: missing.length > 0 ? missingArmsPaired(baseline, missing, split, opts) : pairedDifference(runs, baseline, opts),
+    unconfirmed_cases: unconfirmedCases,
+    rescored: runs.filter((r) => r.truth_pin === 'changed' && r.score).map((r) => ({ case_id: r.case_id, trial: r.trial, arm: r.arm })),
+    truth_unpinned: [...new Set(runs.filter((r) => r.truth_pin === 'unpinned').map((r) => r.case_id))].sort(),
+    paired,
   };
 }
 
@@ -340,8 +375,8 @@ const pts = (x) => (x === null ? 'n/a' : `${x >= 0 ? '+' : ''}${(x * 100).toFixe
 const usd = (x) => (x === null ? 'n/a' : `$${x.toFixed(2)}`);
 
 export function renderText(r) {
-  const head = ['arm', 'recall', 'sev-wtd', 'false alarms/clean', 'unplanted real', 'cost', 'cost/found', 'ok', 'failed', 'rate-limited', 'timed_out', 'malformed'];
-  const rows = Object.entries(r.arms).map(([arm, a]) => [arm, pct(a.recall), pct(a.severity_weighted_recall),
+  const head = ['arm', 'recall', 'loc-only', 'sev-wtd', 'false alarms/clean', 'unplanted real', 'cost', 'cost/found', 'ok', 'failed', 'rate-limited', 'timed_out', 'malformed'];
+  const rows = Object.entries(r.arms).map(([arm, a]) => [arm, pct(a.recall), a.location_only_found, pct(a.severity_weighted_recall),
     a.false_alarms_per_clean_case === null ? 'n/a' : a.false_alarms_per_clean_case.toFixed(2), a.real_unplanted, usd(a.cost_usd), usd(a.cost_per_found_defect),
     a.completed, a.failed, a.rate_limited, a.timed_out, a.malformed].map(String));
   const widths = head.map((h, i) => Math.max(h.length, ...rows.map((x) => x[i].length)));
@@ -357,7 +392,10 @@ export function renderText(r) {
     if (p.headroom_warning) lines.push(`WARNING: the ${p.baseline} baseline found ${pct(p.baseline_recall)} of the defects in the compared trials; the test set is too easy to show a gain`);
     if (p.ceiling_warning) lines.push(`WARNING: both arms found every defect in all ${p.compared_trials} compared trials; the test set is too easy to show a gain`);
   }
-  lines.push(`verdict: ${p.verdict}${p.reason ? ` (${p.reason})` : ''}`);
+  lines.push(`verdict: ${p.verdict}${p.reason ? ` (${p.reason})` : ''}${r.rescored.length > 0 ? ' (rescored: answer key changed since the run)' : ''}`);
+  for (const x of r.rescored) lines.push(`rescored: ${x.case_id} trial ${x.trial} ${x.arm}`);
+  if (r.truth_unpinned.length > 0) lines.push(`answer key not pinned (older results): ${r.truth_unpinned.join(', ')}`);
+  if (r.unconfirmed_cases.length > 0) lines.push(`unconfirmed ground truth: ${r.unconfirmed_cases.join(', ')}`);
   lines.push(`rate-limited pairs excluded: ${p.rate_limited_excluded}`);
   for (const e of p.excluded) lines.push(`excluded: ${e.case_id} trial ${e.trial}: skillarray ${e.skillarray}, ${p.baseline} ${e[p.baseline]}`);
   return `${lines.join('\n')}\n`;

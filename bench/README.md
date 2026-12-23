@@ -13,6 +13,8 @@ needs `SKILLARRAY_LIVE_SMOKE=1` and `--adapter live`; nothing in the tests does.
 | union-verify | union plus one `claude -p` call that confirms or refutes each union finding; no exchange between reviewers | same as claude-alone | a verification brief listing the union findings | none, cost = union + the one call |
 | skillarray | the full `/cross-review` protocol: two seats, exchange, auditor | each seat's own tools; the orchestrator has bypassPermissions | the skill's own protocol, not the shared brief | none |
 
+The legacy `union` arm is a naive merge kept for comparability; the Evolution Lab's U path keeps every raw claim.
+
 Known differences, so a result is read with them in mind: the skillarray arm gets a longer, protocol-written
 brief than the solo arms. No arm has a token budget, so skillarray spends about 3 times the new tokens of one
 solo reviewer; compare quality together with the token figure, not alone. Models are not pinned: each run
@@ -27,7 +29,8 @@ above counts tokens, both vendors included. Dollar cost is a different measure: 
 ## Cases from review runs
 
 `case-from-run.mjs` turns a run's own confirmed findings into ground truth, so a person must confirm every defect it
-writes (it marks each one `"person_confirmed": false`). Build real-miss cases by hand: a defect confirmed later (by a later round, a commit or production), paired
+writes (it marks the file and each one `"person_confirmed": false`; set `true` with a `confirmed_by` name on all of
+them, or `--adapter live` refuses the case and `aggregate.mjs` reports "not shown"). Build real-miss cases by hand: a defect confirmed later (by a later round, a commit or production), paired
 with the earlier snapshot the review saw. Always report `union` and `union-verify` beside the full protocol.
 
 ## Tokens
@@ -75,7 +78,8 @@ and evidence, then location. A defect with `file` and `line` matches an unmatche
 path (one path is the tail of the other, folder by folder, any case) within 15 lines, read from `location` and from
 any `name.ext:N` or `name.ext:N-M` in the title, summary or evidence. The closest pairs are assigned first, and each
 finding and defect is used once. `match_method` in the JSON says `explicit`, `hint`, `location` or `null` for each
-defect. Location-only matches are listed for a hand check (`location_only_defects`); the same file name in another
+defect. Location-only matches are listed for a hand check (`location_only_defects`, counted per arm by
+`aggregate.mjs` as `location_only_found`, column "loc-only"); the same file name in another
 folder is listed but never counted (`path_mismatch_candidates`).
 
 Findings the auditor refuted (`settled-refuted`) are not surfaced, like `dropped-speculative` ones: they are not
@@ -84,8 +88,14 @@ defect matched only there counts as lost (`false_dropped_speculative`, key name 
 
 If a human judges a surfaced finding to be a real bug that the ground truth lacks, list its id in
 `mapping.json` as `"real_unplanted": ["F7"]`. It is then not a false positive and counts for precision, not
-recall. The id must exist and must not also be an explicit mapping value. `aggregate.mjs` totals these per arm
-(`real_unplanted`, column "unplanted real").
+recall. The id must exist and must not also be an explicit mapping value. A labelled id is never matched to a
+defect automatically, so a finding that covers both a planted bug and a real extra must be split or left unlabelled.
+`aggregate.mjs` totals the surfaced ones per arm (`real_unplanted`, column "unplanted real"). A labelled finding
+that was dropped or refuted counts as lost (`false_dropped_speculative`, `real_unplanted_dropped_ids`).
+
+Each result stores `truth_digest` (defect id, severity, file, line, matches). When the answer key has changed since
+the run, `aggregate.mjs` still rescores, lists the runs under `rescored` and says so on the verdict line; older
+results without a digest are listed under `truth_unpinned`.
 
 ## Isolation
 
@@ -107,3 +117,104 @@ is the ground-truth defect id it reports, or `null` if it reports none:
   { "case": "eval-pager", "arm": "skillarray", "trial": 1, "finding": "F2", "defect": null }
 ] }
 ```
+
+## Evolution Lab v0 (`evolution.mjs`)
+
+Takes ONE frozen pair of blind Phase 1 seat outputs and compares three paths over it. Offline and deterministic:
+it makes no model call and runs no review; you give it decisions, it scores them.
+
+| path | what counts as surfaced |
+|---|---|
+| U | every claim of both seats (also reported per seat) |
+| A | claims the auditor kept, with no exchange (like cross-review "lite") |
+| X | claims the auditor kept after one exchange round |
+
+Primary delta: X-A (what the exchange adds when an auditor is there anyway). Also A-U (what the auditor does) and X-U.
+
+```
+node bench/evolution.mjs plan --suite pilot --seed 17 [--out <dir>]
+node bench/evolution.mjs demo --seed 17 --out <dir>
+node bench/evolution.mjs report --run <dir> [--out <dir>] [--json]
+```
+
+Every command takes `--help`. Exit codes: 0 ok, 1 invalid input, 2 usage error. `plan` prints the cells and an
+upper-bound estimate of model calls for a live run (6 per cell: 2 seats, 1 auditor for A, 2 exchange, 1 auditor
+for X; no retries counted) and never calls anything; `--out` writes `plan.json` and refuses to overwrite one.
+`demo` writes a synthetic experiment from `evolution-fixtures/demo.json` and scores it. Its numbers are scripted:
+they show that the plumbing works and say nothing about model quality. `report` writes `report.json` and
+`report.md` (into the run folder unless `--out` is given); the same input gives the same bytes.
+
+### Experiment folder
+
+```
+plan.json
+cases/<case_id>/trial-<n>/phase1.json  arm-A.json  arm-X.json  truth.json
+```
+
+`plan.json`: `{ "experiment_id", "seed", "synthetic": false, "cases": [ { "case_id", "family", "split",
+"kind": "defect"|"clean", "trials": 1 } ] }`. Trials are numbered 1 to `trials`. A case folder that is not in the
+plan, or a case listed twice, is refused. Ids use letters, digits, `.`, `_` and `-`.
+
+`phase1.json` (shared by both arms; keep every raw claim, do not merge duplicates):
+
+```json
+{ "target_digest": "sha256:...",
+  "seats": { "A": [ { "id": "A:1", "file": "app.js", "line": 10, "title": "...", "severity": "HIGH" } ], "B": [] } }
+```
+
+`arm-A.json` and `arm-X.json` (arm A has no `exchange` field; X needs `none`, `agreed` or `disputed`, the other seat's answer to the claim):
+
+```json
+{ "status": "completed", "model": null, "target_digest": "sha256:...",
+  "usage": { "input_tokens": null, "output_tokens": null, "cost_usd": null },
+  "decisions": [ { "claim_id": "A:1", "exchange": "disputed", "audit": "keep" } ] }
+```
+
+`status` is `completed`, `failed`, `rate_limited` or `missing`; an absent arm file is `missing`. A cell is scored
+only when both arms completed; the rest are listed with their reason. A completed arm must decide every claim
+exactly once. `target_digest` is optional on an arm and must equal Phase 1's when present. Unknown usage is
+`null`, never 0.
+
+`truth.json` is for the scorer only. Never give it, or the cell folder that holds it, to a seat or auditor.
+
+```json
+{ "defects": [ { "id": "D1", "severity": "HIGH" } ],
+  "claims":  [ { "claim_id": "A:1", "label": "D1" }, { "claim_id": "A:3", "label": "false:F" } ] }
+```
+
+A `label` is a planted defect id, `false:<id>`, `extra:<id>` (real but not planted) or `unresolved`. Claims with the
+same label are the same item. A bare `false` or `extra` is accepted and counts as its own distinct item, so give
+duplicates an id. A clean case has `"defects": []`.
+
+### How it counts
+
+- TP, FP, FN, extra and unresolved count distinct items, not claims: two claims of one false alarm are one FP.
+  "claims" and "duplicates" report the raw reading burden.
+- Recall = TP/planted (n/a on clean cases). Precision = TP/(TP+FP) (n/a when both are 0). F1 = 2TP/(2TP+FP+FN).
+  Actionable precision = (TP+extra)/(TP+extra+FP). `unresolved` items are in none of these.
+- Severe misses = CRITICAL or HIGH planted defects that no surfaced claim matched.
+- Events per claim and arm: `kept-valid`, `rescued` (disputed by the other seat, then kept), `lost-by-audit`
+  (valid, not disputed, rejected), `lost-after-dispute` (valid, disputed and rejected), `kept-false-alarm`,
+  `removed-false-alarm`, `kept-unresolved`, `rejected-unresolved`. A dispute alone proves nothing, and an event does not prove why
+  the auditor decided as it did. "Valid" includes `extra`.
+- Mean deltas average trials inside a case, then cases. Recall, F1 and severe misses use defect cases; FP uses all.
+- With at least 5 completed defect cases in at least 2 families, the X-A recall delta gets a seeded 90% bootstrap
+  interval (10,000 resamples of whole families). Otherwise the report says there are too few cases.
+- Cost sums cover the arm runs of every cell that has a `phase1.json`, with the metered count; the X-A increment uses only cells metered in
+  both arms. Put the exchange and X auditor usage together in `arm-X.json`. Shared Phase 1 is not included.
+
+### Filling a folder from a real run (by hand; there is no import command)
+
+1. `phase1.json`: one claim per finding in the run's `phase1/A-findings.md` and `phase1/B-findings.md`, with id
+   `A:<n>` / `B:<n>`. Use a hash of the frozen target as `target_digest`.
+2. `arm-A.json` and `arm-X.json`: take each from its own audit of that same Phase 1 pair. In the audit's
+   `phase3/findings.json`, apply each finding's `final_state` to all its `origins`: `settled-refuted` and
+   `dropped-speculative` are `reject`, the other states are `keep`. A run's origin `A3` is claim
+   `A:3` here. For X, `exchange` comes from that claim's `peer_responses` entry: `conceded` (the other seat agrees) is
+   `agreed`, either `disputed-...` value is `disputed`, `unaddressed` is `none`.
+3. `truth.json`: label every claim from evidence gathered outside both audits.
+
+### Limits of v0
+
+No live scheduling or model calls, no import from run folders, all splits in a plan are pooled, no blind-audit
+branch when both seats are silent, and no severity weighting. It trusts the labels and decisions it is given.

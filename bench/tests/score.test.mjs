@@ -1,6 +1,25 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { scoreRun, matchDefectsToFindings, calibrationTable, validateScoreInputs, LOCATION_WINDOW } from '../score.mjs';
+import { scoreRun, matchDefectsToFindings, calibrationTable, validateScoreInputs, LOCATION_WINDOW, SCORE_VERSION, unconfirmed } from '../score.mjs';
+import { aggregateArms } from '../run-comparison.mjs';
+
+test('a run that finds nothing right has f1 0, not null, and counts in the f1 spread', () => {
+  const defects = [{ id: 'D1', matches: ['actual'] }];
+  const scored = (title) => scoreRun({ findings: [{ id: 'F1', title }], defects });
+  const trials = ['wrong', 'actual'].map((title) => ({ arms: [{ arm: 'a', status: 'completed', score: scored(title) }] }));
+  assert.deepEqual(trials.map((t) => t.arms[0].score.f1), [0, 1]);
+  const { f1 } = aggregateArms(trials).a;
+  assert.deepEqual([f1.mean, f1.n], [0.5, 2]);
+  assert.equal(scoreRun({ findings: [], defects }).f1, null, 'no findings: precision is undefined');
+  assert.equal(scoreRun({ findings: [{ id: 'F1' }], defects: [] }).f1, null, 'no defects: recall is undefined');
+});
+
+test('one finding cannot be mapped to two defects; a repeated null mapping is allowed', () => {
+  const defects = [{ id: 'a' }, { id: 'b' }];
+  const findings = [{ id: 'f' }];
+  assert.throws(() => scoreRun({ defects, findings, mapping: { defect_to_finding: { a: 'f', b: 'f' } } }), /finding "f".*"a".*"b"/);
+  assert.equal(scoreRun({ defects, findings, mapping: { defect_to_finding: { a: null, b: null } } }).counts.true_positives, 0);
+});
 
 function finding(overrides = {}) {
   return {
@@ -581,13 +600,63 @@ test('real_unplanted: removes the false positive, raises precision, leaves recal
   assert.equal(r.recall, base.recall);
 });
 
-test('real_unplanted: an automatic match on such a finding keeps the match and is not counted twice', () => {
+test('real_unplanted: a labelled finding is never auto-matched by a hint', () => {
   const defects = [{ id: 'D1', matches: ['planted'] }];
   const findings = [finding({ id: 'F1', evidence: ['planted'] }), finding({ id: 'F2', evidence: ['noise'] })];
   const r = scoreRun({ findings, defects, mapping: { real_unplanted: ['F1'] } });
-  assert.equal(r.defect_to_finding.D1, 'F1');
-  assert.equal(r.counts.real_unplanted, 0);
+  assert.equal(r.defect_to_finding.D1, null);
+  assert.equal(r.recall, 0);
+  assert.equal(r.counts.real_unplanted, 1);
   assert.equal(r.precision, 1 / 2);
+  assert.equal(matchDefectsToFindings(defects, findings, { real_unplanted: ['F1'] }).D1, null);
+});
+
+test('real_unplanted: a labelled finding is never auto-matched by location, nor listed as a path mismatch', () => {
+  const defects = [{ id: 'D1', file: 'sizes.py', line: 24 }];
+  const findings = [finding({ id: 'F1', location: 'sizes.py:24' })];
+  const r = scoreRun({ findings, defects, mapping: { real_unplanted: ['F1'] } });
+  assert.equal(r.recall, 0);
+  assert.equal(r.counts.real_unplanted, 1);
+  const other = scoreRun({ findings: [finding({ id: 'F1', location: 'lib/sizes.py:24' })], defects: [{ id: 'D1', file: 'src/sizes.py', line: 24 }], mapping: { real_unplanted: ['F1'] } });
+  assert.deepEqual(other.path_mismatch_candidates, []);
+});
+
+test('real_unplanted: a dropped labelled finding counts as lost', () => {
+  const defects = [{ id: 'D1', matches: ['planted'] }];
+  const findings = [
+    finding({ id: 'F1', final_state: 'settled-refuted', evidence: ['a real extra'] }),
+    finding({ id: 'F2', final_state: 'dropped-speculative', evidence: ['noise'] }),
+  ];
+  const r = scoreRun({ findings, defects, mapping: { real_unplanted: ['F1'] } });
+  assert.equal(r.false_dropped_speculative, 1);
+  assert.equal(r.true_dropped_speculative, 1);
+  assert.deepEqual(r.real_unplanted_dropped_ids, ['F1']);
+  assert.equal(r.counts.real_unplanted, 0);
+  const hinted = scoreRun({ findings: [finding({ id: 'F1', final_state: 'settled-refuted', evidence: ['planted'] })], defects, mapping: { real_unplanted: ['F1'] } });
+  assert.deepEqual([hinted.defect_to_dropped_finding.D1, hinted.dropped_match_method.D1], [null, null]);
+});
+
+test('calibrationTable: a labelled extra counts as valid, surfaced or dropped', () => {
+  const findings = [finding({ id: 'F1' }), finding({ id: 'F2', final_state: 'settled-refuted' })];
+  const r = scoreRun({ findings, defects: [], mapping: { real_unplanted: ['F1', 'F2'] } });
+  const table = calibrationTable([{ ...r, findings }]);
+  assert.equal(table.reduce((n, row) => n + row.n, 0), 2);
+  assert.ok(table.every((row) => row.p_valid === 1), JSON.stringify(table));
+});
+
+test('scoreRun: the result carries the scoring rules version', () => {
+  assert.equal(SCORE_VERSION, 2);
+  assert.equal(scoreRun({ findings: [], defects: [] }).score_version, 2);
+});
+
+test('unconfirmed: a person_confirmed key on the file or a defect needs true plus a name; no key is allowed', () => {
+  const yes = { person_confirmed: true, confirmed_by: 'MK' };
+  assert.equal(unconfirmed({ defects: [{ id: 'D1' }] }), false);
+  assert.equal(unconfirmed({ ...yes, defects: [{ id: 'D1', ...yes }] }), false);
+  assert.equal(unconfirmed({ person_confirmed: false, defects: [] }), true);
+  assert.equal(unconfirmed({ defects: [{ id: 'D1', person_confirmed: false }] }), true);
+  for (const confirmed_by of [null, undefined, '', '  ', 1]) assert.equal(unconfirmed({ person_confirmed: true, confirmed_by }), true, String(confirmed_by));
+  assert.equal(unconfirmed({ person_confirmed: 'true', confirmed_by: 'MK' }), true);
 });
 
 test('real_unplanted: validation rejects non-arrays, non-strings, unknown ids and explicit mapping targets', () => {

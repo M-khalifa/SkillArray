@@ -22,7 +22,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isInside } from './plugin-info.mjs';
-import { scoreRun } from './score.mjs';
+import { scoreRun, truthDigest, unconfirmed } from './score.mjs';
 import { newTokens } from './tokens.mjs';
 
 // A relative case.json "target" is repository-relative (the parent of bench/), never cwd-relative.
@@ -253,8 +253,14 @@ export function aggregateArms(trials) {
   }));
 }
 
+// Paid runs only score against a key a person has confirmed.
+function refuseUnconfirmed(adapter, id, groundTruth) {
+  if (adapter === 'live' && unconfirmed(groundTruth)) throw new RunComparisonError(`unconfirmed ground truth in case "${id}"; a person must confirm it before --adapter live`);
+}
+
 async function run(args, { runArm }) {
   const { caseJson, groundTruth } = await loadCase(args.case);
+  refuseUnconfirmed(args.adapter, caseJson.id ?? path.basename(args.case), groundTruth);
   await mkdir(args.out, { recursive: true });
 
   const summary = { case: caseJson.id ?? path.basename(args.case), adapter: args.adapter, trials: [] };
@@ -264,7 +270,7 @@ async function run(args, { runArm }) {
   // "arm" is already passed to runArm as its own parameter and must not
   // also be folded into the packet an adapter forwards to a provider.
   const packet = { case: caseJson };
-  const caseMeta = { case_id: summary.case, kind: caseJson.kind ?? null, split: caseJson.split ?? null };
+  const caseMeta = { case_id: summary.case, kind: caseJson.kind ?? null, split: caseJson.split ?? null, truth_digest: truthDigest(groundTruth.defects ?? []) };
 
   // Trial-major order: all arms on trial 1, then all arms on trial 2, ...
   // so provider-side drift (a model update, a rate-limit slowdown) affects
@@ -305,8 +311,9 @@ async function runCases(args, deps) {
   const dirs = args.casesDir ? await listCaseDirs(args.casesDir) : args.caseList;
   const loaded = [];
   for (const dir of dirs) {
-    const { caseJson } = await loadCase(dir);
+    const { caseJson, groundTruth } = await loadCase(dir);
     const id = caseJson.id ?? path.basename(dir);
+    refuseUnconfirmed(args.adapter, id, groundTruth);
     if (!/^[A-Za-z0-9._-]+$/.test(id) || id === '.' || id === '..') throw new RunComparisonError(`case id "${id}" is not a safe directory name`);
     if (path.basename(dir) !== id) throw new RunComparisonError(`case folder "${path.basename(dir)}" does not match its case.json id "${id}" (ground truth is looked up by bench/cases/<id>/)`);
     loaded.push({ id, dir });

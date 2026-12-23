@@ -2,12 +2,13 @@
 // Run: node --test bench/tests/aggregate.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { aggregate, bootstrapInterval, mulberry32, parseArgs, renderText, signTest, verdictFor, AggregateError } from '../aggregate.mjs';
+import { aggregate, bootstrapInterval, loadRuns, mulberry32, pairedDifference, parseArgs, renderText, signTest, verdictFor, AggregateError } from '../aggregate.mjs';
+import { truthDigest } from '../score.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../aggregate.mjs', import.meta.url));
 
@@ -128,6 +129,110 @@ test('mulberry32 and bootstrapInterval: same seed same numbers, another seed ano
   assert.notDeepEqual(bootstrapInterval(values, { seed: 3 }), bootstrapInterval(values, { seed: 4 }));
   assert.deepEqual(bootstrapInterval([{ found_diff: 0.2, defects: 1 }, { found_diff: 0.2, defects: 1 }], { seed: 1 }), { lower: 0.2, upper: 0.2 });
   assert.deepEqual(bootstrapInterval([]), { lower: null, upper: null });
+});
+
+test('score_version: the output lists the scoring rules versions of its scores', async (t) => {
+  const { casesDir, runDir } = await pairedRun(t, [[true, false]]);
+  const r = await aggregate({ run: runDir, casesDir });
+  assert.deepEqual(r.score_version, [2]);
+});
+
+const writeTruth = (casesDir, id, doc) => writeFile(path.join(casesDir, id, 'ground-truth.json'), JSON.stringify(doc));
+
+test('unconfirmed ground truth keeps the numbers and gives "not shown"; confirmed or legacy truth is unchanged', async (t) => {
+  const { casesDir, runDir } = await pairedRun(t, [[true, false]]);
+  const read = () => aggregate({ run: runDir, casesDir, minCases: 1 });
+  const d = defect('D1');
+  for (const doc of [{ defects: [{ ...d, person_confirmed: false }] }, { person_confirmed: true, confirmed_by: null, defects: [d] }]) {
+    await writeTruth(casesDir, 'c00', doc);
+    const r = await read();
+    assert.equal(r.paired.verdict, 'not shown');
+    assert.equal(r.paired.reason, 'unconfirmed ground truth');
+    assert.equal(r.paired.mean_diff, 1);
+    assert.deepEqual(r.unconfirmed_cases, ['c00']);
+    assert.match(renderText(r), /unconfirmed ground truth: c00/);
+  }
+  for (const doc of [{ person_confirmed: true, confirmed_by: 'MK', defects: [d] }, { defects: [d] }]) {
+    await writeTruth(casesDir, 'c00', doc);
+    const r = await read();
+    assert.equal(r.paired.verdict, 'better');
+    assert.deepEqual(r.unconfirmed_cases, []);
+  }
+});
+
+test('an unconfirmed empty key is not a clean case', async (t) => {
+  const { casesDir, runDir } = await pairedRun(t, [[true, false]]);
+  await writeCase(casesDir, 'empty', []);
+  await writeTruth(casesDir, 'empty', { person_confirmed: false, confirmed_by: null, defects: [] });
+  await writeArm(runDir, 'empty', { arm: 'skillarray', kind: null, findings: [{ id: 'F1', evidence: ['x'] }] });
+  const r = await aggregate({ run: runDir, casesDir, minCases: 1, split: 'all' });
+  assert.equal(r.arms.skillarray.clean_runs, 0);
+  assert.equal(r.arms.skillarray.false_alarms, 0);
+  assert.equal(r.paired.verdict, 'not shown');
+  assert.deepEqual(r.unconfirmed_cases, ['empty']);
+});
+
+// A paired run whose result files pin the answer key they were run against.
+async function pinnedRun(t) {
+  const { casesDir, runDir } = await pairedRun(t, [[true, false]]);
+  for (const arm of ['skillarray', 'union']) {
+    const file = path.join(runDir, 'c00', 'trial-1', arm, 'result.json');
+    const result = JSON.parse(await readFile(file, 'utf8'));
+    await writeFile(file, JSON.stringify({ ...result, truth_digest: truthDigest([defect('D1')]) }));
+  }
+  return { casesDir, runDir };
+}
+
+test('truth digest: an edited key rescores, and the output says so', async (t) => {
+  const { casesDir, runDir } = await pinnedRun(t);
+  const read = () => aggregate({ run: runDir, casesDir, minCases: 1 });
+  assert.equal((await read()).paired.verdict, 'better');
+  await writeTruth(casesDir, 'c00', { defects: [{ ...defect('D1'), matches: ['something else'] }] });
+  const r = await read();
+  assert.deepEqual(r.rescored, [{ case_id: 'c00', trial: 1, arm: 'skillarray' }, { case_id: 'c00', trial: 1, arm: 'union' }]);
+  assert.equal(r.arms.skillarray.recall, 0);
+  assert.equal(r.paired.verdict, 'not shown');
+  assert.match(renderText(r), /^verdict: not shown .*\(rescored: answer key changed since the run\)$/m);
+});
+
+test('truth digest: a run that never scored is not listed as rescored', async (t) => {
+  const { casesDir, runDir } = await pinnedRun(t);
+  const file = path.join(runDir, 'c00', 'trial-1', 'union', 'result.json');
+  await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, 'utf8')), status: 'failed', error: 'synthetic failure' }));
+  await writeTruth(casesDir, 'c00', { defects: [{ ...defect('D1'), matches: ['something else'] }] });
+  const r = await aggregate({ run: runDir, casesDir, minCases: 1 });
+  assert.deepEqual(r.rescored, [{ case_id: 'c00', trial: 1, arm: 'skillarray' }]);
+});
+
+test('truth digest: description and confirmation edits do not count', async (t) => {
+  const { casesDir, runDir } = await pinnedRun(t);
+  const edited = { ...defect('D1'), description: 'reworded', person_confirmed: true, confirmed_by: 'MK' };
+  await writeFile(path.join(casesDir, 'c00', 'ground-truth.json'), `${String.fromCharCode(0xfeff)}${JSON.stringify({ defects: [edited] }, null, 2).replace(/\n/g, '\r\n')}`);
+  const r = await aggregate({ run: runDir, casesDir, minCases: 1 });
+  assert.deepEqual([r.rescored, r.truth_unpinned], [[], []]);
+  assert.doesNotMatch(renderText(r), /rescored/);
+});
+
+test('truth digest: a result without one is listed as unpinned', async (t) => {
+  const { casesDir, runDir } = await pairedRun(t, [[true, false]]);
+  const r = await aggregate({ run: runDir, casesDir, minCases: 1 });
+  assert.deepEqual([r.rescored, r.truth_unpinned], [[], ['c00']]);
+});
+
+test('location-only matches are counted per arm in the JSON and the table', async (t) => {
+  const { casesDir, runDir } = await tmpRoot(t);
+  const defects = [{ id: 'D1', file: 'a.py', line: 24 }, { id: 'D2', matches: ['hint-D2'] }];
+  await writeCase(casesDir, 'c1', defects);
+  const byLocation = { id: 'F1', evidence: ['a.py:30'] };
+  const byHint = { id: 'F2', evidence: ['hint-D2'] };
+  await writeArm(runDir, 'c1', { arm: 'skillarray', findings: [byLocation, byHint] });
+  await writeArm(runDir, 'c1', { arm: 'union', findings: [byHint] });
+  const r = await aggregate({ run: runDir, casesDir });
+  assert.deepEqual([r.arms.skillarray.found, r.arms.skillarray.location_only_found, r.arms.union.location_only_found], [2, 1, 0]);
+  const text = renderText(r);
+  assert.match(text, /^arm +recall +loc-only /m);
+  assert.match(text, /^skillarray +100\.0% +1 /m);
+  assert.match(text, /^union +50\.0% +0 /m);
 });
 
 test('verdict better: skillarray finds what the baseline misses in every case', async (t) => {
@@ -367,6 +472,46 @@ test('a mapping that points at a missing finding is a score error: counted apart
   assert.equal(r.arms.skillarray.score_errors, 1);
   assert.equal(r.arms.skillarray.completed, 0);
   assert.deepEqual(r.paired.excluded.map((e) => e.skillarray), ['score_error']);
+});
+
+test('only a missing mapping.json is absent: an unreadable or invalid one is a score error, never automatic matching', async (t) => {
+  const d = [defect('D1')];
+  for (const [name, make] of [
+    ['folder', (file) => mkdir(file)],
+    ['invalid JSON', (file) => writeFile(file, '{nope')],
+    ['missing', null],
+  ]) {
+    const { casesDir, runDir } = await tmpRoot(t);
+    await writeCase(casesDir, 'a', d);
+    await writeArm(runDir, 'a', { arm: 'skillarray', findings: foundFindings(d) });
+    if (make) await make(path.join(runDir, 'a', 'trial-1', 'skillarray', 'mapping.json'));
+    const [run] = await loadRuns(runDir, casesDir);
+    if (make) {
+      assert.match(run.score_error ?? '', /mapping\.json/, name);
+      assert.equal(run.score, null, name);
+    } else {
+      assert.equal(run.score_error, null, name);
+      assert.equal(run.score.recall, 1, name);
+    }
+  }
+});
+
+test('two records of one (case, trial, arm) are refused, whatever their order', async (t) => {
+  const { casesDir, runDir } = await tmpRoot(t);
+  const d = [defect('D1')];
+  await writeCase(casesDir, 'a', d);
+  await writeArm(runDir, 'a', { arm: 'skillarray', findings: foundFindings(d) });
+  const copy = path.join(runDir, 'b', 'trial-1', 'skillarray');
+  await mkdir(copy, { recursive: true });
+  await writeFile(path.join(copy, 'result.json'), JSON.stringify({ status: 'completed', findings: [], case_id: 'a', split: 'eval' }));
+  await assert.rejects(loadRuns(runDir, casesDir), (err) => err instanceof AggregateError
+    && /case "a" trial 1 arm "skillarray"/.test(err.message)
+    && err.message.includes(path.join(runDir, 'a', 'trial-1', 'skillarray', 'result.json'))
+    && err.message.includes(path.join(copy, 'result.json')));
+  const record = (arm, found) => ({ arm, case_id: 'c', kind: 'defect', trial: 1, score: { counts: { true_positives: found } }, defects: [{}] });
+  for (const order of [[0, 1], [1, 0]]) {
+    assert.throws(() => pairedDifference([record('union', 0), ...order.map((n) => record('skillarray', n))], 'union'), /case "c" trial 1 arm "skillarray"/);
+  }
 });
 
 test('cost_usd from result.usage reaches totals and cost per found defect; failed runs still add cost', async (t) => {

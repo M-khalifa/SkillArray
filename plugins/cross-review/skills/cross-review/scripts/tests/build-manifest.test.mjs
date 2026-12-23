@@ -2289,7 +2289,7 @@ test('M3/M4 the coverage ledger and the blind audit of the run folder are copied
   await fs.writeFile(path.join(runDir, 'phase3', 'coverage.json'), JSON.stringify(ledger));
   await fs.writeFile(path.join(runDir, 'phase3', 'blind-audit.json'), JSON.stringify({ status: 'PENDING', counts: { files: 3, eligible: 3, uniform: 3, risk: 0 }, samples: [{ id: 'S1' }, { id: 'S2' }, { id: 'S3' }], brief: 'phase3/blind-audit-brief.md', answer: 'phase3/blind-audit-answer.json' }));
   const manifest = await run(parseArgs(['--run-dir', runDir]));
-  const line = 'coverage numbers, not a review verdict. Whole target: files cited A 2/3, B 0/3; bytes cited 50 of 300 (16.7%); quote-checked 10 (3.3%); snapshot matches; changed-file scope not available (whole target); 1 citation(s) rejected; ROLE_NO_CITATION: seat B cited no span';
+  const line = 'coverage numbers, not a review verdict. Whole target: files cited A 2/3, B 0/3; bytes cited 50 of 300 (16.7%); quote counts not recorded; bytes in citations whose quote matched 10 (3.3%); snapshot matches; changed-file scope not available (whole target); 1 citation(s) rejected; ROLE_NO_CITATION: seat B cited no span';
   assert.deepEqual(manifest.coverage, {
     verdict: 'NUMBERS', failure: 'ROLE_NO_CITATION', files: 3, roles: ['A', 'B'], required_cells: 6, covered_cells: 2, bytes_total: 300, bytes_covered: 50, rejected: 1, planner_failure: ['B'], reasons: ['seat B cited no span'],
     line, file: 'phase3/coverage.json', bytes_quote_checked: 10, files_cited_by_role: { A: 2, B: 0 }, snapshot: 'matches', scope: 'whole target', diff: null,

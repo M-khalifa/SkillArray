@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { run, runCases, loadCase, parseArgs, validateArmResult, RunComparisonError, KNOWN_ARMS, DEFAULT_ARMS, KNOWN_STATUSES, aggregateArms } from '../run-comparison.mjs';
 import { makeFakeAdapter } from '../adapters/fake.mjs';
+import { truthDigest } from '../score.mjs';
 
 const CASE_DIR = fileURLToPath(new URL('../cases/fixture-trivial-defect', import.meta.url));
 
@@ -359,6 +360,32 @@ async function writeTestCase(root, id, caseJson, defects = []) {
   await writeFile(path.join(dir, 'ground-truth.json'), JSON.stringify({ defects }));
   return dir;
 }
+
+test('live: an unconfirmed case is refused before any launch; fake runs it', async (t) => {
+  const root = await withTmpOut(t);
+  const good = await writeTestCase(root, 'a-good', { target: null }, [{ id: 'D1' }]);
+  const bad = await writeTestCase(root, 'b-bad', { target: null }, [{ id: 'D1', person_confirmed: false }]);
+  let calls = 0;
+  const deps = { runArm: async () => { calls += 1; return COMPLETED_EMPTY; } };
+  const args = { casesDir: null, arms: ['claude-alone'], trials: 1 };
+  const out = path.join(root, 'out');
+  await assert.rejects(() => runCases({ ...args, caseList: [good, bad], out, adapter: 'live' }, deps), /unconfirmed ground truth.*"b-bad"/);
+  await assert.rejects(() => run({ ...args, case: bad, out, adapter: 'live' }, deps), /unconfirmed ground truth/);
+  assert.equal(calls, 0);
+  assert.equal(existsSync(out), false);
+  await runCases({ ...args, caseList: [good, bad], out, adapter: 'fake' }, deps);
+  assert.equal(calls, 2);
+});
+
+test('run(): each result pins the digest of the answer key it ran against', async (t) => {
+  const root = await withTmpOut(t);
+  const defects = [{ id: 'D1', file: 'a.py', line: 3, matches: ['x'] }];
+  const dir = await writeTestCase(root, 'pin', { target: null }, defects);
+  await run({ case: dir, out: path.join(root, 'out'), adapter: 'fake', arms: ['claude-alone'], trials: 1 }, { runArm: async () => COMPLETED_EMPTY });
+  const result = JSON.parse(await readFile(path.join(root, 'out', 'trial-1', 'claude-alone', 'result.json'), 'utf8'));
+  assert.match(result.truth_digest, /^[0-9a-f]{64}$/);
+  assert.equal(result.truth_digest, truthDigest(defects));
+});
 
 test('loadCase: a relative target resolves against the repository root, not the cwd; an absolute one is kept', async (t) => {
   const root = await withTmpOut(t);

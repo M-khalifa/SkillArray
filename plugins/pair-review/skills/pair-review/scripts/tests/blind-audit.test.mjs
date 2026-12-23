@@ -246,6 +246,77 @@ test('summarizeBlind gives one line per status', async (t) => {
   assert.equal(summarizeBlind(null), null);
 });
 
+const attempts = async (f) => (await fs.readFile(path.join(f.runDir, 'attempts.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+
+test('recording the same model and sample again returns the recorded launch; another model, sample or --redispatch opens a new one', async (t) => {
+  const f = await run(t);
+  const doc = await blindAudit(f.desc, { auth: f.auth });
+  await writeAuthorization(f.desc, {});
+  const launch = (model = 'aud-model', redispatch = false) => recordBlindLaunch(f.desc, { model, provider: 'anthropic', redispatch });
+  const first = await launch();
+  const again = await launch();
+  assert.equal(again.key, first.key);
+  assert.equal(again.reused, true);
+  assert.equal(first.reused, undefined);
+  assert.equal((await attempts(f)).filter((e) => e.event === 'begin').length, 1);
+  const brief = await fs.readFile(path.join(f.runDir, 'phase3', BLIND_BRIEF), 'utf8');
+  assert.ok(brief.includes(`"launch":"${first.key}"`), brief);
+  const other = await launch('aud-model-2');
+  assert.notEqual(other.key, first.key);
+  const redone = await launch('aud-model-2', true);
+  assert.notEqual(redone.key, other.key);
+  doc.samples.reverse();
+  await fs.writeFile(path.join(f.runDir, 'phase3', BLIND_FILE), JSON.stringify(doc));
+  const resampled = await launch('aud-model-2');
+  assert.notEqual(resampled.key, redone.key);
+  assert.equal(resampled.reused, undefined);
+});
+
+test('a second launch command says the launch is already recorded and that no second auditor is to be started', async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const f = await run(t);
+  await blindAudit(f.desc, { auth: f.auth });
+  await writeAuthorization(f.desc, {});
+  await recordBlindLaunch(f.desc, { model: 'claude-sonnet-5' });
+  const actor = (role) => ({ role, provider: 'anthropic', runtime: 'claude', model: 'claude-sonnet-5', transport: 'cli', outputDir: path.join(f.runDir, role), effort: null, sessionId: null, resultPath: null, worktreePath: null });
+  await fs.writeFile(path.join(f.runDir, 'run.json'), JSON.stringify({
+    skill: 'fixture', skillDir: f.base, targetDir: f.targetDir, host: 'claude-code', flags: { falsification: false, mode: 'adversarial' }, fingerprint: null, recipients: ['anthropic'],
+    seatA: actor('A'), seatB: actor('B'), auditor: actor('auditor'), verifiers: [],
+  }));
+  const script = fileURLToPath(new URL('../blind-audit.mjs', import.meta.url));
+  const r = spawnSync(process.execPath, [script, 'launch', '--run-dir', f.runDir, '--model', 'claude-sonnet-5'], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /already recorded.*do not start a second auditor/i);
+});
+
+test('an answer is bound to the sample of the recorded launch: a sample changed after the launch is refused', async (t) => {
+  const f = await run(t);
+  const doc = await blindAudit(f.desc, { auth: f.auth });
+  const answer = path.join(f.runDir, 'phase3', BLIND_ANSWER);
+  const bind = await launched(f, doc);
+  doc.samples.reverse();
+  await fs.writeFile(path.join(f.runDir, 'phase3', BLIND_FILE), JSON.stringify(doc));
+  const answers = doc.samples.map((s) => ({ id: s.id, verdict: 'clean' }));
+  await fs.writeFile(answer, JSON.stringify({ ...bind, sample: sampleDigest(doc.samples), answers }));
+  const got = await blindAudit(f.desc, { auth: f.auth });
+  assert.equal(got.status, 'ANSWER_INVALID');
+  assert.match(got.problems[0], /^unbound answer: the sample changed since the recorded launch/);
+});
+
+test('a launch record without a sample digest is accepted and the line says the sample was not recorded at launch', async (t) => {
+  const f = await run(t);
+  const doc = await blindAudit(f.desc, { auth: f.auth });
+  const bind = await launched(f, doc);
+  const events = (await attempts(f)).map((e) => (e.event === 'begin' ? { ...e, payload: JSON.stringify({ model: bind.model }) } : e));
+  await fs.writeFile(path.join(f.runDir, 'attempts.jsonl'), `${events.map((e) => JSON.stringify(e)).join('\n')}\n`);
+  await fs.writeFile(path.join(f.runDir, 'phase3', BLIND_ANSWER), JSON.stringify({ ...bind, answers: doc.samples.map((s) => ({ id: s.id, verdict: 'clean' })) }));
+  const got = await blindAudit(f.desc, { auth: f.auth });
+  assert.equal(got.status, 'DONE');
+  assert.equal(got.sampleAtLaunch, false);
+  assert.match(summarizeBlind(got).line, /sample not recorded at launch/);
+});
+
 test('node blind-audit.mjs launch refuses a missing model or run folder and says why', async () => {
   const { spawnSync } = await import('node:child_process');
   const script = new URL('../blind-audit.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');

@@ -89,7 +89,7 @@ function briefText(doc, spanTexts, answerPath, targetDir, launch = null) {
   ].join('\n');
 }
 
-// The last launch of the blind auditor that attempts.jsonl records as begun and launched (not failed): { key, model, at }, or null.
+// The last launch of the blind auditor that attempts.jsonl records as begun and launched (not failed): { key, model, sample, at }, or null.
 export async function blindLaunchOf(runDir) {
   let events;
   try {
@@ -102,19 +102,20 @@ export async function blindLaunchOf(runDir) {
   const begun = events.filter((e) => e.event === 'begin' && e.phase === BLIND_PHASE && e.role === BLIND_ROLE && launched.has(e.key) && !failed.has(e.key));
   const last = begun.at(-1);
   if (!last) return null;
-  let model = null;
+  let payload = null;
   try {
-    model = JSON.parse(last.payload)?.model ?? null;
+    payload = JSON.parse(last.payload);
   } catch {
-    model = null;
+    payload = null;
   }
-  return typeof model === 'string' ? { key: last.key, model, at: last.at } : null;
+  const model = payload?.model ?? null;
+  return typeof model === 'string' ? { key: last.key, model, sample: typeof payload.sample === 'string' ? payload.sample : null, at: last.at } : null;
 }
 
 // The stored sample with the auditor's answer applied: PENDING without a file, ANSWER_INVALID with the reasons (an answer not bound to a
 // recorded launch is refused as "unbound answer"), CANNOT_ASSESS when there is no sample, DONE when every span has a verdict.
 async function applyAnswer(runDir, stored) {
-  const { checked, flagged, problems, launch: _launch, model: _model, ...base } = stored;
+  const { checked, flagged, problems, launch: _launch, model: _model, sampleAtLaunch: _sampleAtLaunch, ...base } = stored;
   if (base.samples.length === 0) return { ...base, status: 'CANNOT_ASSESS' };
   let raw;
   try {
@@ -138,6 +139,7 @@ async function applyAnswer(runDir, stored) {
   if (parsed.launch !== record.key) unbound.push(`unbound answer: it names launch ${JSON.stringify(String(parsed.launch ?? '').slice(0, 80))}, the recorded launch is ${record.key}`);
   else if (parsed.model !== record.model) unbound.push(`unbound answer: it names model ${JSON.stringify(String(parsed.model ?? '').slice(0, 60))}, the recorded launch used ${record.model}`);
   else if (parsed.sample !== sampleDigest(base.samples)) unbound.push('unbound answer: its sample digest is not the digest of the sampled spans');
+  else if (record.sample !== null && record.sample !== parsed.sample) unbound.push('unbound answer: the sample changed since the recorded launch');
   else if ((await fs.stat(path.join(runDir, 'phase3', BLIND_ANSWER)).catch(() => null))?.mtimeMs < Date.parse(record.at) - 2000) unbound.push('unbound answer: the answer file is older than the recorded launch');
   if (unbound.length > 0) return bad(unbound);
   const known = new Map(base.samples.map((s) => [s.id, s]));
@@ -155,7 +157,7 @@ async function applyAnswer(runDir, stored) {
   if (list.length > 0) return bad(list);
   const issues = [...given.values()].filter((a) => a.verdict === 'issue');
   return {
-    ...base, status: 'DONE', checked: given.size, launch: record.key, model: record.model,
+    ...base, status: 'DONE', checked: given.size, launch: record.key, model: record.model, ...(record.sample === null ? { sampleAtLaunch: false } : {}),
     flagged: issues.map((a) => { const s = known.get(a.id); return { id: a.id, file: s.file, startLine: s.startLine, endLine: s.endLine, note: String(a.note ?? '').slice(0, NOTE_MAX) }; }),
   };
 }
@@ -202,7 +204,7 @@ export async function blindAudit(desc, { auth = null, coverage = null } = {}) {
 }
 
 // Records the launch of the blind auditor in attempts.jsonl (the same gate as every other launch) and rewrites the brief with the launch id and model the
-// answer must carry. The host calls it before it starts the auditor. Returns { key, model }.
+// answer must carry. The host calls it before it starts the auditor. Returns { key, model }, plus reused: true when that model and sample are already recorded.
 export async function recordBlindLaunch(desc, { model, provider = undefined, redispatch = false }) {
   const vendor = inferProvider(model, provider) ?? inferProviderByPrefix(model);
   if (vendor === undefined || vendor === null) throw new Error(`model ${model} is not in the catalog and its provider cannot be told from its name: give --provider (anthropic or openai)`);
@@ -216,9 +218,16 @@ export async function recordBlindLaunch(desc, { model, provider = undefined, red
     if (!bytes || sha(bytes) !== s.sha256) throw new Error(`the target changed since the sample was drawn (${s.file}:${s.startLine}-${s.endLine}); the brief was not rewritten and no launch was recorded`);
     texts.set(s.id, bytes.toString('utf8'));
   }
-  const begun = await beginLaunch(desc, { phase: BLIND_PHASE, role: BLIND_ROLE, dir: p3, payload: JSON.stringify({ model, sample: sampleDigest(stored.samples) }), kind: BLIND_PHASE, redispatch, provider: vendor });
+  const sample = sampleDigest(stored.samples);
+  const writeBrief = (key) => fs.writeFile(path.join(p3, BLIND_BRIEF), briefText(stored, texts, path.join(p3, BLIND_ANSWER), desc.targetDir, { key, model }), 'utf8');
+  const recorded = redispatch ? null : await blindLaunchOf(desc.runDir);
+  if (recorded !== null && recorded.model === model && recorded.sample === sample) {
+    await writeBrief(recorded.key);
+    return { key: recorded.key, model, reused: true };
+  }
+  const begun = await beginLaunch(desc, { phase: BLIND_PHASE, role: BLIND_ROLE, dir: p3, payload: JSON.stringify({ model, sample }), kind: BLIND_PHASE, redispatch, provider: vendor });
   if (!begun.attached) await endLaunch(desc, begun.key, 'launched');
-  await fs.writeFile(path.join(p3, BLIND_BRIEF), briefText(stored, texts, path.join(p3, BLIND_ANSWER), desc.targetDir, { key: begun.key, model }), 'utf8');
+  await writeBrief(begun.key);
   return { key: begun.key, model };
 }
 
@@ -228,7 +237,7 @@ export function summarizeBlind(doc) {
   let line;
   if (doc.status === 'DONE') {
     const flagged = Array.isArray(doc.flagged) ? doc.flagged : [];
-    const bound = typeof doc.launch === 'string' ? `launch ${doc.launch}, model ${doc.model}` : 'older run: the answer is not bound to a launch';
+    const bound = typeof doc.launch === 'string' ? `launch ${doc.launch}, model ${doc.model}${doc.sampleAtLaunch === false ? '; sample not recorded at launch' : ''}` : 'older run: the answer is not bound to a launch';
     line = `DONE: ${doc.checked} of ${doc.samples?.length ?? doc.checked} sampled spans checked blind (${bound}); ${flagged.length === 0 ? 'none flagged' : `${flagged.length} flagged (${flagged.map((f) => `${f.id} ${f.file}:${f.startLine}-${f.endLine}`).join(', ')})`}`;
   } else if (doc.status === 'CANNOT_ASSESS') {
     line = `CANNOT_ASSESS: no file of the target could be sampled (${c.files ?? 0} files, ${c.eligible ?? 0} eligible), so nothing was checked blind and "none flagged" does not apply`;
@@ -253,7 +262,9 @@ async function main(argv) {
   try {
     const desc = await readRunDescriptor(path.resolve(flag('--run-dir')));
     const r = await recordBlindLaunch(desc, { model: flag('--model'), provider: flag('--provider'), redispatch: argv.includes('--redispatch') });
-    process.stdout.write(`recorded launch ${r.key} (model ${r.model}); the brief phase3/${BLIND_BRIEF} now names them; the answer file must carry both\n`);
+    process.stdout.write(r.reused
+      ? `launch ${r.key} (model ${r.model}) was already recorded for this sample: do not start a second auditor (if the first one never started, rerun with --redispatch)\n`
+      : `recorded launch ${r.key} (model ${r.model}); the brief phase3/${BLIND_BRIEF} now names them; the answer file must carry both\n`);
     return 0;
   } catch (err) {
     process.stderr.write(`blind-audit: ${err.message}\n`);

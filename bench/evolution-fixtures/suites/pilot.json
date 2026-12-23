@@ -1,0 +1,11 @@
+{
+  "cases": [
+    { "case_id": "dev-hard-backup-planner", "family": "backup-planner", "split": "dev", "kind": "defect", "trials": 1 },
+    { "case_id": "dev-hard-csv-report", "family": "csv-report", "split": "dev", "kind": "defect", "trials": 1 },
+    { "case_id": "dev-hard-log-quota", "family": "log-quota", "split": "dev", "kind": "defect", "trials": 1 },
+    { "case_id": "dev-hard-semver-lite", "family": "semver-lite", "split": "dev", "kind": "clean", "trials": 1 },
+    { "case_id": "dev-playlist", "family": "playlist", "split": "dev", "kind": "defect", "trials": 1 },
+    { "case_id": "dev-slugify", "family": "slugify", "split": "dev", "kind": "clean", "trials": 1 },
+    { "case_id": "dev-temperature-log", "family": "temperature-log", "split": "dev", "kind": "defect", "trials": 1 }
+  ]
+}

@@ -29,6 +29,12 @@ test('groundTruth: settled-agree findings only; with outcomes, "fixed" adds one 
   assert.deepEqual(withOutcomes.defects.map((d) => [d.source_finding, d.severity]), [['F1', 'HIGH'], ['F3', 'MEDIUM']]);
 });
 
+test('groundTruth: the file itself starts unconfirmed, also when nothing is settled', () => {
+  const empty = groundTruth({ findings: [] }, '', false);
+  assert.deepEqual(empty, { person_confirmed: false, confirmed_by: null, defects: [] });
+  assert.equal(groundTruth(FINDINGS, NOTES, false).person_confirmed, false);
+});
+
 test('buildCase: writes case.json, ground-truth.json and the packet; score.mjs reads the ground truth; inside this repository it is refused without --public', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'case-from-run-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

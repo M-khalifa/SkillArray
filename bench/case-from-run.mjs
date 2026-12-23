@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Turns a finished review run into a bench case: case.json (target, scope, the packet) and ground-truth.json (one defect per
-// finding both seats or the auditor settled as real). Every defect starts unconfirmed (person_confirmed false, confirmed_by
-// null) until a person checks it.
+// finding both seats or the auditor settled as real). The file and every defect start unconfirmed (person_confirmed false,
+// confirmed_by null) until a person checks them.
 
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { constants as fsConstants, existsSync } from 'node:fs';
@@ -68,7 +68,8 @@ export function groundTruth(findingsDoc, notesText = '', useOutcomes = false) {
       confirmed_by: null,
     });
   }
-  return { defects };
+  // The file-level flag keeps an empty key from reading as a confirmed clean case.
+  return { person_confirmed: false, confirmed_by: null, defects };
 }
 
 const scopeOf = (packet) => /^##\s+Scope\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/m.exec(packet)?.[1].trim() || null;
@@ -118,7 +119,7 @@ async function main(argv) {
   }
   const { out, defects } = await buildCase(args);
   process.stdout.write(`case-from-run: wrote ${out} with ${defects} defect(s)\n`);
-  process.stderr.write(`case-from-run: WARNING: ${path.join(out, 'ground-truth.json')}: a person must confirm every defect against the snapshot (person_confirmed, confirmed_by) before the case is used; build real-miss cases (defects found later) by hand\n`);
+  process.stderr.write(`case-from-run: WARNING: ${path.join(out, 'ground-truth.json')}: a person must confirm every defect against the snapshot (person_confirmed, confirmed_by, on each defect and on the file) before the case is used; build real-miss cases (defects found later) by hand\n`);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {

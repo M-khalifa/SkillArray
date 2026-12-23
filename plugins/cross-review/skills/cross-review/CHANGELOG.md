@@ -156,6 +156,24 @@
 - Coverage: a quote matches with or without markdown backticks.
 - The "REVIEW.md not read" note prints only when a REVIEW.md exists in the target, a parent folder up to its repository root, or a `--repo`.
 - The pair-review deprecation note names `cross-review (/cross-review)`; the duplicate Codex copies warning says it applies to a Codex host only.
+- Coverage: a quote of only backticks or spaces counts as no quote.
+- Coverage: the line reports how many quoted citations matched; bytes are those of citations whose quote matched.
+- Blind audit: recording the same model and sample again reuses the launch instead of opening a second one.
+- Blind audit: an answer is refused when the sample changed after the launch.
+- Bench: F1 is 0, not missing, when precision and recall are both 0.
+- Bench: a mapping that gives one finding to two defects is refused.
+- Bench: an unreadable `mapping.json` is a score error.
+- Bench: two records of the same case, trial and arm stop the aggregation.
+- Bench: `union` merges a finding with no line range only with another one without a range.
+- Bench: a finding labelled `real_unplanted` is never matched to a defect automatically.
+- Bench: a dropped or refuted `real_unplanted` finding counts as lost.
+- Bench: score results carry `score_version` 2.
+- Bench: unconfirmed ground truth is refused for live runs and gives the verdict "not shown".
+- Bench: results pin the answer key, and the report says when it was rescored against a changed one.
+- Bench: the report counts defects found by location only per arm.
+- Bench: a `real_unplanted` finding counts as valid in the calibration table and is skipped by `matchDefectsToFindings`.
+- Bench: new offline Evolution Lab (`bench/evolution.mjs plan|demo|report`) compares the union, the audit alone and the exchange plus audit on one frozen pair of first passes; no model calls.
+- Blind audit docs: a repeated `launch` reuses the recorded launch; `--redispatch` starts a new counted one.
 
 ## 1.2.4 - 2026-12-11
 
