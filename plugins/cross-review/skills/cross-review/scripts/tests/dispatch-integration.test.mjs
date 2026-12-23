@@ -7,8 +7,9 @@ import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { RESULT_REQUIRED_KEYS, DEFAULT_MAX_WAIT_S } from '../codex-dispatch.mjs';
 
-// codex-dispatch lists the MCP servers first ("codex mcp list --json"); each fake answers that with no server.
-const MCP_LIST = "if (process.argv.includes('mcp')) { process.stdout.write('[]\\n'); process.exit(0); }\n";
+// codex-dispatch asks for the MCP servers and the version before the seat starts; each fake answers both and exits.
+const MCP_LIST = "if (process.argv.includes('mcp')) { process.stdout.write('[]\\n'); process.exit(0); }\n"
+  + "if (process.argv.includes('--version')) { process.stdout.write('codex-cli 0.0.0\\n'); process.exit(0); }\n";
 
 function assertResultSchema(output) {
   for (const key of RESULT_REQUIRED_KEYS) {

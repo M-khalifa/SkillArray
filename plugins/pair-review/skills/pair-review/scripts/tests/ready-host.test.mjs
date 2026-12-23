@@ -1517,6 +1517,13 @@ async function codexShim(h, body) {
 test('host ready check: a Codex CLI seat with no codex on PATH is refused before run.json is written', async (t) => {
   const h = await harness(t, CODEX_SEATS);
   await fs.rm(path.join(h.bin, process.platform === 'win32' ? 'codex.cmd' : 'codex'));
+  // A global npm install puts codex in git's folder (/usr/bin), so PATH gets a folder that holds git alone.
+  if (process.platform !== 'win32') {
+    const gitOnly = path.join(h.dir, 'git-only');
+    await fs.mkdir(gitOnly);
+    await fs.symlink(spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim(), path.join(gitOnly, 'git'));
+    h.env.PATH = h.bin + path.delimiter + gitOnly;
+  }
   const r = h.launch();
   assert.equal(r.status, 1, r.stdout);
   assert.match(r.stderr, /refused: a seat runs on the Codex CLI, but "codex --version" exited [^]*Install the Codex CLI or put it on PATH; nothing was run/);

@@ -1286,7 +1286,14 @@ test('D7: a detached worker records the dispatch intent before the CLI starts, t
 test('D7: a CLI that cannot be started is a call that was never sent, whether the OS or the shell reports it [slow]', async t => {
   const h = await harness(t);
   const s = await h.seat('nostart');
-  const gitDir = h.env.PATH.split(path.delimiter).at(-1);
+  let gitDir = h.env.PATH.split(path.delimiter).at(-1);
+  // A global install can put claude in git's folder (/usr/bin), so PATH gets a folder that holds git alone.
+  if (process.platform !== 'win32') {
+    const gitOnly = path.join(h.dir, 'git-only');
+    await fs.mkdir(gitOnly);
+    await fs.symlink(spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim(), path.join(gitOnly, 'git'));
+    gitDir = gitOnly;
+  }
   const run = h.launch(s.args, { PATH: gitDir });
   assert.equal(run.status, 1, run.stdout + run.stderr);
   const record = await h.record(s);
