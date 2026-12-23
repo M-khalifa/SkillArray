@@ -39,7 +39,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { spawnCli, killTree } from '../../plugins/cross-review/skills/cross-review/scripts/codex-dispatch.mjs';
-import { combineUsage, looksRateLimited, sumModelUsage } from '../tokens.mjs';
+import { combineUsage, looksRateLimited, manifestUsage, sumModelUsage } from '../tokens.mjs';
 import { describePlugin, hashTree, isInside } from '../plugin-info.mjs';
 
 // Provisional -- matches codex-dispatch.mjs's own default, for the same
@@ -480,13 +480,9 @@ async function runUnionVerify({ packet, runDir }) {
 
 export const SKILLARRAY_USAGE_DEVIATION = 'skillarray\'s usage sums the claude -p process (modelUsage: orchestrator, native seat and auditor subagents) and every reviewer seat with its own usage in manifest.json (Codex seats, both phases); a part that could not be read is listed in usage.unavailable_parts and the arm then has no new_tokens figure; estimated_cost_usd covers the Claude process only';
 
-const numberOrNull = (v) => (Number.isFinite(v) ? v : null);
-
 // A manifest reviewer's own usage as a provider record; null when the figures are missing.
 function seatUsage(reviewer) {
-  const u = reviewer?.usage;
-  if (!u || numberOrNull(u.input_tokens) === null || numberOrNull(u.output_tokens) === null) return null;
-  return { source: 'provider', input_tokens: u.input_tokens, cached_input_tokens: numberOrNull(u.cached_input_tokens), cache_write_input_tokens: numberOrNull(u.cache_write_input_tokens), output_tokens: u.output_tokens };
+  return manifestUsage(reviewer?.provider, reviewer?.usage, reviewer?.model_resolved ?? reviewer?.model_requested);
 }
 
 // Every part of one skillarray run: the claude -p process plus each manifest reviewer that has its own usage

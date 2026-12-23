@@ -38,7 +38,8 @@ with the earlier snapshot the review saw. Always report `union` and `union-verif
 One definition for every arm: new tokens = input that was not read from a cache + cache write + output.
 Claude figures come from `modelUsage` in the `claude -p` JSON, which includes native subagents (the seat and
 the auditor); the top-level `usage` field does not and is only a fallback. The skillarray arm adds every
-manifest reviewer that has its own usage (the Codex seat, both phases). A part that cannot be read is named
+manifest reviewer that has its own usage (a Codex seat or a Claude CLI seat, both phases; a Codex record counts
+cache reads inside its input, a Claude record does not). A part that cannot be read is named
 in `usage.unavailable_parts`, the record is `source: "partial"`, and the arm shows no `new_tokens` figure for
 that run (`partial_runs` counts them). `estimated_cost_usd` covers the Claude process only. Old runs that
 saved only the orchestrator's `usage` are not corrected; re-run them or read them as about 2.6 to 3.4 times too low.
@@ -135,6 +136,7 @@ Primary delta: X-A (what the exchange adds when an auditor is there anyway). Als
 node bench/evolution.mjs plan --suite pilot --seed 17 [--out <dir>]
 node bench/evolution.mjs demo --seed 17 --out <dir>
 node bench/evolution.mjs report --run <dir> [--out <dir>] [--json]
+node bench/evolution.mjs import --run-dir <review run> [--run-dir ...] --out <new dir>
 ```
 
 Every command takes `--help`. Exit codes: 0 ok, 1 invalid input, 2 usage error. `plan` prints the cells and an
@@ -152,15 +154,19 @@ cases/<case_id>/trial-<n>/phase1.json  arm-A.json  arm-X.json  truth.json
 ```
 
 `plan.json`: `{ "experiment_id", "seed", "synthetic": false, "cases": [ { "case_id", "family", "split",
-"kind": "defect"|"clean", "trials": 1 } ] }`. Trials are numbered 1 to `trials`. A case folder that is not in the
+"kind": "defect"|"clean"|"unlabelled", "trials": 1 } ] }`. An `unlabelled` case is never scored and needs no
+`truth.json`; it counts only in the Activity section. Trials are numbered 1 to `trials`. A case folder that is not in the
 plan, or a case listed twice, is refused. Ids use letters, digits, `.`, `_` and `-`.
 
 `phase1.json` (shared by both arms; keep every raw claim, do not merge duplicates):
 
 ```json
 { "target_digest": "sha256:...",
-  "seats": { "A": [ { "id": "A:1", "file": "app.js", "line": 10, "title": "...", "severity": "HIGH" } ], "B": [] } }
+  "seats": { "A": [ { "id": "A:1", "file": "app.js", "line": 10, "title": "...", "severity": "HIGH" } ], "B": [] },
+  "usage": { "input_tokens": null, "output_tokens": null, "cost_usd": null } }
 ```
+
+`file` and `line` may be null. `usage` (optional) is the shared Phase 1 cost, shown on its own row.
 
 `arm-A.json` and `arm-X.json` (arm A has no `exchange` field; X needs `none`, `agreed` or `disputed`, the other seat's answer to the claim):
 
@@ -182,9 +188,10 @@ exactly once. `target_digest` is optional on an arm and must equal Phase 1's whe
   "claims":  [ { "claim_id": "A:1", "label": "D1" }, { "claim_id": "A:3", "label": "false:F" } ] }
 ```
 
-A `label` is a planted defect id, `false:<id>`, `extra:<id>` (real but not planted) or `unresolved`. Claims with the
-same label are the same item. A bare `false` or `extra` is accepted and counts as its own distinct item, so give
-duplicates an id. A clean case has `"defects": []`.
+A `label` is a planted defect id, `false:<id>`, `extra:<id>` (real but not planted) or `unresolved:<id>`. Claims with
+the same label are the same item. A bare `false`, `extra` or `unresolved` counts as its own distinct item, so give
+duplicates an id. A clean case has `"defects": []`. The `truth.json` of an `unlabelled` case may label only some claims
+(such as those the arms decide differently); the labels are shown with the differences and never scored.
 
 ### How it counts
 
@@ -199,22 +206,51 @@ duplicates an id. A clean case has `"defects": []`.
   the auditor decided as it did. "Valid" includes `extra`.
 - Mean deltas average trials inside a case, then cases. Recall, F1 and severe misses use defect cases; FP uses all.
 - With at least 5 completed defect cases in at least 2 families, the X-A recall delta gets a seeded 90% bootstrap
-  interval (10,000 resamples of whole families). Otherwise the report says there are too few cases.
-- Cost sums cover the arm runs of every cell that has a `phase1.json`, with the metered count; the X-A increment uses only cells metered in
-  both arms. Put the exchange and X auditor usage together in `arm-X.json`. Shared Phase 1 is not included.
+  interval (10,000 resamples of whole families). Otherwise the report says there are too few cases. When every case
+  has the same delta there is no interval: zero width shows that no case differed, not that the arms are equivalent.
+  Its coverage with few families is not checked; read it as descriptive.
+- Distinct items, A against X: in one paired cell, an item is kept by a path when any of its claims is kept; each item
+  counts once per case, kept over trials when kept in more than half of the trials that hold it. The table counts valid
+  (planted or extra), false and unresolved items kept by both, A only, X only or neither, with an exact two-sided sign
+  test on the A-only and X-only counts. Items in one case are not independent.
+- Decision differences need no labels: over every paired cell, the claims the arms keep or reject differently (with
+  severity and both final states), the paired cells with at least one claim, those with no difference, and the HIGH or
+  CRITICAL findings settled in X but unresolved in A.
+- Activity needs no labels: claims kept and rejected per arm, and for X the exchange answer of every claim and of
+  every rejected claim, over every cell with Phase 1 and a completed arm (scored or not).
+- Cost sums cover the arm runs of every cell that has a `phase1.json`, with the metered count; the X-A increment uses
+  every cell with both arms completed and metered, labelled or not. Put the exchange and X auditor usage together in
+  `arm-X.json`. Shared Phase 1 has its own row, from `phase1.json` `usage`.
 
-### Filling a folder from a real run (by hand; there is no import command)
+### Importing stored review runs
 
-1. `phase1.json`: one claim per finding in the run's `phase1/A-findings.md` and `phase1/B-findings.md`, with id
-   `A:<n>` / `B:<n>`. Use a hash of the frozen target as `target_digest`.
-2. `arm-A.json` and `arm-X.json`: take each from its own audit of that same Phase 1 pair. In the audit's
-   `phase3/findings.json`, apply each finding's `final_state` to all its `origins`: `settled-refuted` and
-   `dropped-speculative` are `reject`, the other states are `keep`. A run's origin `A3` is claim
-   `A:3` here. For X, `exchange` comes from that claim's `peer_responses` entry: `conceded` (the other seat agrees) is
-   `agreed`, either `disputed-...` value is `disputed`, `unaddressed` is `none`.
-3. `truth.json`: label every claim from evidence gathered outside both audits.
+`import` reads each run folder (never writes there) into a new or empty experiment folder, which it refuses inside this
+repository or overlapping a run folder: the files hold target paths and finding titles. It refuses a run whose mode,
+status, final states, peer responses or findings hash it cannot map exactly. Per run it writes one `unlabelled` case; a
+full run and its lite fork (same Phase 1 files and task packet, see `shadow-fork.mjs`) become one case with both arms:
 
-### Limits of v0
+1. `phase1.json`: one claim per `## A<n>` / `## B<n>` heading of `phase1/original/<seat>-findings.md` (the files as
+   the seats wrote them; the exchange appends to `phase1/`), with severity, title and the first `file:line` of the
+   block. `target_digest` is the sha256 of those two files. A seat file with neither a claim nor `## No findings` is
+   refused.
+2. `arm-X.json` (or `arm-A.json` for a run with mode `none`): each finding's `final_state` applied to all its
+   `origins`: `settled-refuted` and `dropped-speculative` are `reject`, the rest `keep`. `exchange`: `conceded` is
+   `agreed`, `disputed-...` is `disputed`, `unaddressed` or no entry is `none`. A run whose findings do not cover
+   every Phase 1 claim exactly once is refused.
+3. Usage, in new tokens (bench/tokens.mjs) split into input and output: Phase 1 is each seat's first call, arm X is
+   each seat's exchange call plus the auditor, arm A the auditor alone. The stage of a call comes from the seat's result
+   files; calls that cannot be assigned (or cumulative entries), a seat or auditor without its own figures (a native
+   seat) and a lower-bound figure make the value unknown. `cost_usd` is unknown.
+4. `truth.todo.json`: every claim with `label: null` and `person_confirmed: false`. The report never reads it. For a
+   pair it leaves out the final states, so the labeller does not see which arm kept a claim, and marks each claim
+`differs: true|false`; only the differing ones need a label.
 
-No live scheduling or model calls, no import from run folders, all splits in a plan are pooled, no blind-audit
-branch when both seats are silent, and no severity weighting. It trusts the labels and decisions it is given.
+To score a case, a person sets its `kind`, labels every claim and saves the file as `truth.json`. A run imported
+without its fork has one arm only, so it gives no X-A comparison.
+
+### Limits
+
+No live scheduling or model calls, all splits in a plan are pooled, no blind-audit branch when both seats are
+silent, and no severity weighting. It trusts the labels and decisions it is given. In a real run the auditor
+cannot record `settled-agree` from its own check alone, so an arm without exchange shows more `unresolved` states
+for the same keep/reject decision; keep/reject does not see that difference.

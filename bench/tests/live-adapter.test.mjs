@@ -249,6 +249,21 @@ test('skillarrayUsage: sums the claude process (modelUsage) and the Codex seat f
   assert.equal(agg['claude-alone'].new_tokens.mean, 256684);
 });
 
+test('skillarrayUsage: a Claude CLI seat counts uncached input plus cache write plus output; its cache reads are not subtracted', () => {
+  // A Claude manifest record keeps cache reads apart from input_tokens; a Codex record counts them inside input_tokens.
+  const manifest = { reviewers: [{ role: 'A', provider: 'anthropic', usage: { source: 'summed-per-call', input_tokens: 46, cached_input_tokens: 2649496, cache_write_input_tokens: 168932, output_tokens: 43759 } }] };
+  const usage = skillarrayUsage(PILOT_STDOUT, manifest);
+  assert.deepEqual(usage.unavailable_parts, []);
+  assert.equal(usage.parts['seat-A'], 46 + 168932 + 43759);
+  const noReads = skillarrayUsage(PILOT_STDOUT, { reviewers: [{ role: 'A', provider: 'anthropic', usage: { input_tokens: 10, cached_input_tokens: 0, cache_write_input_tokens: 5, output_tokens: 5 } }] });
+  assert.equal(noReads.parts['seat-A'], 20, 'the cache write counts even with no cache reads');
+});
+
+test('skillarrayUsage: a seat with no provider takes its cache format from the model name', () => {
+  const usage = skillarrayUsage(PILOT_STDOUT, { reviewers: [{ role: 'A', model_resolved: 'claude-test-1', usage: { input_tokens: 10, cached_input_tokens: 100, cache_write_input_tokens: 5, output_tokens: 5 } }] });
+  assert.equal(usage.parts['seat-A'], 20);
+});
+
 test('skillarrayUsage: a part that cannot be read is named and the arm gets no new_tokens figure', () => {
   const noManifest = skillarrayUsage(PILOT_STDOUT, null);
   assert.equal(noManifest.source, 'partial');

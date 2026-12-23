@@ -1,7 +1,33 @@
 // Tests for ../tokens.mjs -- pure functions, no model call. Run: node --test bench/tests/tokens.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { combineUsage, isRateLimitText, looksRateLimited, newTokens, sumModelUsage } from '../tokens.mjs';
+import { combineUsage, isRateLimitText, looksRateLimited, manifestUsage, newTokens, sumModelUsage } from '../tokens.mjs';
+import { separateCache } from '../../plugins/cross-review/skills/cross-review/scripts/build-report.mjs';
+
+const metered = (provider, usage, model) => newTokens(manifestUsage(provider, { input_tokens: 100, output_tokens: 10, ...usage }, model));
+
+test('manifestUsage: a lower bound or an unknown cached count is not metered; zero cached is', () => {
+  assert.equal(metered('anthropic', { calls_without_usage: 1 }), null);
+  assert.equal(metered('openai', { cached_input_tokens: 40, calls_without_usage: 2 }), null);
+  assert.equal(metered('anthropic', { calls_without_usage: 0, cache_write_input_tokens: 5 }), 115);
+  assert.equal(metered('openai', { cached_input_tokens: null }), null);
+  assert.equal(metered('openai', {}), null);
+  assert.equal(metered('openai', { cached_input_tokens: 0 }), 110);
+  assert.equal(metered('openai', { cached_input_tokens: 40 }), 70);
+});
+
+test('manifestUsage decides the cache format as the skill report does', () => {
+  const usage = { cached_input_tokens: 90, cache_write_input_tokens: 5 };
+  const rows = [
+    ['anthropic', undefined, {}], ['opencode', 'kimi-k2', {}], ['openai', 'gpt-6', {}], [undefined, 'claude-opus-5', {}],
+    [undefined, undefined, {}], [undefined, undefined, { raw: { cache_read_input_tokens: 1 } }],
+    [undefined, undefined, { raw: { cache_creation_input_tokens: 1 } }], [undefined, undefined, { raw: { tokens: { cache: {} } } }],
+  ];
+  for (const [provider, model, extra] of rows) {
+    const expected = separateCache({ ...usage, ...extra }, provider, model) ? 115 : 20;
+    assert.equal(metered(provider, { ...usage, ...extra }, model), expected, `${provider} ${model} ${JSON.stringify(extra)}`);
+  }
+});
 
 test('newTokens: one definition for every arm, null when not fully metered', () => {
   assert.equal(newTokens({ source: 'provider', input_tokens: 10, cache_creation_input_tokens: 5, cache_read_input_tokens: 900, output_tokens: 5 }), 20);

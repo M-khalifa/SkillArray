@@ -12,6 +12,19 @@ export function newTokens(u) {
   return u.input_tokens + (u.cache_creation_input_tokens ?? u.cache_write_input_tokens ?? 0) + u.output_tokens;
 }
 
+// A review run's manifest usage record (a seat, one seat call, or the auditor) in the shape newTokens reads; null when
+// it is not fully metered (calls_without_usage means a lower bound). The cache format is decided as the skill report's
+// separateCache does: Claude and OpenCode report the cache apart from input, Codex counts it inside input.
+export function manifestUsage(provider, u, model) {
+  if (!u || !Number.isFinite(u.input_tokens) || !Number.isFinite(u.output_tokens) || u.calls_without_usage > 0) return null;
+  const separate = provider === 'anthropic' || provider === 'opencode' || /^claude/i.test(model ?? '')
+    || u.raw?.cache_creation_input_tokens !== undefined || u.raw?.cache_read_input_tokens !== undefined || u.raw?.tokens?.cache !== undefined;
+  const write = num(u.cache_write_input_tokens);
+  if (separate) return { source: 'provider', input_tokens: u.input_tokens, cache_write_input_tokens: write ?? 0, cache_read_input_tokens: num(u.cached_input_tokens), output_tokens: u.output_tokens };
+  if (num(u.cached_input_tokens) === null) return null;
+  return { source: 'provider', input_tokens: u.input_tokens, cached_input_tokens: u.cached_input_tokens, cache_write_input_tokens: write, output_tokens: u.output_tokens };
+}
+
 // Sums the per-model entries of a `claude -p --output-format json` modelUsage object, null when it is absent or empty.
 // modelUsage covers the whole process including native subagents; the top-level `usage` field does not.
 export function sumModelUsage(modelUsage) {

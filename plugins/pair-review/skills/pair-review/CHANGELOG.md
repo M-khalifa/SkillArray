@@ -173,6 +173,16 @@
 - Bench: the report counts defects found by location only per arm.
 - Bench: a `real_unplanted` finding counts as valid in the calibration table and is skipped by `matchDefectsToFindings`.
 - Bench: new offline Evolution Lab (`bench/evolution.mjs plan|demo|report`) compares the union, the audit alone and the exchange plus audit on one frozen pair of first passes; no model calls.
+- Bench: a Claude CLI seat's tokens are counted (its cache reads were subtracted as if it were Codex, so the run had no token figure).
+- Evolution Lab: no interval when every case has the same X-A delta (a zero-width interval is not equivalence).
+- Evolution Lab: distinct items kept by A only, X only or both, with an exact sign test.
+- Evolution Lab: `import` turns stored review runs into unlabelled cases (original Phase 1 files, exchange, audit, new tokens) and a label template; `unlabelled` cases count only in a new label-free Activity section.
+- Evolution Lab: shared Phase 1 cost has its own row; a claim's `file` may be null.
+- Shadow audit design: a pre-registered directional rule (60 pairs, 5% margin) and a fork recipe.
+- Evolution Lab: `import` refuses values it cannot map exactly, an `--out` that is not empty or overlaps a run or this repository, and unassignable usage.
+- Bench: a lower-bound or unknown-cache usage figure is unmetered, and the cache format follows the skill report's rule.
+- Evolution Lab: a full run and its lite fork import as one case with a decision-differences table; each item counts once per case and small sign-test values are printed.
+- Bench: `shadow-fork.mjs` forks a finished full run into a run with no exchange; it starts nothing.
 - Blind audit docs: a repeated `launch` reuses the recorded launch; `--redispatch` starts a new counted one.
 
 ## 1.2.4 - 2026-12-11
