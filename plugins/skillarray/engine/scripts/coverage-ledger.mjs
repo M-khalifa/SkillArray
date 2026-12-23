@@ -1,5 +1,5 @@
 // Coverage ledger of one run: files and byte spans only, no parser. Each seat's file:line citations become byte spans of the
-// snapshot; a quoted passage (at most 200 characters) must match the bytes at its span. Roles come from auth.json.
+// snapshot; a quoted passage (at most 200 characters) must match the text at its span. Roles come from auth.json.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { hashInventory } from './snapshot-utils.mjs';
@@ -14,6 +14,9 @@ const KEEP = { spans: 500, rejected: 200, uncovered: 50 };
 const CITE_RE = /([\w.\-/\\]+\.\w+):(\d+)(?:[-–—](\d+))?/g;
 const QUOTE_RE = /`([^`]+)`|"([^"]+)"|“([^”]+)”/;
 const squash = (text) => String(text).replace(/\s+/g, ' ').trim();
+
+// Backticks are markdown markup, not text: a quote that drops or adds them still matches.
+const quoteFound = (span, quote) => span.replace(/`/g, '').includes(quote.replace(/`/g, ''));
 
 // Every file:line citation of a seat text, with the quote that follows it on the same line (null when none).
 export function parseCitations(text) {
@@ -123,7 +126,7 @@ export async function buildCoverage({ files, roles, seatTexts = {}, snapshotOk =
       const { byteStart, byteEnd } = byteRange(buf, starts, c.startLine, c.endLine);
       let quoteChecked = null;
       if (c.quote !== null && c.quote.length <= QUOTE_MAX) {
-        if (!squash(buf.subarray(byteStart, byteEnd).toString('utf8')).includes(c.quote)) { reject('quote does not match', `quote does not match the bytes at ${name}:${c.startLine}${c.endLine === c.startLine ? '' : `-${c.endLine}`}`); continue; }
+        if (!quoteFound(squash(buf.subarray(byteStart, byteEnd).toString('utf8')), c.quote)) { reject('quote does not match', `quote does not match the bytes at ${name}:${c.startLine}${c.endLine === c.startLine ? '' : `-${c.endLine}`}`); continue; }
         quoteChecked = true;
       } else if (c.quote !== null) {
         quoteChecked = false;

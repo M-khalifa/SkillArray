@@ -66,6 +66,20 @@ test('a quote matches with whitespace collapsed, and across the lines of the spa
   assert.equal(cov.perRole.A.accepted, 1, JSON.stringify(cov.rejected));
 });
 
+test('a quote matches with or without the markdown backticks; off the span, or with skipped text, it is rejected', async () => {
+  const files = memoryFiles({ 'R.md': '- `charge(t, s)` is all or nothing: it returns `True` only if the sum fits.\n- other line\n' });
+  const ok = await buildCoverage({ files, roles: ['A'], seatTexts: { A: seat(
+    'R.md:1 "charge(t, s) is all or nothing: it returns True"',
+    'R.md:1 "`charge(t, s)` is all or nothing"',
+  ) } });
+  assert.equal(ok.perRole.A.accepted, 2, JSON.stringify(ok.rejected));
+  const bad = await buildCoverage({ files, roles: ['A'], seatTexts: { A: seat(
+    'R.md:2 "charge(t, s) is all or nothing"',
+    'R.md:1 "charge(t, s) is all ... sum fits"',
+  ) } });
+  assert.equal(bad.perRole.A.rejected, 2, JSON.stringify(bad.spans));
+});
+
 test('a citation outside the snapshot is rejected with its reason: unknown file, line 0, range past the end, reversed range', async () => {
   const files = memoryFiles({ 'a.js': A_JS });
   const cov = await buildCoverage({

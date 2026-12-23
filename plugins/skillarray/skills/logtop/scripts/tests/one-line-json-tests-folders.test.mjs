@@ -116,3 +116,13 @@ test('--log takes a folder (subfolders too) and --log-list a list file', async (
     assert.throws(() => execFileSync(process.execPath, [DIGEST, '--log-list', path.join(dir, 'nope.txt'), '--out', out2], { stdio: 'pipe' }), /--log-list file/);
   });
 });
+
+test('a --log-list file saved with a UTF-8 BOM reads its first path', async () => {
+  await withDir(async (dir) => {
+    await fs.writeFile(path.join(dir, 'a.log'), 'ERROR disk full\n');
+    await fs.writeFile(path.join(dir, 'list.txt'), `${String.fromCharCode(0xfeff)}${path.join(dir, 'a.log')}\r\n`);
+    const out = path.join(dir, 'd.json');
+    execFileSync(process.execPath, [DIGEST, '--log-list', path.join(dir, 'list.txt'), '--out', out], { stdio: 'pipe' });
+    assert.equal(JSON.parse(await fs.readFile(out, 'utf8')).logs.length, 1);
+  });
+});

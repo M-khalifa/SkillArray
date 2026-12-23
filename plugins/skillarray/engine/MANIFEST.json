@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "digest": "dd562063af9b551acac6f8321f369bc7b672cadfe652de20df6ccb4b48cecd37",
+  "digest": "ff49832c24428690237cb95e14e106d3879cbbf883118357cff84500c10d5daa",
   "files": {
     "references/blueprint.md": "4fc7652d4a5f493c279e9dcb1d5f6544f05b1b9402ec1b01e0c07678ec4ce91d",
     "references/change-plan-template.md": "9779288109534c3ba98459495ce5ed7da2ec31efc67f836fb6861d158ce6019e",
@@ -33,7 +33,7 @@
     "scripts/context-builder.mjs": "89811867be510a0aba2ef6fafb1c0940ce938bc2668db2f132e12846fef62358",
     "scripts/copy-detect.mjs": "625791b40d8851d1c1084bd644b00cb45e8cdf312ff41da31a0725ec41b1cff1",
     "scripts/cost-forecast.mjs": "0ef01667bfd6c67be2a447c9cb4e7eec6c6e833f1c1cfb1a9bb8fb6d73df141b",
-    "scripts/coverage-ledger.mjs": "1084c47786018ac9862336b54cfbe7e6a2be2b6d6d60152c10b21f5126f727c7",
+    "scripts/coverage-ledger.mjs": "c3c81abef9d279f38c4b26460580fb0e38e663467e26d53455a952f0af63efce",
     "scripts/detach-utils.mjs": "7e47df85ba4688448a95c75e8ec5fccd08d87f98c14c7b0817c72a47fa229ae2",
     "scripts/dispatch-gate.mjs": "20a97e64c2b00f9bddaf2c9b18b118c9579310e7a145ff5363b091268a23fb59",
     "scripts/env-filter.mjs": "28d2166b0ecf01ef7493e92baba19072a82cf017c3861b22cbd204a439aa0f58",

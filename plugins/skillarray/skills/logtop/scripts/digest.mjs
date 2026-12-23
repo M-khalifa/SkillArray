@@ -1317,7 +1317,7 @@ async function readLogLists(lists) {
     } catch (err) {
       throw new DigestError(`cannot read the --log-list file (--log-list number ${k + 1}, ${errorCode(err)})`);
     }
-    for (const line of text.replace(/^﻿/, '').split(/\r?\n/)) {
+    for (const line of text.replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), '').split(/\r?\n/)) {
       const p = line.trim();
       if (p !== '' && !p.startsWith('#')) out.push(p);
     }
