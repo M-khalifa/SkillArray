@@ -843,8 +843,23 @@ test('F3: a junction in a parent folder of the run folder is refused; legitimate
   await assertPlainRunDir(w.run.toUpperCase());
   await assertPlainRunDir(w.run.replace(/\\/g, '/'));
   await assertPlainRunDir(path.join(w.base, 'reviews', 'not-yet-made'));
-  const short = spawnSync('cmd', ['/d', '/c', `for %I in ("${w.run}") do @echo %~sI`], { encoding: 'utf8', windowsHide: true }).stdout.trim();
-  if (short && short.toLowerCase() !== w.run.toLowerCase()) await assertPlainRunDir(short);
+  // cmd does not read Node's \" escaping, so the command line goes through as written.
+  const shortOf = (p) => spawnSync('cmd', ['/d', '/s', '/c', `"for %I in ("${p}") do @echo %~sI"`], { encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true }).stdout.trim();
+  const short = shortOf(w.run);
+  if (short.toLowerCase() === w.run.toLowerCase()) { t.diagnostic('no 8.3 names on this volume: short spellings not checked'); return; }
+  await assert.doesNotReject(fs.access(short), short);
+  await assertPlainRunDir(short);
+  await assertPlainRunDir(path.join(shortOf(path.join(w.base, 'reviews')), 'run1'));
+  await assert.rejects(assertPlainRunDir(path.join(shortOf(link), 'run1')), /junction or symlink/, 'a parent junction by its short name');
+  const runLink = path.join(w.base, 'reviews', 'linked long run');
+  symlinkSync(w.run, runLink, 'junction');
+  await assert.rejects(assertPlainRunDir(shortOf(runLink)), /junction or symlink/, 'a leaf junction by its short name');
+  // The sibling folders are named from the spelling given, the denies from the long one: the run folder's own name must be long.
+  const longRun = path.join(w.base, 'reviews', 'a long run folder name');
+  await fs.mkdir(longRun);
+  const shortLeaf = path.join(w.base, 'reviews', path.basename(shortOf(longRun)));
+  await assert.doesNotReject(fs.access(shortLeaf), shortLeaf);
+  await assert.rejects(assertPlainRunDir(shortLeaf), /junction or symlink/, 'a short name for the run folder itself');
 });
 
 test('F4: a lock whose process is gone is removed with a stderr line and the write goes on; a live or recent unreadable lock still blocks', { skip: !WIN && 'Windows-only generator' }, async (t) => {

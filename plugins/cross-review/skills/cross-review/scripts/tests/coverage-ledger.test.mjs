@@ -29,6 +29,20 @@ test('parseCitations reads file:line and file:start-end with an optional quote, 
   assert.deepEqual(found.map((c) => c.line), [1, 2, 3, 5, 6]);
 });
 
+test('a citation reads a path with "~" inside a name (Windows short names) whole; "~/" and "~~" text stay as before', async () => {
+  const cited = (t) => parseCitations(t).map((c) => `${c.file}:${c.startLine}-${c.endLine}`);
+  assert.deepEqual(cited('RUNNER~1/x.js:1'), ['RUNNER~1/x.js:1-1']);
+  assert.deepEqual(cited('C:\\Users\\RUNNER~1\\x.js:1'), ['/Users/RUNNER~1/x.js:1-1']);
+  assert.deepEqual(cited('src/PROGRA~1.TXT:2'), ['src/PROGRA~1.TXT:2-2']);
+  assert.deepEqual(cited('src/x.js:3'), ['src/x.js:3-3']);
+  assert.deepEqual(cited('x.js:3-5'), ['x.js:3-5']);
+  assert.deepEqual(cited('~/x.js:2'), ['/x.js:2-2']);
+  assert.deepEqual(cited('~~x.js:1~~'), ['x.js:1-1']);
+  assert.deepEqual(cited('https://h/x.js:3'), []);
+  const cov = await buildCoverage({ roles: ['A'], files: memoryFiles({ 'RUNNER~1/x.js': 'abc', '1/x.js': 'abc' }), seatTexts: { A: 'RUNNER~1/x.js:1' } });
+  assert.equal(cov.spans.A[0].file, 'RUNNER~1/x.js');
+});
+
 test('fixture 9 fabricated-anchor: a true line range with a wrong quote is rejected and gives no coverage; the right quote is accepted', async () => {
   const files = memoryFiles({ 'a.js': A_JS });
   const cov = await buildCoverage({

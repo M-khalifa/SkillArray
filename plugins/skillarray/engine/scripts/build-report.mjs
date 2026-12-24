@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import { parseFenceLines, readClaimHeading, splitLineSpans } from './blind-relabel.mjs';
 import { parseSeatFile, stripCtl } from './seat-file.mjs';
-import { compareVersions, isInsidePath, scrubDir } from './path-utils.mjs';
+import { compareVersions, isInsidePath, realPath, scrubDir } from './path-utils.mjs';
 import { makeIo, refuseDirectRun, runStep as runStepWith } from './step-io.mjs';
 import { isCodeProfile, packetProfile } from './ready.mjs';
 import { deprecationFor } from './review-config.mjs';
@@ -645,7 +645,8 @@ export function seatLines(list, skipNone = false) {
 }
 
 // file:line in an evidence entry: an extension that starts with a letter (so not an IP, port or version), not inside a URL.
-const LOCATION_RE = /(?:[A-Za-z]:[\\/]|(?<![\w.:/\\-])\/|~[\\/])?(?:[\w.-]+[\\/])*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,5}:\d+/g;
+// "~" inside a name is part of it (Windows short names, RUNNER~1); a name never starts with it, so "~/" is the home prefix.
+const LOCATION_RE = /(?:[A-Za-z]:[\\/]|(?<![\w.:/\\-])\/|~[\\/])?(?:[\w.-][\w.~-]*[\\/])*[\w.-][\w.~-]*\.[A-Za-z][A-Za-z0-9]{0,5}:\d+/g;
 export function evidenceLocations(entries) {
   const out = [];
   for (const e of Array.isArray(entries) ? entries : []) {
@@ -2034,7 +2035,9 @@ function sarifLocation(loc, targetDir) {
   if (rel.startsWith('~') || (process.platform === 'win32' && rel.startsWith('/'))) return null; // home-relative, or a POSIX path that cannot be under a Windows target
   if (path.isAbsolute(rel) || /^[A-Za-z]:[\\/]/.test(rel)) {
     if (!targetDir || !isInsidePath(rel, targetDir)) return null;
-    rel = path.relative(targetDir, rel);
+    const plain = path.relative(targetDir, rel);
+    // Inside, but the two spell a folder differently (short name, link): relate the real paths.
+    rel = plain.startsWith('..') || path.isAbsolute(plain) ? path.relative(realPath(targetDir), realPath(rel)) : plain;
   }
   rel = rel.replace(/\\/g, '/').replace(/^\.\//, '');
   if (rel === '' || rel.startsWith('../') || rel.startsWith('REVIEW/')) return null;

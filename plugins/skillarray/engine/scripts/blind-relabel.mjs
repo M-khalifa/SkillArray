@@ -2578,8 +2578,8 @@ function logValidateProblems(problems) {
 // every file of that name under --target-dir and each --source-dir. A bare name is first narrowed to
 // the paths the task packet names ("billing/service.py"), since a repository can hold dozens of
 // service.py files. A path found nowhere is left alone: seats also cite logs and outside files.
-const CITATION_RE = /(?<![\w/\\.:-])((?:[\w.-]+[\\/])*[\w-][\w.-]*\.[A-Za-z0-9]{1,8}):(\d+)(?:-(\d+))?(?![\w.:-])/g;
-const PACKET_PATH_RE = /[\w.-]+(?:[\\/][\w.-]+)+/g;
+const CITATION_RE = /(?<![\w/\\.:-])(?<![\w.-]~)((?:[\w.-][\w.~-]*[\\/])*[\w-][\w.~-]*\.[A-Za-z0-9]{1,8}):(\d+)(?:-(\d+))?(?![\w.:-])/g;
+const PACKET_PATH_RE = /[\w.-][\w.~-]*(?:[\\/][\w.-][\w.~-]*)+/g;
 
 async function citationWarnings(texts, dirs, packetText = '') {
   const roots = dirs.filter(Boolean);

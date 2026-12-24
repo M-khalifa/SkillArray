@@ -51,7 +51,7 @@ export async function findCopies({ skill, home }) {
 
 function real(p) {
   try {
-    return realpathSync(p);
+    return realpathSync.native(p); // also expands Windows short names, as findCopies' fs.realpath does
   } catch {
     return path.resolve(p);
   }

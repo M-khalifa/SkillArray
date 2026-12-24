@@ -95,14 +95,19 @@ const slashForms = (dir) => [...new Set([dir, dir.replace(/\\/g, '/'), dir.repla
 const rxFlags = process.platform === 'win32' ? 'gi' : 'g';
 function stripRoot(text, dir) {
   let out = text;
-  for (const v of slashForms(dir.replace(/[\\/]+$/, ''))) out = out.replace(new RegExp(`${rxEscape(v)}(?:[\\\\/]+|(?![\\w.-]))`, rxFlags), '');
+  for (const v of slashForms(dir.replace(/[\\/]+$/, ''))) out = out.replace(new RegExp(`${rxEscape(v)}(?:[\\\\/]+|(?![\\w.-]|~[\\w.-]))`, rxFlags), '');
   return out;
 }
 function swapHome(text) {
   const home = os.homedir();
   if (!home) return text;
   let out = text;
-  for (const v of slashForms(home.replace(/[\\/]+$/, ''))) out = out.replace(new RegExp(`${rxEscape(v)}(?=[\\\\/]|(?![\\w.-]))`, rxFlags), '~');
+  const trimmed = home.replace(/[\\/]+$/, '');
+  for (const v of slashForms(trimmed)) out = out.replace(new RegExp(`${rxEscape(v)}(?=[\\\\/]|(?![\\w.-]|~[\\w.-]))`, rxFlags), '~');
+  if (process.platform !== 'win32') return out;
+  // The short (8.3) spelling of the home folder holds most of the user name too.
+  const stem = path.basename(trimmed).replace(/[ .]/g, '').slice(0, 6);
+  for (const v of slashForms(path.dirname(trimmed))) out = out.replace(new RegExp(`${rxEscape(v)}[\\\\/]${rxEscape(stem)}~\\d+(?=[\\\\/]|(?![\\w.-]))`, rxFlags), '~');
   return out;
 }
 const scrubPaths = (text) => swapHome(scrubRoots.reduce((acc, root) => stripRoot(acc, root), text));
