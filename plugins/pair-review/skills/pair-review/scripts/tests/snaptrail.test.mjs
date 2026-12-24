@@ -307,6 +307,32 @@ test('4b: file paths are shown relative to the repo, else with ~ for the home fo
   assert.ok(!(await allText(s.out)).includes(s.root));
 });
 
+test('a path under the home folder spelled with its Windows short name also shows as ~, so no user name is printed', { skip: process.platform !== 'win32' && '8.3 short names are Windows-only' }, async (t) => {
+  const s = await fullSetup(t);
+  const stem = path.basename(s.root).replace(/[ .]/g, '').slice(0, 6).toUpperCase();
+  const short = path.join(path.dirname(s.root), `${stem}~1`, 'elsewhere', 'z.js');
+  const run = await fakeRun(await tmp(t), { findings: (f) => [f({ id: 'F1', evidence: [`${short}:3 drops`], summary: 'Outside repo.' })], notesText: fixedNotes('F1') });
+  assert.equal(cli(s.args.map((a) => (a === s.run ? run : a)), s.root).status, 0);
+  assert.match(await read(s.out, 'before-after.md'), /\| F1 \| ~[\\/]elsewhere[\\/]z\.js:3 \|/);
+  assert.ok(!(await allText(s.out)).includes(stem), 'the short name of the home folder is not printed');
+});
+
+test('a short home folder name does not eat the front of its own Windows short name', { skip: process.platform !== 'win32' && '8.3 short names are Windows-only' }, async (t) => {
+  const s = await fullSetup(t);
+  const short = path.join(s.root, 'RUNNER~1', 'z.js');
+  const run = await fakeRun(await tmp(t), { findings: (f) => [f({ id: 'F1', evidence: [`${short}:3 drops`], summary: 'Outside repo.' })], notesText: fixedNotes('F1') });
+  assert.equal(cli(s.args.map((a) => (a === s.run ? run : a)), path.join(s.root, 'Runner')).status, 0);
+  assert.match(await read(s.out, 'before-after.md'), /\| F1 \| ~[\\/]z\.js:3 \|/);
+});
+
+test('a folder named as the repo plus "~..." is not taken for the repo', async (t) => {
+  const s = await fullSetup(t);
+  const sibling = path.join(`${s.repo}~old`, 'z.js');
+  const run = await fakeRun(await tmp(t), { findings: (f) => [f({ id: 'F1', evidence: [`${sibling}:3 drops`], summary: 'Sibling folder.' })], notesText: fixedNotes('F1') });
+  assert.equal(cli(s.args.map((a) => (a === s.run ? run : a)), s.root).status, 0);
+  assert.match(await read(s.out, 'before-after.md'), /\| F1 \| ~[\\/]repo~old[\\/]z\.js:3 \|/);
+});
+
 test('4c: snaptrail.json records runDir, repo and sources with ~ for the home folder', async (t) => {
   const s = await fullSetup(t);
   assert.equal(cli(s.args, s.root).status, 0);

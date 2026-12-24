@@ -138,7 +138,8 @@ test('Codex duplicate copies: a plugin copy plus a manual copy refuses the ready
   const refused = launch([]);
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, new RegExp(`${SKILL} is installed twice for Codex`));
-  assert.ok(refused.stderr.includes(plugin) && refused.stderr.includes(manual), refused.stderr);
+  // The copies are listed by their real path: a short (8.3) temp folder prints long.
+  assert.ok(refused.stderr.includes(await fs.realpath(plugin)) && refused.stderr.includes(await fs.realpath(manual)), refused.stderr);
   assert.match(launch(['--use-copy', plugin]).stderr, /is not the copy running this command/);
   assert.match(launch(['--use-copy', path.join(h.dir, 'elsewhere')]).stderr, /is not one of the copies found/);
   const claudeHost = h.launch([]);

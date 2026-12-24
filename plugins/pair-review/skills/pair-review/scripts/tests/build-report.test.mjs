@@ -3086,6 +3086,26 @@ test('sarif file:line evidence becomes a relative location under %SRCROOT%; outs
   assert.ok(!JSON.stringify(r).includes('host:8080'), 'a URL host:port is not a location');
 });
 
+test('a file:line path with "~" in a folder or file name (Windows short names) is one location; "~/" and "~~" text stay as before', () => {
+  assert.deepEqual(evidenceLocations(['at C:\\Users\\RUNNER~1\\AppData\\b.js:7 and ~/x.js:3, src/PROGRA~1.TXT:2, ~~old.js:4~~']),
+    ['C:\\Users\\RUNNER~1\\AppData\\b.js:7', '~/x.js:3', 'src/PROGRA~1.TXT:2', 'old.js:4']);
+});
+
+test('sarif: evidence and targetDir that spell one folder differently (short and long name) still give a relative location', { skip: process.platform !== 'win32' && '8.3 short names are Windows-only' }, async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sarif long folder name '));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const long = await fs.realpath(dir);
+  await fs.mkdir(path.join(long, 'src'));
+  await fs.writeFile(path.join(long, 'src', 'b.js'), 'x\n');
+  const short = spawnSync('cmd', ['/d', '/s', '/c', `"for %I in ("${long}") do @echo %~sI"`], { encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true }).stdout.trim();
+  if (short.toLowerCase() === long.toLowerCase() || short.includes(' ')) return t.skip('no 8.3 names on this volume');
+  for (const [targetDir, cited] of [[long, short], [short, long]]) {
+    if (cited.includes(' ')) continue; // a path with a space is not read as one location
+    const [r] = sarifOf([finding({ id: 'F1', evidence: [`${path.join(cited, 'src', 'b.js')}:1 wrong`] })], { targetDir }).runs[0].results;
+    assert.deepEqual(r.locations?.map((l) => l.physicalLocation.artifactLocation.uri), ['src/b.js'], `target ${targetDir}, cited ${cited}`);
+  }
+});
+
 test('sarif keeps at most 3 distinct locations', () => {
   const log = sarifOf([finding({ id: 'F1', evidence: ['a.js:1 a.js:1 b.js:2 c.js:3 d.js:4'] })]);
   assert.equal(log.runs[0].results[0].locations.length, 3);

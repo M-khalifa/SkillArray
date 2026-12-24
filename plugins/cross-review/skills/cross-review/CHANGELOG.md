@@ -186,6 +186,13 @@
 - Bench fixes: `--check` accepts a finished source audit, a redacted source is refused, `truth.todo.json` null labels and `:0` import cleanly, an unknown cache write is unmetered.
 - Bench: `shadow-fork.mjs --repeat` forks a second full-run audit of the same input (the noise floor); `import` refuses it.
 - Blind audit docs: a repeated `launch` reuses the recorded launch; `--redispatch` starts a new counted one.
+- Windows: a run folder spelled with its short (8.3) name, such as one under a short `%TEMP%`, is no longer refused as a link.
+- File:line evidence that holds a Windows short name is read whole in SARIF, reports and SnapTrail, and SnapTrail still shows the home folder as `~`.
+- Windows: `--use-copy` accepts the short (8.3) spelling of a skill copy.
+- Coverage and citation warnings read a Windows short name (`RUNNER~1`) in a path whole.
+- SnapTrail no longer cuts a `~` short name or sibling folder where its front matches the home or repo folder.
+- Tests: the simulated-Windows review runs use the real temp folder, so they pass on macOS.
+- Tests: the fake Claude background job runs Node instead of `sleep`, which the Linux test's PATH lacks.
 
 ## 1.2.4 - 2026-12-11
 

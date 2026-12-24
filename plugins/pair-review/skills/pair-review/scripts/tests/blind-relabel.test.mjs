@@ -4037,6 +4037,32 @@ test('CLI validate: a bare name with a root-level file is not narrowed away from
   assert.match(warnings[0], /but README\.md has 320 lines/);
 });
 
+test('CLI validate: a cited or packet-named path with "~" inside a name (Windows short names) is read whole', async (t) => {
+  const dir = await tempDir(t, 'validate-cite-short-');
+  const src = path.join(dir, 'src');
+  for (const sub of ['RUNNER~1', '1', 'AB~1', 'Y']) await fs.mkdir(path.join(src, sub), { recursive: true });
+  await fs.writeFile(path.join(src, 'RUNNER~1', 'x.js'), 'a\n');
+  await fs.writeFile(path.join(src, '1', 'x.js'), 'a\n'.repeat(500));
+  await fs.writeFile(path.join(src, 'AB~1', 'Parser.py'), 'a\n'.repeat(50));
+  await fs.writeFile(path.join(src, 'Y', 'Parser.py'), 'a\n'.repeat(400));
+  await fs.writeFile(path.join(src, 'notes.md'), 'a\n');
+  const p1 = path.join(dir, 'phase1');
+  await fs.mkdir(p1);
+  const block = (id, cite) => `## ${id} — claim\nSeverity: LOW\nBasis: STATIC_TRACE\nEvidence strength: DETERMINISTIC\nSame shape elsewhere: none found\nEvidence:\n\`\`\`text\n${cite}  reads the value\n\`\`\`\n\n`;
+  await fs.writeFile(path.join(p1, 'A-findings.md'), `# Seat A findings\n\n${block('A1', 'RUNNER~1/x.js:99')}${block('A2', 'C:\\Users\\RUNNER~1\\x.js:9999')}${block('A3', 'Parser.py:120')}${block('A4', '~~notes.md:999~~')}${block('A5', '~/x.js:9999')}${block('A6', 'https://h/x.js:9999')}`);
+  await fs.writeFile(path.join(p1, 'B-findings.md'), `# Seat B findings\n\n${block('B1', 'notes.md:1')}`);
+  const packet = path.join(dir, 'task-packet.md');
+  await fs.writeFile(packet, 'Review AB~1/Parser.py and its callers.\n');
+  const r = await runCli(['validate', '--phase1-dir', p1, '--source-dir', src, '--packet', packet]);
+  assert.equal(r.status, 0, r.stderr);
+  const warnings = r.stderr.split('\n').filter((l) => l.includes('WARNING'));
+  assert.deepEqual(warnings.map((l) => /seat (\w) (\w+) cites (\S+?), but (\S+)/.exec(l).slice(2)), [
+    ['A1', 'RUNNER~1/x.js:99', 'RUNNER~1/x.js'],
+    ['A3', 'Parser.py:120', 'AB~1/Parser.py'],
+    ['A4', 'notes.md:999', 'notes.md'],
+  ]);
+});
+
 test('step: an argument error is code 2 with the one error line; there is no help text', async () => {
   const r = await runCli(['audit-prep', '--audit-depth', 'full']);
   assert.equal(r.status, 2);

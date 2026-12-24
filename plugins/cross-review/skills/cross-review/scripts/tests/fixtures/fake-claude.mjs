@@ -27,7 +27,7 @@ if (config.hang) {
   if (config.stderr) process.stderr.write(config.stderr);
   // A tool command run in its own process group that leaves a background job and exits at once (POSIX).
   if (config.toolJob) {
-    const shell = spawn('/bin/sh', ['-c', `sleep 300 >/dev/null 2>&1 & echo $! > ${JSON.stringify(config.pidFile)}`], { detached: true, stdio: 'ignore' });
+    const shell = spawn('/bin/sh', ['-c', '"$1" -e "setTimeout(() => {}, 300000)" >/dev/null 2>&1 & echo $! > "$2"', 'fixture', process.execPath, config.pidFile], { detached: true, stdio: 'ignore' });
     await new Promise((resolve) => shell.on('exit', resolve));
   }
   // The same with a Node job in a session of its own, which macOS shows the environment of (not of /bin/sleep).

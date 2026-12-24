@@ -10,8 +10,8 @@ export const QUOTE_MAX = 200;
 const DEFAULT_ROLES = ['A', 'B'];
 const REBUTTALS_RE = /^## Rebuttals \(from [A-Z]\) of [A-Z] claims\s*$/m;
 const KEEP = { spans: 500, rejected: 200, uncovered: 50 };
-// A path with an extension, then :line or :start-end.
-const CITE_RE = /([\w.\-/\\]+\.\w+):(\d+)(?:[-–—](\d+))?/g;
+// A path with an extension, then :line or :start-end; "~" counts only inside a name (RUNNER~1).
+const CITE_RE = /((?:[\w.\-/\\]|(?<=[\w.-])~)+\.\w+):(\d+)(?:[-–—](\d+))?/g;
 const QUOTE_RE = /`([^`]+)`|"([^"]+)"|“([^”]+)”/;
 const squash = (text) => String(text).replace(/\s+/g, ' ').trim();
 

@@ -142,8 +142,10 @@ function inProcessRunner(hook) {
 }
 
 async function setup(t, { skill = 'cross-review', host = 'claude-code', seatA = {}, seatB = {}, auditor = {}, flags = {}, verifiers = [], fingerprint = null, git = false, probed = false, phase1Done = true, authorize = true, owner = null, limits = {}, platform = null } = {}) {
-  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'review run '));
-  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const made = await fs.mkdtemp(path.join(os.tmpdir(), 'review run '));
+  t.after(() => fs.rm(made, { recursive: true, force: true }));
+  // A simulated Windows run refuses a linked folder, and the macOS temp folder sits behind a link (/var -> /private/var).
+  const base = platform === 'win32' ? await fs.realpath(made) : made;
   const hook = path.join(base, 'hook');
   await fs.mkdir(hook);
   for (const [name, body] of Object.entries(FAKES)) await fs.writeFile(path.join(hook, name), COMMON + body);
@@ -6765,7 +6767,7 @@ test('phase1 --start warns, without refusing, when another review run has a live
 const WIN_ONLY = process.platform !== 'win32' && 'the profile generator and path rules are Windows-only';
 
 async function profileWorld(t, opts = {}) {
-  const codexHome = await fs.mkdtemp(path.join(os.tmpdir(), 'codex home '));
+  const codexHome = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'codex home ')));
   const saved = process.env.CODEX_HOME;
   process.env.CODEX_HOME = codexHome;
   t.after(async () => {

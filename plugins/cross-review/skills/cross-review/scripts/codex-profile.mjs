@@ -171,12 +171,24 @@ function profileText({ name, runDir, role, writableWorkspace = false, preflight,
   ].join('\n');
 }
 
+// True when real differs from resolved only by short (8.3) names of parent folders. The run folder's own name must match:
+// the sibling folders ("<run>-worktrees") are named from the spelling given, the denies from the real one.
+async function onlyShortParents(resolved, real) {
+  const [given, full] = [resolved, real].map((p) => p.split(path.sep));
+  if (given.length !== full.length) return false;
+  for (let i = 0; i < given.length; i += 1) {
+    if (sameText(given[i], full[i], 'win32')) continue;
+    if (i === given.length - 1 || !given[i].includes('~') || (await fs.lstat(given.slice(0, i + 1).join(path.sep))).isSymbolicLink()) return false;
+  }
+  return true;
+}
+
 // A run folder that is itself a junction or symlink would get denies for the link target's siblings, not the folders the sequencer uses.
 export async function assertPlainRunDir(runDir) {
   const resolved = path.resolve(runDir);
   const info = await fs.lstat(resolved).catch(() => null);
   const real = await fs.realpath(resolved).catch(() => null);
-  if (info?.isSymbolicLink() || (real !== null && !sameText(real, resolved, 'win32'))) {
+  if (info?.isSymbolicLink() || (real !== null && !sameText(real, resolved, 'win32') && !(await onlyShortParents(resolved, real)))) {
     throw new ProfileError(`the run folder ${resolved} is itself a junction or symlink${real ? ` (to ${real})` : ''}; use the real folder as --run-dir and start again; no profile file was written`);
   }
 }
